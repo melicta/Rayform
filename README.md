@@ -109,6 +109,8 @@ The complete list — including camera overrides and screenshot bursts — is in
 
 The full breakdown — buffer layouts, bit packing, shader invariants, and the entity rendering pipeline — is in [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md). Concise contributor/agent guardrails are in [AGENTS.md](AGENTS.md).
 
+Use the [Graphify code map](graphify-out/GRAPH_REPORT.md) to trace a rendering pass from its Java manager to its GLSL shaders or follow an upscaler call into native code.
+
 ## Benchmarks
 
 `HybridBenchmarkHelper` supports 33 reproducible scenes across original lighting (14), rain (5), and sky/cloud/weather (14) presets (see [HYBRID_PATH_TRACER_ARCHITECTURE.md](HYBRID_PATH_TRACER_ARCHITECTURE.md) for the full list).

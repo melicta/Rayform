@@ -1,0 +1,7 @@
+# Local Graphify data and per-machine state
+/.graphify*
+/cache/
+/cost.json
+/graph.json
+/manifest.json
+/__pycache__/
