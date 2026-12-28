@@ -168,11 +168,11 @@ public class VolumetricManager {
     private ImageDescriptor fShadowFarDesc;
     private AccelerationStructureDescriptor fTlasDesc;
     private ImageDescriptor fBeerShadowDesc;
-    private ImageDescriptor fSkyCloudEnvDesc;
     private StorageBufferDescriptor fAtmoParamsDesc;
     private StorageBufferDescriptor fEntityCapsulesDesc;
-    private ImageDescriptor fSkyViewDesc;
+    private ImageDescriptor fSkyIrradianceDesc;
     private ImageDescriptor fTransDesc;
+    private StorageBufferDescriptor fWeatherParamsDesc;
     private boolean froxelPipelineRtEnabled = false;
 
     // froxel_raymarch.comp
@@ -499,11 +499,11 @@ public class VolumetricManager {
         this.fVoxelOccDesc = new ImageDescriptor(4, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fShadowFarDesc = new ImageDescriptor(5, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fBeerShadowDesc = new ImageDescriptor(7, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.fSkyCloudEnvDesc = new ImageDescriptor(8, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fAtmoParamsDesc = new StorageBufferDescriptor(9, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.fEntityCapsulesDesc = new StorageBufferDescriptor(10, "EntityCapsulesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.fSkyViewDesc = new ImageDescriptor(11, "sampler2D", "skyViewLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fSkyIrradianceDesc = new ImageDescriptor(11, "sampler2D", "skyIrradianceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fTransDesc = new ImageDescriptor(12, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fWeatherParamsDesc = new StorageBufferDescriptor(13, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
 
         ComputePipeline.Builder builder = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -514,11 +514,11 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fVoxelOccDesc)
                 .addImageDescriptor(this.fShadowFarDesc)
                 .addImageDescriptor(this.fBeerShadowDesc)
-                .addImageDescriptor(this.fSkyCloudEnvDesc)
                 .addStorageBuffer(this.fAtmoParamsDesc)
                 .addStorageBuffer(this.fEntityCapsulesDesc)
-                .addImageDescriptor(this.fSkyViewDesc)
-                .addImageDescriptor(this.fTransDesc);
+                .addImageDescriptor(this.fSkyIrradianceDesc)
+                .addImageDescriptor(this.fTransDesc)
+                .addStorageBuffer(this.fWeatherParamsDesc);
         if (useRt) {
             this.fTlasDesc = new AccelerationStructureDescriptor(6, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.fTlasDesc);
@@ -976,6 +976,20 @@ public class VolumetricManager {
             VulkanImage beerShadowImg,
             StorageBuffer entityCapsulesBuf
     ) {
+        dispatchFroxelInject(cmd, frameIndex, shadowMap, voxelWorld, rtManager, atmoMgr, beerShadowImg, entityCapsulesBuf, null);
+    }
+
+    public void dispatchFroxelInject(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            AtmosphereManager atmoMgr,
+            VulkanImage beerShadowImg,
+            StorageBuffer entityCapsulesBuf,
+            WeatherSimulationManager weatherMgr
+    ) {
         this.frameRtManager = rtManager;
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || shadowMap == null || voxelWorld == null) {
@@ -988,17 +1002,17 @@ public class VolumetricManager {
                 : (atmoMgr != null && atmoMgr.getDummyWhiteBsm() != null
                         ? atmoMgr.getDummyWhiteBsm()
                         : SharedDummyResources.getWhite2D());
-        VulkanImage skyEnvImg = (atmoMgr != null && atmoMgr.getSkyCloudEnvLUT() != null)
-                ? atmoMgr.getSkyCloudEnvLUT()
-                : SharedDummyResources.getBlack2D();
-        VulkanImage skyViewImg = (atmoMgr != null && atmoMgr.getSkyViewLUT() != null)
-                ? atmoMgr.getSkyViewLUT()
+        VulkanImage skyIrrImg = (atmoMgr != null && atmoMgr.getSkyIrradianceLUT() != null)
+                ? atmoMgr.getSkyIrradianceLUT()
                 : SharedDummyResources.getBlack2D();
         VulkanImage transImg = (atmoMgr != null && atmoMgr.getTransmittanceLUT() != null)
                 ? atmoMgr.getTransmittanceLUT()
                 : SharedDummyResources.getWhite2D();
         StorageBuffer atmoBuf = (atmoMgr != null && atmoMgr.getParamsBuffer(frameIndex) != null)
                 ? atmoMgr.getParamsBuffer(frameIndex)
+                : SharedDummyResources.getZeroBuffer();
+        StorageBuffer weatherBuf = (weatherMgr != null && weatherMgr.getParamsBuffer(frameIndex) != null)
+                ? weatherMgr.getParamsBuffer(frameIndex)
                 : SharedDummyResources.getZeroBuffer();
 
         this.fParamsDesc.setBuffer(paramsBuf);
@@ -1008,11 +1022,11 @@ public class VolumetricManager {
         this.fVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
         this.fShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
         this.fBeerShadowDesc.setImage(bsmImg);
-        this.fSkyCloudEnvDesc.setImage(skyEnvImg);
         this.fAtmoParamsDesc.setBuffer(atmoBuf);
         this.fEntityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : SharedDummyResources.getZeroBuffer());
-        this.fSkyViewDesc.setImage(skyViewImg);
+        this.fSkyIrradianceDesc.setImage(skyIrrImg);
         this.fTransDesc.setImage(transImg);
+        this.fWeatherParamsDesc.setBuffer(weatherBuf);
         if (this.fTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

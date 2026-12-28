@@ -639,6 +639,14 @@ vec4 sampleFroxelFog(vec2 uv, float dist, int froxelZ) {
     return sampleFroxelFog(uv, dist, froxelZ, 1.0);
 }
 
+vec3 evalFroxelTransRgb(float scalarTrans, int dimMode, int fogMode, bool isUnderwater) {
+    float t = clamp(scalarTrans, 0.0, 1.0);
+    if (dimMode == 0 && fogMode == 0 && !isUnderwater && t < 0.9999) {
+        return pow(vec3(max(t, 1e-5)), evalFroxelSpectralExtRatios(TranslucentRainRipple4.x));
+    }
+    return vec3(t);
+}
+
 // Depth-aware 2x2 upsample of BlockFogHalf.
 // When allowBeyondRef == false (front block fog on translucent surfaces), applies the Wave 1
 // behind-wall guard (s.a <= refDist + 0.75 for scaledSum, never scaling up taps that marched
@@ -905,7 +913,8 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int
         skyFogDist = mix(skyFogDist, min(skyFogDist, bgHitKm * 1000.0), 1.0 - bgTrans);
     }
     vec4 skyFog = sampleFroxelFog(uv, skyFogDist, froxelZ, 0.0);
-    haze = borderFogColor * skyFog.a + skyFog.rgb;
+    vec3 skyFogTrans = evalFroxelTransRgb(skyFog.a, dimMode, fogMode, false);
+    haze = borderFogColor * skyFogTrans + skyFog.rgb;
     return farFade;
 }
 
@@ -999,6 +1008,7 @@ void main() {
         vec3 frontBf = sampleFrontBlockFog(uv, surfDist, dimMode, fogMode, isUnderwater);
         vec3 portalGlow = texLin * (2.60 + 1.40 * dot(texLin, vec3(0.2126, 0.7152, 0.0722)));
         vec4 emFog = vec4(0.0, 0.0, 0.0, 1.0);
+        vec3 emFogTrans = vec3(1.0);
         if (dimMode == 0 && fogMode == 0 && !isUnderwater) {
             float renderDistBlocks = (TranslucentEnvMeta4.w > 16.0) ? TranslucentEnvMeta4.w : 256.0;
             float fogEnd = max(renderDistBlocks - 8.0, 32.0);
@@ -1028,15 +1038,17 @@ void main() {
                 effFogDist = mix(effFogDist, min(effFogDist, fgHitM), 1.0 - fgT);
             }
             emFog = sampleFroxelFog(uv, effFogDist, froxelZ, farFade);
-            portalGlow = portalGlow * emFog.a + emFog.rgb + frontBf;
+            emFogTrans = evalFroxelTransRgb(emFog.a, dimMode, fogMode, isUnderwater);
+            portalGlow = portalGlow * emFogTrans + emFog.rgb + frontBf;
         } else {
             emFog = sampleFroxelFog(uv, surfDist, froxelZ);
+            emFogTrans = vec3(clamp(emFog.a, 0.0, 1.0));
             portalGlow = applyDistanceHorizonFade(portalGlow * uwAbs * emFog.a + emFog.rgb + frontBf, uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, isUnderwater, uwDist, fgBlend);
         }
         float a = clamp(tex.a, 0.45, 0.90) * fadeFactor;
         vec3 emAdd = portalGlow * a;
         if (hasFgCloud) {
-            emAdd = emAdd * fgT + (fgRgb * emFog.a + emFog.rgb * (1.0 - fgT)) * a;
+            emAdd = emAdd * fgT + (fgRgb * emFogTrans + emFog.rgb * (1.0 - fgT)) * a;
         }
         outHdrAdd = vec4(sanitizeRgb(emAdd, HDR_CLAMP_MAX), clamp(0.85 * fadeFactor * fgT, 0.0, 1.0));
         outHdrMul = vec4(sanitizeMul(vec3(1.0 - a)), 1.0);
@@ -1143,6 +1155,7 @@ void main() {
     }
     float surfFogBias = (cachedOwFarFade >= 0.0) ? cachedOwFarFade : 1.0;
     vec4 surfFog = sampleFroxelFog(uv, surfFogDist, froxelZ, surfFogBias);
+    vec3 surfFogTrans = evalFroxelTransRgb(surfFog.a, dimMode, fogMode, isUnderwater);
     vec3 sunColorTint;
     float sunVis = evalSunShadow(camRelPos, N, skyLight, sunColorTint);
     float cachedBsmTrans = 1.0;
@@ -1235,10 +1248,10 @@ void main() {
 
         vec3 bgNoFront = max(bg - frontBf, vec3(0.0));
         vec3 rawBg = hasFgCloud
-                ? ((fgT > 0.08) ? max((bgNoFront - surfFog.rgb - fgRgb * surfFog.a) / fgT + surfFog.rgb, vec3(0.0)) : vec3(0.0))
+                ? ((fgT > 0.08) ? max((bgNoFront - surfFog.rgb - fgRgb * surfFogTrans) / fgT + surfFog.rgb, vec3(0.0)) : vec3(0.0))
                 : bgNoFront;
         vec3 bgAirInscatter = (dimMode == 0 && fogMode == 0 && !isUnderwater)
-                ? mix(waterHaze, apScatter * surfFog.a + surfFog.rgb, waterFarFade)
+                ? mix(waterHaze, apScatter * surfFogTrans + surfFog.rgb, waterFarFade)
                 : surfFog.rgb;
         vec3 litBed = max(rawBg - bgAirInscatter, vec3(0.0)) * waterAbs;
         float caustDistFade = 1.0 - smoothstep(20.0, 30.0, surfDist);
@@ -1273,7 +1286,7 @@ void main() {
 
         // Algebraically closed fog-matched refraction: bgAirInscatter was stripped before
         // waterAbs & caustics so camera->water fog is never darkened/tinted cyan, then restored cleanly.
-        vec3 foggedScatter = mix(waterHaze, (scatterCol * apTrans + apScatter) * surfFog.a + surfFog.rgb, waterFarFade);
+        vec3 foggedScatter = mix(waterHaze, (scatterCol * apTrans + apScatter) * surfFogTrans + surfFog.rgb, waterFarFade);
         vec3 litBgFogMatched = litBed + bgAirInscatter;
         vec3 refrCol = mix(foggedScatter, litBgFogMatched, vis);
 
@@ -1283,7 +1296,7 @@ void main() {
         float cloudTrans = 1.0;
         float voxelSkyVis = 1.0;
         float reflSkyGate = skyGate * smoothstep(-0.08, 0.08, R.y);
-        vec3 ssrFogged = ssr.rgb * surfFog.a + surfFog.rgb;
+        vec3 ssrFogged = ssr.rgb * surfFogTrans + surfFog.rgb;
         vec3 foggedRefl = ssrFogged;
         if (ssr.a < 0.99) {
             bool skipRtRefl = (fEst < 0.05) || (surfDist > 76.0);
@@ -1316,7 +1329,7 @@ void main() {
             } else {
                 fallbackCol = voxRefl;
             }
-            vec3 foggedFallback = (fallbackCol * apTrans + apScatter) * surfFog.a + surfFog.rgb;
+            vec3 foggedFallback = (fallbackCol * apTrans + apScatter) * surfFogTrans + surfFog.rgb;
             foggedRefl = mix(foggedFallback, ssrFogged, ssr.a);
         }
         vec3 borderFoggedRefl = mix(waterHaze, foggedRefl, waterFarFade);
@@ -1326,10 +1339,10 @@ void main() {
                 ? (SunColorAndElev.rgb * (evalWaterSunGGX(Nw, V, sunDir, waterRoughness) * sunVis * skyGate * cloudTrans * (1.0 - ssr.a) * 1.35))
                 : vec3(0.0);
         vec3 dynWaterGlint = evalTranslucentDynamicLightsSpecularMax(camRelPos, Nw, V, localLightRoughness, vec3(1.0), 8u) * (0.28 * (1.0 - ssr.a * 0.70));
-        vec3 foggedGlints = (sunGlint + evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a, surfDist, localLightRoughness) + dynWaterGlint) * (apTrans * surfFog.a);
+        vec3 foggedGlints = (sunGlint + evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a, surfDist, localLightRoughness) + dynWaterGlint) * (apTrans * surfFogTrans);
         vec3 waterCol = mix(refrCol, borderFoggedRefl, evalWaterFresnel(Nw, V, refrCol, borderFoggedRefl)) + foggedGlints * waterFarFade;
         if (hasFgCloud) {
-            waterCol = max(waterCol - surfFog.rgb, vec3(0.0)) * fgT + fgRgb * surfFog.a + surfFog.rgb;
+            waterCol = max(waterCol - surfFog.rgb, vec3(0.0)) * fgT + fgRgb * surfFogTrans + surfFog.rgb;
         }
         waterCol += frontBf;
 
@@ -1399,7 +1412,7 @@ void main() {
         }
 #endif
         vec3 apLit = ((texLin * (sunIrr + blockIrr + ircIrr) * 0.14 + (skyRefl + ircIrr * 0.25) * clamp(fresnel, 0.04, 0.65)) * uwAbs) * apTrans + apScatter * (vec3(1.0) - T);
-        vec3 add = apLit * surfFog.a + (surfFog.rgb + frontBf) * (vec3(1.0) - T);
+        vec3 add = apLit * surfFogTrans + (surfFog.rgb + frontBf) * (vec3(1.0) - T);
         vec3 M = mix(vec3(1.0), T, fadeFactor);
         outHdrAdd = vec4(
             sanitizeRgb(add * (fadeFactor * farFade) + horizonHaze * ((1.0 - farFade) * (vec3(1.0) - M)), HDR_CLAMP_MAX),
@@ -1407,7 +1420,7 @@ void main() {
         );
         outHdrMul = vec4(sanitizeMul(M), 1.0);
         if (hasFgCloud) {
-            vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+            vec3 fgComp = (fgRgb * surfFogTrans + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
             outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
             outHdrAdd.a *= fgT;
         }
@@ -1426,7 +1439,7 @@ void main() {
         vec3 sss = texLin * (SunColorAndElev.rgb * sunColorTint * ((pow(clamp(dot(V, -sunDir), 0.0, 1.0), 4.0) * 0.65 + 0.18) * sunVis * (isInnerCore ? 0.40 : 0.65)));
         vec3 diffuseLit = texLin * (sunIrr + blockIrr + ircIrr * 0.95 + vec3(0.005)) * (isInnerCore ? 0.95 : 0.62) + sss;
         vec3 apLit = ((diffuseLit + refl) * uwAbs) * apTrans + apScatter * (vec3(1.0) - gelTrans);
-        vec3 add = apLit * surfFog.a + (surfFog.rgb + frontBf) * (vec3(1.0) - gelTrans);
+        vec3 add = apLit * surfFogTrans + (surfFog.rgb + frontBf) * (vec3(1.0) - gelTrans);
         float gelFade = (isInnerCore ? (isHoney ? 0.88 : 0.84) : (isHoney ? 0.62 : 0.58)) * fadeFactor;
         vec3 M = mix(vec3(1.0), gelTrans, gelFade);
         outHdrAdd = vec4(
@@ -1435,7 +1448,7 @@ void main() {
         );
         outHdrMul = vec4(sanitizeMul(M), 1.0);
         if (hasFgCloud) {
-            vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+            vec3 fgComp = (fgRgb * surfFogTrans + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
             outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
             outHdrAdd.a *= fgT;
         }
@@ -1471,7 +1484,7 @@ void main() {
             ? (sampleBlockFogHalfDepthAware(uv, uwDist, true) * clamp(uwDist / 16.0, 0.0, 1.0))
             : vec3(0.0);
     vec3 apLit = ((gelDiffuse + (skyRefl + ircIrr * 0.25) * clamp(fresnel, 0.04, 0.65)) * uwAbs) * apTrans + apScatter * (vec3(1.0) - gelTrans);
-    vec3 add = apLit * surfFog.a + (surfFog.rgb + max(frontBf, uwIceFog)) * (vec3(1.0) - gelTrans);
+    vec3 add = apLit * surfFogTrans + (surfFog.rgb + max(frontBf, uwIceFog)) * (vec3(1.0) - gelTrans);
     float gelFade = (isVertIce ? clamp(tex.a * 1.25 + 0.20, 0.88, 0.97) : clamp(tex.a * 1.1, 0.55, 0.94)) * fadeFactor;
     vec3 M = mix(vec3(1.0), gelTrans, gelFade);
     outHdrAdd = vec4(
@@ -1480,7 +1493,7 @@ void main() {
     );
     outHdrMul = vec4(sanitizeMul(M), 1.0);
     if (hasFgCloud) {
-        vec3 fgComp = (fgRgb * surfFog.a + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
+        vec3 fgComp = (fgRgb * surfFogTrans + surfFog.rgb * (1.0 - fgT)) * (vec3(1.0) - outHdrMul.rgb);
         outHdrAdd.rgb = sanitizeRgb(outHdrAdd.rgb * fgT + fgComp, HDR_CLAMP_MAX);
         outHdrAdd.a *= fgT;
     }

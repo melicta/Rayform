@@ -1460,7 +1460,7 @@ public class HybridWorldRenderer {
 
                             this.volumetricManager.dispatchFroxelInject(
                                     cmd, currentFrame, this.shadowMap, this.voxelWorldManager, this.rtAccelerationManager,
-                                    this.atmosphereManager, beerShadowImg, entityCapsulesBuf);
+                                    this.atmosphereManager, beerShadowImg, entityCapsulesBuf, this.weatherSimulationManager);
                             if (sharcReady) {
                                 this.sharcRadianceCache.dispatchUpdate(
                                         cmd, currentFrame, this.mrtGbuffer, this.shadowMap,

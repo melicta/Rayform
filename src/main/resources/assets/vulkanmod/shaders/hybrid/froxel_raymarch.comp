@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "hybrid/params.glsl"
+#include "hybrid/atmosphere_physical.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -24,8 +25,16 @@ void main() {
     float farD = params.fogParams.x;
     float invZ = 1.0 / float(fSize.z);
 
+    int envFlags = params.voxelOriginMod.w;
+    int dimMode = envFlags & 0xF;
+    int fogMode = (envFlags >> 4) & 0xF;
+    bool isUnderwater = params.fogParams.w > 0.5;
+    bool isOwClear = (dimMode == 0 && fogMode == 0 && !isUnderwater);
+    vec3 extRatios = isOwClear ? evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0)) : vec3(1.0);
+
     vec3 accumScatter = vec3(0.0);
-    float accumTrans = 1.0;
+    vec3 accumTrans = vec3(1.0);
+    float accumTrans550 = 1.0;
 
     for (int z = 0; z < fSize.z; ++z) {
         float t0 = float(z) * invZ;
@@ -42,21 +51,20 @@ void main() {
 
         // Integrate first half [d0, dMid] so texel z (sampler center (z + 0.5)/N)
         // stores the exact integral at tMid, preventing behind-occluder slices from leaking forward.
-        float stepT0 = exp(-density * len0);
-        vec3 stepScat0 = (density > 1e-6)
-                ? (raw.rgb * ((1.0 - stepT0) / density))
-                : (raw.rgb * len0);
-        accumScatter += accumTrans * stepScat0;
+        vec3 sigmaRgb = vec3(density) * extRatios;
+        vec3 stepT0 = exp(-sigmaRgb * len0);
+        vec3 integ0 = mix(vec3(len0), (vec3(1.0) - stepT0) / max(sigmaRgb, vec3(1e-6)), greaterThan(sigmaRgb, vec3(1e-6)));
+        accumScatter += accumTrans * (raw.rgb * integ0);
         accumTrans *= stepT0;
+        accumTrans550 *= exp(-density * len0);
 
-        imageStore(outFroxelAccum, ivec3(xy, z), vec4(accumScatter, accumTrans));
+        imageStore(outFroxelAccum, ivec3(xy, z), vec4(accumScatter, accumTrans550));
 
         // Integrate second half [dMid, d1] into running accumulators for subsequent slices.
-        float stepT1 = exp(-density * len1);
-        vec3 stepScat1 = (density > 1e-6)
-                ? (raw.rgb * ((1.0 - stepT1) / density))
-                : (raw.rgb * len1);
-        accumScatter += accumTrans * stepScat1;
+        vec3 stepT1 = exp(-sigmaRgb * len1);
+        vec3 integ1 = mix(vec3(len1), (vec3(1.0) - stepT1) / max(sigmaRgb, vec3(1e-6)), greaterThan(sigmaRgb, vec3(1e-6)));
+        accumScatter += accumTrans * (raw.rgb * integ1);
         accumTrans *= stepT1;
+        accumTrans550 *= exp(-density * len1);
     }
 }

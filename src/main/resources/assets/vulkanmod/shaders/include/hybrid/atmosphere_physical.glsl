@@ -805,4 +805,12 @@ vec3 evalOverworldBorderFogColorWithClouds(
     return borderSky;
 }
 
+// Hygroscopic Mie aerosol Angstrom spectral extinction ratios relative to 550 nm
+// at Rec.709 primaries (612, 549, 464 nm): alpha(rain) = mix(1.15, 0.15, rain).
+// Dry air (rain=0): (0.884, 1.002, 1.216); heavy rain (rain=1): (0.984, 1.000, 1.026).
+vec3 evalFroxelSpectralExtRatios(float rainLevel) {
+    float alpha = mix(1.15, 0.15, clamp(rainLevel, 0.0, 1.0));
+    return pow(vec3(550.0 / 612.0, 550.0 / 549.0, 550.0 / 464.0), vec3(alpha));
+}
+
 #endif
