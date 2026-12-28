@@ -25,4 +25,32 @@ public class SkyRendererMixin {
             ci.cancel();
         }
     }
+
+    @Inject(method = "renderSkyDisc", at = @At("HEAD"), cancellable = true)
+    private void vulkanmod$hideVanillaSkyDisc(int color, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "renderSunriseAndSunset", at = @At("HEAD"), cancellable = true)
+    private void vulkanmod$hideVanillaSunriseSunset(PoseStack poseStack, float sunAngle, int color, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "renderStars", at = @At("HEAD"), cancellable = true)
+    private void vulkanmod$hideVanillaStars(float starBrightness, PoseStack poseStack, CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "renderDarkDisc", at = @At("HEAD"), cancellable = true)
+    private void vulkanmod$hideVanillaDarkDisc(CallbackInfo ci) {
+        if (HybridConfig.ENABLED) {
+            ci.cancel();
+        }
+    }
 }

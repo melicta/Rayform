@@ -12,7 +12,9 @@ layout (push_constant) uniform NoisePC {
 layout (set = 0, binding = 0, rgba8) uniform writeonly image2D outNoise2D;
 
 ivec2 wrapCell2(ivec2 c, int period) {
-    return ((c % period) + period) % period;
+    uvec2 p = uvec2(uint(period));
+    ivec2 pos = c + ivec2(period * 2); // c >= -2, period >= 1 => pos >= 0
+    return ivec2(uvec2(pos) % p);
 }
 
 uint hash21u(ivec2 cell, uint seed) {
@@ -104,7 +106,7 @@ float remapNoise(float v, float lo0, float hi0, float lo1, float hi1) {
 }
 
 float gaussHash2D(ivec2 c, int dim) {
-    ivec2 w = ((c % dim) + dim) % dim;
+    ivec2 w = wrapCell2(c, dim);
     vec2 u = hash22f(w, 977u);
     return sqrt(-2.0 * log(max(u.x, 1e-6))) * cos(6.28318530718 * u.y);
 }

@@ -194,7 +194,7 @@ public final class CelestialState {
         float r = clamp01(rain);
         float th = clamp01(thunder);
         float hum = Float.isFinite(weatherHumidity) ? Math.max(0.0f, weatherHumidity - 0.50f) * 0.85f : 0.0f;
-        return Math.clamp(0.60f + hum + r * 1.35f + th * 0.85f, 0.5f, 5.5f);
+        return Math.clamp(0.42f + hum + r * 1.35f + th * 0.85f, 0.35f, 5.5f);
     }
 
     public void update(

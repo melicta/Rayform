@@ -113,7 +113,7 @@ void main() {
         colO += max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM) * dt;
     }
 
-    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.30, 6.0);
     float wetness = clamp(params.weatherGlobal.x, 0.0, 1.0);
     float alpha = mix(1.15, 0.15, wetness);
 

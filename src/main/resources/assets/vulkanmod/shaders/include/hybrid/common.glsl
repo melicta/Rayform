@@ -140,13 +140,18 @@ vec3 agxTonemapScenic(vec3 hdr, bool isOverworld, bool hasSky) {
 
     vec3 col = agxTonemap(safeHdr);
 
-    // Selective saturation crispness for cerulean skies (+8%) and warm sunsets (+6%),
-    // smoothly tapered toward white so AgX's analytical highlight desaturation stays clean.
+    // Preserve photographic sunset amber/rose chroma (countering AgX's subtle green-drift on saturated
+    // red-orange highlights) and cerulean/twilight sky crispness without shifting neutrals or foliage.
+    float baseLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float hiRoll = 1.0 - smoothstep(0.78, 0.96, baseLum);
+    float amberRoseMask = clamp((col.r - col.g) * 2.4, 0.0, 1.0);
+    float warmDiff = smoothstep(0.02, 0.25, col.r - col.b);
+    col.g *= (1.0 - 0.04 * amberRoseMask * warmDiff * hiRoll);
+
     float outLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float hiRoll = 1.0 - smoothstep(0.78, 0.96, outLum);
     float skyMask = clamp((col.b - col.r) * 2.5, 0.0, 1.0);
     float warmMask = clamp((col.r - col.b) * 2.0 * smoothstep(0.05, 0.5, col.g), 0.0, 1.0);
-    float satBoost = 1.0 + (0.08 * skyMask + 0.06 * warmMask) * hiRoll;
+    float satBoost = 1.0 + (0.08 * skyMask + 0.06 * warmMask + 0.07 * amberRoseMask) * hiRoll;
     col = mix(vec3(outLum), col, satBoost);
 
     return clamp(col, 0.0, 1.0);

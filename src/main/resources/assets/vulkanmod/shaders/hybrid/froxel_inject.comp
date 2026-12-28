@@ -62,11 +62,12 @@ float smoothValueNoise2DPeriodic16(vec2 p) {
 }
 
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
-    if (isDryAir && eyeSkyLight < 0.08 && worldY < 110.0) {
+    if (isDryAir && eyeSkyLight < 0.08 && worldY < 320.0) {
         return 0.0;
     }
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
+    float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
+    if (((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) && (length(camRelPos.xz) < rtMaxDist)) {
         return rtIsSolidOrOpaqueCutoutOccluded(
             voxelOccupancy,
             camRelPos + params.tlasCamOffset.xyz,
@@ -76,10 +77,10 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool
 #endif
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
-        if (eyeSkyLight < 0.08 && worldY < 110.0) {
-            return 0.0;
+        if (worldY < 320.0) {
+            return smoothstep(0.80, 0.96, eyeSkyLight);
         }
-        return (worldY < 60.0) ? smoothstep(0.05, 0.45, eyeSkyLight) : 1.0;
+        return 1.0;
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
     int vx = int(floor(p.x));
@@ -107,7 +108,7 @@ float evalUnblockedSunFallback(float worldY, float eyeSkyLight) {
     if (worldY < 58.0) {
         return 0.0;
     }
-    if (eyeSkyLight < 0.08 && worldY < 110.0) {
+    if (eyeSkyLight < 0.08 && worldY < 320.0) {
         return 0.0;
     }
     if (worldY >= 96.0 || (worldY >= 64.0 && eyeSkyLight > 0.5)) {
@@ -196,7 +197,7 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
         float worldY = params.camWorldPosAndTime.y + camRelPos.y;
-        if (eyeSkyLight < 0.08 && worldY < 110.0) {
+        if (eyeSkyLight < 0.08 && worldY < 320.0) {
             return 0.0;
         }
         float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
@@ -540,11 +541,11 @@ void main() {
         // with unclamped visual sun/moon phase alignment and 4-octave multi-scattering.
         float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
         // Lossless early-out for dead underground/cave froxels: keep strict
-        // (eyeSkyLight < 0.08 && worldY < 110.0) guard; only allow worldY <= 38.0 when RT is
+        // (eyeSkyLight < 0.08 && worldY < 320.0) guard; only allow worldY <= 38.0 when RT is
         // active outdoors within RT TLAS range where 192m upward RT ceiling trace verifies open sky.
         float deepRtWeight = 0.0;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-        if (((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) && (eyeSkyLight >= 0.08)) {
+        if (((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) && (eyeSkyLight >= 0.35)) {
             float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
             float distXZ = length(camRelPos.xz);
             if (distXZ < rtMaxDist) {
@@ -552,7 +553,7 @@ void main() {
             }
         }
 #endif
-        if ((eyeSkyLight < 0.08 && worldY < 110.0) || (deepRtWeight <= 0.0 && worldY <= 38.0)) {
+        if ((eyeSkyLight < 0.08 && worldY < 320.0) || (deepRtWeight <= 0.0 && worldY <= 38.0)) {
             imageStore(outFroxelRaw, fCoord, vec4(0.0));
             return;
         }
@@ -585,7 +586,7 @@ void main() {
         float skyOpen = (worldY > 320.0 || (geomSunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0))
                 ? 1.0
                 : evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY, true);
-        if (eyeSkyLight < 0.15) {
+        if (worldY < 62.0 || eyeSkyLight < 0.35) {
             sunVis *= skyOpen;
         }
 

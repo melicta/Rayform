@@ -47,7 +47,7 @@ void main() {
     vec3 sunDir = (sLen > 1e-5) ? (params.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
     float sunElev = params.visualSunDirAndElev.w;
     float sunScale = dot(max(params.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-    bool evalSun = (sunElev > -0.38) && (sunScale > 1e-5);
+    bool evalSun = (sunElev > -0.28) && (sunScale > 1e-5);
 
     float nightWeight = 1.0 - smoothstep(-0.14, -0.01, sunElev);
     float mLen = length(params.visualMoonDirAndPhase.xyz);
@@ -57,7 +57,7 @@ void main() {
                     * (0.04 + 0.96 * moonPhase) * nightWeight;
     bool evalMoon = (nightWeight > 1e-4) && (moonDir.y > -0.30) && (moonScale > 1e-5);
 
-    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.30, 6.0);
     float rain = clamp(params.weatherGlobal.x, 0.0, 1.0);
     float thunder = clamp(params.weatherGlobal.y, 0.0, 1.0);
 
@@ -67,9 +67,9 @@ void main() {
     float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
     bool cloudsOn = (params.atmoFlagsAndFrame.y & 1) != 0;
     float overcastBlock = cloudsOn
-        ? clamp(rain * 0.85 + thunder * 0.45 + smoothstep(0.55, 0.98, cloudCover) * 0.65, 0.0, 1.0)
+        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0)
         : 0.0;
-    float directCloudVis = mix(1.0, 0.15, overcastBlock);
+    float directCloudVis = mix(1.0, 0.22, overcastBlock);
 
     float camR = clamp(
         ATMO_BOTTOM_RADIUS_KM + max(params.groundAlbedoAndPlanetH.w, 0.002),
@@ -104,7 +104,10 @@ void main() {
 
     for (int z = 0; z < halfSlices; ++z) {
         float tNorm = float(z) / float(max(halfSlices - 1, 1));
-        float distKm = (tNorm * tNorm) * apMaxDistM * 0.001 * ATMO_AERIAL_DIST_SCALE;
+        float distM = (tNorm * tNorm) * apMaxDistM;
+        float macroRamp = smoothstep(32.0, 160.0, distM);
+        float effDistM = distM + (ATMO_AERIAL_DIST_SCALE - 1.0) * max(distM - 32.0, 0.0) * macroRamp;
+        float distKm = effDistM * 0.001;
         float dt = max(distKm - prevDistKm, 0.0);
         float tMid = prevDistKm + 0.5 * dt;
         prevDistKm = distKm;

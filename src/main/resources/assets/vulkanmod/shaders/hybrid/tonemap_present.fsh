@@ -35,6 +35,9 @@ void main() {
             : params.exposureParams.z;
     hdr *= exposure * 1.15;
     vec3 srgb = agxTonemapScenic(hdr, params.swapchainFlags.z == 0, params.swapchainFlags.y != 0);
+    float ign0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+    srgb = clamp(srgb + (ign0 - ign1) * (1.0 / 255.0), 0.0, 1.0);
     if (params.swapchainFlags.x != 0) {
         srgb = clamp(srgb, 0.0, 1.0);
         vec3 lo = srgb / 12.92;

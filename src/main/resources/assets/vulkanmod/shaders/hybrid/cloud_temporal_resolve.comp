@@ -201,21 +201,44 @@ void main() {
             if (hasL2) nearestShellR = min(nearestShellR, ciR);
 
             if (nearestShellR <= 1e8) {
+                float renderDistBlocks = (vol.blockFogParams.z > 16.0) ? vol.blockFogParams.z : 256.0;
+                float borderCloudStartXZ = max(renderDistBlocks - 8.0, 32.0) * 0.58;
+
                 vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
                 float maxSceneDistM = sanitizeFloat(length(sceneRel));
                 maxSceneDistKm = maxSceneDistM * 0.001;
                 float maxSceneDistCloudM = maxSceneDistM * CLOUD_SCALE;
+                bool borderBgCloud = false;
 
                 if (rCamM >= nearestShellR) {
                     needsCloud = true;
-                } else if (maxSceneDistCloudM > (nearestShellR - rCamM)) {
-                    rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
-                    rayDirComputed = true;
+                } else if (maxSceneDistCloudM <= (nearestShellR - rCamM)) {
+                    if (length(sceneRel.xz) >= borderCloudStartXZ) {
+                        if (!rayDirComputed) {
+                            rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+                            rayDirComputed = true;
+                        }
+                        if (rayDir.y > 0.0) {
+                            borderBgCloud = true;
+                            needsCloud = true;
+                            anySky = true;
+                        }
+                    }
+                } else {
+                    if (!rayDirComputed) {
+                        rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+                        rayDirComputed = true;
+                    }
                     if (!(rCamM <= cuBaseR - 80.0 && rayDir.y <= 0.0)) {
                         float ns0, ns1;
-                        if (!(intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
-                                && maxSceneDistCloudM <= max(ns1, 0.0))) {
+                        bool terrainBeforeShell = intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
+                                && (maxSceneDistCloudM <= max(ns1, 0.0));
+                        if (!terrainBeforeShell) {
                             needsCloud = true;
+                        } else if (rayDir.y > 0.0 && length(sceneRel.xz) >= borderCloudStartXZ) {
+                            borderBgCloud = true;
+                            needsCloud = true;
+                            anySky = true;
                         }
                     }
                 }

@@ -92,16 +92,29 @@ vec2 cloudHash22(vec2 p) {
     return r * 2.0 - 1.0;
 }
 
+// Spec-safe Euclidean modulo without negative-operand OpSRem (Vulkan UB without maintenance8).
+int cloudWrapMod(int a, int period) {
+    uint p = uint(period);
+    if (a >= 0) {
+        return int(uint(a) % p);
+    }
+    uint r = uint(-a) % p;
+    return (r == 0u) ? 0 : int(p - r);
+}
+
 vec2 cloudPerlinGrad2D(vec2 coord, int period) {
     vec2 i = floor(coord);
     vec2 f = fract(coord);
 
-    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 u  = f3 * f * (35.0 + f * (-84.0 + f * (70.0 - 20.0 * f)));
+    vec2 omf = 1.0 - f;
+    vec2 du = 140.0 * f3 * (omf * omf * omf);
 
     ivec2 ip = ivec2(i);
-    int x0 = (period > 0) ? (((ip.x % period) + period) % period) : ip.x;
-    int y0 = (period > 0) ? (((ip.y % period) + period) % period) : ip.y;
+    int x0 = (period > 0) ? cloudWrapMod(ip.x, period) : ip.x;
+    int y0 = (period > 0) ? cloudWrapMod(ip.y, period) : ip.y;
     int x1 = (period > 0) ? ((x0 + 1 >= period) ? 0 : (x0 + 1)) : (ip.x + 1);
     int y1 = (period > 0) ? ((y0 + 1 >= period) ? 0 : (y0 + 1)) : (ip.y + 1);
 
@@ -125,6 +138,11 @@ vec2 cloudPerlinGrad2D(vec2 coord, int period) {
 vec2 cloudCurl2D(vec2 coord, int period) {
     vec2 gradient = cloudPerlinGrad2D(coord, period);
     return vec2(gradient.y, -gradient.x);
+}
+
+vec2 cloudCurl2DRot(vec2 coord, float c, float s, vec2 phase, int period) {
+    vec2 g = cloudPerlinGrad2D(cloudRot2D(coord, c, s) + phase, period);
+    return cloudRot2D(vec2(g.y, -g.x), c, -s);
 }
 
 // ---------- Phase Functions & Scattering ----------
@@ -1361,7 +1379,7 @@ float evalCongestusDensitySimple(
     float distFrac = cloudLinearStep(30000.0, 50000.0, length(posCloud.xz));
 
     vec2 baseXZ = posCloud.xz + camCloudXZ + advectCongXZ + windCongXZ * (50.0 * altFrac * altFrac);
-    float noise = textureLod(noise2D, baseXZ * 0.000003, 0.0).a;
+    float noise = textureLod(noise2D, fract(baseXZ * 0.000003), 0.0).a;
 
     float cb = clamp(congBlend, 0.0, 1.0);
     float cov = cloudLinearStep(0.75 - 0.15 * cb, 1.0, sqrt(max(noise, 0.0)));
@@ -1415,7 +1433,7 @@ float evalCongestusDensity(
 
     // Wind-sheared vertical towers leaning into upper-level wind.
     vec2 baseXZ = posCloud.xz + camCloudXZ + advectCongXZ + windCongXZ * (50.0 * altFrac * altFrac);
-    float noise = textureLod(noise2D, baseXZ * 0.000003, 0.0).a;
+    float noise = textureLod(noise2D, fract(baseXZ * 0.000003), 0.0).a;
 
     float cb = clamp(congBlend, 0.0, 1.0);
     float cov = cloudLinearStep(0.75 - 0.15 * cb, 1.0, sqrt(max(noise, 0.0)));
@@ -1509,10 +1527,10 @@ float evalCirrusDensity(
 ) {
     vec2 coord = posXZ + camCloudXZ + advectL2XZ;
 
-    // 3-octave analytical curl field (exact integer lattice periods for M=4e6 wrap)
-    vec2 curl = cloudCurl2D(0.00002 * coord, 80) * 0.50
-              + cloudCurl2D(0.00004 * coord, 160) * 0.25
-              + cloudCurl2D(0.00008 * coord, 320) * 0.125;
+    // 3-octave analytical curl field (decorrelated rotated/phase-offset octaves, exact M=4e6 wrap)
+    vec2 curl = cloudCurl2D(0.00002 * coord + vec2(0.19, 0.53), 80) * 0.50
+              + cloudCurl2DRot(0.00005 * coord,  3.0 / 5.0, 4.0 / 5.0, vec2(0.37, 0.61), 40) * 0.25
+              + cloudCurl2DRot(0.00010 * coord, -4.0 / 5.0, 3.0 / 5.0, vec2(0.73, 0.29), 80) * 0.125;
 
     float heightShaping = 1.0 - abs(1.0 - 2.0 * clamp(altFrac, 0.0, 1.0));
 
@@ -1578,24 +1596,33 @@ float evalNoctilucentDensity(
 ) {
     vec2 coord = (posXZ + camCloudXZ + advectL2XZ * 1.0) * 0.25;
 
-    vec2 curl = cloudCurl2D(0.00002 * coord, 20) * 0.50
-              + cloudCurl2D(0.00004 * coord, 40) * 0.25
-              + cloudCurl2D(0.00008 * coord, 80) * 0.125;
+    vec2 curl = cloudCurl2D(0.00002 * coord + vec2(0.19, 0.53), 20) * 0.50
+              + cloudCurl2DRot(0.00005 * coord,  3.0 / 5.0, 4.0 / 5.0, vec2(0.37, 0.61), 10) * 0.25
+              + cloudCurl2DRot(0.00010 * coord, -4.0 / 5.0, 3.0 / 5.0, vec2(0.73, 0.29), 20) * 0.125;
 
-    float density = cloudDampen(textureLod(noise2D, 0.000001 * coord + 0.02 * curl, 0.0).g);
+    float density = cloudDampen(textureLod(noise2D, fract(0.000001 * coord + 0.02 * curl), 0.0).g); // exact M=1e6 wrap (1)
+    const vec2 NLC_ROT[4] = vec2[4](
+        vec2( 3.0 / 5.0,  4.0 / 5.0),
+        vec2(-4.0 / 5.0,  3.0 / 5.0),
+        vec2(-3.0 / 5.0, -4.0 / 5.0),
+        vec2( 4.0 / 5.0, -3.0 / 5.0)
+    );
     float detailAmp = 0.30;
     float detailFreq = 0.00001;
     float curlStr = 0.05;
     for (int i = 0; i < 4; ++i) {
-        float detail = textureLod(noise2D, coord * detailFreq + curl * curlStr, 0.0).g;
+        vec2 octCoord = cloudRot2D(coord, NLC_ROT[i].x, NLC_ROT[i].y); // exact M=1e6 wrap (10..80 * 1/5 = int)
+        float detail = textureLod(noise2D, fract(octCoord * detailFreq + curl * min(curlStr, 0.85)), 0.0).g;
         density += detail * detailAmp;
         detailAmp *= 0.5;
         detailFreq *= 2.0;
-        curlStr *= 4.0;
+        curlStr *= 2.0;
     }
 
-    float hl = cloudDampen(textureLod(noise2D, 0.000004 * coord + 0.02 * curl, 0.0).g);
-    hl -= (1.0 - textureLod(noise2D, 0.000014 * coord + 0.05 * curl, 0.0).g) * 0.15;
+    vec2 rotHl0 = cloudRot2D(coord, -4.0 / 5.0, 3.0 / 5.0);
+    vec2 rotHl1 = cloudRot2D(coord,  3.0 / 5.0, 4.0 / 5.0);
+    float hl = cloudDampen(textureLod(noise2D, fract(0.000005 * rotHl0 + 0.02 * curl), 0.0).g); // exact M=1e6 wrap (-4, 3)
+    hl -= (1.0 - textureLod(noise2D, fract(0.000015 * rotHl1 + 0.05 * curl), 0.0).g) * 0.15;    // exact M=1e6 wrap (9, 12)
     float h = max(hl, 0.0);
     float h2 = h * h;
     float h4 = h2 * h2;

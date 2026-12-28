@@ -18,8 +18,11 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.vulkanmod.interfaces.biome.BiomeManagerExtended;
 import net.vulkanmod.render.chunk.build.biome.BiomeData;
 
+import java.util.function.IntPredicate;
+
 public class RenderRegionBuilder {
     private static final DataLayer DEFAULT_SKY_LIGHT_DATA_LAYER = new DataLayer(15);
+    private static final DataLayer EMPTY_SKY_LIGHT_DATA_LAYER = new DataLayer(0);
     private static final DataLayer DEFAULT_BLOCK_LIGHT_DATA_LAYER = new DataLayer(0);
     private static final int BLOCK_LIGHT_ORDINAL = LightLayer.BLOCK.ordinal();
     private static final int SKY_LIGHT_ORDINAL = LightLayer.SKY.ordinal();
@@ -79,7 +82,7 @@ public class RenderRegionBuilder {
                     blockData[idx] = values;
 
                     SectionPos pos = SectionPos.of(x, y, z);
-                    DataLayer[] dataLayers = getSectionDataLayers(blockLightListener, skyLightListener, pos);
+                    DataLayer[] dataLayers = getSectionDataLayers(sections, minHeightSec, blockLightListener, skyLightListener, pos);
 
                     lightData[idx] = dataLayers;
 
@@ -102,7 +105,9 @@ public class RenderRegionBuilder {
         return this.cachedDefaultBiome;
     }
 
-    private DataLayer[] getSectionDataLayers(LayerLightEventListener blockLightListener,
+    private DataLayer[] getSectionDataLayers(LevelChunkSection[] sections,
+                                             int minHeightSec,
+                                             LayerLightEventListener blockLightListener,
                                              LayerLightEventListener skyLightListener,
                                              SectionPos pos) {
         DataLayer[] dataLayers = new DataLayer[2];
@@ -118,7 +123,7 @@ public class RenderRegionBuilder {
             skyDataLayer = skyLightListener.getDataLayerData(pos);
 
             if (skyDataLayer == null)
-                skyDataLayer = DEFAULT_SKY_LIGHT_DATA_LAYER;
+                skyDataLayer = resolveMissingSkyDataLayer(sections, minHeightSec, skyLightListener, pos);
         } else {
             skyDataLayer = null;
         }
@@ -126,6 +131,87 @@ public class RenderRegionBuilder {
         dataLayers[SKY_LIGHT_ORDINAL] = skyDataLayer;
 
         return dataLayers;
+    }
+
+    static DataLayer resolveMissingSkyDataLayer(LevelChunkSection[] sections,
+                                                int minHeightSec,
+                                                LayerLightEventListener skyLightListener,
+                                                SectionPos pos) {
+        return resolveMissingSkyDataLayer(
+                sections.length,
+                minHeightSec,
+                idx -> {
+                    LevelChunkSection sec = sections[idx];
+                    return sec != null && !sec.hasOnlyAir();
+                },
+                skyLightListener,
+                pos
+        );
+    }
+
+    static DataLayer resolveMissingSkyDataLayer(int sectionCount,
+                                                int minHeightSec,
+                                                IntPredicate hasNonAirSection,
+                                                LayerLightEventListener skyLightListener,
+                                                SectionPos pos) {
+        int curIdx = pos.y() - minHeightSec;
+        if (curIdx >= 0 && curIdx < sectionCount && hasNonAirSection.test(curIdx)) {
+            return EMPTY_SKY_LIGHT_DATA_LAYER;
+        }
+
+        final int maxSkySectionY = minHeightSec + sectionCount;
+        for (int sy = pos.y() + 1; sy <= maxSkySectionY; ++sy) {
+            DataLayer above = skyLightListener.getDataLayerData(SectionPos.of(pos.x(), sy, pos.z()));
+            if (above == null) {
+                int sIdx = sy - minHeightSec;
+                if (sIdx >= 0 && sIdx < sectionCount && hasNonAirSection.test(sIdx)) {
+                    return EMPTY_SKY_LIGHT_DATA_LAYER;
+                }
+                continue;
+            }
+
+            if (above.isEmpty()) {
+                return EMPTY_SKY_LIGHT_DATA_LAYER;
+            }
+            if (above.isDefinitelyFilledWith(15)) {
+                return DEFAULT_SKY_LIGHT_DATA_LAYER;
+            }
+
+            int first = above.get(0, 0, 0);
+            boolean uniform = true;
+            for (int lz = 0; lz < 16 && uniform; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    if (above.get(lx, 0, lz) != first) {
+                        uniform = false;
+                        break;
+                    }
+                }
+            }
+            if (uniform) {
+                if (first == 0) {
+                    return EMPTY_SKY_LIGHT_DATA_LAYER;
+                }
+                if (first == 15) {
+                    return DEFAULT_SKY_LIGHT_DATA_LAYER;
+                }
+                return new DataLayer(first);
+            }
+
+            DataLayer extruded = new DataLayer();
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    int v = above.get(lx, 0, lz);
+                    if (v != 0) {
+                        for (int ly = 0; ly < 16; ++ly) {
+                            extruded.set(lx, ly, lz, v);
+                        }
+                    }
+                }
+            }
+            return extruded;
+        }
+
+        return DEFAULT_SKY_LIGHT_DATA_LAYER;
     }
 
     private LevelChunk getLevelChunk(Level level, int x, int z) {

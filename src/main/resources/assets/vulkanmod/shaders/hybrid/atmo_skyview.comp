@@ -65,18 +65,37 @@ void main() {
     vec3 ro = vec3(0.0, camR, 0.0);
 
     float rain = clamp(params.weatherGlobal.x, 0.0, 1.0);
-    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+    float thunder = clamp(params.weatherGlobal.y, 0.0, 1.0);
+    float turbidity = clamp(params.sunRadianceAndTurb.w, 0.30, 6.0);
     float nightWeight = 1.0 - smoothstep(-0.14, -0.01, sunElev);
 
-    // Full physical horizon path length (~1132 km at grazing tangent; exact ground hit below dip).
-    float tGround = atmoRaySphereNearest(ro, rd, ATMO_BOTTOM_RADIUS_KM);
-    float tTop = atmoRaySphereNearest(ro, rd, ATMO_TOP_RADIUS_KM);
-    bool hitGround = (tGround > 0.0);
-    float tMax = hitGround ? tGround : max(tTop, 0.0);
+    // Monotonic C-infinity upper-hemisphere atmospheric elevation clamp (eliminates hitGround
+    // discontinuity and olive bounce-up while keeping clean noon and deep sunset amber).
+    const float HORIZ_SOFT = 0.012;
+    float yHyp = sqrt(rd.y * rd.y + HORIZ_SOFT * HORIZ_SOFT);
+    float effY = clamp(max(0.5 * (rd.y + yHyp), 0.008), 0.008, 1.0);
+    float rdXZLen = length(rd.xz);
+    float horizR = sqrt(max(1.0 - effY * effY, 0.0));
+    vec3 horizDir = (rdXZLen > 1e-6) ? vec3(rd.x / rdXZLen, 0.0, rd.z / rdXZLen) : vec3(1.0, 0.0, 0.0);
+    vec3 rdAtmo = normalize(horizDir * horizR + vec3(0.0, effY, 0.0));
+    float tMax = max(atmoRaySphereNearest(ro, rdAtmo, ATMO_TOP_RADIUS_KM), 0.0);
+
+    // Overcast horizon parity with atmo_aerial_lut.comp (leaves clear overhead sky untouched).
+    float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
+    bool cloudsOn = (params.atmoFlagsAndFrame.y & 1) != 0;
+    float overcastBlock = cloudsOn
+        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0)
+        : 0.0;
+    float horizOvercastGate = 1.0 - smoothstep(0.02, 0.14, rd.y);
+    float directCloudVis = mix(1.0, mix(1.0, 0.25, overcastBlock), horizOvercastGate);
+
+    // Smooth below-horizon direct-beam taper (preserves azimuthal sunset gradient instead of turning olive).
+    float belowDirectMie = mix(0.28, 1.0, smoothstep(-0.28, 0.02, rd.y));
+    float belowDirectRay = mix(0.62, 1.0, smoothstep(-0.28, 0.02, rd.y));
 
     // Scalar luminance magnitudes only (prevents RGB double-tinting against 8-band spectral primaries).
     float sunScale = dot(max(params.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-    bool evalSun = (sunElev > -0.38) && (sunScale > 1e-5);
+    bool evalSun = (sunElev > -0.28) && (sunScale > 1e-5);
 
     float mLen = length(params.visualMoonDirAndPhase.xyz);
     vec3 moonDir = (mLen > 1e-5) ? (params.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
@@ -91,7 +110,7 @@ void main() {
     vec4 transHi = vec4(1.0);
 
     if (tMax > 0.0) {
-        // Full-energy unified Mie Cornette-Shanks phase & depolarized Rayleigh phase.
+        // Full-energy unified Mie Cornette-Shanks phase & depolarized Rayleigh phase on true rd.
         float mieG = mix(0.76, 0.82, rain);
         float cosSun = dot(rd, sunDir);
         float pRSun = atmoRayleighPhaseDepol(cosSun);
@@ -101,8 +120,8 @@ void main() {
         float pRMoon = atmoRayleighPhaseDepol(cosMoon);
         float pMMoon = atmoMiePhase(cosMoon, mieG);
 
-        // Adaptive quadratic step count: 36 at grazing horizon, 20 near zenith/nadir.
-        int steps = int(round(mix(36.0, 20.0, smoothstep(0.0, 0.85, abs(rd.y)))));
+        // Adaptive quadratic step count driven by effective atmospheric elevation.
+        int steps = int(round(mix(36.0, 20.0, smoothstep(0.0, 0.85, effY))));
         float invSteps = 1.0 / float(steps);
 
         vec4 sunSpecLo = ATMO_SUN_SPEC_LO * sunScale;
@@ -118,7 +137,7 @@ void main() {
             float dt = max(segEnd - segStart, 0.0);
             float t = segStart + 0.3 * dt;
 
-            vec3 p = ro + rd * t;
+            vec3 p = ro + rdAtmo * t;
             float pR = length(p);
             float alt = max(pR - ATMO_BOTTOM_RADIUS_KM, 0.0);
             AtmoMediumSpec8 m = sampleAtmoMediumSpec8(alt, turbidity, rain);
@@ -141,38 +160,38 @@ void main() {
 
             if (evalSun) {
                 float muS = dot(upP, sunDir);
-                float sunEarthVis = smoothstep(muHorizon - 0.018, muHorizon + 0.012, muS);
+                float sunEarthVis = smoothstep(muHorizon - 0.008, muHorizon + 0.006, muS);
                 vec4 sunTransLo, sunTransHi;
                 atmoSampleTransSpec8(transSpecLo, transSpecHi, pR, max(muS, muHorizon + 0.002), sunTransLo, sunTransHi);
-                sunTransLo *= sunEarthVis;
-                sunTransHi *= sunEarthVis;
+                sunTransLo *= sunEarthVis * directCloudVis;
+                sunTransHi *= sunEarthVis * directCloudVis;
 
                 vec4 psiMsLo, psiMsHi;
                 atmoSampleMultiScatSpec8(multiScatSpecLo, multiScatSpecHi, pR, muS, psiMsLo, psiMsHi);
                 vec4 momS = atmoSampleMultiScat2ndMom(multiScat2ndMom, pR, muS);
-                float anisoGainS = atmoEvalAniso2ndGain(momS, toLocalLightFrame(rd, upP, sunDir));
+                float anisoGainS = atmoEvalAniso2ndGain(momS, toLocalLightFrame(rdAtmo, upP, sunDir));
 
-                vec4 phaseScatLo = m.rayleighScat.lo * pRSun + m.mieScat.lo * pMSun;
-                vec4 phaseScatHi = m.rayleighScat.hi * pRSun + m.mieScat.hi * pMSun;
+                vec4 phaseScatLo = m.rayleighScat.lo * (pRSun * belowDirectRay) + m.mieScat.lo * (pMSun * belowDirectMie);
+                vec4 phaseScatHi = m.rayleighScat.hi * (pRSun * belowDirectRay) + m.mieScat.hi * (pMSun * belowDirectMie);
                 inscatLo += (sunTransLo * phaseScatLo + (psiMsLo * anisoGainS) * scatterIsoLo) * sunSpecLo;
                 inscatHi += (sunTransHi * phaseScatHi + (psiMsHi * anisoGainS) * scatterIsoHi) * sunSpecHi;
             }
 
             if (evalMoon) {
                 float muM = dot(upP, moonDir);
-                float moonEarthVis = smoothstep(muHorizon - 0.018, muHorizon + 0.012, muM);
+                float moonEarthVis = smoothstep(muHorizon - 0.008, muHorizon + 0.006, muM);
                 vec4 moonTransLo, moonTransHi;
                 atmoSampleTransSpec8(transSpecLo, transSpecHi, pR, max(muM, muHorizon + 0.002), moonTransLo, moonTransHi);
-                moonTransLo *= moonEarthVis;
-                moonTransHi *= moonEarthVis;
+                moonTransLo *= moonEarthVis * directCloudVis;
+                moonTransHi *= moonEarthVis * directCloudVis;
 
                 vec4 psiMsMLo, psiMsMHi;
                 atmoSampleMultiScatSpec8(multiScatSpecLo, multiScatSpecHi, pR, muM, psiMsMLo, psiMsMHi);
                 vec4 momM = atmoSampleMultiScat2ndMom(multiScat2ndMom, pR, muM);
-                float anisoGainM = atmoEvalAniso2ndGain(momM, toLocalLightFrame(rd, upP, moonDir));
+                float anisoGainM = atmoEvalAniso2ndGain(momM, toLocalLightFrame(rdAtmo, upP, moonDir));
 
-                vec4 phaseScatMLo = m.rayleighScat.lo * pRMoon + m.mieScat.lo * pMMoon;
-                vec4 phaseScatMHi = m.rayleighScat.hi * pRMoon + m.mieScat.hi * pMMoon;
+                vec4 phaseScatMLo = m.rayleighScat.lo * (pRMoon * belowDirectRay) + m.mieScat.lo * (pMMoon * belowDirectMie);
+                vec4 phaseScatMHi = m.rayleighScat.hi * (pRMoon * belowDirectRay) + m.mieScat.hi * (pMMoon * belowDirectMie);
                 inscatLo += (moonTransLo * phaseScatMLo + (psiMsMLo * anisoGainM) * scatterIsoLo) * moonSpecLo;
                 inscatHi += (moonTransHi * phaseScatMHi + (psiMsMHi * anisoGainM) * scatterIsoHi) * moonSpecHi;
             }
@@ -184,71 +203,19 @@ void main() {
         }
     }
 
-    if (hitGround) {
-        // Physical planetary ground surface with grazing dielectric Fresnel reflection
-        // smoothly bridging the horizon dip without chunk-border luminance cliffs.
-        vec3 pG = ro + rd * tGround;
-        vec3 upG = normalize(pG);
-        vec3 groundAlbedo = clamp(params.groundAlbedoAndPlanetH.rgb, vec3(0.02), vec3(0.90));
+    // Calm Earth-shadowed lower hemisphere.
+    float nadirCalm = mix(1.0, 0.50, smoothstep(0.0, 0.50, -rd.y));
+    skyLo *= nadirCalm;
+    skyHi *= nadirCalm;
 
-        vec3 eDirect = vec3(0.0);
-        vec3 eSky = vec3(0.0);
-
-        if (evalSun) {
-            float muSG = dot(upG, sunDir);
-            if (muSG > 0.0) {
-                vec4 tSunGLo, tSunGHi;
-                atmoSampleTransSpec8(transSpecLo, transSpecHi, ATMO_BOTTOM_RADIUS_KM, muSG, tSunGLo, tSunGHi);
-                eDirect += (sunScale * muSG) * atmoSpec8ToRgb(tSunGLo * ATMO_SUN_SPEC_LO, tSunGHi * ATMO_SUN_SPEC_HI);
-            }
-            eSky += sunScale * atmoSampleSkyIrradiance(skyIrradianceLUT, ATMO_BOTTOM_RADIUS_KM, muSG);
-        }
-
-        if (evalMoon) {
-            float muMG = dot(upG, moonDir);
-            if (muMG > 0.0) {
-                vec4 tMoonGLo, tMoonGHi;
-                atmoSampleTransSpec8(transSpecLo, transSpecHi, ATMO_BOTTOM_RADIUS_KM, muMG, tMoonGLo, tMoonGHi);
-                eDirect += (moonScale * muMG) * atmoSpec8ToRgb(tMoonGLo * ATMO_MOON_SPEC_LO, tMoonGHi * ATMO_MOON_SPEC_HI);
-            }
-            eSky += moonScale * atmoSampleSkyIrradiance(skyIrradianceLUT, ATMO_BOTTOM_RADIUS_KM, muMG);
-        }
-
-        // Matte macro-rough planetary terrain (0.45 canopy/relief self-shadowing factor matching
-        // distant forested/vegetated ground radiance) with a tight geometric horizon-dip continuity
-        // bridge (zero chrome-mirror glare below the horizon).
-        vec3 lLambert = (groundAlbedo * (0.45 * ATMO_INV_PI)) * max(eDirect + eSky, vec3(0.0));
-        AtmoSpec8 lLambertSpec = atmoRgbToSpec8(lLambert);
-        AtmoSpec8 lSkyReflSpec = atmoRgbToSpec8(max(eSky, vec3(0.0)) * ATMO_INV_PI);
-
-        vec4 oneMinusTransLo = max(vec4(1.0) - transLo, vec4(0.0));
-        vec4 oneMinusTransHi = max(vec4(1.0) - transHi, vec4(0.0));
-        vec4 lHorizLo = mix(
-            lSkyReflSpec.lo,
-            skyLo / max(oneMinusTransLo, vec4(1e-4)),
-            smoothstep(vec4(1e-4), vec4(2e-3), oneMinusTransLo)
-        );
-        vec4 lHorizHi = mix(
-            lSkyReflSpec.hi,
-            skyHi / max(oneMinusTransHi, vec4(1e-4)),
-            smoothstep(vec4(1e-4), vec4(2e-3), oneMinusTransHi)
-        );
-
-        float ndotvG = clamp(dot(upG, -rd), 0.0, 1.0);
-        float dipBridge = exp(-ndotvG / 0.018);
-
-        vec4 lSurfLo = mix(lLambertSpec.lo, lHorizLo, dipBridge);
-        vec4 lSurfHi = mix(lLambertSpec.hi, lHorizHi, dipBridge);
-
-        skyLo += transLo * lSurfLo;
-        skyHi += transHi * lSurfHi;
-    } else {
-        // Physical upper-mesosphere OI night airglow (557.7 / 630 nm green-red, ~3e-4 natural floor).
+    // Physical upper-mesosphere OI night airglow (557.7 / 630 nm green-red, ~3e-4 natural floor).
+    float airglowMask = smoothstep(-0.05, 0.05, rd.y);
+    if (airglowMask > 1e-4) {
         vec3 airglowRgb = mix(
             vec3(0.00028, 0.00034, 0.00014),
             vec3(0.00016, 0.00020, 0.00008),
             clamp(rd.y, 0.0, 1.0)
-        );
+        ) * airglowMask;
         AtmoSpec8 airglowSpec = atmoRgbToSpec8(airglowRgb);
         skyLo += airglowSpec.lo * transLo;
         skyHi += airglowSpec.hi * transHi;

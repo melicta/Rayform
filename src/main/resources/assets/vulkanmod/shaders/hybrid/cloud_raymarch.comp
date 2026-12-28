@@ -544,6 +544,10 @@ void main() {
         return;
     }
 
+    float renderDistBlocks = (vol.blockFogParams.z > 16.0) ? vol.blockFogParams.z : 256.0;
+    float borderFogEnd = max(renderDistBlocks - 8.0, 32.0);
+    float borderCloudStartXZ = borderFogEnd * 0.58;
+
     bool hasGeomLimit = false;
     float maxSceneDistM = MAX_SCENE_DIST_KM * 1000.0;
     float distToTerrainCloudM = -1.0;
@@ -556,22 +560,31 @@ void main() {
         vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
         maxSceneDistM = sanitizeFloat(length(sceneRel));
         float maxSceneDistCloudM = maxSceneDistM * CLOUD_SCALE;
+        bool terrainBeforeClouds = false;
         if (rCamM < nearestShellR) {
             if (maxSceneDistCloudM <= (nearestShellR - rCamM)) {
-                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
-                imageStore(outCloudAux, rawPx, vec4(sanitizeFloatMax(maxSceneDistM * 0.001, MAX_SCENE_DIST_KM), 0.0, 0.0, 0.0));
-                return;
-            }
-            float ns0, ns1;
-            if (intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
-                && maxSceneDistCloudM <= max(ns1, 0.0)) {
-                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
-                imageStore(outCloudAux, rawPx, vec4(sanitizeFloatMax(maxSceneDistM * 0.001, MAX_SCENE_DIST_KM), 0.0, 0.0, 0.0));
-                return;
+                terrainBeforeClouds = true;
+            } else {
+                float ns0, ns1;
+                if (intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
+                    && maxSceneDistCloudM <= max(ns1, 0.0)) {
+                    terrainBeforeClouds = true;
+                }
             }
         }
-        hasGeomLimit = true;
-        distToTerrainCloudM = maxSceneDistCloudM;
+        if (terrainBeforeClouds) {
+            bool borderBgCloud = (rayDir.y > 0.0) && (length(sceneRel.xz) >= borderCloudStartXZ);
+            if (!borderBgCloud) {
+                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
+                imageStore(outCloudAux, rawPx, vec4(sanitizeFloatMax(maxSceneDistM * 0.001, MAX_SCENE_DIST_KM), 0.0, 0.0, 0.0));
+                return;
+            }
+            // Dissolving border mountain rim strictly in front of clouds: raymarch full background clouds.
+            hasGeomLimit = false;
+        } else {
+            hasGeomLimit = true;
+            distToTerrainCloudM = maxSceneDistCloudM;
+        }
     }
 
     // Stratified blue-noise + R1 temporal dither sampled on rawPx (un-aliased on inCloudRaw grid)
@@ -997,7 +1010,7 @@ void main() {
     }
 
     // ---------- Layer 3: Noctilucent (Mesospheric 80 km, twilight) ----------
-    if (nlcAmt > 1e-3 && sunElev > -0.22 && sunElev < 0.04 && !hasGeomLimit && result.transmittance > 1e-4) {
+    if (nlcAmt > 1e-3 && sunElev > -0.22 && sunElev < 0.02 && !hasGeomLimit && result.transmittance > 1e-4) {
         float nlcR = CLOUD_PLANET_RADIUS_M + NOCTILUCENT_ALT_M;
         if (!(planetHit && rCamM < nlcR)) {
             float t0, t1;
@@ -1005,7 +1018,7 @@ void main() {
                 float distSphere = (rCamM < nlcR) ? t1 : t0;
                 if (distSphere > 0.0) {
                     vec3 spherePos = roCloudM + rayDir * distSphere;
-                    float vis = smoothstep(-0.22, -0.10, sunElev) * (1.0 - smoothstep(-0.04, 0.04, sunElev));
+                    float vis = smoothstep(-0.22, -0.10, sunElev) * (1.0 - smoothstep(-0.04, 0.015, sunElev));
                     float density = evalNoctilucentDensity(
                         spherePos.xz, camCloudXZ, weather.advectL2AndCongestusXZ.xy, nlcAmt, cloudNoise2D
                     );

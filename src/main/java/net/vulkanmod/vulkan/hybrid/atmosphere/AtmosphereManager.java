@@ -601,8 +601,10 @@ public class AtmosphereManager {
                 this.paramWriter.putVec4(0.0f, 0.0f, 0.0f, 0.0f);
             }
         }
-        // offset 496: atmoFlagsAndFrame (.w carries renderDistanceBlocks >= 64 for aerial LUT scaling)
-        int apMaxDistBlocks = Math.max(64, Math.round(Float.isFinite(ctx.renderDistanceBlocks) ? ctx.renderDistanceBlocks : 256.0f));
+        // offset 496: atmoFlagsAndFrame (.w carries renderDistanceBlocks * 1.42 >= 96 for aerial LUT scaling)
+        float rdBlocks = (Float.isFinite(ctx.renderDistanceBlocks) && ctx.renderDistanceBlocks > 16.0f)
+                ? ctx.renderDistanceBlocks : 256.0f;
+        int apMaxDistBlocks = Math.max(96, Math.round(rdBlocks * 1.42f));
         this.paramWriter
                 .putIVec4(ctx.dimMode, atmoFlags, this.frameCounter, apMaxDistBlocks)
                 .finish(PARAMS_BYTES);

@@ -523,8 +523,12 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
     }
 
     float endWorldY = atmo.camWorldPosAndTime.y + (p.y - params.voxelCamOffset.y);
-    bool openAbove = (p.y >= 127.5 && rayDir.y > 0.02)
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    bool openAbove = (atmo.atmoFlagsAndFrame.w > 0 && endWorldY >= 320.0);
+#else
+    bool openAbove = (p.y >= 127.5 && rayDir.y > 0.02 && endWorldY >= 110.0)
             || (atmo.atmoFlagsAndFrame.w > 0 && endWorldY >= 320.0);
+#endif
     if (!openAbove) {
         // For non-top misses, confirm the ray's *endpoint* is open to the sky (not under a cave roof).
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT

@@ -236,14 +236,14 @@ class CelestialStateTest {
         float hugeHum = CelestialState.computeMieTurbidity(1.0f, 1.0f, 100.0f);
         float negInputs = CelestialState.computeMieTurbidity(-1.0f, -1.0f, -10.0f);
 
-        assertEquals(0.60f, clearDry, 1e-5f);
-        assertEquals(0.60f, nanHum, 1e-5f);
-        assertEquals(0.60f, negInputs, 1e-5f);
+        assertEquals(0.42f, clearDry, 1e-5f);
+        assertEquals(0.42f, nanHum, 1e-5f);
+        assertEquals(0.42f, negInputs, 1e-5f);
         assertTrue(clearHumid > clearDry, "Higher humidity must raise turbidity");
         assertTrue(rainOnly > clearDry, "Rain must raise turbidity");
         assertTrue(stormHumid > rainOnly, "Storm + humidity must raise turbidity above rain alone");
         assertEquals(5.5f, hugeHum, 1e-5f, "Turbidity must clamp at 5.5");
-        assertTrue(clearDry >= 0.5f && stormHumid <= 5.5f);
+        assertTrue(clearDry >= 0.35f && stormHumid <= 5.5f);
     }
 
     @Test

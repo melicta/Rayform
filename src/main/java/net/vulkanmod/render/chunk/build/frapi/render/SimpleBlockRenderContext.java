@@ -30,6 +30,7 @@ import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.block.state.BlockState;
 import net.vulkanmod.render.chunk.build.frapi.helper.ColorHelper;
 import net.vulkanmod.render.chunk.build.frapi.mesh.MutableQuadViewImpl;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jetbrains.annotations.Nullable;
 
 public class SimpleBlockRenderContext extends AbstractRenderContext {
@@ -81,8 +82,10 @@ public class SimpleBlockRenderContext extends AbstractRenderContext {
 
     private void shadeQuad(MutableQuadViewImpl quad, boolean emissive) {
         if (emissive) {
+            final int light = this.light;
             for (int i = 0; i < 4; i++) {
-                quad.lightmap(i, LightTexture.FULL_BRIGHT);
+                int lm = ColorHelper.maxLight(quad.lightmap(i), light);
+                quad.lightmap(i, HybridConfig.ENABLED ? ((lm & 0xFFFF0000) | 0x000000F0) : LightTexture.FULL_BRIGHT);
             }
         } else {
             final int light = this.light;

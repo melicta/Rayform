@@ -56,7 +56,7 @@ void main() {
     vec4 inHi = vec4(0.0);
 
     if (tTop > 0.0) {
-        float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+        float turbidity = clamp(params.sunRadianceAndTurb.w, 0.30, 6.0);
         float wetness = clamp(params.weatherGlobal.x, 0.0, 1.0);
 
         float cosSun = dot(rd, sunDir);

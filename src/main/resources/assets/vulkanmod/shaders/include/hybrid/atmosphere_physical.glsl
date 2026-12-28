@@ -54,7 +54,7 @@ AtmoMedium sampleAtmoMedium(float altitudeKm, float turbidity) {
     float dM = exp(-h / ATMO_MIE_H_KM);
     float dO = max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM);
 
-    float turb = clamp(turbidity, 0.5, 6.0);
+    float turb = clamp(turbidity, 0.30, 6.0);
     AtmoMedium m;
     m.rayleighScat = ATMO_RAYLEIGH_SCAT * dR;
     m.mieScat = ATMO_MIE_SCAT_BASE * turb * dM;
@@ -170,7 +170,7 @@ AtmoSpec8 atmoRgbToSpec8(vec3 rgb) {
 // 8-band physical atmosphere medium with hygroscopic Angstrom exponent & single-scattering albedo.
 AtmoMediumSpec8 sampleAtmoMediumSpec8(float altitudeKm, float turbidity, float wetness) {
     float h = max(altitudeKm, 0.0);
-    float turb = clamp(turbidity, 0.5, 6.0);
+    float turb = clamp(turbidity, 0.30, 6.0);
     float wet = clamp(wetness, 0.0, 1.0);
 
     float dR = exp(-h / ATMO_RAYLEIGH_H_KM);
@@ -466,85 +466,6 @@ vec3 atmoOctDecodeHemi(vec2 uv) {
     return normalize(vec3(dXZ.x, dy, dXZ.y));
 }
 
-// Sharp pixel-locked solar & lunar Mie aureole evaluated analytically using true unwarped rayDir.
-// Kept out of skyViewLUT so distant terrain fog and water reflections stay free of false glare spots
-// while sky pixels receive seamless, seam-free solar/lunar glare attenuated cleanly by clouds.
-vec3 evalPhysicalCelestialAureole(
-    vec3 rayDir,
-    vec3 sunDir,
-    vec3 moonDir,
-    vec3 sunRad,
-    vec3 moonRad,
-    float sunElev,
-    float moonPhaseFactor,
-    float rain,
-    float thunder,
-    float cloudCover,
-    sampler2D transLUT,
-    float camR
-) {
-    float rLen = length(rayDir);
-    if (rLen < 1e-6) {
-        return vec3(0.0);
-    }
-    vec3 d = rayDir / rLen;
-
-    float horizonFade = smoothstep(-0.012, 0.018, d.y);
-    if (horizonFade <= 1e-5) {
-        return vec3(0.0);
-    }
-
-    float r = clamp(rain, 0.0, 1.0);
-    float th = clamp(thunder, 0.0, 1.0);
-    float cc = clamp(cloudCover, 0.0, 1.0);
-    float weatherAtten = (1.0 - 0.85 * r) * (1.0 - 0.55 * th) * (1.0 - 0.45 * smoothstep(0.65, 1.0, cc));
-    if (weatherAtten <= 1e-5) {
-        return vec3(0.0);
-    }
-
-    // Slant Mie optical depth along the viewing ray (smooth near horizon without blowing up).
-    float mieTau = (ATMO_MIE_SCAT_BASE * ATMO_MIE_H_KM) / (max(d.y, 0.0) + 0.065);
-    vec3 viewHorizonTrans = mix(vec3(1.0), atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002)), 0.30);
-    vec3 aureole = vec3(0.0);
-
-    float sLen = length(sunDir);
-    if (sLen > 1e-6 && sunElev > -0.10) {
-        vec3 s = sunDir / sLen;
-        float cosSun = dot(d, s);
-        float fwdMask = smoothstep(0.0, 0.25, cosSun);
-        float sunVis = smoothstep(-0.08, 0.02, sunElev);
-        if (fwdMask > 1e-5 && sunVis > 1e-5) {
-            vec3 pMSun = atmoMiePhaseRgb(cosSun, vec3(0.84, 0.855, 0.87));
-            vec3 sunTrans = atmoSampleTransmittance(transLUT, camR, max(s.y, 0.002));
-            aureole += max(sunRad, vec3(0.0)) * sunTrans * viewHorizonTrans * pMSun * (mieTau * 0.52 * sunVis * fwdMask);
-        }
-    }
-
-    float nightWeight = 1.0 - smoothstep(-0.14, -0.01, sunElev);
-    float mLen = length(moonDir);
-    if (mLen > 1e-6 && nightWeight > 1e-4 && moonDir.y > -0.08) {
-        vec3 m = moonDir / mLen;
-        float cosMoon = dot(d, m);
-        float fwdMaskM = smoothstep(0.0, 0.25, cosMoon);
-        float moonVis = nightWeight * smoothstep(-0.06, 0.02, m.y);
-        if (fwdMaskM > 1e-5 && moonVis > 1e-5) {
-            vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88));
-            vec3 moonTrans = atmoSampleTransmittance(transLUT, camR, max(m.y, 0.002));
-            vec3 moonEffRad = max(moonRad, vec3(0.0))
-                            * (0.18 + 0.82 * clamp(moonPhaseFactor, 0.0, 1.0));
-            aureole += moonEffRad * moonTrans * viewHorizonTrans * pMMoon * (mieTau * 2.4 * moonVis * fwdMaskM);
-        }
-    }
-
-    aureole = max(aureole * (horizonFade * weatherAtten), vec3(0.0));
-    // Luminance-preserving soft peak compression (avoids flat per-channel RGB clipping).
-    float lum = dot(aureole, vec3(0.2126, 0.7152, 0.0722));
-    if (lum > 1e-6) {
-        aureole /= (1.0 + lum / 32.0);
-    }
-    return sanitizeRgb(aureole, 32.0);
-}
-
 // Analytical anti-aliased solar disc with physical power-law limb darkening and tight diffraction corona.
 vec3 evalPhysicalSunDisc(
     vec3 rayDir,
@@ -794,13 +715,30 @@ vec3 evalLightningSurfaceDirect(
     return sanitizeRgb(diff, 16.0);
 }
 
-// Canonical Overworld radial chunk-border fog transmittance shared by
-// volumetric_composite.comp and terrain_translucent.fsh:
-// - Uses true horizontal radial distance matching Minecraft's cylindrical chunk loading.
-// - Smooth wide radial dissolution (0.68 clear / 0.62 rain, >= 32m band) reaching 0.0 by dNorm = 0.995
-//   without a sudden opaque chunk-wall cliff across mountains or forests.
-// - Upward mountain ridge silhouette preservation tapered cleanly to 0.0 by dNorm = 0.97.
-// - 100% cave-guarded via skyBorderGate; never erases loaded ground directly beneath high-flying players.
+// Canonical Overworld cave-safe gates shared identically by opaque and translucent passes
+// (coupled to eyeSkyLight so dark cave air never integrates sunlit atmosphere onto partially-lit cave walls).
+float evalOverworldApGate(float surfSkyLight, float eyeSkyLight, float distM) {
+    // Real sea-level air is optically transparent below ~28m (tau_R < 0.0007 even at noon).
+    float apDistOnset = smoothstep(28.0, 88.0, distM);
+    float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
+    float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
+    float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
+    float outdoorAirGate = smoothstep(0.85, 0.98, eyeSkyLight) * smoothstep(96.0, 160.0, distM);
+    float caveOutView = smoothstep(0.85, 0.98, surfSkyLight) * smoothstep(64.0, 128.0, distM);
+    return max(max(sharedSky, outdoorAirGate), caveOutView) * apDistOnset;
+}
+
+float evalOverworldBorderGate(float surfSkyLight, float eyeSkyLight) {
+    float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
+    float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
+    float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
+    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight);
+    float caveOutBorder = smoothstep(0.85, 0.98, surfSkyLight);
+    return max(max(sharedSky, outdoorEyeGate), caveOutBorder);
+}
+
+// Canonical Overworld radial chunk-border achromatic smooth C-infinity extinction skirt shared by
+// volumetric_composite.comp and terrain_translucent.fsh (100% cave-guarded via skyBorderGate).
 float evalOverworldBorderFogTrans(
     vec3 camRelPos,
     vec3 rayDir,
@@ -814,43 +752,20 @@ float evalOverworldBorderFogTrans(
     float distXZ = length(camRelPos.xz);
     float safeFogEnd = max(fogEnd, 32.0);
     float dNorm = clamp(distXZ / safeFogEnd, 0.0, 1.25);
-    float dStart = min(mix(0.68, 0.62, clamp(rainLevel, 0.0, 1.0)), max(0.50, 1.0 - 32.0 / safeFogEnd));
+    float rain = clamp(rainLevel, 0.0, 1.0);
+    float ridgeLift = smoothstep(0.03, 0.16, rayDir.y);
+    float baseStart = mix(0.70, 0.60, rain);
+    float dStart = min(mix(baseStart, max(baseStart, 0.76), ridgeLift), max(0.58, 1.0 - 24.0 / safeFogEnd));
     float u = clamp((dNorm - dStart) / max(0.995 - dStart, 1e-4), 0.0, 1.0);
-    float tailTrans = 1.0 - u * u * (3.0 - 2.0 * u);
-    float elevM = clamp(rayDir.y * 5.0, 0.0, 1.0);
-    float mntKeep = 0.50 * elevM * (2.0 - elevM) * (1.0 - smoothstep(0.82, 0.97, dNorm));
-    tailTrans = mix(tailTrans, 1.0, mntKeep);
-    return mix(1.0, tailTrans, skyBorderGate);
+    float u2 = u * u;
+    const float EXP_TAIL = 0.014995577; // exp(-4.2)
+    const float INV_SPAN = 1.01522386;  // 1.0 / (1.0 - exp(-4.2))
+    float baseTrans = clamp((exp(-4.2 * u2 * u) - EXP_TAIL) * INV_SPAN, 0.0, 1.0);
+    return mix(1.0, baseTrans, skyBorderGate);
 }
 
-// Exact physical background ray direction (no artificial horizon-pull distortion):
-// upward mountain rays dissolve into the real sky/clouds directly behind them,
-// and downward valley rays dissolve into the calm matte below-horizon planetary atmosphere.
-vec3 evalOverworldBorderFogDir(vec3 rayDir, float rainLevel, float farFade) {
-    float rLen = length(rayDir);
-    return (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
-}
-
-// Canonical glare-free, cloud-free Overworld border fog color sampled exclusively from skyViewLUT.
-vec3 evalOverworldBorderFogColor(
-    vec3 rayDir,
-    vec3 sunDirXZ,
-    float camR,
-    float sunElev,
-    float rainLevel,
-    float farFade,
-    sampler2D skyViewLUT
-) {
-    vec3 evalDir = evalOverworldBorderFogDir(rayDir, rainLevel, farFade);
-    return sanitizeRgb(
-        textureLod(skyViewLUT, atmoSkyViewUvFromDir(evalDir, sunDirXZ, camR), 0.0).rgb,
-        64.0
-    );
-}
-
-// Cloud-occluded Overworld border fog color: blends skyViewLUT smoothly into skyCloudEnvLUT
-// below the cloud deck whenever no foreground cloud already covers the terrain, preventing
-// bright cloud-free sky from painting over distant mountains backed by darker overcast/cumulus clouds.
+// Non-X-ray Overworld border fog color: samples exact normalized rayDir from skyViewLUT
+// and blends skyCloudEnvLUT strictly at the extreme unloaded rim (farFade < 0.15) or heavy uniform rain.
 vec3 evalOverworldBorderFogColorWithClouds(
     vec3 rayDir,
     vec3 sunDirXZ,
@@ -864,18 +779,24 @@ vec3 evalOverworldBorderFogColorWithClouds(
     sampler2D skyViewLUT,
     sampler2D skyCloudEnvLUT
 ) {
-    vec3 evalDir = evalOverworldBorderFogDir(rayDir, rainLevel, farFade);
+    float rLen = length(rayDir);
+    vec3 d = (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
     vec3 borderSky = sanitizeRgb(
-        textureLod(skyViewLUT, atmoSkyViewUvFromDir(evalDir, sunDirXZ, camR), 0.0).rgb,
+        textureLod(skyViewLUT, atmoSkyViewUvFromDir(d, sunDirXZ, camR), 0.0).rgb,
         64.0
     );
-    if (cloudsEnabled && evalDir.y > 0.0) {
-        float envCloudW = smoothstep(0.0, 0.042, evalDir.y)
+    if (cloudsEnabled && d.y > 0.0) {
+        float clampedFade = clamp(farFade, 0.0, 1.0);
+        float edgeMatch = 1.0 - smoothstep(0.0, 0.15, clampedFade);
+        float rainMatch = smoothstep(0.35, 0.85, clamp(rainLevel, 0.0, 1.0))
+                        * (1.0 - smoothstep(0.15, 0.85, clampedFade));
+        float envCloudW = smoothstep(0.0, 0.042, d.y)
                         * (1.0 - smoothstep(160.0, 195.0, camWorldY))
-                        * (1.0 - clamp(fgCloudBlend, 0.0, 1.0));
+                        * (1.0 - clamp(fgCloudBlend, 0.0, 1.0))
+                        * max(edgeMatch, rainMatch);
         if (envCloudW > 1e-4) {
             vec3 envCol = sanitizeRgb(
-                textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(evalDir), 0.0).rgb,
+                textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(d), 0.0).rgb,
                 64.0
             );
             borderSky = mix(borderSky, envCol, envCloudW);

@@ -11,6 +11,7 @@ import net.vulkanmod.Initializer;
 import net.vulkanmod.interfaces.VoxelShapeExtended;
 import net.vulkanmod.render.chunk.build.light.LightMode;
 import net.vulkanmod.render.chunk.util.SimpleDirection;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 
 /**
  * The light data cache is used to make accessing the light data and occlusion properties of blocks cheaper. The data
@@ -216,6 +217,9 @@ public abstract class LightDataAccess {
 
     public static int getEmissiveLightmap(int word) {
         if (unpackEM(word)) {
+            if (HybridConfig.ENABLED) {
+                return (getLightmap(word) & 0xFFFF0000) | 0x000000F0;
+            }
             return LightTexture.FULL_BRIGHT;
         } else {
             return getLightmap(word);

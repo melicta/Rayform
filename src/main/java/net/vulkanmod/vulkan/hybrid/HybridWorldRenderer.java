@@ -7,6 +7,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.levelgen.Heightmap;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.vulkan.GpuPassProfiler;
@@ -1078,7 +1079,14 @@ public class HybridWorldRenderer {
                 targetEyeSky = 0.0f;
             } else {
                 this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
-                targetEyeSky = Mth.clamp(level.getBrightness(LightLayer.SKY, this.eyeBlockPos) / 15.0f, 0.0f, 1.0f);
+                int rawSky = level.getBrightness(LightLayer.SKY, this.eyeBlockPos);
+                if (rawSky >= 15 && this.eyeBlockPos.getY() < 56) {
+                    int surfaceY = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, this.eyeBlockPos.getX(), this.eyeBlockPos.getZ());
+                    if (surfaceY > this.eyeBlockPos.getY() + 8) {
+                        rawSky = 0;
+                    }
+                }
+                targetEyeSky = Mth.clamp(rawSky / 15.0f, 0.0f, 1.0f);
             }
         }
         if (cameraCut || !this.hasSmoothEyeSkyLight || dtSec <= 0.0) {

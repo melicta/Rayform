@@ -26,6 +26,7 @@ import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.block.model.BakedQuad;
 import net.minecraft.core.Direction;
 import net.vulkanmod.render.chunk.build.frapi.helper.NormalHelper;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jspecify.annotations.Nullable;
 
 import java.util.Objects;
@@ -249,7 +250,9 @@ public abstract class MutableQuadViewImpl extends QuadViewImpl implements QuadEm
 		uv(3, UVPair.unpackU(packedUV3), UVPair.unpackV(packedUV3));
 
 		int lightEmission = quad.lightEmission();
-		int lightmap = LightTexture.pack(lightEmission, lightEmission);
+		int lightmap = HybridConfig.ENABLED
+				? LightTexture.pack(lightEmission, 0)
+				: LightTexture.pack(lightEmission, lightEmission);
 		lightmap(lightmap, lightmap, lightmap, lightmap);
 
 		normalFlags(0);

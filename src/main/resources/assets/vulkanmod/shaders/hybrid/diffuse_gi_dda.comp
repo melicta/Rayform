@@ -292,7 +292,7 @@ vec3 computeSkyGi(vec3 camRelPos, vec3 rayDir, vec3 p, bool exitedBox, bool rtMi
     vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
     const vec3 caveFloor = vec3(0.004);
 
-    if (skyLight >= 0.85) {
+    if (skyLight >= 0.85 && rayDir.y > 0.02) {
         return sky;
     }
 
@@ -319,9 +319,9 @@ vec3 computeSkyGi(vec3 camRelPos, vec3 rayDir, vec3 p, bool exitedBox, bool rtMi
         if (rayDir.y > 0.02) {
             return sky;
         }
-        return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
+        return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
     }
-    return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
+    return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
 #else
     // Verify rays exiting the 128^3 voxel box against the shadow map so cave rays exiting the
     // sides (or distant cave walls near/past the 64m voxel boundary) never leak daytime sky.
@@ -341,7 +341,7 @@ vec3 computeSkyGi(vec3 camRelPos, vec3 rayDir, vec3 p, bool exitedBox, bool rtMi
             }
         }
     }
-    return mix(caveFloor, sky, clamp(skyLight * 1.15, 0.0, 1.0));
+    return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
 #endif
 }
 

@@ -11,9 +11,10 @@ layout (push_constant) uniform NoisePC {
 
 layout (set = 0, binding = 0, r8) uniform writeonly image3D outCloudNoise;
 
-ivec3 wrapCell3(ivec3 c, int period) {
-    ivec3 p = ivec3(period);
-    return ((c % p) + p) % p;
+ivec3 wrapCell3(ivec3 c, int p) {
+    uvec3 pu = uvec3(uint(p));
+    ivec3 pos = c + ivec3(p * 2); // c >= -1, p >= 1 => pos >= 1
+    return ivec3(uvec3(pos) % pu);
 }
 
 uvec3 hash33u(ivec3 cell, uint seed) {
