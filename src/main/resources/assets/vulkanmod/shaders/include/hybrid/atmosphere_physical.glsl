@@ -36,6 +36,12 @@ const float ATMO_OZONE_HALF_WIDTH_KM = 15.0;
 // AgX HDR range alongside the diffraction solar corona and Bloom knee.
 const float ATMO_SUN_DISC_PEAK_SCALE = 5.5;
 
+// World-to-atmosphere aerial perspective distance scale (Hillaire 2020 §5.4).
+const float ATMO_AERIAL_DIST_SCALE = 24.0;
+
+// Exact column sums of ATMO_SPEC_TO_RGB_LO + ATMO_SPEC_TO_RGB_HI for unit-transmittance normalization.
+const vec3 ATMO_SPEC_UNIT_RGB = vec3(1.198553, 0.950321, 0.907187);
+
 struct AtmoMedium {
     vec3 rayleighScat;
     float mieScat;
@@ -46,8 +52,7 @@ AtmoMedium sampleAtmoMedium(float altitudeKm, float turbidity) {
     float h = max(altitudeKm, 0.0);
     float dR = exp(-h / ATMO_RAYLEIGH_H_KM);
     float dM = exp(-h / ATMO_MIE_H_KM);
-    float dO = 0.0082 * (12.5 * exp(-h / 8.0) + 30.0 * exp(-((h - 18.0)*(h - 18.0)) / 80.0)
-                       + 75.0 * exp(-((h - 23.5)*(h - 23.5)) / 50.0) + 50.0 * exp(-((h - 30.0)*(h - 30.0)) / 150.0));
+    float dO = max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM);
 
     float turb = clamp(turbidity, 0.5, 6.0);
     AtmoMedium m;
@@ -56,6 +61,136 @@ AtmoMedium sampleAtmoMedium(float altitudeKm, float turbidity) {
     float mieAbs = ATMO_MIE_ABS_BASE * turb * dM;
     vec3 ozoneAbs = ATMO_OZONE_ABS * dO;
     m.extinction = m.rayleighScat + vec3(m.mieScat + mieAbs) + ozoneAbs;
+    return m;
+}
+
+// ============================================================================
+// 8-Band Spectral Atmosphere Physics (382.5..742.5 nm, 45 nm bands)
+// ============================================================================
+
+struct AtmoSpec8 {
+    vec4 lo; // 405, 450, 495, 540 nm
+    vec4 hi; // 585, 630, 675, 720 nm
+};
+
+struct AtmoMediumSpec8 {
+    AtmoSpec8 rayleighScat;
+    AtmoSpec8 mieScat;
+    AtmoSpec8 extinction;
+};
+
+// Exact 8-band centers (nm)
+const vec4 ATMO_LAMBDA_LO = vec4(405.0, 450.0, 495.0, 540.0);
+const vec4 ATMO_LAMBDA_HI = vec4(585.0, 630.0, 675.0, 720.0);
+
+// Exact Bodhaine (1999) Rayleigh sea-level scattering (km^-1)
+const vec4 ATMO_RAYLEIGH_SPEC_LO = vec4(0.040720, 0.026382, 0.017821, 0.012460);
+const vec4 ATMO_RAYLEIGH_SPEC_HI = vec4(0.008966, 0.006612, 0.004980, 0.003820);
+
+// Exact Brion/Daumont/Malicet 300 DU Chappuis ozone peak absorption @ 25 km tent (km^-1)
+const vec4 ATMO_OZONE_SPEC_LO = vec4(0.000009, 0.000137, 0.000623, 0.001622);
+const vec4 ATMO_OZONE_SPEC_HI = vec4(0.002557, 0.001971, 0.000841, 0.000327);
+
+// Exact ASTM E-490 AM0 solar spectrum (normalized to exact unit Rec.709 luminance)
+const vec4 ATMO_SUN_SPEC_LO = vec4(0.82374, 1.06019, 1.08285, 1.01308);
+const vec4 ATMO_SUN_SPEC_HI = vec4(0.99168, 0.90747, 0.82379, 0.74372);
+
+// Exact Apollo-16 / ROLO lunar reflectance * AM0 spectrum (unit Rec.709 luminance, ~4100K)
+const vec4 ATMO_MOON_SPEC_LO = vec4(0.66110, 0.91177, 0.99300, 0.98909);
+const vec4 ATMO_MOON_SPEC_HI = vec4(1.02601, 0.99195, 0.94881, 0.90014);
+
+// Pure CIE 1931 2-deg -> Linear Rec.709 (D65) radiance-to-RGB matrices (NOT solar-weighted)
+const mat4x3 ATMO_SPEC_TO_RGB_LO = mat4x3(
+    vec3( 0.020259, -0.017046,  0.125121),
+    vec3( 0.042334, -0.061611,  0.721527),
+    vec3(-0.228407,  0.229680,  0.174927),
+    vec3(-0.179281,  0.595548, -0.057689)
+);
+const mat4x3 ATMO_SPEC_TO_RGB_HI = mat4x3(
+    vec3( 0.751172,  0.251700, -0.046591),
+    vec3( 0.705510, -0.043289, -0.008923),
+    vec3( 0.085858, -0.005135, -0.001103),
+    vec3( 0.001108,  0.000474, -0.000082)
+);
+
+vec4 atmoSanitizeVec4(vec4 v, float maxVal) {
+    return vec4(
+        sanitizeFloatMax(v.x, maxVal),
+        sanitizeFloatMax(v.y, maxVal),
+        sanitizeFloatMax(v.z, maxVal),
+        sanitizeFloatMax(v.w, maxVal)
+    );
+}
+
+// Projects 8-band spectral radiance to linear Rec.709 RGB with luminance-preserving
+// soft gamut mapping whenever narrow spectral lobes produce a negative primary.
+vec3 atmoSpec8ToRgb(vec4 lo, vec4 hi) {
+    vec3 rgb = ATMO_SPEC_TO_RGB_LO * lo + ATMO_SPEC_TO_RGB_HI * hi;
+    float minC = min(rgb.r, min(rgb.g, rgb.b));
+    if (minC < 0.0) {
+        float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        if (lum <= 0.0) {
+            return vec3(0.0);
+        }
+        float t = lum / max(lum - minC, 1e-6);
+        rgb = vec3(lum) + (rgb - vec3(lum)) * t;
+    }
+    return max(rgb, vec3(0.0));
+}
+
+float atmoSpec8ToLum(vec4 lo, vec4 hi) {
+    return dot(atmoSpec8ToRgb(lo, hi), vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Projects 8-band spectral transmittance to Rec.709 RGB with exact unit normalization.
+vec3 atmoSpec8ToTransRgb(vec4 lo, vec4 hi) {
+    return clamp(atmoSpec8ToRgb(lo, hi) / ATMO_SPEC_UNIT_RGB, vec3(0.0), vec3(1.0));
+}
+
+// Smooth physical broadband reflectance lift mapping linear RGB -> 8 spectral bands.
+// Convex band weights guarantee exact neutral preservation: atmoRgbToSpec8(vec3(c)) == (vec4(c), vec4(c)).
+AtmoSpec8 atmoRgbToSpec8(vec3 rgb) {
+    vec3 c = max(rgb, vec3(0.0));
+    AtmoSpec8 s;
+    s.lo = vec4(
+        c.b,
+        c.b,
+        0.50 * c.b + 0.50 * c.g,
+        c.g
+    );
+    s.hi = vec4(
+        0.45 * c.g + 0.55 * c.r,
+        c.r,
+        c.r,
+        c.r
+    );
+    return s;
+}
+
+// 8-band physical atmosphere medium with hygroscopic Angstrom exponent & single-scattering albedo.
+AtmoMediumSpec8 sampleAtmoMediumSpec8(float altitudeKm, float turbidity, float wetness) {
+    float h = max(altitudeKm, 0.0);
+    float turb = clamp(turbidity, 0.5, 6.0);
+    float wet = clamp(wetness, 0.0, 1.0);
+
+    float dR = exp(-h / ATMO_RAYLEIGH_H_KM);
+    float dM = exp(-h / ATMO_MIE_H_KM);
+    float dO = max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM);
+
+    float alpha = mix(1.15, 0.15, wet);
+    float omega0 = mix(0.91, 0.992, wet);
+
+    float mieBase = 4.40e-3 * turb * dM;
+    vec4 mieExtLo = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_LO, vec4(alpha));
+    vec4 mieExtHi = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_HI, vec4(alpha));
+
+    AtmoMediumSpec8 m;
+    m.rayleighScat.lo = ATMO_RAYLEIGH_SPEC_LO * dR;
+    m.rayleighScat.hi = ATMO_RAYLEIGH_SPEC_HI * dR;
+    m.mieScat.lo = omega0 * mieExtLo;
+    m.mieScat.hi = omega0 * mieExtHi;
+    m.extinction.lo = m.rayleighScat.lo + mieExtLo + ATMO_OZONE_SPEC_LO * dO;
+    m.extinction.hi = m.rayleighScat.hi + mieExtHi + ATMO_OZONE_SPEC_HI * dO;
     return m;
 }
 
@@ -80,6 +215,11 @@ float atmoRayleighPhase(float cosTheta) {
     return (3.0 / (16.0 * ATMO_PI)) * (1.0 + cosTheta * cosTheta);
 }
 
+// Depolarization-corrected molecular Rayleigh phase (rho_n = 0.0279, exact unit spherical integral).
+float atmoRayleighPhaseDepol(float cosTheta) {
+    return (3.0 / (16.0 * ATMO_PI)) * (1.013758 + 0.958726 * cosTheta * cosTheta);
+}
+
 // Cornette-Shanks phase function normalized over the sphere.
 float atmoMiePhase(float cosTheta, float g) {
     float g2 = g * g;
@@ -96,48 +236,6 @@ vec3 atmoMiePhaseRgb(float cosTheta, vec3 gRgb) {
         atmoMiePhase(cosTheta, gRgb.g),
         atmoMiePhase(cosTheta, gRgb.b)
     );
-}
-
-// Soft cool-steel overcast palette shared across sky-view and aerial perspective LUTs.
-// Monotonic darkening: Clear 1.0 -> Rain ~0.28 -> Rain+Thunder ~0.174 (no storm double-crush).
-vec3 applyAtmoWeatherPalette(vec3 col, float rain, float thunder, float storm, float sunElev) {
-    float r = clamp(rain, 0.0, 1.0);
-    float t = clamp(thunder, 0.0, 1.0);
-    float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float desat = clamp(r * 0.72 + t * 0.22, 0.0, 0.88);
-    vec3 overcastTint = mix(vec3(0.84, 0.90, 0.98), vec3(0.70, 0.78, 0.90), t);
-    vec3 weatherTint = mix(vec3(1.0), overcastTint, clamp(r + t * 0.5, 0.0, 1.0));
-    vec3 res = mix(col, vec3(lum) * weatherTint, desat);
-    float darkScale = mix(1.0, 0.28, r) * mix(1.0, 0.62, t);
-    res *= darkScale;
-    return max(res, vec3(0.0));
-}
-
-// Natural golden-hour warmth and blue-hour twilight lift shared across sky/aerial LUTs.
-vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain, bool isClassic) {
-    float bhDelta = sunElev + 0.065;
-    float blueHour = exp(-160.0 * bhDelta * bhDelta);
-    if (isClassic) {
-        float goldenW = clamp(1.0 - abs(sunElev - 0.14) / 0.30, 0.0, 1.0);
-        goldenW *= goldenW;
-        sky = mix(sky, sky * vec3(1.08, 0.97, 0.88), 0.25 * goldenW * (1.0 - rain * 0.7));
-        sky *= 1.0 + 0.55 * blueHour;
-        float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-        float satBoost = 1.0 + (0.14 + 0.16 * blueHour) * (1.0 - rain * 0.85);
-        sky = mix(vec3(luma), sky, satBoost);
-    } else {
-        float twilightW = exp(-95.0 * (sunElev - 0.025) * (sunElev - 0.025)) * (1.0 - rain * 0.75);
-        sky = mix(sky, sky * vec3(1.04, 0.95, 0.90), 0.18 * twilightW);
-        sky *= 1.0 + 0.32 * blueHour;
-        float luma = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-        float satBoost = 1.0 + (0.08 + 0.10 * blueHour) * (1.0 - rain * 0.85);
-        sky = mix(vec3(luma), sky, satBoost);
-    }
-    return max(sky, vec3(0.0));
-}
-
-vec3 applyAtmoArtisticTint(vec3 sky, float sunElev, float rain) {
-    return applyAtmoArtisticTint(sky, sunElev, rain, true);
 }
 
 vec2 atmoUnitToSubUv(vec2 unitUv, vec2 res) {
@@ -203,6 +301,93 @@ vec3 atmoSampleMultiScat(sampler2D msLUT, float r, float muS) {
     vec2 unitUv = atmoMultiScatUvFromRMu(r, muS);
     vec2 uv = atmoUnitToSubUv(unitUv, vec2(textureSize(msLUT, 0)));
     return sanitizeRgb(textureLod(msLUT, uv, 0.0).rgb, 10.0);
+}
+
+void atmoSampleTransSpec8(
+    sampler2D transLo,
+    sampler2D transHi,
+    float rKm,
+    float mu,
+    out vec4 outLo,
+    out vec4 outHi
+) {
+    vec2 unitUv = atmoTransmittanceUvFromRMu(rKm, mu);
+    vec2 uv = atmoUnitToSubUv(unitUv, vec2(textureSize(transLo, 0)));
+    outLo = atmoSanitizeVec4(textureLod(transLo, uv, 0.0), 1.0);
+    outHi = atmoSanitizeVec4(textureLod(transHi, uv, 0.0), 1.0);
+}
+
+void atmoSampleMultiScatSpec8(
+    sampler2D msLo,
+    sampler2D msHi,
+    float rKm,
+    float muS,
+    out vec4 outLo,
+    out vec4 outHi
+) {
+    vec2 unitUv = atmoMultiScatUvFromRMu(rKm, muS);
+    vec2 uv = atmoUnitToSubUv(unitUv, vec2(textureSize(msLo, 0)));
+    outLo = atmoSanitizeVec4(textureLod(msLo, uv, 0.0), 10.0);
+    outHi = atmoSanitizeVec4(textureLod(msHi, uv, 0.0), 10.0);
+}
+
+vec4 atmoSampleMultiScat2ndMom(sampler2D msMom, float rKm, float muS) {
+    vec2 unitUv = atmoMultiScatUvFromRMu(rKm, muS);
+    vec2 uv = atmoUnitToSubUv(unitUv, vec2(textureSize(msMom, 0)));
+    vec4 m = textureLod(msMom, uv, 0.0);
+    return vec4(
+        sanitizeFloatMax(m.x, 1.0),
+        sanitizeFloatMax(m.y, 1.0),
+        clamp(sanitizeFloat(m.z), -0.5, 0.5),
+        sanitizeFloatMax(m.w, 1.0)
+    );
+}
+
+// Bruneton hemispherical unit-solar sky irradiance LUT: u = (muS + 0.2)/1.2, v = (r - R_b)/H.
+vec3 atmoSampleSkyIrradiance(sampler2D irrLut, float rKm, float muS) {
+    float u = clamp((muS + 0.2) / 1.2, 0.0, 1.0);
+    float v = clamp((rKm - ATMO_BOTTOM_RADIUS_KM) / ATMO_HEIGHT_KM, 0.0, 1.0);
+    vec2 uv = atmoUnitToSubUv(vec2(u, v), vec2(textureSize(irrLut, 0)));
+    return sanitizeRgb(textureLod(irrLut, uv, 0.0).rgb, 32.0);
+}
+
+// Samples dual-volume 32x32x64 aerialPerspectiveLUT (slices 0..31: in-scattering, 32..63: RGB transmittance)
+// with zero Z-bleed across the midpoint boundary and safe fallback for 1x1x1 dummy textures.
+void atmoSampleAerialPerspective(
+    sampler3D aerialLut,
+    vec2 uv,
+    float distM,
+    float apMaxDistM,
+    out vec3 outScatter,
+    out vec3 outTransRgb
+) {
+    ivec3 sz = textureSize(aerialLut, 0);
+    if (sz.z < 64) {
+        outScatter = vec3(0.0);
+        outTransRgb = vec3(1.0);
+        return;
+    }
+    int halfZ = sz.z / 2;
+    float tNorm = clamp(sqrt(clamp(distM / max(apMaxDistM, 64.0), 0.0, 1.0)), 0.0, 1.0);
+    float invZ = 1.0 / float(sz.z);
+    float wScatter = mix(0.5 * invZ, (float(halfZ) - 0.5) * invZ, tNorm);
+    float wTrans = wScatter + 0.5;
+    outScatter = sanitizeRgb(texture(aerialLut, vec3(uv, wScatter)).rgb, 64.0);
+    outTransRgb = clamp(sanitizeRgb(texture(aerialLut, vec3(uv, wTrans)).rgb, 1.0), vec3(0.0), vec3(1.0));
+}
+
+// Anisotropic 2nd-bounce Rayleigh phase gain from the precomputed 2nd-moment tensor (mxx, myy, mxy, l2Frac).
+float atmoEvalAniso2ndGain(vec4 mom, vec3 vLoc) {
+    float mxx = clamp(mom.x, 0.0, 1.0);
+    float myy = clamp(mom.y, 0.0, 1.0);
+    float mzz = max(1.0 - mxx - myy, 0.0);
+    float q = clamp(
+        mxx * vLoc.x * vLoc.x + myy * vLoc.y * vLoc.y + mzz * vLoc.z * vLoc.z
+        + 2.0 * mom.z * vLoc.x * vLoc.y,
+        0.0, 1.0
+    );
+    float aniso = 0.75 * (1.0 + q);
+    return mix(1.0, aniso, clamp(mom.w, 0.0, 1.0));
 }
 
 void atmoSkyViewBasis(vec3 sunDir, out vec3 fwdXZ, out vec3 rightXZ) {
@@ -346,7 +531,6 @@ vec3 evalPhysicalCelestialAureole(
             vec3 pMMoon = atmoMiePhaseRgb(cosMoon, vec3(0.86, 0.87, 0.88));
             vec3 moonTrans = atmoSampleTransmittance(transLUT, camR, max(m.y, 0.002));
             vec3 moonEffRad = max(moonRad, vec3(0.0))
-                            * vec3(0.86, 0.84, 1.16)
                             * (0.18 + 0.82 * clamp(moonPhaseFactor, 0.0, 1.0));
             aureole += moonEffRad * moonTrans * viewHorizonTrans * pMMoon * (mieTau * 2.4 * moonVis * fwdMaskM);
         }
@@ -613,8 +797,9 @@ vec3 evalLightningSurfaceDirect(
 // Canonical Overworld radial chunk-border fog transmittance shared by
 // volumetric_composite.comp and terrain_translucent.fsh:
 // - Uses true horizontal radial distance matching Minecraft's cylindrical chunk loading.
-// - Smooth 2-stage atmospheric boundary curve reaching strictly 0.0 by dNorm = 0.995.
-// - Preserves mountain ridge contrast over [0.55, 0.84], tapering completely to 0.0 by dNorm = 0.95.
+// - Smooth wide radial dissolution (0.68 clear / 0.62 rain, >= 32m band) reaching 0.0 by dNorm = 0.995
+//   without a sudden opaque chunk-wall cliff across mountains or forests.
+// - Upward mountain ridge silhouette preservation tapered cleanly to 0.0 by dNorm = 0.97.
 // - 100% cave-guarded via skyBorderGate; never erases loaded ground directly beneath high-flying players.
 float evalOverworldBorderFogTrans(
     vec3 camRelPos,
@@ -627,22 +812,26 @@ float evalOverworldBorderFogTrans(
         return 1.0;
     }
     float distXZ = length(camRelPos.xz);
-    float dNorm = clamp(distXZ / max(fogEnd, 32.0), 0.0, 1.25);
-    float dStart = mix(0.66, 0.54, clamp(rainLevel, 0.0, 1.0));
-    float t = smoothstep(dStart, 1.0, dNorm);
-    float tailTrans = exp(-3.4 * t * t) * (1.0 - smoothstep(0.86, 0.995, dNorm));
-    // Mountain ridge silhouette preservation across [0.55, 0.84], tapered strictly to 0 by dNorm = 0.95.
+    float safeFogEnd = max(fogEnd, 32.0);
+    float dNorm = clamp(distXZ / safeFogEnd, 0.0, 1.25);
+    float dStart = min(mix(0.68, 0.62, clamp(rainLevel, 0.0, 1.0)), max(0.50, 1.0 - 32.0 / safeFogEnd));
+    float u = clamp((dNorm - dStart) / max(0.995 - dStart, 1e-4), 0.0, 1.0);
+    float tailTrans = 1.0 - u * u * (3.0 - 2.0 * u);
     float elevM = clamp(rayDir.y * 5.0, 0.0, 1.0);
-    float mntKeep = 0.55 * elevM * (2.0 - elevM) * (1.0 - smoothstep(0.74, 0.95, dNorm));
+    float mntKeep = 0.50 * elevM * (2.0 - elevM) * (1.0 - smoothstep(0.82, 0.97, dNorm));
     tailTrans = mix(tailTrans, 1.0, mntKeep);
     return mix(1.0, tailTrans, skyBorderGate);
 }
 
+// Exact physical background ray direction (no artificial horizon-pull distortion):
+// upward mountain rays dissolve into the real sky/clouds directly behind them,
+// and downward valley rays dissolve into the calm matte below-horizon planetary atmosphere.
+vec3 evalOverworldBorderFogDir(vec3 rayDir, float rainLevel, float farFade) {
+    float rLen = length(rayDir);
+    return (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
+}
+
 // Canonical glare-free, cloud-free Overworld border fog color sampled exclusively from skyViewLUT.
-// Preserves exact azimuth so terrain dissolves into warm sunset gold toward the sun and cool
-// rose/indigo opposite, while pulling upward mountain rays and steep downward altitude rays
-// smoothly toward the horizon band at intermediate distances and converging identically to
-// skyViewLUT(rayDir) as farFade -> 0 (0% seam at chunk borders from any altitude).
 vec3 evalOverworldBorderFogColor(
     vec3 rayDir,
     vec3 sunDirXZ,
@@ -652,28 +841,47 @@ vec3 evalOverworldBorderFogColor(
     float farFade,
     sampler2D skyViewLUT
 ) {
-    float rLen = length(rayDir);
-    vec3 d = (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
-    float xzLen = length(d.xz);
-    vec2 horizXZ = (xzLen > 1e-5) ? (d.xz / xzLen) : vec2(1.0, 0.0);
-
-    float clampedEvalY;
-    if (d.y >= 0.0) {
-        clampedEvalY = mix(d.y, min(d.y, 0.12) * 0.65, smoothstep(0.06, 0.35, d.y));
-    } else {
-        // C1-continuous monotonic horizon-band clamp for downward rays from high altitude.
-        clampedEvalY = d.y / (1.0 - d.y * 12.5);
-    }
-    float liftW = smoothstep(0.0, 0.35, clamp(farFade, 0.0, 1.0));
-    float minElev = 0.032 * (1.0 - clamp(rainLevel, 0.0, 1.0));
-    float liftedClampedY = clampedEvalY + minElev * (1.0 - smoothstep(0.0, 0.14, abs(clampedEvalY)));
-    float evalY = mix(d.y, liftedClampedY, liftW);
-    float horizScale = sqrt(max(1.0 - evalY * evalY, 0.0));
-    vec3 evalDir = normalize(vec3(horizXZ.x * horizScale, evalY, horizXZ.y * horizScale));
+    vec3 evalDir = evalOverworldBorderFogDir(rayDir, rainLevel, farFade);
     return sanitizeRgb(
         textureLod(skyViewLUT, atmoSkyViewUvFromDir(evalDir, sunDirXZ, camR), 0.0).rgb,
         64.0
     );
+}
+
+// Cloud-occluded Overworld border fog color: blends skyViewLUT smoothly into skyCloudEnvLUT
+// below the cloud deck whenever no foreground cloud already covers the terrain, preventing
+// bright cloud-free sky from painting over distant mountains backed by darker overcast/cumulus clouds.
+vec3 evalOverworldBorderFogColorWithClouds(
+    vec3 rayDir,
+    vec3 sunDirXZ,
+    float camR,
+    float sunElev,
+    float rainLevel,
+    float farFade,
+    bool cloudsEnabled,
+    float camWorldY,
+    float fgCloudBlend,
+    sampler2D skyViewLUT,
+    sampler2D skyCloudEnvLUT
+) {
+    vec3 evalDir = evalOverworldBorderFogDir(rayDir, rainLevel, farFade);
+    vec3 borderSky = sanitizeRgb(
+        textureLod(skyViewLUT, atmoSkyViewUvFromDir(evalDir, sunDirXZ, camR), 0.0).rgb,
+        64.0
+    );
+    if (cloudsEnabled && evalDir.y > 0.0) {
+        float envCloudW = smoothstep(0.0, 0.042, evalDir.y)
+                        * (1.0 - smoothstep(160.0, 195.0, camWorldY))
+                        * (1.0 - clamp(fgCloudBlend, 0.0, 1.0));
+        if (envCloudW > 1e-4) {
+            vec3 envCol = sanitizeRgb(
+                textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(evalDir), 0.0).rgb,
+                64.0
+            );
+            borderSky = mix(borderSky, envCol, envCloudW);
+        }
+    }
+    return borderSky;
 }
 
 #endif

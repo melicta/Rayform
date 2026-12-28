@@ -145,7 +145,7 @@ vec3 evalSpecularMiss(vec3 originTlas, vec3 R, float skyLight, int dimMode) {
     if (dimMode == 2) {
         return vec3(0.030, 0.024, 0.050);
     }
-    vec3 caveDark = vec3(0.005, 0.007, 0.011);
+    const vec3 caveDark = vec3(0.004);
     bool openToSky = (skyLight > 0.04);
     float skyScale = clamp(skyLight * 1.15, 0.0, 1.0);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
@@ -163,8 +163,7 @@ vec3 evalSpecularMiss(vec3 originTlas, vec3 R, float skyLight, int dimMode) {
     if (!openToSky) {
         return caveDark;
     }
-    vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(R), 0.0).rgb
-        * mix(1.0, 0.72, clamp(params.voxelCamOffset.w, 0.0, 1.0));
+    vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(R), 0.0).rgb;
     return mix(caveDark, sky, skyScale);
 }
 
@@ -897,7 +896,7 @@ void main() {
                     ? sampleIrcAirOnly(clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5)), originMod) * 0.95
                     : ((dimMode == 1) ? vec3(0.055, 0.018, 0.012)
                       : ((dimMode == 2) ? vec3(0.030, 0.024, 0.050)
-                        : vec3(0.006, 0.008, 0.012)));
+                        : vec3(0.004)));
                 if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
                     vec3 sharcRad;
                     float sharcConf;
@@ -1001,7 +1000,7 @@ void main() {
                             hitTlas + surfN * 0.10,
                             vec3(0.0, 1.0, 0.0), 0.02, 128.0, RT_MASK_SOLID | RT_MASK_ENTITY);
                     if (distRoofed) {
-                        distAmb = vec3(0.005, 0.007, 0.011);
+                        distAmb = vec3(0.004);
                     } else {
                         distAmb = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(surfN), 0.0).rgb
                                 * (0.38 * mix(0.25, 1.0, clamp(surfN.y * 0.5 + 0.5, 0.0, 1.0)));

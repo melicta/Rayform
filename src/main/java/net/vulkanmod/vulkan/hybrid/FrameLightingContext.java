@@ -61,6 +61,7 @@ public final class FrameLightingContext {
     public float rainWetness;
     public float rainLevel;
     public float thunderLevel;
+    public float weatherHumidity = 0.5f;
     public float biomeTemperature = 0.65f;
     public float biomeHumidity = 0.5f;
     public float coldBiomeWeight = 0.0f;
@@ -148,6 +149,7 @@ public final class FrameLightingContext {
         this.rainWetness = 0.0f;
         this.rainLevel = 0.0f;
         this.thunderLevel = 0.0f;
+        this.weatherHumidity = 0.5f;
         this.biomeTemperature = 0.65f;
         this.biomeHumidity = 0.5f;
         this.coldBiomeWeight = 0.0f;

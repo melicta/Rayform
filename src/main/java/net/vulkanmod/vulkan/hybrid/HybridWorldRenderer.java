@@ -826,6 +826,17 @@ public class HybridWorldRenderer {
         this.entityPartProxyCollector.beginFrame(
                 level, camX, camY, camZ, partialTick, firstPerson, cameraEntity);
 
+        float weatherHumidity = 0.5f;
+        if (this.weatherSimulationManager != null
+                && this.weatherSimulationManager.isActiveThisFrame()
+                && this.weatherSimulationManager.getCloudsParams() != null) {
+            float simHum = this.weatherSimulationManager.getCloudsParams().humidity;
+            if (Float.isFinite(simHum)) {
+                weatherHumidity = simHum;
+            }
+        }
+        this.frameContext.weatherHumidity = weatherHumidity;
+
         boolean rtActive = this.rtAccelerationManager != null && this.rtAccelerationManager.isActive();
         if (this.shadowMap != null) {
             this.shadowMap.render(level, camX, camY, camZ, partialTick, rtActive, this.entityPartProxyCollector);
@@ -1515,9 +1526,12 @@ public class HybridWorldRenderer {
 
                         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.WINDOW_B);
                         try {
+                            VulkanImage transLut = (this.atmosphereManager != null)
+                                    ? this.atmosphereManager.getTransmittanceLUT()
+                                    : null;
                             this.directLightManager.dispatchDirectLighting(
                                     cmd, currentFrame, this.mrtGbuffer, this.shadowMap, this.voxelWorldManager,
-                                    this.rtAccelerationManager, beerShadowImg, dynLightsBuf);
+                                    this.rtAccelerationManager, beerShadowImg, dynLightsBuf, transLut);
                             this.volumetricManager.dispatchFroxelRaymarch(cmd, currentFrame);
                             if (bfMarchActive) {
                                 this.volumetricManager.dispatchBlockFogHalfMarch(
@@ -2209,6 +2223,15 @@ public class HybridWorldRenderer {
         int dimMode = this.frameContext.dimMode;
         float rainWetness = (dimMode == EnvironmentState.DIM_OVERWORLD) ? this.smoothRainWetness : 0.0f;
         float rainLevel = (dimMode == EnvironmentState.DIM_OVERWORLD) ? Math.clamp(this.frameContext.rainLevel, 0.0f, 1.0f) : 0.0f;
+        float thunderLevel = (dimMode == EnvironmentState.DIM_OVERWORLD) ? Math.clamp(this.frameContext.thunderLevel, 0.0f, 1.0f) : 0.0f;
+        Minecraft mcFwd = Minecraft.getInstance();
+        boolean fwdCloudsEnabled = (dimMode == EnvironmentState.DIM_OVERWORLD)
+                && (mcFwd == null || mcFwd.options == null
+                        || mcFwd.options.getCloudsType() != net.minecraft.client.CloudStatus.OFF);
+        if (fwdCloudsEnabled && HybridConfig.CLOUD_SHADOWS_ENABLED) {
+            float weatherAttenT = Mth.clamp(rainLevel * 0.5f + thunderLevel * 0.5f, 0.0f, 1.0f);
+            sunIntensity *= Mth.lerp(weatherAttenT, 1.0f, 0.45f);
+        }
 
         float skyAmbR;
         float skyAmbG;
@@ -2285,11 +2308,7 @@ public class HybridWorldRenderer {
             this.forwardBlockLightPos[3] = 0.0f;
         }
         float aboveCloudOvercastAtten = 1.0f;
-        Minecraft fwdMc = Minecraft.getInstance();
-        boolean fwdCloudsEnabled = (fwdMc == null || fwdMc.options == null
-                || fwdMc.options.getCloudsType() != net.minecraft.client.CloudStatus.OFF);
         if (fwdCloudsEnabled
-                && dimMode == EnvironmentState.DIM_OVERWORLD
                 && this.pendingCamY > 195.0
                 && this.weatherSimulationManager != null
                 && this.weatherSimulationManager.isActiveThisFrame()) {

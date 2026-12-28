@@ -156,7 +156,7 @@ vec3 evalSkyMissRadiance(vec3 originTlas, vec3 rayDir, int dimMode) {
     if (dimMode == 2) {
         return vec3(0.030, 0.024, 0.050);
     }
-    const vec3 caveDark = vec3(0.004, 0.005, 0.008);
+    const vec3 caveDark = vec3(0.004);
     if (rayDir.y <= 0.02) {
         return caveDark;
     }

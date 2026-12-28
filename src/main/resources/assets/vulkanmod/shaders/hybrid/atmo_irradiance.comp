@@ -1,0 +1,134 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/params.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+
+// Dispatch (64, 16, 1): Bruneton 64x16 unit-solar hemispherical sky irradiance LUT.
+// Each workgroup integrates one texel over 64 cosine-weighted Fibonacci upper-hemisphere
+// directions (pdf = cos(theta)/PI -> estimator = (PI/64) * sum(L_i), NO extra * cosT).
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 64) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} params;
+
+layout(set = 0, binding = 1) uniform sampler2D transSpecLo;
+layout(set = 0, binding = 2) uniform sampler2D transSpecHi;
+layout(set = 0, binding = 3) uniform sampler2D multiScatLo;
+layout(set = 0, binding = 4) uniform sampler2D multiScatHi;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D outSkyIrradiance;
+
+shared vec3 sIrr[64];
+
+void main() {
+    ivec2 gid = ivec2(gl_WorkGroupID.xy);
+    ivec2 size = imageSize(outSkyIrradiance);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationIndex;
+    vec2 uv = (vec2(gid) + 0.5) / vec2(size);
+    vec2 unitUv = atmoSubUvToUnit(uv, vec2(size));
+
+    float muS = unitUv.x * 1.2 - 0.2;
+    float r = clamp(
+        ATMO_BOTTOM_RADIUS_KM + unitUv.y * ATMO_HEIGHT_KM,
+        ATMO_BOTTOM_RADIUS_KM + 0.001,
+        ATMO_TOP_RADIUS_KM - 0.001
+    );
+
+    vec3 ro = vec3(0.0, r, 0.0);
+    vec3 sunDir = vec3(sqrt(max(1.0 - muS * muS, 0.0)), muS, 0.0);
+
+    // Cosine-weighted Fibonacci upper-hemisphere direction (pdf = cosT / PI)
+    float u = (float(tid) + 0.5) / 64.0;
+    float cosT = sqrt(u);
+    float sinT = sqrt(max(1.0 - u, 0.0));
+    float phi = 2.399963229728653 * (float(tid) + 0.5);
+    vec3 rd = vec3(cos(phi) * sinT, cosT, sin(phi) * sinT);
+
+    float tTop = max(atmoRaySphereNearest(ro, rd, ATMO_TOP_RADIUS_KM), 0.0);
+
+    vec4 inLo = vec4(0.0);
+    vec4 inHi = vec4(0.0);
+
+    if (tTop > 0.0) {
+        float turbidity = clamp(params.sunRadianceAndTurb.w, 0.5, 6.0);
+        float wetness = clamp(params.weatherGlobal.x, 0.0, 1.0);
+
+        float cosSun = dot(rd, sunDir);
+        float pR = atmoRayleighPhaseDepol(cosSun);
+        float pM = atmoMiePhase(cosSun, ATMO_MIE_G);
+
+        vec4 transLo = vec4(1.0);
+        vec4 transHi = vec4(1.0);
+
+        const int STEPS = 12;
+        const float INV_STEPS = 1.0 / float(STEPS);
+
+        for (int i = 0; i < STEPS; ++i) {
+            float u0 = float(i) * INV_STEPS;
+            float u1 = float(i + 1) * INV_STEPS;
+            float s0 = u0 * u0 * tTop;
+            float s1 = u1 * u1 * tTop;
+            float dt = s1 - s0;
+            float t = 0.5 * (s0 + s1);
+
+            vec3 p = ro + rd * t;
+            float pR_len = length(p);
+            float alt = pR_len - ATMO_BOTTOM_RADIUS_KM;
+            AtmoMediumSpec8 m = sampleAtmoMediumSpec8(alt, turbidity, wetness);
+
+            vec4 stepTransLo = exp(-m.extinction.lo * dt);
+            vec4 stepTransHi = exp(-m.extinction.hi * dt);
+            vec4 integLo = (vec4(1.0) - stepTransLo) / max(m.extinction.lo, vec4(1e-6));
+            vec4 integHi = (vec4(1.0) - stepTransHi) / max(m.extinction.hi, vec4(1e-6));
+
+            vec3 upP = p / max(pR_len, 1e-6);
+            float muSP = dot(upP, sunDir);
+
+            float rRatio = min(ATMO_BOTTOM_RADIUS_KM / max(pR_len, ATMO_BOTTOM_RADIUS_KM), 1.0);
+            float muHorizon = -sqrt(max(1.0 - rRatio * rRatio, 0.0));
+            float sunEarthVis = smoothstep(muHorizon - 0.018, muHorizon + 0.012, muSP);
+
+            vec4 sunTransLo, sunTransHi;
+            atmoSampleTransSpec8(transSpecLo, transSpecHi, pR_len, max(muSP, muHorizon + 0.002), sunTransLo, sunTransHi);
+            sunTransLo *= sunEarthVis;
+            sunTransHi *= sunEarthVis;
+
+            vec4 psiLo, psiHi;
+            atmoSampleMultiScatSpec8(multiScatLo, multiScatHi, pR_len, muSP, psiLo, psiHi);
+
+            vec4 scatIsoLo = m.rayleighScat.lo + m.mieScat.lo;
+            vec4 scatIsoHi = m.rayleighScat.hi + m.mieScat.hi;
+            vec4 phaseScatLo = m.rayleighScat.lo * pR + m.mieScat.lo * pM;
+            vec4 phaseScatHi = m.rayleighScat.hi * pR + m.mieScat.hi * pM;
+
+            vec4 inscatLo = (sunTransLo * phaseScatLo + psiLo * scatIsoLo) * ATMO_SUN_SPEC_LO;
+            vec4 inscatHi = (sunTransHi * phaseScatHi + psiHi * scatIsoHi) * ATMO_SUN_SPEC_HI;
+
+            inLo += transLo * inscatLo * integLo;
+            inHi += transHi * inscatHi * integHi;
+            transLo *= stepTransLo;
+            transHi *= stepTransHi;
+        }
+    }
+
+    sIrr[tid] = sanitizeRgb(atmoSpec8ToRgb(inLo, inHi), 32.0);
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            sIrr[tid] += sIrr[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        vec3 irr = sanitizeRgb(sIrr[0] * (ATMO_PI / 64.0), 32.0);
+        imageStore(outSkyIrradiance, gid, vec4(irr, 1.0));
+    }
+}

@@ -74,6 +74,7 @@ public class DirectLightManager {
     private ImageDescriptor dColoredShadowDesc;
     private ImageDescriptor dShadowFarDesc;
     private StorageBufferDescriptor dDynLightsDesc;
+    private ImageDescriptor dTransmittanceDesc;
     private AccelerationStructureDescriptor dTlasDesc;
     private boolean directPipelineRtEnabled = false;
     private final Matrix4f identityMat = new Matrix4f().identity();
@@ -173,6 +174,7 @@ public class DirectLightManager {
         this.dColoredShadowDesc = new ImageDescriptor(15, "sampler2D", "coloredShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dShadowFarDesc = new ImageDescriptor(16, "sampler2D", "shadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dDynLightsDesc = new StorageBufferDescriptor(18, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dTransmittanceDesc = new ImageDescriptor(19, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         buildDirectPipeline();
     }
 
@@ -200,7 +202,8 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dVoxelAlbedoDesc)
                 .addImageDescriptor(this.dColoredShadowDesc)
                 .addImageDescriptor(this.dShadowFarDesc)
-                .addStorageBuffer(this.dDynLightsDesc);
+                .addStorageBuffer(this.dDynLightsDesc)
+                .addImageDescriptor(this.dTransmittanceDesc);
         if (useRt) {
             this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.dTlasDesc);
@@ -358,6 +361,20 @@ public class DirectLightManager {
             VulkanImage beerShadowMap,
             StorageBuffer dynLightsBuf
     ) {
+        dispatchDirectLighting(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, rtManager, beerShadowMap, dynLightsBuf, null);
+    }
+
+    public void dispatchDirectLighting(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            RtAccelerationManager rtManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf,
+            VulkanImage transmittanceLUT
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null) {
             return;
@@ -384,6 +401,7 @@ public class DirectLightManager {
         this.dColoredShadowDesc.setImage(shadowMap.getColoredShadowImage());
         this.dShadowFarDesc.setImage(shadowMap.getFarDepthImage() != null ? shadowMap.getFarDepthImage() : shadowMap.getDepthImage());
         this.dDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+        this.dTransmittanceDesc.setImage(transmittanceLUT != null ? transmittanceLUT : SharedDummyResources.getWhite2D());
         if (this.dTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

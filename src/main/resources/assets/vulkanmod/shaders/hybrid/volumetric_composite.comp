@@ -569,20 +569,6 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
         vec3 moonDir = (mLen > 1e-5) ? (atmo.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
 
         vec3 procSky = sanitizeRgb(textureLod(skyViewLUT, atmoSkyViewUvFromDir(rayDir, sunDir, camR), 0.0).rgb, 64.0);
-        procSky += evalPhysicalCelestialAureole(
-            rayDir,
-            sunDir,
-            moonDir,
-            atmo.sunRadianceAndTurb.rgb,
-            atmo.moonRadianceAndEarth.rgb,
-            atmo.visualSunDirAndElev.w,
-            atmo.moonSunLightDirAndInt.w,
-            atmo.weatherGlobal.x,
-            atmo.weatherGlobal.y,
-            atmo.weatherGlobal.z,
-            transmittanceLUT,
-            camR
-        );
 
         vec3 sunDisc = evalPhysicalSunDisc(
             rayDir, sunDir, atmo.moonUpAndSunRadius.w,
@@ -677,6 +663,9 @@ void main() {
     uint matId = 0u;
     float specReactive = 0.0;
     float cloudReactive = 0.0;
+    bool skyCloudsComposited = false;
+    float skyCloudHitKm = 0.0;
+    float skyCloudTrans = 1.0;
     vec3 flashAdded = vec3(0.0);
     bool isSky = (depth >= 0.999999);
     int envFlags = params.voxelOriginMod.w;
@@ -755,15 +744,6 @@ void main() {
         } else {
             vec3 celestialDisc;
             vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc);
-            if (atmo.atmoFlagsAndFrame.x == 0 && (atmo.atmoFlagsAndFrame.y & 8) == 0) {
-                float dayBlueW = smoothstep(0.05, 0.32, atmo.visualSunDirAndElev.w)
-                               * (1.0 - smoothstep(0.0, 0.70, clamp(atmo.weatherGlobal.x, 0.0, 1.0)))
-                               * smoothstep(0.0, 0.22, rayDir.y);
-                if (dayBlueW > 1e-3) {
-                    float skyLum = dot(skyBase, vec3(0.2126, 0.7152, 0.0722));
-                    skyBase = max(mix(vec3(skyLum), skyBase, 1.0 + 0.19 * dayBlueW), vec3(0.0));
-                }
-            }
             vec2 cloudUv = uv;
             if (atmo.atmoFlagsAndFrame.w > 0) {
                 vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
@@ -801,6 +781,9 @@ void main() {
             flashAdded += skyFlash;
         }
         if (cloudsComposited) {
+            skyCloudsComposited = true;
+            skyCloudHitKm = cloudHitKm;
+            skyCloudTrans = cloudTrans;
             if (hasLightning) {
                 float horizSmooth = smoothstep(0.0, 0.14, rayDir.y);
                 if (horizSmooth > 0.001) {
@@ -1156,42 +1139,39 @@ void main() {
         float fogEnd = max(renderDistBlocks - 8.0, 32.0);
         float skyFogDist = min(farD, renderDistBlocks);
         if (isSky) {
+            if (skyCloudsComposited && skyCloudHitKm > 0.0) {
+                skyFogDist = mix(skyFogDist, min(skyFogDist, skyCloudHitKm * 1000.0), 1.0 - skyCloudTrans);
+            }
             float belowSkyDist = mix(skyFogDist, min(skyFogDist, 120.0), smoothstep(0.0, 0.35, max(-rayDir.y, 0.0)));
             fogSliceW = sqrt(clamp((belowSkyDist - nearD) / (farD - nearD), 0.0, 1.0));
         } else {
             // Single-count atmospheric order:
-            // 1) aerialPerspectiveLUT (all render distances, scaled to apMaxDistM),
-            // 2) glare-free, cloud-free border fog (NO AP applied on top of borderFogColor),
-            // 3) foreground clouds over terrain (sampled at unjittered cloudUv),
-            // 4) unified froxelAccum at effFogDist (clamped by foreground cloud hit distance).
-            if (worldDist > 48.0 && atmo.atmoFlagsAndFrame.w > 0) {
-                float apGate = smoothstep(48.0, 160.0, worldDist) * smoothstep(0.05, 0.35, surfSkyLight) * 0.50;
+            // 1) Full 3-channel spectral aerialPerspectiveLUT (0..renderDist, strictly cave-guarded),
+            // 2) Pre-evaluate foreground clouds over terrain so outer-rim dissolution knows fgBlend,
+            // 3) Outer chunk-border dissolution into cloud-occluded background (NO AP on top),
+            // 4) Composite foreground clouds over terrain/border,
+            // 5) Unified froxelAccum at effFogDist (clamped by foreground cloud hit distance).
+            if (atmo.atmoFlagsAndFrame.w > 0) {
+                float outdoorViewGate = smoothstep(0.55, 0.90, eyeSkyLight) * smoothstep(48.0, 112.0, worldDist);
+                float apGate = max(smoothstep(0.04, 0.35, surfSkyLight), outdoorViewGate);
                 if (apGate > 0.001) {
-                    float apMaxDistM = max(float(atmo.atmoFlagsAndFrame.w), 64.0);
-                    float apW = clamp(sqrt(clamp(worldDist / apMaxDistM, 0.0, 1.0)), 0.5 / 32.0, 1.0 - 0.5 / 32.0);
-                    vec4 ap = texture(aerialPerspectiveLUT, vec3(uv, apW));
-                    vec3 apScatter = sanitizeRgb(ap.rgb, 64.0);
-                    float apTrans = (isnan(ap.a) || isinf(ap.a)) ? 1.0 : clamp(ap.a, 0.0, 1.0);
-                    hdr = mix(hdr, hdr * apTrans + apScatter, apGate);
+                    vec3 apScatter;
+                    vec3 apTransRgb;
+                    atmoSampleAerialPerspective(
+                        aerialPerspectiveLUT, uv, worldDist, float(atmo.atmoFlagsAndFrame.w),
+                        apScatter, apTransRgb
+                    );
+                    hdr = mix(hdr, hdr * apTransRgb + apScatter, apGate);
                 }
             }
-            float farFade = 1.0;
-            if (length(surfCamRel.xz) >= fogEnd * 0.32) {
-                float skyBorderGate = max(smoothstep(0.04, 0.35, surfSkyLight), smoothstep(0.05, 0.45, eyeSkyLight));
-                farFade = evalOverworldBorderFogTrans(surfCamRel, rayDir, fogEnd, atmo.weatherGlobal.x, skyBorderGate);
-            }
-            if (farFade < 0.999) {
-                float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
-                float sLen = length(atmo.visualSunDirAndElev.xyz);
-                vec3 visSunDir = (sLen > 1e-5) ? (atmo.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
-                vec3 borderFogColor = evalOverworldBorderFogColor(
-                    rayDir, visSunDir, camR, atmo.visualSunDirAndElev.w, atmo.weatherGlobal.x, farFade, skyViewLUT
-                );
-                hdr = mix(borderFogColor, hdr, farFade);
-            }
-            float effFogDist = mix(skyFogDist, min(worldDist, skyFogDist), farFade);
             float camWorldY = params.camWorldPosAndTime.y;
             float cloudCaveGate = max(smoothstep(0.04, 0.35, surfSkyLight), smoothstep(0.05, 0.45, eyeSkyLight));
+            bool hasFgCloud = false;
+            float fgBlend = 0.0;
+            vec4 fgCloud = vec4(0.0, 0.0, 0.0, 1.0);
+            float fgHitKm = 0.0;
+            float fgHistConf = 1.0;
+            float fgAmbScatter = 0.0;
             if (cloudsEnabledFlag && cloudCaveGate > 0.001 && worldDist > 4.0 && max(camWorldY, camWorldY + surfCamRel.y) > 175.0) {
                 vec2 cloudUv = uv;
                 if (atmo.atmoFlagsAndFrame.w > 0) {
@@ -1204,27 +1184,43 @@ void main() {
                         }
                     }
                 }
-                float fgHitKm = 0.0;
-                float fgHistConf = 1.0;
-                float fgAmbScatter = 0.0;
-                vec4 fgCloud = sampleCloudResolvedSafe(cloudUv, false, fgHitKm, fgHistConf, fgAmbScatter);
+                fgCloud = sampleCloudResolvedSafe(cloudUv, false, fgHitKm, fgHistConf, fgAmbScatter);
                 if (fgCloud.a >= 0.0 && fgCloud.a < 0.999 && fgHitKm > 0.0 && fgHitKm * 1000.0 < worldDist) {
-                    float fgBlend = smoothstep(0.0, 12.0, worldDist - fgHitKm * 1000.0) * cloudCaveGate;
-                    vec3 fgCloudRgb = fgCloud.rgb;
-                    if (hasLightning && fgAmbScatter > 1e-4) {
-                        vec3 fgCamRel = rayDir * (fgHitKm * 1000.0);
-                        float fgFlashTerm = evalCloudLightningFlash(
-                            fgCamRel, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3
-                        );
-                        vec3 fgFlash = sanitizeRgb(vec3(0.76, 0.88, 1.0) * (fgFlashTerm * fgAmbScatter * 2.5), 32.0);
-                        fgCloudRgb += fgFlash;
-                        flashAdded += fgFlash * fgBlend;
-                    }
-                    hdr = mix(hdr, hdr * fgCloud.a + fgCloudRgb, fgBlend);
-                    effFogDist = mix(effFogDist, min(effFogDist, fgHitKm * 1000.0), (1.0 - fgCloud.a) * fgBlend);
-                    cloudReactive = max(cloudReactive,
-                            clamp((1.0 - fgCloud.a) * fgBlend * 0.04 * (1.0 - smoothstep(0.0, 0.35, fgHistConf)), 0.0, 0.06));
+                    fgBlend = smoothstep(0.0, 12.0, worldDist - fgHitKm * 1000.0) * cloudCaveGate;
+                    hasFgCloud = (fgBlend > 0.001);
                 }
+            }
+            float farFade = 1.0;
+            if (length(surfCamRel.xz) >= fogEnd * 0.50) {
+                float skyBorderGate = max(smoothstep(0.04, 0.35, surfSkyLight), smoothstep(0.05, 0.45, eyeSkyLight));
+                farFade = evalOverworldBorderFogTrans(surfCamRel, rayDir, fogEnd, atmo.weatherGlobal.x, skyBorderGate);
+            }
+            if (farFade < 0.999) {
+                float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
+                float sLen = length(atmo.visualSunDirAndElev.xyz);
+                vec3 visSunDir = (sLen > 1e-5) ? (atmo.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
+                vec3 borderFogColor = evalOverworldBorderFogColorWithClouds(
+                    rayDir, visSunDir, camR, atmo.visualSunDirAndElev.w, atmo.weatherGlobal.x,
+                    farFade, cloudsEnabledFlag, camWorldY, fgBlend, skyViewLUT, skyCloudEnvLUT
+                );
+                hdr = mix(borderFogColor, hdr, farFade);
+            }
+            float effFogDist = mix(skyFogDist, min(worldDist, skyFogDist), farFade);
+            if (hasFgCloud) {
+                vec3 fgCloudRgb = fgCloud.rgb;
+                if (hasLightning && fgAmbScatter > 1e-4) {
+                    vec3 fgCamRel = rayDir * (fgHitKm * 1000.0);
+                    float fgFlashTerm = evalCloudLightningFlash(
+                        fgCamRel, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3
+                    );
+                    vec3 fgFlash = sanitizeRgb(vec3(0.76, 0.88, 1.0) * (fgFlashTerm * fgAmbScatter * 2.5), 32.0);
+                    fgCloudRgb += fgFlash;
+                    flashAdded += fgFlash * fgBlend;
+                }
+                hdr = mix(hdr, hdr * fgCloud.a + fgCloudRgb, fgBlend);
+                effFogDist = mix(effFogDist, min(effFogDist, fgHitKm * 1000.0), (1.0 - fgCloud.a) * fgBlend);
+                cloudReactive = max(cloudReactive,
+                        clamp((1.0 - fgCloud.a) * fgBlend * 0.04 * (1.0 - smoothstep(0.0, 0.35, fgHistConf)), 0.0, 0.06));
             }
             fogSliceW = sqrt(clamp((effFogDist - nearD) / (farD - nearD), 0.0, 1.0));
             opaqueFroxelBias = farFade;

@@ -65,6 +65,7 @@ layout (binding = 21) uniform sampler2D beerShadowMap;
 layout (binding = 22, std430) readonly buffer AtmosphereParams {
     HYBRID_ATMOSPHERE_PARAMS_FIELDS
 } atmo;
+layout (binding = 24) uniform sampler2D skyIrradianceLUT;
 
 const float SST_STEPS[6] = float[](0.12, 0.26, 0.46, 0.72, 1.05, 1.45);
 
@@ -288,14 +289,8 @@ vec3 computeSkyGi(vec3 camRelPos, vec3 rayDir, vec3 p, bool exitedBox, bool rtMi
     if (dimMode == 2) {
         return vec3(0.030, 0.024, 0.050);
     }
-    float localCloudT = (atmo.cloudShadowBounds.w > 0.5)
-        ? sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds)
-        : 1.0;
     vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
-    float rainG = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
-    float skyCloudOcc = max(localCloudT, rainG * 0.75);
-    sky *= mix(vec3(0.78, 0.83, 0.90), vec3(1.0), skyCloudOcc);
-    vec3 caveFloor = vec3(0.006, 0.008, 0.012);
+    const vec3 caveFloor = vec3(0.004);
 
     if (skyLight >= 0.85) {
         return sky;
@@ -403,7 +398,7 @@ vec3 traceDiffuseRay(
                     vec3 hitIrc = (all(greaterThanEqual(hitWinRaw, vec3(0.5))) && all(lessThanEqual(hitWinRaw, vec3(127.5))))
                         ? sampleIrcAirOnly(hitWinRaw, params.voxelOriginMod.xyz) * 0.95
                         : vec3(0.0);
-                    return bounceReflectance(hitAlbedo) * (hitDirect * 1.15 + hitIrc) + hitEmit;
+                    return bounceReflectance(hitAlbedo) * (hitDirect + hitIrc) + hitEmit;
                 }
             }
         }
@@ -483,7 +478,7 @@ vec3 traceDiffuseRay(
             ? sampleIrcAirOnly(clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5)), originMod) * 0.95
             : ((dimMode == 1) ? vec3(0.055, 0.018, 0.012)
               : ((dimMode == 2) ? vec3(0.030, 0.024, 0.050)
-                : vec3(0.006, 0.008, 0.012)));
+                : vec3(0.004)));
         vec3 emitGlow = entAlb * entEmit;
         return (bounceReflectance(entAlb) * (directSun + blockLight + entAmb) + emitGlow) * rayTint;
     }
@@ -577,10 +572,21 @@ vec3 traceDiffuseRay(
                 originTlas + rayDir * hit.hitT + surfN * 0.10,
                 vec3(0.0, 1.0, 0.0), 0.02, 128.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY));
         float distSkyScale = distantSource ? clamp(skyLight * 1.15, 0.0, 1.0) : 1.0;
-        distAmb = distRoofed
-                ? vec3(0.006, 0.008, 0.012)
-                : (textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(surfN), 0.0).rgb
-                        * (0.38 * mix(0.25, 1.0, clamp(surfN.y * 0.5 + 0.5, 0.0, 1.0)) * distSkyScale));
+        if (distRoofed) {
+            distAmb = vec3(0.004);
+        } else {
+            float sunScaleGi = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            float moonPhaseGi = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+            float nightWGi = 1.0 - smoothstep(-0.14, -0.01, atmo.visualSunDirAndElev.w);
+            float moonScaleGi = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * (0.04 + 0.96 * moonPhaseGi) * nightWGi;
+            float hitRKm = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w + hitCamRel.y * 0.001, 0.002);
+            vec3 eSkyHemi = sunScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, hitRKm, atmo.visualSunDirAndElev.w)
+                          + moonScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, hitRKm, atmo.visualMoonDirAndPhase.y);
+            bool cloudsOn = (atmo.atmoFlagsAndFrame.y & 1) != 0;
+            float cloudDiffuse = cloudsOn ? mix(1.0, 0.45, clamp(atmo.weatherGlobal.x * 0.65 + atmo.weatherGlobal.y * 0.35, 0.0, 1.0)) : 1.0;
+            float hemiVis = max(0.0, 0.5 + 0.5 * surfN.y);
+            distAmb = max(vec3(0.004), (eSkyHemi * ATMO_INV_PI) * (cloudDiffuse * hemiVis * distSkyScale));
+        }
     }
     if ((rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u) {
         vec3 sharcRad;

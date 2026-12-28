@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.CloudStatus;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.FluidTags;
@@ -831,6 +833,16 @@ public final class RainParticleManager {
             return;
         }
 
+        float rainSunIntensity = ctx.sunIntensity;
+        Minecraft mcRain = Minecraft.getInstance();
+        boolean rainCloudsEnabled = (ctx.dimMode == EnvironmentState.DIM_OVERWORLD)
+                && (mcRain == null || mcRain.options == null
+                        || mcRain.options.getCloudsType() != CloudStatus.OFF);
+        if (rainCloudsEnabled && HybridConfig.CLOUD_SHADOWS_ENABLED) {
+            float weatherAttenT = Mth.clamp(rain * 0.5f + thunder * 0.5f, 0.0f, 1.0f);
+            rainSunIntensity *= Mth.lerp(weatherAttenT, 1.0f, 0.45f);
+        }
+
         this.paramWriter.reset(paramsBuf)
                 .putMat4(ctx.currJitteredVP)
                 .putMat4(ctx.shadowVP)
@@ -847,7 +859,7 @@ public final class RainParticleManager {
                 .putVec4(baseWindX, baseWindZ, gust, storm)
                 .putVec4(rainRate, mpLambda, turb, coherence)
                 .putVec4(ctx.sunDirX, ctx.sunDirY, ctx.sunDirZ, ctx.rawSunElevation)
-                .putVec4(ctx.sunColorR, ctx.sunColorG, ctx.sunColorB, ctx.sunIntensity)
+                .putVec4(ctx.sunColorR, ctx.sunColorG, ctx.sunColorB, rainSunIntensity)
                 .putVec4(ctx.voxelCamOffsetX, ctx.voxelCamOffsetY, ctx.voxelCamOffsetZ, camFracHmX)
                 .putVec4(ctx.gridCamOffsetX, ctx.gridCamOffsetY, ctx.gridCamOffsetZ, camFracHmZ)
                 .putVec4(ctx.envFogRgb[0], ctx.envFogRgb[1], ctx.envFogRgb[2], ctx.nightVisionScale)

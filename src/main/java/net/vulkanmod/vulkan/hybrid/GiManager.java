@@ -90,6 +90,7 @@ public class GiManager {
     private ImageDescriptor gBeerShadowDesc;
     private StorageBufferDescriptor gAtmoParamsDesc;
     private StorageBufferDescriptor gDynLightsDesc;
+    private ImageDescriptor gSkyIrradianceDesc;
     private AccelerationStructureDescriptor gTlasDesc;
     private StorageBufferDescriptor gSectionMetaDesc;
     private ImageDescriptor gBlockAtlasDesc;
@@ -193,6 +194,7 @@ public class GiManager {
         this.gBeerShadowDesc = new ImageDescriptor(21, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.gAtmoParamsDesc = new StorageBufferDescriptor(22, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.gDynLightsDesc = new StorageBufferDescriptor(23, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.gSkyIrradianceDesc = new ImageDescriptor(24, "sampler2D", "skyIrradianceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         buildDiffusePipeline();
 
         this.pParamsDesc = new StorageBufferDescriptor(0, "PrefilterParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -274,7 +276,8 @@ public class GiManager {
                 .addImageDescriptor(this.gSkyCloudEnvDesc)
                 .addImageDescriptor(this.gBeerShadowDesc)
                 .addStorageBuffer(this.gAtmoParamsDesc)
-                .addStorageBuffer(this.gDynLightsDesc);
+                .addStorageBuffer(this.gDynLightsDesc)
+                .addImageDescriptor(this.gSkyIrradianceDesc);
         if (useRt) {
             this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -550,6 +553,10 @@ public class GiManager {
         this.gBeerShadowDesc.setImage(bsmImg);
         this.gAtmoParamsDesc.setBuffer(atmoBuf);
         this.gDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+        this.gSkyIrradianceDesc.setImage(
+                atmosphereManager != null && atmosphereManager.getSkyIrradianceLUT() != null
+                        ? atmosphereManager.getSkyIrradianceLUT()
+                        : SharedDummyResources.getBlack2D());
         if (this.gTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;

@@ -604,12 +604,15 @@ public class ShadowMap {
         float thunderLevel = this.frameContext != null
                 ? this.frameContext.thunderLevel
                 : EnvironmentState.getThunderLevel(level, DIM_OVERWORLD, partialTick);
+        float weatherHumidity = this.frameContext != null
+                ? this.frameContext.weatherHumidity
+                : 0.5f;
         int effectiveMoonPhase = (HybridConfig.TEST_MOON_PHASE >= 0)
                 ? HybridConfig.TEST_MOON_PHASE
                 : HybridBenchmarkHelper.getActiveSceneMoonPhase();
         this.celestialState.update(
                 level, dtSec, paused, rainLevel, thunderLevel,
-                HybridConfig.SUN_ANGULAR_SCALE, effectiveMoonPhase);
+                HybridConfig.SUN_ANGULAR_SCALE, effectiveMoonPhase, weatherHumidity);
 
         // ShadowMap uses clamped shadowLightDir (y >= 0.14) and active spectral color/intensity
         // while visual sky/sun/moon shaders read unclamped visualSunDir/visualMoonDir from CelestialState.

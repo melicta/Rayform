@@ -592,10 +592,9 @@ void main() {
         float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
         float storm = clamp(atmo.weatherGlobal.w, 0.0, 1.0);
 
-        // Strict cave leak guard: both Rayleigh haze and Mie ground mist fade to 0 below Y=38
+        // Strict cave leak guard: Mie ground mist fades to 0 below Y=38
         // (unless RT ceiling-verified open sky outdoors) and under roofs.
         float mistAltGate = mix(smoothstep(38.0, 62.0, worldY), 1.0, deepRtWeight);
-        float dRay = exp2(-max(worldY - 93.0, 0.0) / 36.0) * mistAltGate;
         float n = smoothValueNoise2DPeriodic16(
                 (params.camWorldPosAndTime.xz + camRelPos.xz) * (16.0 / 1024.0) + params.camWorldPosAndTime.w * 0.015);
         float nPatch = smoothValueNoise2DPeriodic(
@@ -618,11 +617,12 @@ void main() {
         float mieDensity = mix(mieBase, 0.00105, rain) * (1.0 + storm * 0.30);
 
         // Continuum-style low-lying morning valley mist near sea level (Y ~ 63..85), strictly cave-guarded.
+        // Background Rayleigh transport is owned exclusively by aerialPerspectiveLUT (no double-counting).
         float morningValley = morningW * exp2(-abs(worldY - 65.0) / 14.0)
                 * (1.0 - rain) * mistAltGate * mistNoise * skyOpen;
-        dRayW = 0.00012 * dRay * skyOpen;
+        dRayW = 0.0;
         dMieW = mieDensity * dMie * skyOpen + morningValley * 0.00026;
-        density = dRayW + dMieW;
+        density = dMieW;
 
         float eveningGlow = 0.35 * exp(-220.0 * (visSunElev + 0.015) * (visSunElev + 0.015));
         vec3 baseAmbFog = mix(vec3(0.015, 0.025, 0.06), vec3(0.22, 0.34, 0.54), dayFactor);
@@ -696,10 +696,12 @@ void main() {
                 float tighten = max(rainF, panFactor);
                 float hiMul = mix(2.2, 1.35, tighten);
                 float loMul = mix(0.25, 0.65, tighten);
-                // Symmetric disocclusion clamp: prevents ghost trails during camera pans and rain
-                // and guarantees zero exterior history leak into sealed caves (currVal.a == 0).
-                vec3 prevRgbMax = (currVal.a > 1e-6) ? (currVal.rgb * hiMul + vec3(1.5e-5)) : vec3(0.0);
-                vec3 prevRgbMin = (currVal.a > 1e-6) ? (currVal.rgb * loMul) : vec3(0.0);
+                // Symmetric disocclusion clamp: prevents ghost trails during camera pans and rain,
+                // preserves high-altitude crepuscular sun shafts (currVal.rgb > 0 even when currVal.a ~ 0),
+                // and guarantees zero exterior history leak into sealed caves (currVal == vec4(0.0)).
+                bool hasMedia = (currVal.a > 1e-6) || (dot(currVal.rgb, vec3(1.0)) > 1e-7);
+                vec3 prevRgbMax = hasMedia ? (currVal.rgb * hiMul + vec3(1.5e-5)) : vec3(0.0);
+                vec3 prevRgbMin = hasMedia ? (currVal.rgb * loMul) : vec3(0.0);
                 float prevAMax = (currVal.a > 1e-6) ? (currVal.a * hiMul + 1.5e-4) : 0.0;
                 float prevAMin = (currVal.a > 1e-6) ? (currVal.a * loMul) : 0.0;
                 vec4 clampedPrev = vec4(

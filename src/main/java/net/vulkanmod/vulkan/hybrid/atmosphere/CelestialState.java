@@ -20,20 +20,73 @@ public final class CelestialState {
     private static final long TICKS_PER_DAY_LONG = 24000L;
     private static final double TWO_PI = Math.PI * 2.0;
 
-    // Hillaire EGSR 2020 atmosphere constants (km, km^-1)
+    // Hillaire EGSR 2020 + 32-lambda spectral atmosphere constants (km, km^-1)
     private static final double PLANET_BOTTOM_RADIUS_KM = 6360.0;
     private static final double PLANET_TOP_RADIUS_KM = 6460.0;
     private static final double OBSERVER_RADIUS_KM = 6360.2;
     private static final double RAYLEIGH_SCALE_HEIGHT_KM = 8.0;
     private static final double MIE_SCALE_HEIGHT_KM = 1.2;
-    private static final double RAYLEIGH_EXT_R = 5.802e-3;
-    private static final double RAYLEIGH_EXT_G = 13.558e-3;
-    private static final double RAYLEIGH_EXT_B = 33.1e-3;
-    private static final double MIE_EXT_BASE = 3.996e-3 + 0.404e-3;
-    private static final double OZONE_EXT_R = 0.650e-3;
-    private static final double OZONE_EXT_G = 1.881e-3;
-    private static final double OZONE_EXT_B = 0.085e-3;
-    private static final int TRANSMITTANCE_STEPS = 12;
+    private static final double OZONE_CENTER_KM = 25.0;
+    private static final double OZONE_HALF_WIDTH_KM = 15.0;
+    private static final int TRANSMITTANCE_STEPS = 24;
+
+    // Brion/Daumont/Malicet 300 DU Chappuis ozone peak absorption @ 25 km tent (km^-1)
+    // at 32 wavelengths: 388.125 .. 736.875 nm (dw = 11.25 nm); matches atmo_transmittance.comp identically.
+    private static final double[] O3_32 = {
+            0.000002, 0.000006, 0.000009, 0.000019,
+            0.000051, 0.000092, 0.000164, 0.000242,
+            0.000379, 0.000484, 0.000702, 0.000927,
+            0.001147, 0.001491, 0.001748, 0.002101,
+            0.002481, 0.002533, 0.002477, 0.002737,
+            0.002542, 0.002136, 0.001766, 0.001441,
+            0.001156, 0.000910, 0.000722, 0.000576,
+            0.000441, 0.000354, 0.000286, 0.000227
+    };
+
+    // ASTM E-490 AM0 solar-weighted CIE 1931 2-deg -> Linear Rec.709 transmittance weights
+    // (exact per-channel sum == (1, 1, 1); matches atmo_transmittance.comp identically).
+    private static final double[][] RGB_W32 = {
+            {-0.000397,  0.000035,  0.001637}, // 388.125 nm
+            { 0.000321, -0.000492,  0.005592}, // 399.375 nm
+            { 0.004770, -0.003399,  0.022793}, // 410.625 nm
+            { 0.011788, -0.011299,  0.085994}, // 421.875 nm
+            { 0.019252, -0.022096,  0.183258}, // 433.125 nm
+            { 0.024292, -0.025296,  0.219607}, // 444.375 nm
+            { 0.008111, -0.016770,  0.221485}, // 455.625 nm
+            {-0.012562, -0.000954,  0.183134}, // 466.875 nm
+            {-0.027525,  0.019046,  0.112065}, // 478.125 nm
+            {-0.046541,  0.043458,  0.057140}, // 489.375 nm
+            {-0.066836,  0.073921,  0.025212}, // 500.625 nm
+            {-0.084066,  0.112606,  0.004689}, // 511.875 nm
+            {-0.091440,  0.150537, -0.009138}, // 523.125 nm
+            {-0.073050,  0.165378, -0.016292}, // 534.375 nm
+            {-0.032783,  0.161540, -0.018994}, // 545.625 nm
+            { 0.023836,  0.144235, -0.019018}, // 556.875 nm
+            { 0.089822,  0.116110, -0.017248}, // 568.125 nm
+            { 0.154775,  0.081392, -0.014340}, // 579.375 nm
+            { 0.205502,  0.044483, -0.010716}, // 590.625 nm
+            { 0.230494,  0.012503, -0.007103}, // 601.875 nm
+            { 0.219528, -0.007155, -0.004255}, // 613.125 nm
+            { 0.177929, -0.013868, -0.002385}, // 624.375 nm
+            { 0.124036, -0.012296, -0.001316}, // 635.625 nm
+            { 0.074700, -0.007685, -0.000756}, // 646.875 nm
+            { 0.038897, -0.003521, -0.000457}, // 658.125 nm
+            { 0.017477, -0.001031, -0.000278}, // 669.375 nm
+            { 0.006740,  0.000006, -0.000160}, // 680.625 nm
+            { 0.002204,  0.000245, -0.000085}, // 691.875 nm
+            { 0.000593,  0.000196, -0.000040}, // 703.125 nm
+            { 0.000122,  0.000106, -0.000017}, // 714.375 nm
+            { 0.000014,  0.000047, -0.000006}, // 725.625 nm
+            {-0.000003,  0.000018, -0.000002}  // 736.875 nm
+    };
+
+    // Unit-luma ASTM E-490 AM0 solar RGB & Apollo-16/ROLO lunar RGB (matches AtmosphereManager).
+    private static final float AM0_SOLAR_R = 1.08932f;
+    private static final float AM0_SOLAR_G = 0.97913f;
+    private static final float AM0_SOLAR_B = 0.94373f;
+    private static final float ROLO_LUNAR_R = 1.20086f;
+    private static final float ROLO_LUNAR_G = 0.96054f;
+    private static final float ROLO_LUNAR_B = 0.79945f;
 
     private static final float MIN_SHADOW_ELEVATION = 0.14f;
     private static final float SUN_BASE_ANGULAR_RADIUS_DEG = 0.2665f;
@@ -53,7 +106,7 @@ public final class CelestialState {
     private final Vector3f moonSunLightDir = new Vector3f(0.0f, 1.0f, 0.0f);
 
     private final Vector3f directSunColor = new Vector3f(1.0f, 1.0f, 1.0f);
-    private final Vector3f directMoonColor = new Vector3f(0.92f, 0.94f, 0.98f);
+    private final Vector3f directMoonColor = new Vector3f(1.0f, 1.0f, 1.0f);
 
     private final Vector3f shadowLightDir = new Vector3f(0.0f, 1.0f, 0.0f);
     private final Vector3f shadowLightColor = new Vector3f(1.0f, 1.0f, 1.0f);
@@ -92,7 +145,7 @@ public final class CelestialState {
         this.moonSunLightDir.set(0.0f, 1.0f, 0.0f);
 
         this.directSunColor.set(1.0f, 1.0f, 1.0f);
-        this.directMoonColor.set(0.92f, 0.94f, 0.98f);
+        this.directMoonColor.set(1.0f, 1.0f, 1.0f);
         this.shadowLightDir.set(0.0f, 1.0f, 0.0f);
         this.shadowLightColor.set(1.0f, 1.0f, 1.0f);
 
@@ -134,6 +187,16 @@ public final class CelestialState {
         this.daylightAdvancing = false;
     }
 
+    /**
+     * Single source of truth for atmospheric Mie turbidity shared by CPU ephemeris and GPU LUTs.
+     */
+    public static float computeMieTurbidity(float rain, float thunder, float weatherHumidity) {
+        float r = clamp01(rain);
+        float th = clamp01(thunder);
+        float hum = Float.isFinite(weatherHumidity) ? Math.max(0.0f, weatherHumidity - 0.50f) * 0.85f : 0.0f;
+        return Math.clamp(0.60f + hum + r * 1.35f + th * 0.85f, 0.5f, 5.5f);
+    }
+
     public void update(
             ClientLevel level,
             double dtSec,
@@ -142,6 +205,19 @@ public final class CelestialState {
             float thunderLevel,
             float sunAngularScale,
             int moonPhaseOverride
+    ) {
+        update(level, dtSec, paused, rainLevel, thunderLevel, sunAngularScale, moonPhaseOverride, 0.5f);
+    }
+
+    public void update(
+            ClientLevel level,
+            double dtSec,
+            boolean paused,
+            float rainLevel,
+            float thunderLevel,
+            float sunAngularScale,
+            int moonPhaseOverride,
+            float weatherHumidity
     ) {
         if (level == null) {
             return;
@@ -195,7 +271,7 @@ public final class CelestialState {
                 ? (moonPhaseOverride & 7)
                 : (int) (Math.floorDiv(dayTime, TICKS_PER_DAY_LONG) & 7L);
 
-        updateMath(this.smoothDayTime, rawPhase, rainLevel, thunderLevel, sunAngularScale);
+        updateMath(this.smoothDayTime, rawPhase, rainLevel, thunderLevel, sunAngularScale, weatherHumidity);
     }
 
     /**
@@ -207,6 +283,20 @@ public final class CelestialState {
             float rainLevel,
             float thunderLevel,
             float sunAngularScale
+    ) {
+        updateMath(smoothDayTime, moonPhaseIndex, rainLevel, thunderLevel, sunAngularScale, 0.5f);
+    }
+
+    /**
+     * Pure celestial math update with explicit weather humidity (no {@link ClientLevel} required).
+     */
+    public void updateMath(
+            double smoothDayTime,
+            int moonPhaseIndex,
+            float rainLevel,
+            float thunderLevel,
+            float sunAngularScale,
+            float weatherHumidity
     ) {
         double safeDayTime = Double.isFinite(smoothDayTime) ? smoothDayTime : 0.0;
         this.smoothDayTime = safeDayTime;
@@ -281,32 +371,26 @@ public final class CelestialState {
                 this.moonRight.z * sinTerm - mz * cosAlpha
         ).normalize();
 
-        // Weather turbidity and attenuation
-        float weatherTurb = clamp01(this.rainLevel * 0.6f + this.thunderLevel * 0.4f);
+        // Weather turbidity and fallback cloud attenuation (BSM handles cloud occlusion when enabled)
+        this.mieTurbidity = computeMieTurbidity(this.rainLevel, this.thunderLevel, weatherHumidity);
         float weatherAttenT = clamp01(this.rainLevel * 0.5f + this.thunderLevel * 0.5f);
-        this.mieTurbidity = Mth.lerp(weatherTurb, 0.60f, 2.8f);
-        float weatherSunAtten = Mth.lerp(weatherAttenT, 1.0f, 0.45f);
+        float fallbackWeatherAtten = HybridConfig.CLOUD_SHADOWS_ENABLED
+                ? 1.0f
+                : Mth.lerp(weatherAttenT, 1.0f, 0.45f);
 
-        // Spectral colors & intensities via Hillaire analytic transmittance
-        evalApproxTransmittance(Math.max(this.sunElevation, 0.005f), this.mieTurbidity, this.directSunColor);
-        if (HybridConfig.SKY_PALETTE == HybridConfig.SkyPalette.CLASSIC) {
-            this.directSunColor.mul(1.0f, 0.985f, 0.955f);
-        } else {
-            float lowSunW = 1.0f - smoothstep(0.0f, 0.16f, this.sunElevation);
-            this.directSunColor.mul(
-                    Mth.lerp(lowSunW, 1.0f, 1.04f),
-                    Mth.lerp(lowSunW, 0.992f, 0.955f),
-                    Mth.lerp(lowSunW, 0.978f, 0.895f)
-            );
-        }
-        this.directSunIntensity = 3.25f * smoothstep(-0.02f, 0.14f, this.sunElevation) * weatherSunAtten;
+        // Spectral colors & intensities via 32-lambda Beer-Lambert transmittance (locked to SUN/MOON_RADIANCE_SCALE / pi)
+        evalApproxTransmittance(Math.max(this.sunElevation, 0.005f), this.mieTurbidity, this.rainLevel, this.directSunColor);
+        this.directSunColor.mul(AM0_SOLAR_R, AM0_SOLAR_G, AM0_SOLAR_B);
+        this.directSunIntensity = (AtmosphereManager.SUN_RADIANCE_SCALE / (float) Math.PI)
+                * smoothstep(-0.02f, 0.08f, this.sunElevation) * fallbackWeatherAtten;
 
-        evalApproxTransmittance(Math.max(this.moonElevation, 0.005f), this.mieTurbidity, this.directMoonColor);
-        this.directMoonColor.mul(0.92f, 0.94f, 0.98f);
+        evalApproxTransmittance(Math.max(this.moonElevation, 0.005f), this.mieTurbidity, this.rainLevel, this.directMoonColor);
+        this.directMoonColor.mul(ROLO_LUNAR_R, ROLO_LUNAR_G, ROLO_LUNAR_B);
         this.isMoonActive = this.sunElevation < -0.025f;
-        float nightMoonRamp = 1.0f - smoothstep(-0.16f, -0.025f, this.sunElevation);
-        this.directMoonIntensity = 0.105f * (0.12f + 0.88f * this.moonPhaseFactor)
-                * smoothstep(0.0f, 0.16f, this.moonElevation) * nightMoonRamp * weatherSunAtten;
+        float nightMoonRamp = 1.0f - smoothstep(-0.14f, -0.025f, this.sunElevation);
+        this.directMoonIntensity = (AtmosphereManager.MOON_RADIANCE_SCALE / (float) Math.PI)
+                * (0.04f + 0.96f * this.moonPhaseFactor)
+                * smoothstep(0.0f, 0.10f, this.moonElevation) * nightMoonRamp * fallbackWeatherAtten;
 
         // Active shadow-casting light (clamped strictly for CSM stability)
         if (!this.isMoonActive) {
@@ -340,13 +424,23 @@ public final class CelestialState {
     }
 
     /**
-     * Analytic Hillaire EGSR 2020 sea-level transmittance integral (12-step quadratic-spaced
-     * midpoint rule, concentrating samples in the low Rayleigh/Mie scale-height layers).
-     * Mutates {@code out} in-place with values in {@code (0, 1]}.
+     * Exact 32-lambda spectral sea-level transmittance integral matching {@code atmo_transmittance.comp}
+     * (dry Mie Ångström exponent). Mutates {@code out} in-place with values in {@code [0, 1]}.
      */
     public static void evalApproxTransmittance(float elev, float turbidity, Vector3f out) {
+        evalApproxTransmittance(elev, turbidity, 0.0f, out);
+    }
+
+    /**
+     * Exact 32-lambda spectral Beer-Lambert transmittance integral matching {@code atmo_transmittance.comp}
+     * (24-step quadratic midpoint march, 300 DU Chappuis ozone tent, hygroscopic Ångström Mie exponent).
+     * Mutates {@code out} in-place with values in {@code [0, 1]}.
+     */
+    public static void evalApproxTransmittance(float elev, float turbidity, float wetness, Vector3f out) {
         double mu = Float.isFinite(elev) ? Math.clamp((double) elev, 0.002, 1.0) : 0.002;
         double safeTurb = Float.isFinite(turbidity) ? Math.max((double) turbidity, 0.1) : 1.0;
+        double wet = Float.isFinite(wetness) ? Math.clamp((double) wetness, 0.0, 1.0) : 0.0;
+        double alpha = 1.15 * (1.0 - wet) + 0.15 * wet;
 
         double r = OBSERVER_RADIUS_KM;
         double b = r * mu;
@@ -355,37 +449,45 @@ public final class CelestialState {
         double tMax = -b + Math.sqrt(disc);
         double invSteps = 1.0 / (double) TRANSMITTANCE_STEPS;
 
-        double tauR = 0.0;
-        double tauM = 0.0;
-        double tauO = 0.0;
+        double colR = 0.0;
+        double colM = 0.0;
+        double colO = 0.0;
 
         for (int i = 0; i < TRANSMITTANCE_STEPS; i++) {
-            double u = ((double) i + 0.5) * invSteps;
-            double t = tMax * u * u;
-            double dt = 2.0 * tMax * u * invSteps;
+            double u0 = (double) i * invSteps;
+            double u1 = (double) (i + 1) * invSteps;
+            double s0 = u0 * u0 * tMax;
+            double s1 = u1 * u1 * tMax;
+            double dt = s1 - s0;
+            double t = 0.5 * (s0 + s1);
             double sampleR = Math.sqrt(r * r + t * t + 2.0 * r * t * mu);
             double alt = Math.max(0.0, sampleR - PLANET_BOTTOM_RADIUS_KM);
-            tauR += Math.exp(-alt / RAYLEIGH_SCALE_HEIGHT_KM) * dt;
-            tauM += Math.exp(-alt / MIE_SCALE_HEIGHT_KM) * dt;
-            double d18 = alt - 18.0;
-            double d235 = alt - 23.5;
-            double d30 = alt - 30.0;
-            double dO = 0.0082 * (12.5 * Math.exp(-alt / 8.0)
-                    + 30.0 * Math.exp(-(d18 * d18) / 80.0)
-                    + 75.0 * Math.exp(-(d235 * d235) / 50.0)
-                    + 50.0 * Math.exp(-(d30 * d30) / 150.0));
-            tauO += dO * dt;
+            colR += Math.exp(-alt / RAYLEIGH_SCALE_HEIGHT_KM) * dt;
+            colM += Math.exp(-alt / MIE_SCALE_HEIGHT_KM) * dt;
+            colO += Math.max(0.0, 1.0 - Math.abs(alt - OZONE_CENTER_KM) / OZONE_HALF_WIDTH_KM) * dt;
         }
 
-        double mieExt = MIE_EXT_BASE * safeTurb;
-        float tr = (float) Math.exp(-(RAYLEIGH_EXT_R * tauR + mieExt * tauM + OZONE_EXT_R * tauO));
-        float tg = (float) Math.exp(-(RAYLEIGH_EXT_G * tauR + mieExt * tauM + OZONE_EXT_G * tauO));
-        float tb = (float) Math.exp(-(RAYLEIGH_EXT_B * tauR + mieExt * tauM + OZONE_EXT_B * tauO));
+        double tr = 0.0;
+        double tg = 0.0;
+        double tb = 0.0;
+
+        for (int idx = 0; idx < 32; idx++) {
+            double w = 388.125 + 11.25 * (double) idx;
+            double ratio = 550.0 / w;
+            double rayI = 0.011487 * Math.pow(ratio, 4.10);
+            double mieI = 4.40e-3 * safeTurb * Math.pow(ratio, alpha);
+            double tau = rayI * colR + mieI * colM + O3_32[idx] * colO;
+            double tI = Math.exp(-tau);
+            double[] rgbW = RGB_W32[idx];
+            tr += rgbW[0] * tI;
+            tg += rgbW[1] * tI;
+            tb += rgbW[2] * tI;
+        }
 
         out.set(
-                Float.isFinite(tr) ? Math.clamp(tr, 0.0f, 1.0f) : 0.0f,
-                Float.isFinite(tg) ? Math.clamp(tg, 0.0f, 1.0f) : 0.0f,
-                Float.isFinite(tb) ? Math.clamp(tb, 0.0f, 1.0f) : 0.0f
+                Double.isFinite(tr) ? (float) Math.clamp(tr, 0.0, 1.0) : 0.0f,
+                Double.isFinite(tg) ? (float) Math.clamp(tg, 0.0, 1.0) : 0.0f,
+                Double.isFinite(tb) ? (float) Math.clamp(tb, 0.0, 1.0) : 0.0f
         );
     }
 

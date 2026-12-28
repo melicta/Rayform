@@ -21,9 +21,9 @@ layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outSkyCloudEnv;
 layout(set = 0, binding = 4) uniform sampler2D cloudCoverageMap;
 layout(set = 0, binding = 5) uniform sampler2D cloudNoise2D;
 layout(set = 0, binding = 6) uniform sampler2D transmittanceLUT;
+layout(set = 0, binding = 7) uniform sampler2D skyIrradianceLUT;
 
 const float MIN_CLOUD_TRANSMITTANCE = 0.06;
-const float PLANET_ALBEDO = 0.40;
 
 // Smooth staggered Sun->Moon radiance weights per layer (no binary direction flip at twilight).
 void evalStaggeredSunMoonRad(
@@ -108,18 +108,22 @@ void main() {
             32.0
         );
 
-        // Anti-solar sky ambient matching cloud_raymarch.comp hemisphere integral & overcast desaturation.
-        vec3 antiSolarDir = normalize(vec3(-sunDir.x * 0.6, 0.78, -sunDir.z * 0.6));
-        vec3 skyAmbSample = sanitizeRgb(
-            textureLod(skyViewLUT, atmoSkyViewUvFromDir(antiSolarDir, sunDir, camR), 0.0).rgb,
-            16.0
+        // Exact Bruneton hemispherical sky irradiance converted to spherical scalar irradiance (2 * E_sky),
+        // keeping rain/thunder ambient damping aligned with cloud_raymarch.comp until Phase 5 unification.
+        float sunScaleEnv = dot(max(params.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        float moonPhaseEnv = clamp(params.moonSunLightDirAndInt.w, 0.0, 1.0);
+        float nightWEnv = 1.0 - smoothstep(-0.14, -0.01, sunElev);
+        float moonScaleEnv = dot(max(params.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
+                           * (0.04 + 0.96 * moonPhaseEnv) * nightWEnv;
+        float cuMidRKm = (weather.layerRadiiM.x + 0.5 * max(weather.layerRadiiM.y, 1.0)) * 0.001;
+        vec3 eSkyCloud = sanitizeRgb(
+            sunScaleEnv * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, sunDir.y)
+            + moonScaleEnv * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, moonDir.y),
+            32.0
         );
-        vec3 skyAmbColor = skyAmbSample * (2.0 * ATMO_PI * 1.15);
-        float skyAmbLum = dot(skyAmbColor, vec3(0.2126, 0.7152, 0.0722));
-        float weatherDesat = clamp(rain * 0.58 + thunder * 0.25, 0.0, 0.78);
-        vec3 overcastAmb = vec3(skyAmbLum) * mix(vec3(0.84, 0.90, 0.98), vec3(0.68, 0.78, 0.92), thunder);
-        skyAmbColor = mix(skyAmbColor, overcastAmb, weatherDesat) * mix(1.0, 2.05, rain) * mix(1.0, 0.88, thunder);
-        vec3 skyAmbHazeBase = skyAmbSample * mix(1.0, 1.05, rain);
+        vec3 skyAmbColor = eSkyCloud * (2.0 * mix(1.0, 0.62, rain) * mix(1.0, 0.72, thunder));
+        vec3 skyAmbHazeBase = eSkyCloud * ATMO_INV_PI;
+        float groundAlb = clamp(dot(params.groundAlbedoAndPlanetH.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.05, 0.85);
 
         float cuBaseR = weather.layerRadiiM.x;
         float cuThick = max(weather.layerRadiiM.y, 1.0);
@@ -154,8 +158,8 @@ void main() {
                 float sunShareL0 = sunFadeL0 / max(sunFadeL0 + moonFadeL0, 1e-5);
                 float cosSun = dot(dir, sunDir);
                 float cosMoon = dot(dir, moonDir);
-                float bounceSun = PLANET_ALBEDO * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float bounceMoon = PLANET_ALBEDO * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+                float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+                float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float extCoeff = max(weather.l0OpticsAndShadow.x, 1e-4);
                 float scatCoeff = max(weather.l0OpticsAndShadow.y, 0.0);
                 float l0Shadow = clamp(weather.l0OpticsAndShadow.z, 0.0, 1.0);
@@ -320,8 +324,8 @@ void main() {
                 float sunShareL1 = sunFadeL1 / max(sunFadeL1 + moonFadeL1, 1e-5);
                 float cosSun = dot(dir, sunDir);
                 float cosMoon = dot(dir, moonDir);
-                float bounceSun = PLANET_ALBEDO * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float bounceMoon = PLANET_ALBEDO * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+                float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+                float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float sb = clamp(weather.l1Params.z, 0.0, 1.0);
                 float extCoeff = mix(0.08, 0.16, dayFactor) * (2.0 - sb);
                 float scatCoeff = extCoeff * mix(1.0, 0.75, rain);
@@ -460,15 +464,6 @@ void main() {
         vec3 cloudScatter = sanitizeRgb(result.scattering, 32.0) * horizSmooth;
         float cloudT = mix(1.0, clamp(sanitizeFloat(result.transmittance), 0.0, 1.0), horizSmooth);
         env = env * cloudT + cloudScatter;
-    }
-
-    // Gate extra upper-hemisphere overcast darkening so dir.y <= -0.02
-    // stays identical to skyViewLUT across ocean/valley chunk borders.
-    if (!cloudsActive) {
-        float upperHemi = smoothstep(-0.02, 0.14, dir.y);
-        float overcast = clamp(params.weatherGlobal.w, 0.0, 1.0);
-        float envDark = mix(1.0, 0.68, overcast);
-        env *= mix(1.0, envDark, upperHemi);
     }
 
     imageStore(outSkyCloudEnv, gid, vec4(sanitizeRgb(env, 32.0), 1.0));

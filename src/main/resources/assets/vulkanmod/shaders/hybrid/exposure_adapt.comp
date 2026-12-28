@@ -126,14 +126,14 @@ void main() {
         }
         // Only suppress adaptation in truly pitch-black sealed underground voids (not sunlit/lit caves 12m back)
         float darkFactor = smoothstep(0.0002, 0.0012, arithAvgLum);
-        float desired = clamp(pow(0.145 / max(sceneLum, 0.03), 0.68), 0.78, maxExp);
+        float desired = clamp(pow(0.145 / max(sceneLum, 0.03), 0.68), 0.55, maxExp);
         float targetExp = mix(darkTarget, desired, darkFactor);
 
         bool instant = (exposureOut.state.z < 0.5) || (params.exposureParams.y > 0.5);
         float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.005, 1.0);
         float rawPrev = exposureOut.state.x;
         bool prevValid = (exposureOut.state.z >= 0.5) && !isnan(rawPrev) && !isinf(rawPrev);
-        float prevExp = prevValid ? clamp(rawPrev, 0.75, 2.35) : targetExp;
+        float prevExp = prevValid ? clamp(rawPrev, 0.50, 2.35) : targetExp;
         float newExp = mix(prevExp, targetExp, alpha);
         if (isnan(newExp) || isinf(newExp)) {
             newExp = targetExp;

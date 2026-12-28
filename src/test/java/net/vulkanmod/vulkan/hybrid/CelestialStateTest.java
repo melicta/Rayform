@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import org.joml.Vector3f;
 import org.junit.jupiter.api.Test;
@@ -155,7 +156,8 @@ class CelestialStateTest {
 
         assertTrue(horizon.x > 0.0f && horizon.x <= 1.0f);
         assertTrue(horizon.y > 0.0f && horizon.y <= 1.0f);
-        assertTrue(horizon.z > 0.0f && horizon.z <= 1.0f);
+        // 32-lambda CIE Rec.709 projection at 1.1 deg horizon clips slightly negative blue to 0.0, matching atmo_transmittance.comp.
+        assertTrue(horizon.z >= 0.0f && horizon.z <= 1.0f);
         assertTrue(horizon.x > horizon.y && horizon.y > horizon.z,
                 "Horizon transmittance must redden (r > g > b), got " + horizon);
 
@@ -222,5 +224,95 @@ class CelestialStateTest {
         assertEquals(0.0f, state.getDirectMoonColor().length());
         assertEquals(0.0f, state.getShadowLightColor().length());
         assertUnit(state.getShadowLightDir(), "shadowLightDir@noSky");
+    }
+
+    @Test
+    void computeMieTurbidityIsMonotonicAndClamped() {
+        float clearDry = CelestialState.computeMieTurbidity(0.0f, 0.0f, 0.5f);
+        float clearHumid = CelestialState.computeMieTurbidity(0.0f, 0.0f, 0.9f);
+        float rainOnly = CelestialState.computeMieTurbidity(1.0f, 0.0f, 0.5f);
+        float stormHumid = CelestialState.computeMieTurbidity(1.0f, 1.0f, 1.0f);
+        float nanHum = CelestialState.computeMieTurbidity(0.0f, 0.0f, Float.NaN);
+        float hugeHum = CelestialState.computeMieTurbidity(1.0f, 1.0f, 100.0f);
+        float negInputs = CelestialState.computeMieTurbidity(-1.0f, -1.0f, -10.0f);
+
+        assertEquals(0.60f, clearDry, 1e-5f);
+        assertEquals(0.60f, nanHum, 1e-5f);
+        assertEquals(0.60f, negInputs, 1e-5f);
+        assertTrue(clearHumid > clearDry, "Higher humidity must raise turbidity");
+        assertTrue(rainOnly > clearDry, "Rain must raise turbidity");
+        assertTrue(stormHumid > rainOnly, "Storm + humidity must raise turbidity above rain alone");
+        assertEquals(5.5f, hugeHum, 1e-5f, "Turbidity must clamp at 5.5");
+        assertTrue(clearDry >= 0.5f && stormHumid <= 5.5f);
+    }
+
+    @Test
+    void radiometricLockMatchesAtmosphereScaleOverPi() {
+        CelestialState state = new CelestialState();
+        float expectedSun = AtmosphereManager.SUN_RADIANCE_SCALE / (float) Math.PI;
+        float expectedMoon = AtmosphereManager.MOON_RADIANCE_SCALE / (float) Math.PI;
+
+        // Noon clear sky -> full SUN_RADIANCE_SCALE / pi
+        state.updateMath(6000.0, 0, 0.0f, 0.0f, 1.8f, 0.5f);
+        assertEquals(expectedSun, state.getDirectSunIntensity(), 1e-4f, "Noon sun intensity must lock to E0/pi");
+        assertEquals(expectedSun, state.getShadowLightIntensity(), 1e-4f);
+        assertEquals(0.0f, state.getDirectMoonIntensity(), 1e-6f);
+
+        // Midnight clear sky, full moon (phase 0, dayTime = 18000 -> cycleFrac = 0.75/8, slight phase drop from 0)
+        // Use dayTime = 18000 with phase 0 and verify exact ratio against (0.04 + 0.96 * moonPhaseFactor)
+        state.updateMath(18000.0, 0, 0.0f, 0.0f, 1.8f, 0.5f);
+        float expectedPhaseMoon = expectedMoon * (0.04f + 0.96f * state.getMoonPhaseFactor());
+        assertTrue(state.isMoonActive());
+        assertEquals(0.0f, state.getDirectSunIntensity(), 1e-6f);
+        assertEquals(expectedPhaseMoon, state.getDirectMoonIntensity(), 1e-4f,
+                "Midnight moon intensity must lock to (E0_moon/pi) * (0.04 + 0.96 * phase)");
+        assertEquals(expectedPhaseMoon, state.getShadowLightIntensity(), 1e-4f);
+    }
+
+    @Test
+    void zeroTwilightShadowSnapAtMoonHandoff() {
+        CelestialState state = new CelestialState();
+        // Scan finely across sunset where sunElevation crosses -0.025f
+        boolean sawSunSide = false;
+        boolean sawMoonSide = false;
+        for (double t = 12000.0; t <= 12300.0; t += 1.0) {
+            state.updateMath(t, 0, 0.0f, 0.0f, 1.8f, 0.5f);
+            float elev = state.getSunElevation();
+            if (Math.abs(elev - (-0.025f)) < 0.002f) {
+                assertEquals(0.0f, state.getDirectSunIntensity(), 1e-6f,
+                        "Sun intensity must be 0 at handoff elev=" + elev);
+                assertTrue(state.getDirectMoonIntensity() < 1e-4f,
+                        "Moon intensity must ramp smoothly from 0 at handoff elev=" + elev + ", got " + state.getDirectMoonIntensity());
+                assertTrue(state.getShadowLightIntensity() < 1e-4f,
+                        "Shadow light intensity must have zero snap at handoff elev=" + elev);
+                if (!state.isMoonActive()) {
+                    sawSunSide = true;
+                } else {
+                    sawMoonSide = true;
+                }
+            }
+        }
+        assertTrue(sawSunSide && sawMoonSide, "Test sweep must bracket sunElevation == -0.025f");
+    }
+
+    @Test
+    void wetAngstromTransmittanceIsMoreSpectrallyNeutralThanDry() {
+        Vector3f dry = new Vector3f();
+        Vector3f wet = new Vector3f();
+
+        // Equal elevated turbidity at moderate elevation: wet alpha=0.15 attenuates R/G/B more evenly
+        // than dry alpha=1.15 (which attenuates blue much harder than red).
+        CelestialState.evalApproxTransmittance(0.25f, 2.5f, 0.0f, dry);
+        CelestialState.evalApproxTransmittance(0.25f, 2.5f, 1.0f, wet);
+
+        assertFinite(dry, "dry");
+        assertFinite(wet, "wet");
+        assertTrue(dry.x > 0.0f && dry.z > 0.0f && wet.x > 0.0f && wet.z > 0.0f);
+
+        float dryRedToBlue = dry.x / dry.z;
+        float wetRedToBlue = wet.x / wet.z;
+        assertTrue(wetRedToBlue < dryRedToBlue,
+                "Wet Angstrom exponent (alpha=0.15) must be more spectrally neutral than dry (alpha=1.15): dry R/B="
+                        + dryRedToBlue + " wet R/B=" + wetRedToBlue);
     }
 }
