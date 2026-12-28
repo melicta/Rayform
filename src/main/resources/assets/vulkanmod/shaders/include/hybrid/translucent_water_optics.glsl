@@ -168,15 +168,13 @@ vec3 evalWaterSkyAndClouds(
     return sky * skyGate;
 }
 
-// Fast 4-trig analytical wave-interference caustics (replaces 18-tap Voronoi).
+// Analytical wave-Hessian Jacobian caustics with depth-focused chromatic dispersion.
+vec3 evalFastWaterCausticsRgb(vec2 xz, float depthM, float timeSec) {
+    return evalWaveHessianCausticsRgb(xz, depthM, timeSec);
+}
+
 float evalFastWaterCaustics(vec2 p, float t) {
-    vec2 p1 = p * 1.05 + vec2(t * 0.42, -t * 0.28);
-    vec2 p2 = HYBRID_CAUSTIC_ROT * p * 1.45 + vec2(-t * 0.34, t * 0.48);
-    float w1 = sin(p1.x) * cos(p1.y);
-    float w2 = sin(p2.x + w1 * 1.15) * cos(p2.y - w1 * 1.05);
-    float ridge = clamp(1.0 - abs(w1 * 0.55 + w2 * 0.45), 0.0, 1.0);
-    float r2 = ridge * ridge;
-    return r2 * r2 * 1.45;
+    return dot(evalWaveHessianCausticsRgb(p, 2.0, t), vec3(0.2126, 0.7152, 0.0722));
 }
 
 // Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.

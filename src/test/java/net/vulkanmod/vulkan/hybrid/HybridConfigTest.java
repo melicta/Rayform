@@ -526,6 +526,7 @@ class HybridConfigTest {
         assertEquals(0.0f, config.hybridCloudCoverageBias, 1e-6f);
         assertEquals(1.8f, config.hybridSunAngularScale, 1e-6f);
         assertTrue(config.hybridCloudShadows);
+        assertEquals(1.5f, config.hybridVolumetricRaysIntensity, 1e-6f);
         assertFalse(config.hybridAtmoAsync);
     }
 
@@ -613,6 +614,25 @@ class HybridConfigTest {
             HybridConfig.SUN_ANGULAR_SCALE = prevSunScale;
             HybridConfig.CLOUD_SHADOWS_ENABLED = prevShadows;
             HybridConfig.ATMO_ASYNC_COMPUTE = prevAsync;
+        }
+    }
+
+    @Test
+    void volumetricRaysIntensitySetterClampsAndHandlesNonFinite() {
+        float prev = HybridConfig.VOLUMETRIC_RAYS_INTENSITY;
+        try {
+            HybridConfig.setVolumetricRaysIntensity(-1.0f);
+            assertEquals(0.0f, HybridConfig.VOLUMETRIC_RAYS_INTENSITY, 1e-6f);
+            HybridConfig.setVolumetricRaysIntensity(5.0f);
+            assertEquals(3.0f, HybridConfig.VOLUMETRIC_RAYS_INTENSITY, 1e-6f);
+            HybridConfig.setVolumetricRaysIntensity(Float.NaN);
+            assertEquals(1.5f, HybridConfig.VOLUMETRIC_RAYS_INTENSITY, 1e-6f);
+            HybridConfig.setVolumetricRaysIntensity(Float.POSITIVE_INFINITY);
+            assertEquals(1.5f, HybridConfig.VOLUMETRIC_RAYS_INTENSITY, 1e-6f);
+            HybridConfig.setVolumetricRaysIntensity(2.2f);
+            assertEquals(2.2f, HybridConfig.VOLUMETRIC_RAYS_INTENSITY, 1e-6f);
+        } finally {
+            HybridConfig.VOLUMETRIC_RAYS_INTENSITY = prev;
         }
     }
 }

@@ -59,12 +59,36 @@ float voronoiCaustic(vec2 p, float t) {
     return sqrt(md);
 }
 
-float evalSurfaceCaustics(vec2 p, float t) {
-    float d1 = voronoiCaustic(p * 0.42 + vec2(t * 0.12, -t * 0.08), t);
-    float d2 = voronoiCaustic(HYBRID_CAUSTIC_ROT * p * 0.58 + vec2(-t * 0.09, t * 0.14), t * 1.15 + 3.1);
-    float w1 = pow(clamp(d1 * 1.35, 0.0, 1.0), 3.6);
-    float w2 = pow(clamp(d2 * 1.35, 0.0, 1.0), 3.6);
-    return clamp((w1 + w2) * 0.72, 0.0, 1.8);
+// Analytical 3-wave Hessian Jacobian caustics with depth-dependent focal length & subtle RGB dispersion.
+vec3 evalWaveHessianCausticsRgb(vec2 xz, float depthM, float timeSec) {
+    vec2 p = mod(xz, 2048.0);
+
+    // 3 non-orthogonal wave components (0 deg, 53 deg, 119 deg), |k| = 1.85, 2.65, 3.55,
+    // curvature amplitudes C = 0.72, 0.58, 0.44 (sum = 1.74), speeds w = 2.1, 2.6, 3.1.
+    const vec2 u0 = vec2(1.0, 0.0);
+    const vec2 u1 = vec2(0.60181502, 0.79863551);
+    const vec2 u2 = vec2(-0.48480962, 0.87461971);
+
+    float s0 = -sin(dot(1.85 * u0, p) - 2.1 * timeSec);
+    float s1 = -sin(dot(2.65 * u1, p) - 2.6 * timeSec);
+    float s2 = -sin(dot(3.55 * u2, p) - 3.1 * timeSec);
+
+    float c0 = 0.72 * s0;
+    float c1 = 0.58 * s1;
+    float c2 = 0.44 * s2;
+
+    float Hxx = c0 * (u0.x * u0.x) + c1 * (u1.x * u1.x) + c2 * (u2.x * u2.x);
+    float Hxy = c0 * (u0.x * u0.y) + c1 * (u1.x * u1.y) + c2 * (u2.x * u2.y);
+    float Hyy = c0 * (u0.y * u0.y) + c1 * (u1.y * u1.y) + c2 * (u2.y * u2.y);
+
+    float fBase = clamp(depthM * 0.22, 0.10, 1.35);
+    vec3 fRgb = fBase * vec3(0.95, 1.00, 1.06);
+    vec3 det = (vec3(1.0) + fRgb * Hxx) * (vec3(1.0) + fRgb * Hyy) - (fRgb * Hxy) * (fRgb * Hxy);
+    return clamp(vec3(1.0) / max(abs(det), vec3(0.22)) - vec3(0.85), vec3(0.0), vec3(2.6));
+}
+
+float evalSurfaceCaustics(vec2 xz, float timeSec) {
+    return dot(evalWaveHessianCausticsRgb(xz, 2.0, timeSec), vec3(0.2126, 0.7152, 0.0722));
 }
 
 #endif

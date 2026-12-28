@@ -386,23 +386,32 @@ vec3 samplePhysicalSkyView(vec3 rayDir) {
     return sanitizeRgb(textureLod(skyViewLUT, atmoSkyViewUvFromDir(rayDir, sunDir, camR), 0.0).rgb, 64.0);
 }
 
-vec3 evalProceduralStarLayer(vec3 d, float scale, uint seed, float prob, float radius, float brightness) {
-    vec3 ad = abs(d);
+vec3 evalProceduralStarLayer(
+    vec3 dCel,
+    float scale,
+    uint seed,
+    float prob,
+    float radius,
+    float brightness,
+    float timeSec,
+    float horizFactor
+) {
+    vec3 ad = abs(dCel);
     uint face;
     vec2 uv;
     float maxA;
     if (ad.x >= ad.y && ad.x >= ad.z) {
         maxA = max(ad.x, 1e-6);
-        face = (d.x >= 0.0) ? 0u : 1u;
-        uv = vec2(d.z, d.y) / maxA;
+        face = (dCel.x >= 0.0) ? 0u : 1u;
+        uv = vec2(dCel.z, dCel.y) / maxA;
     } else if (ad.y >= ad.x && ad.y >= ad.z) {
         maxA = max(ad.y, 1e-6);
-        face = (d.y >= 0.0) ? 2u : 3u;
-        uv = vec2(d.x, d.z) / maxA;
+        face = (dCel.y >= 0.0) ? 2u : 3u;
+        uv = vec2(dCel.x, dCel.z) / maxA;
     } else {
         maxA = max(ad.z, 1e-6);
-        face = (d.z >= 0.0) ? 4u : 5u;
-        uv = vec2(d.x, d.y) / maxA;
+        face = (dCel.z >= 0.0) ? 4u : 5u;
+        uv = vec2(dCel.x, dCel.y) / maxA;
     }
 
     vec2 grid = (uv * 0.5 + 0.5) * scale;
@@ -420,6 +429,7 @@ vec3 evalProceduralStarLayer(vec3 d, float scale, uint seed, float prob, float r
     uint h2 = hashUint(h + 0x27D4EB2Du);
     uint h3 = hashUint(h2 + 0x165667B1u);
     uint h4 = hashUint(h3 + 0x85EBCA6Bu);
+    uint h5 = hashUint(h4 + 0x9E3779B9u);
 
     vec2 jitter = vec2(
         float(h2 & 0xFFFFu) * (1.0 / 65536.0),
@@ -441,6 +451,12 @@ vec3 evalProceduralStarLayer(vec3 d, float scale, uint seed, float prob, float r
     float uMag = float(h3 & 0x00FFFFFFu) * (1.0 / 16777216.0);
     float mag = mix(0.25, 1.0, uMag * uMag * uMag);
 
+    // Subtle slow atmospheric scintillation (+-6% near zenith, +-12% near horizon; FSR3-safe).
+    float twPhase = float(h5 & 0xFFFFu) * (6.2831853 / 65536.0);
+    float twRate = 0.85 + float((h5 >> 16u) & 0xFFFFu) * (0.75 / 65536.0);
+    float twAmp = mix(0.06, 0.12, horizFactor);
+    float twinkle = 1.0 + twAmp * sin(timeSec * twRate + twPhase);
+
     // Realistic blackbody stellar tints: cool blue-white, warm white, pale amber.
     float tTemp = float(h4 & 0x00FFFFFFu) * (1.0 / 16777216.0);
     vec3 tint;
@@ -452,22 +468,95 @@ vec3 evalProceduralStarLayer(vec3 d, float scale, uint seed, float prob, float r
         tint = mix(vec3(1.0, 0.98, 0.92), vec3(1.0, 0.82, 0.60), (tTemp - 0.72) / 0.28);
     }
 
-    return tint * (core * mag * brightness);
+    return tint * (core * mag * twinkle * brightness);
 }
 
-vec3 evalProceduralStars(vec3 rd) {
+vec3 evalProceduralStars(vec3 rd, vec3 sunDir, float camR, float timeSec) {
     float rLen = length(rd);
     if (rLen < 1e-5 || isnan(rLen) || isinf(rLen)) {
         return vec3(0.0);
     }
     vec3 d = rd / rLen;
-    float elevFade = smoothstep(0.04, 0.24, d.y);
+    float elevFade = smoothstep(0.01, 0.10, d.y);
     if (elevFade <= 1e-4) {
         return vec3(0.0);
     }
-    vec3 s0 = evalProceduralStarLayer(d, 210.0, 0xA341316Cu, 0.022, 0.14, 0.85);
-    vec3 s1 = evalProceduralStarLayer(d, 340.0, 0xC8013EA4u, 0.018, 0.17, 0.42);
-    return sanitizeRgb((s0 + s1) * elevFade, 2.5);
+
+    // Singularity-free celestial rotation around Z with fixed ~23.4 deg axial tilt around X.
+    float celAngle = (abs(sunDir.x) + abs(sunDir.y) > 1e-5) ? atan(sunDir.y, sunDir.x) : 0.0;
+    float ca = cos(-celAngle);
+    float sa = sin(-celAngle);
+    vec3 dRot = vec3(
+        d.x * ca - d.y * sa,
+        d.x * sa + d.y * ca,
+        d.z
+    );
+    const float cosTilt = 0.917755;
+    const float sinTilt = 0.397148;
+    vec3 dCel = normalize(vec3(
+        dRot.x,
+        dRot.y * cosTilt - dRot.z * sinTilt,
+        dRot.y * sinTilt + dRot.z * cosTilt
+    ));
+
+    // Galactic-band density boost concentrating faint stars along the tilted galactic equator.
+    const vec3 galacticPole = vec3(0.4601, 0.3201, 0.8282);
+    float galLat = abs(dot(dCel, galacticPole));
+    float galBand = exp(-galLat * galLat * 14.0);
+    float horizFactor = 1.0 - smoothstep(0.05, 0.45, d.y);
+
+    vec3 s0 = evalProceduralStarLayer(dCel, 210.0, 0xA341316Cu, 0.022 * (1.0 + 0.55 * galBand), 0.14, 0.95, timeSec, horizFactor);
+    vec3 s1 = evalProceduralStarLayer(dCel, 340.0, 0xC8013EA4u, 0.018 * (1.0 + 1.85 * galBand), 0.17, 0.48, timeSec, horizFactor);
+
+    // Physical atmospheric horizon reddening & extinction via bound transmittanceLUT.
+    vec3 atmoExt = atmoSampleTransmittance(transmittanceLUT, camR, clamp(d.y, 0.0, 1.0));
+    return sanitizeRgb((s0 + s1) * atmoExt * elevFade, 2.5);
+}
+
+// 8-layer dithered cold-biome Aurora Borealis curtains projected onto a shallow sky dome.
+vec3 evalAuroraBorealis(vec3 rayDir, ivec2 px, float timeSec) {
+    vec2 domeXZ = rayDir.xz / (rayDir.y + 0.16);
+    float dither = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+    float tSlow = timeSec * 0.045;
+
+    const vec3 colLower = vec3(0.36, 0.14, 0.52);
+    const vec3 colMid   = vec3(0.08, 0.88, 0.56);
+    const vec3 colUpper = vec3(0.32, 0.82, 0.96);
+
+    vec3 accum = vec3(0.0);
+    for (int i = 0; i < 8; ++i) {
+        float t = (float(i) + dither) * (1.0 / 8.0);
+        float altScale = mix(1.0, 1.85, t);
+        vec2 p = domeXZ * altScale;
+
+        vec2 q = p * 0.42 + vec2(tSlow * 0.35, -tSlow * 0.22);
+        vec2 warp = vec2(
+            sin(q.y * 1.7 + tSlow * 0.9) + 0.5 * cos(q.x * 2.3 - tSlow * 0.6),
+            cos(q.x * 1.5 - tSlow * 0.8) + 0.5 * sin(q.y * 2.1 + tSlow * 0.7)
+        ) * 0.55;
+        vec2 r = q + warp;
+
+        float w1 = sin(r.x * 2.15 + sin(r.y * 1.35 + tSlow * 0.5) * 1.45 + tSlow * 0.3);
+        float w2 = sin(r.x * 3.10 - r.y * 1.65 + cos(r.x * 1.2 - tSlow * 0.4) * 1.2 - tSlow * 0.45);
+        float r1 = clamp(1.0 - abs(w1), 0.0, 1.0);
+        float r1_2 = r1 * r1;
+        float ridge1 = r1_2 * r1_2 * sqrt(r1);
+        float r2 = clamp(1.0 - abs(w2), 0.0, 1.0);
+        float r2_2 = r2 * r2;
+        float ridge2 = r2_2 * r2_2 * r2 * sqrt(r2) * 0.72;
+        float striation = 0.68 + 0.32 * sin(r.x * 9.5 + r.y * 5.0 - tSlow * 1.4);
+
+        float curtain = (ridge1 + ridge2) * striation;
+        float oneMinusT = clamp(1.0 - t, 0.0, 1.0);
+        float vertEnv = smoothstep(0.0, 0.14, t) * oneMinusT * sqrt(oneMinusT);
+        float domeDistFade = exp(-dot(p, p) * 0.045);
+
+        vec3 sliceCol = mix(colLower, colMid, smoothstep(0.04, 0.32, t));
+        sliceCol = mix(sliceCol, colUpper, smoothstep(0.45, 0.92, t));
+        accum += sliceCol * (curtain * vertEnv * domeDistFade);
+    }
+
+    return sanitizeRgb(accum * (0.55 / 8.0), 1.5);
 }
 
 vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
@@ -517,6 +606,19 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
         moonDisc *= moonSunsetGate;
         moonMask *= moonSunsetGate;
 
+        // Cold-biome Aurora Borealis added to procSky so clouds automatically occlude it via * cA
+        // (0.00 ms cost in daytime/warm biomes; 0% cave_leak).
+        if (atmo.visualSunDirAndElev.w < -0.04 && params.fogParams.z > 0.01 && rayDir.y > 0.03) {
+            float nightW = 1.0 - smoothstep(-0.14, -0.04, atmo.visualSunDirAndElev.w);
+            float coldW = clamp(params.fogParams.z, 0.0, 1.0);
+            float rainGate = 1.0 - smoothstep(0.0, 0.75, clamp(atmo.weatherGlobal.x, 0.0, 1.0));
+            float horizW = smoothstep(0.03, 0.16, rayDir.y);
+            float auroraGate = nightW * coldW * rainGate * horizW;
+            if (auroraGate > 1e-4) {
+                procSky += evalAuroraBorealis(rayDir, px, params.camWorldPosAndTime.w) * auroraGate;
+            }
+        }
+
         // Combine procedural pinpoint stars with vanilla stars only at night; mask by (1.0 - moonMask)
         // so stars NEVER shine through the dark side of the Moon. Never blend daytime vanilla sky-disc / clearColor.
         vec3 stars = vec3(0.0);
@@ -524,7 +626,7 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
             float nightMask = 1.0 - smoothstep(-0.14, -0.04, atmo.visualSunDirAndElev.w);
             float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0));
             float lunarGlare = 1.0 - 0.75 * exp(-max(1.0 - dot(rayDir, moonDir), 0.0) * 60.0);
-            vec3 procStars = evalProceduralStars(rayDir) * 1.25;
+            vec3 procStars = evalProceduralStars(rayDir, sunDir, camR, params.camWorldPosAndTime.w) * 1.25;
             vec3 vanillaStars = vec3(0.0);
             vec4 albedoSample = texelFetch(gAlbedo, px, 0);
             if (albedoSample.a > 0.001) {
@@ -653,6 +755,15 @@ void main() {
         } else {
             vec3 celestialDisc;
             vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc);
+            if (atmo.atmoFlagsAndFrame.x == 0 && (atmo.atmoFlagsAndFrame.y & 8) == 0) {
+                float dayBlueW = smoothstep(0.05, 0.32, atmo.visualSunDirAndElev.w)
+                               * (1.0 - smoothstep(0.0, 0.70, clamp(atmo.weatherGlobal.x, 0.0, 1.0)))
+                               * smoothstep(0.0, 0.22, rayDir.y);
+                if (dayBlueW > 1e-3) {
+                    float skyLum = dot(skyBase, vec3(0.2126, 0.7152, 0.0722));
+                    skyBase = max(mix(vec3(skyLum), skyBase, 1.0 + 0.19 * dayBlueW), vec3(0.0));
+                }
+            }
             vec2 cloudUv = uv;
             if (atmo.atmoFlagsAndFrame.w > 0) {
                 vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
@@ -854,15 +965,15 @@ void main() {
                     }
                 }
 
-                // 4-Zone Wet Darkening + Saturation + Beer-Lambert tint
+                // Lagarde physical porous wet darkening (division-free internal-reflection darkening) + Beer-Lambert tint
                 if (ws.dampFilm > 0.001 || ws.meniscus > 0.001 || ws.puddle > 0.001) {
-                    float porousDark = mix(1.0, 1.0 - 0.36 * ws.porosity, ws.dampFilm);
+                    vec3 safeAlb = clamp(albedoLinear, vec3(0.0), vec3(1.0));
+                    vec3 lagardeMul = mix(vec3(1.0), safeAlb, clamp(ws.dampFilm * ws.porosity * 0.62, 0.0, 0.62));
                     float meniscusDark = mix(1.0, 0.66, ws.meniscus * ws.porosity);
-                    float puddleDark = mix(1.0, 0.58, ws.puddle * ws.porosity);
+                    float puddleDarkSoft = mix(1.0, 0.66, ws.puddle);
                     vec3 depthTint = exp(-vec3(0.55, 0.30, 0.16) * (ws.puddleDepth * 0.85));
-                    float luma = dot(diffuseHdr, vec3(0.2126, 0.7152, 0.0722));
-                    diffuseHdr = max(mix(vec3(luma), diffuseHdr, 1.0 + 0.22 * ws.dampFilm * ws.porosity), vec3(0.0))
-                            * (porousDark * meniscusDark * puddleDark * depthTint);
+                    albedoLinear *= lagardeMul;
+                    diffuseHdr *= lagardeMul * (meniscusDark * puddleDarkSoft * depthTint);
                 }
 
                 // Zone 2 + Zone 3 analytical wet sun glint & skyLight-occluded meniscus sparkle
@@ -1026,8 +1137,8 @@ void main() {
                 vec3 refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
                 vec3 wPos = params.camWorldPosAndTime.xyz + camRelPos;
                 vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
-                float caust = evalSurfaceCaustics(cUV, params.camWorldPosAndTime.w);
-                hdr += albedoLinear * sun * (max(caust - 0.12, 0.0) * upW * exp(-worldDist * 0.06) * 0.85);
+                vec3 caust = evalWaveHessianCausticsRgb(cUV, max(params.voxelCamOffset.w - wPos.y, 0.15), params.camWorldPosAndTime.w);
+                hdr += albedoLinear * sun * max(caust - vec3(0.12), vec3(0.0)) * (upW * exp(-worldDist * 0.06) * 0.55);
             }
         }
 
@@ -1045,7 +1156,8 @@ void main() {
         float fogEnd = max(renderDistBlocks - 8.0, 32.0);
         float skyFogDist = min(farD, renderDistBlocks);
         if (isSky) {
-            fogSliceW = sqrt(clamp((skyFogDist - nearD) / (farD - nearD), 0.0, 1.0));
+            float belowSkyDist = mix(skyFogDist, min(skyFogDist, 120.0), smoothstep(0.0, 0.35, max(-rayDir.y, 0.0)));
+            fogSliceW = sqrt(clamp((belowSkyDist - nearD) / (farD - nearD), 0.0, 1.0));
         } else {
             // Single-count atmospheric order:
             // 1) aerialPerspectiveLUT (all render distances, scaled to apMaxDistM),

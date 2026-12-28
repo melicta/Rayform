@@ -191,12 +191,20 @@ class WeatherPhysicsTest {
             }
         }
         WeatherSimulationManager.evaluatePhotonWeather(
+                0.0, 2L, 0.45f, 0.65f, 0.70f, 0.0f, 0.0f, 0.0f, true, -1.0f, -1.0f, out
+        );
+        assertTrue(out.midBankAmount > 0.25f,
+                () -> "Expected dynamic fair-weather startup midBankAmount > 0.25, got " + out.midBankAmount);
+
+        WeatherSimulationManager.evaluatePhotonWeather(
                 100.0, 0L, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, false, -1.0f, -1.0f, out
         );
         assertTrue(Float.isFinite(out.midBankAmount)
                         && out.midBankAmount >= 0.0f
                         && out.midBankAmount <= 1.0f,
                 () -> "Expected static midBankAmount in [0, 1], got " + out.midBankAmount);
+        assertTrue(out.midBankAmount > 0.25f,
+                () -> "Expected static fair-weather midBankAmount > 0.25, got " + out.midBankAmount);
     }
 
     @Test

@@ -63,6 +63,7 @@ public final class FrameLightingContext {
     public float thunderLevel;
     public float biomeTemperature = 0.65f;
     public float biomeHumidity = 0.5f;
+    public float coldBiomeWeight = 0.0f;
     public boolean biomeHasRain = true;
     public float dtSec = 0.016f;
     public CelestialState celestial;
@@ -149,6 +150,7 @@ public final class FrameLightingContext {
         this.thunderLevel = 0.0f;
         this.biomeTemperature = 0.65f;
         this.biomeHumidity = 0.5f;
+        this.coldBiomeWeight = 0.0f;
         this.biomeHasRain = true;
         this.dtSec = 0.016f;
         this.celestial = null;

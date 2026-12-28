@@ -41,6 +41,7 @@
     vec4 tlasCamOffset;
 
 // VolumetricManager.PARAMS_BYTES = 544
+// fogParams: x = FROXEL_FAR, y = volumetricRaysIntensity [0..3], z = coldBiomeWeight [0..1], w = isUnderwater
 #define HYBRID_VOLUMETRIC_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 prevUnjitteredVP; \

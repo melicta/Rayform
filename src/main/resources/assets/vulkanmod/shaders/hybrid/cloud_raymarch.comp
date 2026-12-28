@@ -52,7 +52,8 @@ shared vec3 sLightRadCong;
 shared vec3 sLightDirCong;
 shared vec3 sLightRadL2;
 shared vec3 sLightDirL2;
-shared vec3 sShaftLightCol;
+shared vec3 sCrepLightRad;
+shared vec3 sCrepLightDir;
 
 ivec2 checkerOffset(int frame, int checkerDim) {
     if (checkerDim == 4) {
@@ -137,7 +138,8 @@ float evalCumulusOpticalDepth(
     float cuThick,
     float cuEffThick,
     vec2 camCloudXZ,
-    float midBankAmt
+    float midBankAmt,
+    vec2 windL0Dir
 ) {
     float rTop = cuBaseR + cuEffThick;
     float stepLength = 0.1 * cuThick / float(max(stepCount, 1));
@@ -158,13 +160,13 @@ float evalCumulusOpticalDepth(
         float d;
         if (i >= simpleFromStep) {
             d = evalCumulusDensitySimple(
-                sp, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt
+                sp, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt, windL0Dir
             );
         } else {
             d = evalCumulusDensityCoarse(
                 sp, camCloudXZ, weather.advectL0AndL1XZ.xy,
                 weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
-                cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, midBankAmt
+                cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, midBankAmt, windL0Dir
             );
         }
         tau += d * rayStep.w;
@@ -363,6 +365,9 @@ void main() {
 
     int wFlags = weather.weatherFlagsAndFrame.x;
     float midBankAmt = float(weather.weatherFlagsAndFrame.w & 255) * (1.0 / 255.0);
+    vec2 windL0Dir = (length(weather.windL0AndL1XZ.xy) > 1e-3)
+        ? normalize(weather.windL0AndL1XZ.xy)
+        : vec2(0.8660254, 0.5);
     bool isClassicPalette = (atmoFlags & 8) != 0;
     bool hasCongestus = (wFlags & 2) != 0 && weather.l1Params.w > 1e-3;
     bool hasL0 = (wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3;
@@ -378,6 +383,8 @@ void main() {
     // Hoist screen-uniform sky ambient and all 4 layer staggered light lookups ONCE per workgroup.
     // Must execute before any per-thread return so barrier() is 100% uniform.
     if (gl_LocalInvocationIndex == 0u) {
+        sCrepLightRad = vec3(0.0);
+        sCrepLightDir = vec3(0.0, 1.0, 0.0);
         if (dimMode == 0 && (atmoFlags & 1) != 0) {
             vec3 sunDir0 = (length(atmo.visualSunDirAndElev.xyz) > 1e-5)
                 ? normalize(atmo.visualSunDirAndElev.xyz)
@@ -431,25 +438,28 @@ void main() {
                     ciR * 0.001, rain, thunder, sLightDirL2
                 );
             }
-            float crepAmt0 = clamp(weather.l0OpticsAndShadow.w, 0.0, 1.0);
-            if (crepAmt0 > 1e-3 && atmo.cloudShadowBounds.w >= 0.5) {
-                if (sunElev >= -0.025) {
-                    vec3 sTrans = atmoSampleTransmittance(transmittanceLUT, camR + 0.25, max(sunDir0.y, -0.025));
-                    float elevW = smoothstep(-0.025, 0.05, sunElev);
-                    float gW = (1.0 - smoothstep(-0.02, 0.22, sunDir0.y)) * smoothstep(-0.025, 0.03, sunDir0.y);
-                    vec3 shaftWarmCol = isClassicPalette ? vec3(1.25, 0.86, 0.64) : vec3(1.18, 0.90, 0.74);
-                    sShaftLightCol = atmo.sunRadianceAndTurb.rgb * sTrans * mix(vec3(1.0), shaftWarmCol, gW * 0.65) * elevW;
-                } else if (moonDir0.y > 0.02) {
-                    vec3 mTrans = atmoSampleTransmittance(transmittanceLUT, camR + 0.25, max(moonDir0.y, 0.0));
-                    float mPhase = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
-                    float moonTwilightW = 1.0 - smoothstep(-0.16, -0.025, sunElev);
-                    sShaftLightCol = atmo.moonRadianceAndEarth.rgb * mTrans * (0.22 + 0.78 * mPhase) * smoothstep(0.02, 0.12, moonDir0.y) * moonTwilightW;
-                } else {
-                    sShaftLightCol = vec3(0.0);
-                }
-            } else {
-                sShaftLightCol = vec3(0.0);
+
+            float crepLayerRKm = (cuBaseR + 0.5 * cuThick) * 0.001;
+            float crepSunFade = smoothstep(-0.025, 0.0, sunElev);
+            float crepMoonFade = (1.0 - smoothstep(-0.16, -0.025, sunElev)) * smoothstep(-0.02, 0.06, moonDir0.y);
+            float crepMoonPhase = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+            float crepSunsetW = smoothstep(-0.025, 0.03, sunElev) * (1.0 - smoothstep(0.03, 0.24, sunElev));
+            vec3 crepSunsetCol = isClassicPalette ? vec3(1.22, 0.90, 0.68) : vec3(1.18, 0.88, 0.72);
+            vec3 crepSunsetTint = mix(vec3(1.0), crepSunsetCol, crepSunsetW * (1.0 - rain * 0.50));
+            vec3 crepSunTrans = atmoSampleTransmittance(transmittanceLUT, crepLayerRKm, max(sunDir0.y, -0.025));
+            vec3 crepMoonTrans = atmoSampleTransmittance(transmittanceLUT, crepLayerRKm, max(moonDir0.y, 0.0));
+            vec3 crepSunRad = atmo.sunRadianceAndTurb.rgb * crepSunTrans * crepSunsetTint * crepSunFade * 0.26;
+            float crepSunLum = dot(crepSunRad, vec3(0.2126, 0.7152, 0.0722));
+            if (crepSunLum > 1e-4 && crepSunsetW > 1e-3) {
+                vec3 chrom = max(crepSunRad / crepSunLum, vec3(1e-4));
+                vec3 deep = pow(chrom, vec3(1.0 + 0.22 * crepSunsetW * (1.0 - rain * 0.55)));
+                float deepLum = max(dot(deep, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+                crepSunRad = deep * (crepSunLum / deepLum);
             }
+            vec3 crepMoonRad = atmo.moonRadianceAndEarth.rgb * crepMoonTrans * (0.25 + 0.75 * crepMoonPhase) * crepMoonFade * 0.45;
+            sCrepLightDir = (sunElev >= -0.025) ? sunDir0 : moonDir0;
+            float crepLowSunGuard = smoothstep(0.03, 0.11, max(sCrepLightDir.y, 0.0));
+            sCrepLightRad = sanitizeRgb((crepSunRad + crepMoonRad) * crepLowSunGuard, 32.0);
         }
     }
     memoryBarrierShared();
@@ -674,7 +684,9 @@ void main() {
                         }
                         vec3 rayPos = rayOrigin + rayStep * float(i);
                         if (coarseMode) {
-                            vec2 covUv = projectCumulusCoverageMap(rayPos);
+                            float coarseRawAlt = clamp((length(rayPos) - cuBaseR) / max(cuEffThick, 1.0), 0.0, 1.0);
+                            vec2 coarseShearXZ = -windL0Dir * (240.0 * coarseRawAlt);
+                            vec2 covUv = projectCumulusCoverageMap(vec3(rayPos.x + coarseShearXZ.x, rayPos.y, rayPos.z + coarseShearXZ.y));
                             float covSample = (covUv.x >= 0.0 && covUv.x <= 1.0 && covUv.y >= 0.0 && covUv.y <= 1.0)
                                 ? textureLod(cloudCoverageMap, covUv, 0.0).r
                                 : 0.0;
@@ -694,7 +706,7 @@ void main() {
                         float density = evalCumulusDensity(
                             rayPos, camCloudXZ, weather.advectL0AndL1XZ.xy,
                             weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
-                            cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, worleySwirley3D, midBankAmt
+                            cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, worleySwirley3D, midBankAmt, windL0Dir
                         );
                         if (density <= 1e-4) {
                             continue;
@@ -713,17 +725,28 @@ void main() {
 
                         float stepT = exp(-density * extCoeff * stepLen);
                         vec2 lh = stepLightJitter(lightDither, stepIdx + seg * 32);
-                        float tauLight = evalCumulusOpticalDepth(rayPos, lightDir, lh.x, 6, 2, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt);
+                        float tauLight = evalCumulusOpticalDepth(rayPos, lightDir, lh.x, 6, 2, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
                         float tauSkyScale = mix(1.85, 3.10, stratusBlend);
-                        float tauSky = evalCumulusOpticalDepth(rayPos, vec3(0.0, 1.0, 0.0), lh.y, 2, 0, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt) * tauSkyScale;
+                        float tauSky = evalCumulusOpticalDepth(rayPos, vec3(0.0, 1.0, 0.0), lh.y, 2, 0, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir) * tauSkyScale;
                         float altFrac = clamp((length(rayPos) - cuBaseR) / cuThick, 0.0, 1.0);
                         float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * cuThick;
 
-                        scat += evalCloudScattering8OctPrecomp(
+                        vec2 stepScat = evalCloudScattering8OctPrecomp(
                             density, tauLight, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosTheta, bouncedLight,
                             l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhase
-                        ) * trans;
+                        );
+                        float optL = extCoeff * tauLight;
+                        float albedo = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
+                        float directW = 1.0 - 0.5 * l0Shadow;
+                        float lorentz = (0.10 * albedo * albedo * directW * (1.0 - 0.65 * stratusBlend) / (4.0 * ATMO_PI))
+                                      * smoothstep(0.4, 2.5, optL) / (0.28 * optL + 1.0)
+                                      * (1.0 - stepT);
+                        float underBase = mix(0.50, 1.0, pow(max(altFrac, 0.06), 0.55));
+                        float underDirect = mix(1.0, underBase, smoothstep(0.6, 2.5, optL));
+                        float underAmb = mix(underBase, 1.0, 0.45 * rain);
+                        scat.x += (stepScat.x * underDirect + lorentz) * trans;
+                        scat.y += (stepScat.y * underAmb) * trans;
                         trans *= stepT;
                         float trueDistM = segStart + (float(stepIdx) + dither) * stepLen;
                         distSum += trueDistM * density;
@@ -912,7 +935,7 @@ void main() {
                         clearSky, skyAmbHazeBase, rain, thunder, transmittanceLUT
                     );
                     float horizonFade = mix(
-                        cloudDampen(cloudLinearStep(0.0, 0.08, rayDir.y)),
+                        smoothstep(0.0, 0.075, rayDir.y),
                         1.0,
                         smoothstep(congBaseR, congBaseR + 0.1 * congThick, rCamM)
                     );
@@ -1008,55 +1031,78 @@ void main() {
         }
     }
 
-    // ---------- Crepuscular Rays (Cumulus-only BSM .r, distant handoff beyond FROXEL_FAR) ----------
-    float crepAmt = clamp(weather.l0OpticsAndShadow.w, 0.0, 1.0);
-    if (crepAmt > 1e-3 && atmo.cloudShadowBounds.w >= 0.5
-        && (!hasGeomLimit || (maxSceneDistM > 360.0 && result.apparentDistM < distToTerrainCloudM))) {
-        bool shaftSun = (sunElev >= -0.025);
-        bool shaftMoon = (!shaftSun && moonDir.y > 0.02);
-        float covMean = clamp(weather.highCloudAmounts.w, 0.0, 1.0);
-        float covMod = smoothstep(0.05, 0.22, covMean) * (1.0 - 0.72 * smoothstep(0.86, 1.0, covMean));
+    // ---------- True 3D World-Space Sub-Cloud Volumetric Crepuscular Shafts ----------
+    float crepBelowCu = 1.0 - smoothstep(cuBaseR - 180.0, cuBaseR, rCamM);
+    float raysIntensity = clamp(sanitizeFloat(vol.fogParams.y), 0.0, 3.0);
+    float meanCov = clamp(weather.highCloudAmounts.w, 0.0, 1.0);
+    float cloudPresence = smoothstep(0.04, 0.30, max(meanCov, rain * 0.85));
+    float crepHorizFade = smoothstep(0.035, 0.18, rayDir.y);
+    if (!hasGeomLimit && rCamM < cuBaseR && crepBelowCu > 1e-3 && raysIntensity > 1e-3
+        && cloudPresence > 1e-3 && atmo.cloudShadowBounds.w > 0.5 && crepHorizFade > 1e-3) {
+        float tBase0, tBase1;
+        if (intersectCloudSphereM(roCloudM, rayDir, cuBaseR, tBase0, tBase1) && tBase1 > 0.0) {
+            float tBaseWorld = tBase1 * (1.0 / CLOUD_SCALE);
+            float tOverlapWorld = 0.08 * (cuEffThick * (1.0 / CLOUD_SCALE));
+            float tEndWorld = min(tBaseWorld + tOverlapWorld, 1400.0);
+            float tStartWorld = 16.0;
+            if (tEndWorld > tStartWorld + 8.0) {
+                float LoV = dot(rayDir, sCrepLightDir);
+                float dayW = smoothstep(-0.02, 0.14, sunElev);
+                float sunsetW = smoothstep(-0.04, 0.03, sunElev) * (1.0 - smoothstep(0.05, 0.24, sunElev));
+                float gFwd = mix(0.56, 0.68, sunsetW);
+                float pRaw = mix(0.55, 1.35, sunsetW) * (4.0 * ATMO_PI * phaseHG(LoV, gFwd))
+                           + 0.20 * (4.0 * ATMO_PI * phaseHG(LoV, -0.20));
+                float phase = pRaw / (1.0 + pRaw / 3.0);
+                float rainHumidBoost = 1.0 + (0.55 * rain + 0.35 * thunder) * dayW;
+                float sigmaCrep = 0.00022 * rainHumidBoost * mix(1.0, 1.30, sunsetW);
+                float viewExtRate = mix(0.0014, 0.0019, rain);
+                float cloudBaseWorldY = CLOUD_SEA_LEVEL_Y + (cuBaseR - CLOUD_PLANET_RADIUS_M) * (1.0 / CLOUD_SCALE);
+                float invCloudBand = 1.0 / max(cloudBaseWorldY - CLOUD_SEA_LEVEL_Y, 40.0);
 
-        if ((shaftSun || shaftMoon) && covMod > 0.01) {
-            const float tShaftMin = 320.0;
-            float tShaftMax = min(hasGeomLimit ? maxSceneDistM : 3600.0, 3600.0);
-            float cuMidR = cuBaseR + 0.25 * cuThick;
-            if (rCamM < cuMidR) {
-                float ct0, ct1;
-                if (intersectCloudSphereM(roCloudM, rayDir, cuMidR, ct0, ct1) && ct1 > 0.0) {
-                    tShaftMax = min(tShaftMax, ct1 / CLOUD_SCALE);
+                int crepSteps = clamp(int(mix(20.0, 10.0, smoothstep(0.05, 0.65, rayDir.y))), 10, 20);
+                float span = tEndWorld - tStartWorld;
+                float inScat = 0.0;
+                float shaftTrans = 1.0;
+                for (int i = 0; i < crepSteps; ++i) {
+                    float u0 = float(i) / float(crepSteps);
+                    float u1 = float(i + 1) / float(crepSteps);
+                    float t0 = tStartWorld + span * (u0 * u0);
+                    float t1 = tStartWorld + span * (u1 * u1);
+                    float dt = t1 - t0;
+                    float tSample = mix(t0, t1, lightDither);
+                    vec3 camRelPos = rayDir * tSample;
+
+                    float bsmEdgeFade = 0.0;
+                    vec3 bsmRGB = sampleBeerShadowMapVolumetricWithFade(
+                        beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds, bsmEdgeFade
+                    );
+                    if (bsmEdgeFade <= 1e-4) {
+                        break;
+                    }
+
+                    float cuOpen = clamp(bsmRGB.r, 0.0, 1.0);
+                    float acOpen = clamp(bsmRGB.g, 0.0, 1.0);
+                    float ciOpen = clamp(bsmRGB.b, 0.0, 1.0);
+                    float beamVis = (cuOpen * cuOpen * cuOpen) * mix(1.0, acOpen, 0.65) * mix(1.0, ciOpen, 0.35) * bsmEdgeFade;
+                    float nearFade = 1.0 - exp2(-0.014 * tSample);
+
+                    float worldY = camWorldY + camRelPos.y;
+                    float hFrac = clamp((worldY - CLOUD_SEA_LEVEL_Y) * invCloudBand, 0.0, 1.18);
+                    float lowTaper = mix(smoothstep(0.10, 0.48, hFrac), smoothstep(0.05, 0.35, hFrac), rain * 0.50);
+                    float topTaper = 1.0 - smoothstep(0.92, 1.10, hFrac);
+                    float altProf = lowTaper * topTaper;
+
+                    float viewExt = exp(-tSample * viewExtRate);
+                    float stepTau = sigmaCrep * altProf * dt;
+                    float stepScat = (1.0 - exp(-stepTau)) * beamVis * nearFade * viewExt;
+                    inScat += shaftTrans * stepScat;
+                    shaftTrans *= exp(-stepTau);
                 }
-            }
-            if (tShaftMax > tShaftMin + 40.0) {
-                vec3 shaftLightDir = shaftSun ? sunDir : moonDir;
-                vec3 shaftLightCol = sShaftLightCol;
-
-                int shaftSteps = int(mix(12.0, 5.0, smoothstep(0.05, 0.65, max(rayDir.y, 0.0))));
-                float shaftSpan = tShaftMax - tShaftMin;
-                float dStep = shaftSpan / float(shaftSteps);
-                float shaftJitter = fract(blueNoise * 1.73 + 0.61803398875 * float((frame / cycleLen) & 63));
-                float shaftAccum = 0.0;
-                float wAccum = 0.0;
-                for (int si = 0; si < shaftSteps; ++si) {
-                    float d = tShaftMin + (float(si) + shaftJitter) * dStep;
-                    vec3 camRel = rayDir * d;
-                    float cShad = sampleBeerShadowMapCumulus(beerShadowMap, atmo.cloudShadowVP, camRel, atmo.cloudShadowBounds);
-                    float sharpShad = pow(clamp(cShad, 0.02, 1.0), 1.5);
-                    float distW = 1.0 - exp2(-0.003 * d);
-                    float altW = exp(-max((camWorldY + camRel.y) - CLOUD_SEA_LEVEL_Y, 0.0) * 0.0022);
-                    float w = distW * altW;
-                    shaftAccum += sharpShad * w;
-                    wAccum += w;
+                if (inScat > 1e-5) {
+                    vec3 crepRaw = sCrepLightRad * (phase * inScat * raysIntensity * cloudPresence * crepBelowCu * crepHorizFade);
+                    vec3 crepRadiance = sanitizeRgb((crepRaw * 0.55) / (vec3(0.55) + crepRaw), 0.55);
+                    result.scattering += crepRadiance;
                 }
-
-                float shaftAvg = shaftAccum / max(wAccum, 1e-4);
-                float LoV = dot(rayDir, shaftLightDir);
-                float sunsetW = (1.0 - smoothstep(-0.02, 0.22, shaftLightDir.y)) * smoothstep(-0.025, 0.03, shaftLightDir.y);
-                float shaftPhase = mix(0.65, 1.85, sunsetW) * phaseHG(LoV, 0.62) + 0.35 * phaseHG(LoV, -0.20);
-                float lenNorm = smoothstep(40.0, 1200.0, shaftSpan);
-                float shaftScale = shaftSun ? (0.10 * mix(0.85, 1.80, sunsetW)) : 0.14;
-                vec3 shaftColor = shaftLightCol * (shaftAvg * shaftPhase * covMod * lenNorm * shaftScale * crepAmt * mix(1.0, 0.30, rain));
-                result.scattering += sanitizeRgb(shaftColor, 12.0);
             }
         }
     }

@@ -1043,8 +1043,9 @@ public class TranslucentPassManager {
                 this.cloudShadowOriginZ,
                 this.cloudShadowHalfExtent,
                 this.cloudShadowActive ? 1.0f : 0.0f);
+        float cloudMetaX = cloudsEnabled ? 1.0f : 0.0f;
         putVec4(cloudMeta4Buffer,
-                cloudsEnabled ? 1.0f : 0.0f,
+                cloudMetaX,
                 (float) camY,
                 jitterUvX,
                 jitterUvY);

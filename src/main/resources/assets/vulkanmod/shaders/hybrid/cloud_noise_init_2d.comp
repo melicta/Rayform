@@ -148,17 +148,17 @@ void main() {
     float z = hp / 1.03248;
     float chB = clamp(0.5 + 0.5 * tanh(z * (0.79788456 + 0.03567741 * z * z)), 0.0, 1.0);
 
-    // .a: smooth broadband Perlin-Worley FBM (coprime Perlin 3, 7, 15 + Worley 5, 11, 23)
-    float pARaw = perlin2DPeriodic(uv,  3, 661u) * 0.50
-                + perlin2DPeriodic(uv,  7, 702u) * 0.32
-                + perlin2DPeriodic(uv, 15, 743u) * 0.18;
-    float pA = clamp(pARaw * 0.90 + 0.5, 0.0, 1.0);
-    float wA = 1.0 - (
-        worleyF1_2DPeriodic(uv,  5, 823u) * 0.50
-      + worleyF1_2DPeriodic(uv, 11, 876u) * 0.32
-      + worleyF1_2DPeriodic(uv, 23, 932u) * 0.18
-    );
-    float chA = remapNoise(0.58 * pA + 0.42 * wA, 0.08, 0.92, 0.0, 1.0);
+    // .a: organic domain-warped multi-scale Perlin FBM (zero periodic Worley-5 dot grid)
+    float wAx = perlin2DPeriodic(uv, 2, 701u) * 0.65 + perlin2DPeriodic(uv, 5, 733u) * 0.35;
+    float wAz = perlin2DPeriodic(uv, 3, 757u) * 0.65 + perlin2DPeriodic(uv, 7, 787u) * 0.35;
+    vec2 uvWA = fract(uv + vec2(wAx, wAz) * 0.14);
+    float pARaw = perlin2DPeriodic(uvWA,  2, 809u) * 0.44
+                + perlin2DPeriodic(uvWA,  4, 821u) * 0.28
+                + perlin2DPeriodic(uvWA,  9, 839u) * 0.18
+                + perlin2DPeriodic(uvWA, 19, 863u) * 0.10;
+    float pA = clamp(pARaw * 1.15 + 0.5, 0.0, 1.0);
+    float wA3 = 1.0 - worleyF1_2DPeriodic(uvWA, 3, 881u);
+    float chA = remapNoise(0.88 * pA + 0.12 * wA3, 0.12, 0.88, 0.0, 1.0);
 
     imageStore(outNoise2D, coord, vec4(
         sanitizeFloatMax(chR, 1.0),

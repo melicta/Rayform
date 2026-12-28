@@ -628,7 +628,7 @@ float evalOverworldBorderFogTrans(
     }
     float distXZ = length(camRelPos.xz);
     float dNorm = clamp(distXZ / max(fogEnd, 32.0), 0.0, 1.25);
-    float dStart = mix(0.55, 0.38, clamp(rainLevel, 0.0, 1.0));
+    float dStart = mix(0.66, 0.54, clamp(rainLevel, 0.0, 1.0));
     float t = smoothstep(dStart, 1.0, dNorm);
     float tailTrans = exp(-3.4 * t * t) * (1.0 - smoothstep(0.86, 0.995, dNorm));
     // Mountain ridge silhouette preservation across [0.55, 0.84], tapered strictly to 0 by dNorm = 0.95.
@@ -664,7 +664,10 @@ vec3 evalOverworldBorderFogColor(
         // C1-continuous monotonic horizon-band clamp for downward rays from high altitude.
         clampedEvalY = d.y / (1.0 - d.y * 12.5);
     }
-    float evalY = mix(d.y, clampedEvalY, smoothstep(0.0, 0.35, clamp(farFade, 0.0, 1.0)));
+    float liftW = smoothstep(0.0, 0.35, clamp(farFade, 0.0, 1.0));
+    float minElev = 0.032 * (1.0 - clamp(rainLevel, 0.0, 1.0));
+    float liftedClampedY = clampedEvalY + minElev * (1.0 - smoothstep(0.0, 0.14, abs(clampedEvalY)));
+    float evalY = mix(d.y, liftedClampedY, liftW);
     float horizScale = sqrt(max(1.0 - evalY * evalY, 0.0));
     vec3 evalDir = normalize(vec3(horizXZ.x * horizScale, evalY, horizXZ.y * horizScale));
     return sanitizeRgb(

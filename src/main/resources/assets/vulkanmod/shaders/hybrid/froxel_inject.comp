@@ -44,17 +44,21 @@ float hash21Mist(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
-float smoothValueNoise2DPeriodic16(vec2 p) {
+float smoothValueNoise2DPeriodic(vec2 p, float period) {
     vec2 i = floor(p);
     vec2 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    vec2 i0 = mod(i, 16.0);
-    vec2 i1 = mod(i + vec2(1.0), 16.0);
+    vec2 i0 = mod(i, period);
+    vec2 i1 = mod(i + vec2(1.0), period);
     float a = hash21Mist(vec2(i0.x, i0.y));
     float b = hash21Mist(vec2(i1.x, i0.y));
     float c = hash21Mist(vec2(i0.x, i1.y));
     float d = hash21Mist(vec2(i1.x, i1.y));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float smoothValueNoise2DPeriodic16(vec2 p) {
+    return smoothValueNoise2DPeriodic(p, 16.0);
 }
 
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
@@ -558,11 +562,16 @@ void main() {
                 ? ((params.sunColorAndIntensity.w > 0.001) ? 1.0 : 0.0)
                 : evalShadowSingleTap(camRelPos, shadowDir, eyeSkyLight);
         float geomSunVis = sunVis;
+        float cuRay = 1.0;
+        float cuGapFade = 0.0;
         if (sunVis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
             float bsmHeightFade = 1.0 - smoothstep(185.0, 305.0, worldY);
             vec2 bsmRG = sampleBeerShadowMapVolumetric(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
-            float cuRay = pow(clamp(bsmRG.r, 0.02, 1.0), 1.35);
-            float cloudShaftVis = cuRay * mix(1.0, clamp(bsmRG.g, 0.02, 1.0), 0.75);
+            cuRay = clamp(bsmRG.r, 0.02, 1.0);
+            cuGapFade = bsmHeightFade;
+            float cuBeam = smoothstep(0.14, 0.88, cuRay);
+            float cuRaySharp = mix(cuRay, cuBeam * cuBeam, 0.72);
+            float cloudShaftVis = cuRaySharp * mix(1.0, clamp(bsmRG.g, 0.02, 1.0), 0.70);
             sunVis *= mix(1.0, cloudShaftVis, bsmHeightFade);
         }
         if (dist < 24.0 && sunVis > 0.01 && sTileCapMask != 0u) {
@@ -589,8 +598,12 @@ void main() {
         float dRay = exp2(-max(worldY - 93.0, 0.0) / 36.0) * mistAltGate;
         float n = smoothValueNoise2DPeriodic16(
                 (params.camWorldPosAndTime.xz + camRelPos.xz) * (16.0 / 1024.0) + params.camWorldPosAndTime.w * 0.015);
-        float mieHalfLife = mix(18.0, 65.0, rain);
-        float mistNoise = mix(0.45 + 0.80 * n * n, 0.85 + 0.30 * n * n, rain);
+        float nPatch = smoothValueNoise2DPeriodic(
+                (params.camWorldPosAndTime.xz + camRelPos.xz) * (8.0 / 1024.0) + params.camWorldPosAndTime.w * vec2(0.005, 0.003),
+                8.0);
+        float mieHalfLife = mix(18.0, 36.0, rain);
+        float patchMod = mix(0.60 + 0.80 * nPatch, 1.0, rain * 0.65);
+        float mistNoise = mix(0.45 + 0.80 * n * n, 0.85 + 0.30 * n * n, rain) * patchMod;
         float dMie = exp2(-max(worldY - 70.0, 0.0) / mieHalfLife) * mistAltGate * mistNoise;
 
         float sunX = visSunDir.x;
@@ -601,14 +614,14 @@ void main() {
         float eveningW = lowSunBand * (1.0 - smoothstep(-0.25, 0.15, sunX));
         float wSum = max(noonW + morningW + eveningW + nightW, 1e-4);
         float moonPhaseLit = 0.35 + 0.65 * clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
-        float mieBase = (noonW * 0.00010 + morningW * 0.00055 + eveningW * 0.00048 + nightW * (0.00035 * moonPhaseLit)) / wSum;
-        float mieDensity = mix(mieBase, 0.0028, rain) * (1.0 + storm * 0.25);
+        float mieBase = (noonW * 0.00008 + morningW * 0.00032 + eveningW * 0.00028 + nightW * (0.00032 * moonPhaseLit)) / wSum;
+        float mieDensity = mix(mieBase, 0.00105, rain) * (1.0 + storm * 0.30);
 
         // Continuum-style low-lying morning valley mist near sea level (Y ~ 63..85), strictly cave-guarded.
         float morningValley = morningW * exp2(-abs(worldY - 65.0) / 14.0)
                 * (1.0 - rain) * mistAltGate * mistNoise * skyOpen;
         dRayW = 0.00012 * dRay * skyOpen;
-        dMieW = mieDensity * dMie * skyOpen + morningValley * 0.00085;
+        dMieW = mieDensity * dMie * skyOpen + morningValley * 0.00026;
         density = dRayW + dMieW;
 
         float eveningGlow = 0.35 * exp(-220.0 * (visSunElev + 0.015) * (visSunElev + 0.015));
@@ -627,14 +640,21 @@ void main() {
         vec3 shaftRad = sShaftLightRad;
         vec3 raySun = shaftRad * (sunVis * 0.018 * rainShaftDamp);
         vec3 mieSun = shaftRad * (sunVis * msPhase * 0.048 * rainShaftDamp * (1.0 + eveningGlow * 0.5));
-        // Dedicated crepuscular sun-shaft carrier up to cumulus cloud base (Y = 183) without raising
-        // background fog density dMieW, keeping shadowed air crystal clear.
-        float shaftCarrier = exp2(-max(worldY - 64.0, 0.0) / mix(95.0, 140.0, rain))
-                * (1.0 - smoothstep(175.0, 235.0, worldY))
-                * mistAltGate * skyOpen;
+        // Dedicated crepuscular sun-shaft carrier grounded in near-field forest/valley air
+        // without duplicating high-res sub-cloud sky shafts from cloud_raymarch.comp.
+        float raysIntensity = clamp(sanitizeFloat(params.fogParams.y), 0.0, 3.0);
+        float cloudBaseWorldY = CLOUD_SEA_LEVEL_Y + 120.0;
+        float shaftCarrier = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 155.0, rain))
+                           * (1.0 - smoothstep(cloudBaseWorldY - 40.0, cloudBaseWorldY - 4.0, worldY))
+                           * mistAltGate * skyOpen;
         float cloudCover = clamp(atmo.weatherGlobal.z, 0.0, 1.0);
-        float shaftStrength = 0.00022 * mix(1.0, 3.0, lowSunBand) * mix(0.65, 1.15, cloudCover);
-        vec3 shaftScatter = shaftRad * (sunVis * msPhase * shaftCarrier * shaftStrength * rainShaftDamp * (1.0 + eveningGlow * 0.45));
+        float shaftCoverGate = mix(0.25, 1.0, clamp(cloudCover + rain * 0.85, 0.0, 1.0));
+        float shaftStrength = 0.000055 * raysIntensity * mix(1.0, 1.45, lowSunBand) * shaftCoverGate;
+        float gapBoost = mix(1.0, 2.0, pow(cuRay, 2.1) * cuGapFade * smoothstep(0.05, 0.25, cloudCover));
+        vec3 shaftScatter = min(
+            sShaftLightRad * (sunVis * msPhase * shaftCarrier * shaftStrength * gapBoost * mix(1.0, 0.65, rain)),
+            vec3(0.0016)
+        );
         vec3 rayTint = vec3(0.50, 0.70, 1.00);
         float mieAlbedo = mix(0.88, 0.72, rain);
         vec3 ambNv = ambientFog * (1.0 + nightVision * 0.12);

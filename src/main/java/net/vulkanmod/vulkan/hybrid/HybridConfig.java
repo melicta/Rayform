@@ -395,6 +395,13 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.cloudShadows",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridCloudShadows
 	);
+	public static volatile float VOLUMETRIC_RAYS_INTENSITY = parseFloatProperty(
+		"vulkanmod.hybrid.volumetricRaysIntensity",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridVolumetricRaysIntensity : 1.5f,
+		1.5f,
+		0.0f,
+		3.0f
+	);
 	public static volatile boolean ATMO_ASYNC_COMPUTE = parseBooleanProperty(
 		"vulkanmod.hybrid.atmoAsync",
 		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridAtmoAsync
@@ -780,6 +787,14 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setVolumetricRaysIntensity(float intensity) {
+		float clamped = Float.isFinite(intensity) ? Math.clamp(intensity, 0.0f, 3.0f) : 1.5f;
+		VOLUMETRIC_RAYS_INTENSITY = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridVolumetricRaysIntensity = clamped;
+		}
+	}
+
 	public static void setAtmoAsyncCompute(boolean enabled) {
 		ATMO_ASYNC_COMPUTE = enabled;
 		if (Initializer.CONFIG != null) {
@@ -846,7 +861,7 @@ public final class HybridConfig {
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, skyPalette={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, atmoAsync={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, skyPalette={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, volumetricRaysIntensity={}, atmoAsync={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -879,6 +894,7 @@ public final class HybridConfig {
 				String.format(Locale.ROOT, "%.2f", CLOUD_COVERAGE_BIAS),
 				String.format(Locale.ROOT, "%.2f", SUN_ANGULAR_SCALE),
 				CLOUD_SHADOWS_ENABLED,
+				String.format(Locale.ROOT, "%.2f", VOLUMETRIC_RAYS_INTENSITY),
 				ATMO_ASYNC_COMPUTE
 			);
 		}

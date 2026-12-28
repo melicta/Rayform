@@ -18,6 +18,18 @@ vec3 karisSample(vec2 uv) {
     );
 }
 
+vec3 limitHighlight(vec3 c, float cap) {
+    float m = max(c.r, max(c.g, c.b));
+    float knee = cap * 0.5;
+    if (m <= knee) {
+        return c;
+    }
+    float span = max(cap - knee, 1e-4);
+    float excess = m - knee;
+    float mOut = knee + (span * excess) / (span + excess);
+    return c * (mOut / max(m, 1e-5));
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 dstSize = imageSize(outDst);
@@ -41,6 +53,12 @@ void main() {
     bool isFirstPass = (pc.srcAndPass.w != 0);
     vec3 col;
     if (isFirstPass) {
+        c0 = limitHighlight(c0, 6.0);
+        c1 = limitHighlight(c1, 6.0);
+        c2 = limitHighlight(c2, 6.0);
+        c3 = limitHighlight(c3, 6.0);
+        c4 = limitHighlight(c4, 6.0);
+
         float w0 = 1.0 / (1.0 + max(c0.r, max(c0.g, c0.b)));
         float w1 = 1.0 / (1.0 + max(c1.r, max(c1.g, c1.b)));
         float w2 = 1.0 / (1.0 + max(c2.r, max(c2.g, c2.b)));

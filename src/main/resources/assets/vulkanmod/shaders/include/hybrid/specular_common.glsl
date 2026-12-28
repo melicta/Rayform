@@ -36,6 +36,27 @@ float specularPeriodicNoise(vec2 p, float period) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+vec3 wetNoise2DGrad(vec2 p, float period) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float invPeriod = 1.0 / period;
+    vec2 i0 = i - period * floor(i * invPeriod);
+    vec2 ip1 = i + 1.0;
+    vec2 i1 = ip1 - period * floor(ip1 * invPeriod);
+    float a = specularHash21(vec2(i0.x, i0.y));
+    float b = specularHash21(vec2(i1.x, i0.y));
+    float c = specularHash21(vec2(i0.x, i1.y));
+    float d = specularHash21(vec2(i1.x, i1.y));
+    float k1 = b - a;
+    float k2 = c - a;
+    float k3 = a - b - c + d;
+    float val = a + k1 * u.x + k2 * u.y + k3 * u.x * u.y;
+    vec2 grad = vec2(k1 + k3 * u.y, k2 + k3 * u.x) * du;
+    return vec3(val, grad);
+}
+
 float evalRainPuddleMask(vec2 worldXZ) {
     if (any(isnan(worldXZ)) || any(isinf(worldXZ))) {
         return 0.0;
@@ -251,35 +272,42 @@ vec3 evalWetMicroBumpNormal(
         return N;
     }
     vec2 w = mod(worldXZ, 1024.0);
-    float h0 = specularPeriodicNoise(w * 4.0, 4096.0);
-    float hx = specularPeriodicNoise((w + vec2(0.0625, 0.0)) * 4.0, 4096.0) - h0;
-    float hz = specularPeriodicNoise((w + vec2(0.0, 0.0625)) * 4.0, 4096.0) - h0;
+    vec2 g = wetNoise2DGrad(w * 4.0, 4096.0).yz * 0.25;
     float strength = 0.042 * dampFilm * (1.0 - puddle) * distFade;
-    vec3 p = N + vec3(-hx, 0.0, -hz) * strength;
+    vec3 p = N + vec3(-g.x, 0.0, -g.y) * strength;
     float pLen = length(p);
     return (pLen > 1e-5 && !isnan(pLen) && !isinf(pLen)) ? (p / pLen) : N;
 }
 
-vec2 evalRainRippleLayerGrad(vec2 wrappedXZ, float scale, float period, float timeSec, vec2 seedOffset) {
+vec2 evalRainRippleLayerGrad(vec2 wrappedXZ, float scale, float period, float timeSec, float rate, vec2 seedOffset) {
     vec2 p = wrappedXZ * scale + seedOffset;
     vec2 f = floor(p);
-    vec2 cell = mod(f, period);
+    float invPeriod = 1.0 / period;
+    vec2 cell = f - period * floor(f * invPeriod);
     vec2 local = p - f;
 
     float seed = specularHash21(cell);
     float jitterX = specularHash21(cell + vec2(17.1, 31.7));
     float jitterZ = specularHash21(cell + vec2(59.3, 13.9));
+    // Cell center strictly in [0.30, 0.70] so rings with max radius <= 0.28 NEVER clip cell borders.
     vec2 center = vec2(0.30 + 0.40 * jitterX, 0.30 + 0.40 * jitterZ);
 
-    float phase = fract(timeSec * 0.78 + seed);
     vec2 d = local - center;
     float dist = length(d);
-    float r = phase * 0.25;
+    if (dist >= 0.28) {
+        return vec2(0.0);
+    }
+
+    float phase = fract(timeSec * rate + seed);
+    float r = phase * 0.22;
     float dr = dist - r;
-    float cellWindow = 1.0 - smoothstep(0.19, 0.28, dist);
-    float wave = sin(dr * 46.0) * exp(-abs(dr) * 15.0) * (1.0 - phase) * smoothstep(0.0, 0.10, phase) * cellWindow;
+    float env = exp(-dr * dr * 220.0);
+    // Normalized C1 Gaussian-enveloped wave derivative (14.8324 = sqrt(220.0), peak ~+-0.86, zero cusp).
+    float dWave = -2.0 * dr * 14.8324 * env * cos(dr * 36.0);
+    float lifeEnv = (1.0 - phase) * smoothstep(0.0, 0.10, phase);
+    float cellWindow = 1.0 - smoothstep(0.20, 0.28, dist);
     vec2 dir = (dist > 1e-4) ? (d / dist) : vec2(0.0);
-    return dir * wave;
+    return dir * (dWave * lifeEnv * cellWindow * smoothstep(0.0, 0.012, dist));
 }
 
 vec2 evalRainRippleGrad(
@@ -298,32 +326,28 @@ vec2 evalRainRippleGrad(
 
     vec2 wrapped = mod(worldXZ, 1024.0);
 
-    // Part 1: cell-contained concentric raindrop rings (near/mid range)
+    // Part 1: Quasi 2 offset layers of gridless hash rings (strictly skipped when rainWetness == 0.0)
     vec2 dropGrad = vec2(0.0);
     float dropFade = 1.0 - smoothstep(14.0, 36.0, worldDist);
-    if (rainWetness > 0.03 && dropFade > 0.001) {
-        vec2 rawDrop = evalRainRippleLayerGrad(wrapped, 1.0, 1024.0, timeSec, vec2(0.0))
-                     + evalRainRippleLayerGrad(wrapped, 1.75, 1792.0, timeSec, vec2(37.0, 19.0));
+    if (rainWetness > 0.001 && dropFade > 0.001) {
+        vec2 rawDrop = evalRainRippleLayerGrad(wrapped, 1.0, 1024.0, timeSec, 0.78, vec2(0.0))
+                     + evalRainRippleLayerGrad(wrapped, 1.75, 1792.0, timeSec, 0.92, vec2(37.5, 19.5));
         float dLen = length(rawDrop);
         if (!isnan(dLen) && !isinf(dLen)) {
             if (dLen > 2.0) {
                 rawDrop *= (2.0 / dLen);
             }
-            dropGrad = rawDrop * (0.15 * rainWetness * smoothstep(0.02, 0.30, puddle) * dropFade);
+            dropGrad = rawDrop * (0.16 * rainWetness * smoothstep(0.02, 0.30, puddle) * dropFade);
         }
     }
 
-    // Part 2: continuous anisotropic wind capillary waves (all distances, exact periodic)
+    // Part 2: continuous anisotropic wind capillary waves via exact analytical periodic gradients
     vec2 wind = vec2(0.8, 0.6) * (timeSec * 0.55);
     vec2 wp1 = wrapped * 0.5 + wind * 0.5;
-    float w1 = specularPeriodicNoise(wp1, 512.0);
-    float w1x = specularPeriodicNoise(wp1 + vec2(0.18, 0.0), 512.0) - w1;
-    float w1z = specularPeriodicNoise(wp1 + vec2(0.0, 0.18), 512.0) - w1;
+    vec2 g1 = wetNoise2DGrad(wp1, 512.0).yz;
     vec2 wp2 = wrapped * 1.0 + wind * 1.15 + vec2(23.0, 47.0);
-    float w2 = specularPeriodicNoise(wp2, 1024.0);
-    float w2x = specularPeriodicNoise(wp2 + vec2(0.16, 0.0), 1024.0) - w2;
-    float w2z = specularPeriodicNoise(wp2 + vec2(0.0, 0.16), 1024.0) - w2;
-    vec2 windGrad = (vec2(w1x, w1z) * 0.6 + vec2(w2x, w2z) * 0.4) * (0.065 * smoothstep(0.04, 0.38, puddle));
+    vec2 g2 = wetNoise2DGrad(wp2, 1024.0).yz;
+    vec2 windGrad = (g1 * (0.18 * 0.6) + g2 * (0.16 * 0.4)) * (0.065 * smoothstep(0.04, 0.38, puddle));
 
     vec2 totalGrad = dropGrad + windGrad;
     float gLen = length(totalGrad);

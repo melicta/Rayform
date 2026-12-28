@@ -197,6 +197,7 @@ public class HybridWorldRenderer {
     private boolean hasSmoothRainWetness = false;
     private float smoothBiomeTemp = 0.65f;
     private float smoothBiomeHum = 0.45f;
+    private float smoothedColdBiomeWeight = 0.0f;
     private boolean hasSmoothBiome = false;
     private boolean tonemapHudActive = false;
     private boolean pendingPostProcessAndPresent = false;
@@ -477,6 +478,7 @@ public class HybridWorldRenderer {
         this.hasSmoothRainWetness = false;
         this.smoothBiomeTemp = 0.65f;
         this.smoothBiomeHum = 0.45f;
+        this.smoothedColdBiomeWeight = 0.0f;
         this.hasSmoothBiome = false;
     }
 
@@ -1012,6 +1014,7 @@ public class HybridWorldRenderer {
             this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
             var biome = level.getBiome(this.eyeBlockPos).value();
             float rawTemp = biome.getBaseTemperature();
+            float coldTarget = Float.isFinite(rawTemp) ? Math.clamp((0.25f - rawTemp) / 0.45f, 0.0f, 1.0f) : 0.0f;
             float targetTemp = Float.isFinite(rawTemp) ? Math.clamp(rawTemp, 0.0f, 1.5f) : 0.65f;
             this.frameContext.biomeHasRain = biome.hasPrecipitation();
             float targetHum = this.frameContext.biomeHasRain
@@ -1020,20 +1023,25 @@ public class HybridWorldRenderer {
             if (!this.hasSmoothBiome || cameraCut || dtSec <= 0.0) {
                 this.smoothBiomeTemp = targetTemp;
                 this.smoothBiomeHum = targetHum;
+                this.smoothedColdBiomeWeight = coldTarget;
                 this.hasSmoothBiome = true;
             } else {
                 float alpha = 1.0f - (float) Math.exp(-dtSec * 0.5);
                 this.smoothBiomeTemp += (targetTemp - this.smoothBiomeTemp) * alpha;
                 this.smoothBiomeHum += (targetHum - this.smoothBiomeHum) * alpha;
+                this.smoothedColdBiomeWeight += (coldTarget - this.smoothedColdBiomeWeight) * alpha;
             }
             this.frameContext.biomeTemperature = this.smoothBiomeTemp;
             this.frameContext.biomeHumidity = this.smoothBiomeHum;
+            this.frameContext.coldBiomeWeight = this.smoothedColdBiomeWeight;
         } else {
             this.frameContext.biomeTemperature = 0.65f;
             this.frameContext.biomeHumidity = 0.0f;
             this.frameContext.biomeHasRain = false;
+            this.frameContext.coldBiomeWeight = 0.0f;
             this.smoothBiomeTemp = 0.65f;
             this.smoothBiomeHum = 0.45f;
+            this.smoothedColdBiomeWeight = 0.0f;
             this.hasSmoothBiome = false;
         }
         if (this.frameContext.isUnderwater && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD && level != null) {
@@ -2511,6 +2519,7 @@ public class HybridWorldRenderer {
         this.entityPartProxyCollector.reset();
         this.smoothBiomeTemp = 0.65f;
         this.smoothBiomeHum = 0.45f;
+        this.smoothedColdBiomeWeight = 0.0f;
         this.hasSmoothBiome = false;
         if (instance == this) {
             instance = null;

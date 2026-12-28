@@ -85,16 +85,25 @@ float unpackSkyLight(float nmAlpha) {
     return fract(nmAlpha) * (16.0 / 15.0);
 }
 
+// Exact normalized C1 analytical AgX hyperbolic sigmoid (Quasi / Blender AgX).
+// Satisfies f(0) = 0, f(x0) = y0, f(1) = 1 with continuous slope s = 2.45 at fulcrum x0 = 10 / 16.5.
 vec3 agxDefaultContrastApprox(vec3 x) {
-    vec3 x2 = x * x;
-    vec3 x4 = x2 * x2;
-    return + 15.5     * x4 * x2
-           - 40.14    * x4 * x
-           + 31.96    * x4
-           - 6.868    * x2 * x
-           + 0.4298   * x2
-           + 0.1191   * x
-           - 0.00232;
+    const float x0 = 10.0 / 16.5;
+    const float y0 = 0.45866;
+    const float s = 2.45;
+    const float pt = 1.5;
+    const float ps = 1.65;
+    const float sx0 = s * x0;
+    const float sx1 = s * (1.0 - x0);
+    float kt = sx0 / pow(max(pow(sx0 / y0, pt) - 1.0, 1e-6), 1.0 / pt);
+    float ks = sx1 / pow(max(pow(sx1 / (1.0 - y0), ps) - 1.0, 1e-6), 1.0 / ps);
+
+    vec3 t = clamp(x, vec3(0.0), vec3(1.0));
+    vec3 dToe = max(vec3(x0) - t, vec3(0.0));
+    vec3 dSh = max(t - vec3(x0), vec3(0.0));
+    vec3 fToe = vec3(y0) - (s * dToe) / pow(vec3(1.0) + pow(max((s * dToe) / kt, vec3(1e-6)), vec3(pt)), vec3(1.0 / pt));
+    vec3 fSh = vec3(y0) + (s * dSh) / pow(vec3(1.0) + pow(max((s * dSh) / ks, vec3(1e-6)), vec3(ps)), vec3(1.0 / ps));
+    return mix(fToe, fSh, greaterThan(t, vec3(x0)));
 }
 
 vec3 agxTonemap(vec3 val) {
@@ -109,11 +118,9 @@ vec3 agxTonemap(vec3 val) {
         -0.0990297440797205, -0.0989611768448433, 1.15107367264116
     );
     const float min_ev = -12.4739311883324;
-    const float max_ev = 4.02606881166759;
 
     val = agx_mat * max(val, vec3(1e-6));
-    val = clamp(log2(val), min_ev, max_ev);
-    val = (val - min_ev) / (max_ev - min_ev);
+    val = clamp((log2(max(val, vec3(1e-6))) - min_ev) / 16.5, 0.0, 1.0);
     val = agxDefaultContrastApprox(val);
     val = agx_mat_inv * val;
     return clamp(val, 0.0, 1.0);
@@ -133,15 +140,13 @@ vec3 agxTonemapScenic(vec3 hdr, bool isOverworld, bool hasSky) {
 
     vec3 col = agxTonemap(safeHdr);
 
-    // Gentle Punchy-Lite look: smooth S-curve with mid-grey slope ~1.04 (zero shadow/highlight clipping)
-    vec3 sCurve = col * col * (3.0 - 2.0 * col);
-    col = mix(col, sCurve, 0.08);
-
-    // Selective saturation crispness for cerulean skies (+8%) and warm sunsets (+6%)
+    // Selective saturation crispness for cerulean skies (+8%) and warm sunsets (+6%),
+    // smoothly tapered toward white so AgX's analytical highlight desaturation stays clean.
     float outLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float hiRoll = 1.0 - smoothstep(0.78, 0.96, outLum);
     float skyMask = clamp((col.b - col.r) * 2.5, 0.0, 1.0);
     float warmMask = clamp((col.r - col.b) * 2.0 * smoothstep(0.05, 0.5, col.g), 0.0, 1.0);
-    float satBoost = 1.0 + 0.08 * skyMask + 0.06 * warmMask;
+    float satBoost = 1.0 + (0.08 * skyMask + 0.06 * warmMask) * hiRoll;
     col = mix(vec3(outLum), col, satBoost);
 
     return clamp(col, 0.0, 1.0);

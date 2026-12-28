@@ -51,7 +51,7 @@ layout (binding = 0) uniform TranslucentUB {
     vec4 TranslucentRainRipple4;// x = rainLevel, y = rippleGridActive, zw = visualSunDir.xz
     mat4 CloudShadowVP;
     vec4 CloudShadowBounds;     // x = originX, y = originZ, z = halfExtent, w = active
-    vec4 TranslucentCloudMeta4; // x = cloudsEnabled, y = camWorldY, zw = (currJitterX / renderW, currJitterY / renderH)
+    vec4 TranslucentCloudMeta4; // x = cloudsEnabled, y = camWorldY, zw = jitterUvOffset
 };
 
 layout (binding = 3) uniform sampler2D Sampler0;
@@ -517,7 +517,7 @@ vec3 evalLightGrid(vec3 posCamRel, vec3 N, bool wrapDiffuse) {
     return accum * ((count > 4u) ? (float(count) * 0.25) : 1.0);
 }
 
-vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 rawN, vec3 Nw, vec3 V, float ssrAlpha, float surfDist) {
+vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 rawN, vec3 Nw, vec3 V, float ssrAlpha, float surfDist, float roughness) {
     if (surfDist > 40.0) return vec3(0.0);
     int totalLights;
     uint count;
@@ -539,7 +539,7 @@ vec3 evalWaterLightGridSpec(vec3 posCamRel, vec3 rawN, vec3 Nw, vec3 V, float ss
         if (dot(Nw, L) <= 0.0) continue;
         float dirW = evalDirectionalEmitterWeight(l.posAndRadius.xyz, -L);
         if (dirW <= 0.001) continue;
-        float ggx = evalWaterSunGGX(Nw, V, L, 0.065);
+        float ggx = evalWaterSunGGX(Nw, V, L, roughness);
         if (ggx <= 0.001) continue;
         float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
@@ -1068,7 +1068,8 @@ void main() {
     vec3 frontBf = sampleFrontBlockFog(uv, surfDist, dimMode, fogMode, isUnderwater);
 
     if (matId == MAT_WATER) {
-        vec3 Nw = evalWaveNormalAnalytical(worldPos, rawN, V, timeSec, surfDist, false);
+        float waterRoughness = 0.036;
+        vec3 Nw = evalWaveNormalAndRoughness(worldPos, rawN, V, timeSec, surfDist, false, waterRoughness);
         if (dimMode == 0 && !isUnderwater && rawN.y > 0.7 && skyLight > 0.65 && surfDist < 18.0 && TranslucentRainRipple4.y > 0.5) {
             vec2 rainRip = evalRainImpactRippleGrad(mod(worldPos.xz, 1024.0), worldPos.y, timeSec, true)
                     * (1.0 - smoothstep(12.0, 17.5, surfDist))
@@ -1138,15 +1139,20 @@ void main() {
         float scatterSun = 0.048 * max(dot(-V, sunDir), 0.0) * sunVis * mix(0.25, 1.0, dayFactor) * mix(0.10, 1.0, dayFactor) * skyCurve;
         vec3 scatterCol = mix(vec3(0.04, 0.48, 0.84), biomeTint, 0.22) * (scatterAmb + scatterSun);
 
-        vec3 rawBg;
-        if (hasFgCloud) {
-            rawBg = (fgT > 0.08)
-                    ? max((bg - frontBf - surfFog.rgb - fgRgb * surfFog.a) / fgT + surfFog.rgb, vec3(0.0))
-                    : vec3(0.0);
-        } else {
-            rawBg = max(bg - frontBf, vec3(0.0));
-        }
-        vec3 litBg = rawBg * waterAbs;
+        vec3 apScatter;
+        float apTrans;
+        evalAerialPerspectiveTranslucent(uv, surfDist, dimMode, fogMode, false, apScatter, apTrans);
+        vec3 waterHaze;
+        float waterFarFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, false, surfDist, cachedOwFarFade, waterHaze);
+
+        vec3 bgNoFront = max(bg - frontBf, vec3(0.0));
+        vec3 rawBg = hasFgCloud
+                ? ((fgT > 0.08) ? max((bgNoFront - surfFog.rgb - fgRgb * surfFog.a) / fgT + surfFog.rgb, vec3(0.0)) : vec3(0.0))
+                : bgNoFront;
+        vec3 bgAirInscatter = (dimMode == 0 && fogMode == 0 && !isUnderwater)
+                ? mix(waterHaze, apScatter * surfFog.a + surfFog.rgb, waterFarFade)
+                : surfFog.rgb;
+        vec3 litBed = max(rawBg - bgAirInscatter, vec3(0.0)) * waterAbs;
         float caustDistFade = 1.0 - smoothstep(20.0, 30.0, surfDist);
         float caustDepth = smoothstep(0.95, 2.60, refrThickness) * exp(-max(refrThickness - 2.60, 0.0) * 0.18) * caustDistFade;
         if (caustDepth > 0.001 && refrDepth < 0.999999 && TranslucentEnvMeta4.z > 0.5 && SunColorAndElev.w > -0.02 && skyLight > 0.01 && dot(SunColorAndElev.rgb, vec3(1.0)) > 0.001) {
@@ -1170,22 +1176,17 @@ void main() {
                 vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
                 vec3 refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
                 vec3 bedWorld = TranslucentCamTime4.xyz + refrBgCamRel;
-                float caust = evalFastWaterCaustics(bedWorld.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * bedWorld.y, timeSec);
-                litBg *= clamp(1.0 + (caust - 0.22) * caustDepth * bgSun * 0.65, 0.80, 1.75);
+                float caustFocusDepth = isHoriz ? subDepth : refrThickness;
+                vec2 caustCoord = bedWorld.xz - (refrSun.xz / max(-refrSun.y, 0.25)) * caustFocusDepth;
+                vec3 caustRgb = evalFastWaterCausticsRgb(caustCoord, caustFocusDepth, timeSec);
+                litBed *= clamp(vec3(1.0) + (caustRgb - vec3(0.22)) * caustDepth * bgSun * 0.65, vec3(0.80), vec3(1.75));
             }
         }
-        vec3 apScatter;
-        float apTrans;
-        evalAerialPerspectiveTranslucent(uv, surfDist, dimMode, fogMode, false, apScatter, apTrans);
-        vec3 waterHaze;
-        float waterFarFade = evalDistanceHorizonFade(uv, surfDist, froxelZ, dimMode, fogMode, sunDir, envFogLin, false, surfDist, cachedOwFarFade, waterHaze);
 
-        // Single-count order without farFade^2 washout:
-        // litBg = bg * waterAbs already carries opaque border fog from HdrOpaqueBg; adding
-        // waterHaze * (1 - waterFarFade) * (1 - waterAbs) yields exact mix(waterHaze, bed * waterAbs, waterFarFade)
-        // across all depths while scatter/reflections/glints receive single-power waterFarFade.
+        // Algebraically closed fog-matched refraction: bgAirInscatter was stripped before
+        // waterAbs & caustics so camera->water fog is never darkened/tinted cyan, then restored cleanly.
         vec3 foggedScatter = mix(waterHaze, (scatterCol * apTrans + apScatter) * surfFog.a + surfFog.rgb, waterFarFade);
-        vec3 litBgFogMatched = litBg + waterHaze * ((1.0 - waterFarFade) * (vec3(1.0) - waterAbs));
+        vec3 litBgFogMatched = litBed + bgAirInscatter;
         vec3 refrCol = mix(foggedScatter, litBgFogMatched, vis);
 
         vec3 R = reflect(-V, Nw);
@@ -1194,7 +1195,8 @@ void main() {
         float cloudTrans = 1.0;
         float voxelSkyVis = 1.0;
         float reflSkyGate = skyGate * smoothstep(-0.08, 0.08, R.y);
-        vec3 foggedRefl = ssr.rgb;
+        vec3 ssrFogged = ssr.rgb * surfFog.a + surfFog.rgb;
+        vec3 foggedRefl = ssrFogged;
         if (ssr.a < 0.99) {
             bool skipRtRefl = (fEst < 0.05) || (surfDist > 76.0);
             vec3 voxRefl = vec3(0.0);
@@ -1227,15 +1229,16 @@ void main() {
                 fallbackCol = voxRefl;
             }
             vec3 foggedFallback = (fallbackCol * apTrans + apScatter) * surfFog.a + surfFog.rgb;
-            foggedRefl = mix(foggedFallback, ssr.rgb, ssr.a);
+            foggedRefl = mix(foggedFallback, ssrFogged, ssr.a);
         }
         vec3 borderFoggedRefl = mix(waterHaze, foggedRefl, waterFarFade);
 
+        float localLightRoughness = max(waterRoughness, 0.055);
         vec3 sunGlint = (dimMode == 0 && dot(SunColorAndElev.rgb, vec3(1.0)) > 0.001 && skyGate > 0.001 && voxelSkyVis > 0.5 && sunVis > 0.001)
-                ? (SunColorAndElev.rgb * (evalWaterSunGGX(Nw, V, sunDir, 0.036) * sunVis * skyGate * cloudTrans * (1.0 - ssr.a) * 1.35))
+                ? (SunColorAndElev.rgb * (evalWaterSunGGX(Nw, V, sunDir, waterRoughness) * sunVis * skyGate * cloudTrans * (1.0 - ssr.a) * 1.35))
                 : vec3(0.0);
-        vec3 dynWaterGlint = evalTranslucentDynamicLightsSpecularMax(camRelPos, Nw, V, 0.065, vec3(1.0), 8u) * (0.28 * (1.0 - ssr.a * 0.70));
-        vec3 foggedGlints = (sunGlint + evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a, surfDist) + dynWaterGlint) * (apTrans * surfFog.a);
+        vec3 dynWaterGlint = evalTranslucentDynamicLightsSpecularMax(camRelPos, Nw, V, localLightRoughness, vec3(1.0), 8u) * (0.28 * (1.0 - ssr.a * 0.70));
+        vec3 foggedGlints = (sunGlint + evalWaterLightGridSpec(camRelPos, rawN, Nw, V, ssr.a, surfDist, localLightRoughness) + dynWaterGlint) * (apTrans * surfFog.a);
         vec3 waterCol = mix(refrCol, borderFoggedRefl, evalWaterFresnel(Nw, V, refrCol, borderFoggedRefl)) + foggedGlints * waterFarFade;
         if (hasFgCloud) {
             waterCol = max(waterCol - surfFog.rgb, vec3(0.0)) * fgT + fgRgb * surfFog.a + surfFog.rgb;

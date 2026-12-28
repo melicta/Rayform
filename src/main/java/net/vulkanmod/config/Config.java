@@ -59,6 +59,7 @@ public class Config {
     public float hybridCloudCoverageBias = 0.0f;
     public float hybridSunAngularScale = 1.8f;
     public boolean hybridCloudShadows = true;
+    public float hybridVolumetricRaysIntensity = 1.5f;
     public boolean hybridAtmoAsync = false;
 
     public String perfHudMode = "OFF";

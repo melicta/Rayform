@@ -64,7 +64,7 @@ void main() {
     float horizKnee = isClassicPalette ? 0.14 : 0.16;
     float tMax = (rd.y >= 0.0)
         ? min(tTop, mix(horizCap, tTop, smoothstep(0.0, horizKnee, rd.y)))
-        : min(tTop, mix(horizCap, 220.0, smoothstep(0.0, 0.5, -rd.y)));
+        : min(tTop, mix(horizCap, 140.0, smoothstep(0.0, 0.45, -rd.y)));
 
     vec3 sky = vec3(0.0);
     if (tMax > 0.0) {
@@ -146,9 +146,9 @@ void main() {
         sky += airglow * nightWeight * trans;
     }
 
-    // Smooth Continuum-inspired overcast cloud-hemisphere coupling when cloudCover > 0.35 or rain > 0,
-    // harmonizing lower-sky scattering with cool overcast cloud bases.
-    float overcastCouple = clamp(smoothstep(0.35, 0.95, cloudCover) * 0.75 + rain * 0.65, 0.0, 1.0);
+    // Smooth Continuum-inspired overcast cloud-hemisphere coupling when cloudCover > 0.58 or rain > 0,
+    // harmonizing lower-sky scattering with cool overcast cloud bases while keeping fair skies crisp blue.
+    float overcastCouple = clamp(smoothstep(0.58, 0.96, cloudCover) * 0.52 + rain * 0.68, 0.0, 1.0);
     if (overcastCouple > 1e-4) {
         float lowerSky = 1.0 - smoothstep(0.0, 0.42, max(rd.y, 0.0));
         float skyLum0 = dot(sky, vec3(0.2126, 0.7152, 0.0722));
@@ -165,8 +165,8 @@ void main() {
     // Smooth C1 nadir darkening below horizon (zero slope at rd.y = 0, no sharp kink).
     if (rd.y < 0.0) {
         float belowH = smoothstep(0.0, 0.35, -rd.y);
-        float nadirScale = mix(0.76, 0.68, overcastH);
-        sky *= mix(vec3(1.0), vec3(0.90, 0.93, 1.00), belowH) * mix(1.0, nadirScale, belowH);
+        float nadirScale = mix(0.64, 0.54, overcastH);
+        sky *= mix(vec3(1.0), vec3(0.84, 0.90, 1.00), belowH) * mix(1.0, nadirScale, belowH);
     }
 
     // Shared golden/blue-hour tint and weather-matched sky/fog palette.

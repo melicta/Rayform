@@ -709,6 +709,15 @@ public abstract class Options {
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.cloudCoverageBias.tooltip"))
                 .setImpact(PerformanceImpact.LOW);
 
+        var volumetricRaysIntensityOption = new RangeOption(
+                Component.translatable("vulkanmod.options.hybrid.volumetricRaysIntensity"),
+                0, 300, 10,
+                v -> v == 0 ? Component.translatable("options.off") : Component.literal(v + "%"),
+                v -> HybridConfig.setVolumetricRaysIntensity(v * 0.01f),
+                () -> Math.clamp(Math.round(HybridConfig.VOLUMETRIC_RAYS_INTENSITY * 100.0f), 0, 300))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.volumetricRaysIntensity.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
         var rtSpecularOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.rtSpecular"),
                 HybridConfig::setRtSpecularEnabled,
@@ -853,7 +862,8 @@ public abstract class Options {
                         skyPaletteOption,
                         dynamicWeatherOption,
                         cloudShadowsOption,
-                        cloudCoverageBiasOption
+                        cloudCoverageBiasOption,
+                        volumetricRaysIntensityOption
                 }),
                 new OptionBlock("", new Option<?>[]{
                         rtModeOption,
