@@ -111,6 +111,7 @@ public class GiManager {
     private final VulkanImage[] prefilterWriteBatch = new VulkanImage[1];
 
     private int frameCounter = 0;
+    private int lastSubOffsetPacked = 0;
     private boolean hasIrcHistory = false;
     private int prevOriginSecX = 0;
     private int prevOriginSecY = 0;
@@ -344,6 +345,7 @@ public class GiManager {
         this.prevOriginSecZ = 0;
         this.prevDimensionMode = EnvironmentState.DIM_OVERWORLD;
         this.frameCounter = 0;
+        this.lastSubOffsetPacked = 0;
     }
 
     public boolean prepareParams(
@@ -620,9 +622,10 @@ public class GiManager {
             this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
 
+            this.lastSubOffsetPacked = this.frameCounter & 3;
             this.paramWriter.reset(preBuf)
                     .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
-                    .putIVec4(0, 0, this.frameCounter, 0)
+                    .putIVec4(0, 0, this.frameCounter, this.lastSubOffsetPacked)
                     .finish(PREFILTER_PARAMS_BYTES);
 
             this.pParamsDesc.setBuffer(preBuf);
@@ -770,5 +773,9 @@ public class GiManager {
 
     public int getGiHeight() {
         return this.giHeight;
+    }
+
+    public int getLastSubOffsetPacked() {
+        return this.lastSubOffsetPacked;
     }
 }

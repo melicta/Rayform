@@ -208,6 +208,9 @@ bool rtTraceDetailedAlphaTestedNear(
     if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || tMax <= max(tMin, 1e-4)) {
         return false;
     }
+    if (alphaMaxDist <= tMin) {
+        return rtTraceDetailedOpaque(originTlas, dir, tMin, tMax, mask, hit);
+    }
 
     rayQueryEXT rq;
     rayQueryInitializeEXT(
@@ -226,6 +229,141 @@ bool rtTraceDetailedAlphaTestedNear(
                     || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
                 rayQueryConfirmIntersectionEXT(rq);
                 continue;
+            }
+            RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
+            if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
+            uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            vec2 uv = rtInterpolateVertexUv(meta, pIdx, b);
+            if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return false;
+    }
+
+    hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
+    hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+    hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
+            ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
+            : 3u;
+
+    vec3 outN = -normalize(dir);
+    if (rtIsEntityHit(hit.customIndex)) {
+        vec3 objFaceN = RT_UNIT_CUBE_FACE_NORMALS[min(hit.primIndex >> 1u, 5u)];
+        mat4x3 objToWorld = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        vec3 worldN = mat3(objToWorld) * objFaceN;
+        float wnLen = length(worldN);
+        if (wnLen > 1e-6) {
+            worldN /= wnLen;
+            outN = (dot(worldN, dir) > 0.0) ? -worldN : worldN;
+        }
+    } else {
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+        vec3 triPos[3];
+        rayQueryGetIntersectionTriangleVertexPositionsEXT(rq, true, triPos);
+        vec3 geoN = cross(triPos[1] - triPos[0], triPos[2] - triPos[0]);
+        float geoLen = length(geoN);
+        if (geoLen > 1e-6) {
+            geoN /= geoLen;
+            outN = (dot(geoN, dir) > 0.0) ? -geoN : geoN;
+        }
+#else
+        if (rtIsValidTerrainCustomIndex(hit.customIndex)) {
+            RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
+            if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
+                RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
+                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint packedAttr = vbuf.words[v0 * 5u + 4u];
+                vec3 n = unpackSnorm4x8(packedAttr).xyz;
+                float nLen = length(n);
+                if (nLen > 1e-4) {
+                    n /= nLen;
+                    outN = (dot(n, dir) > 0.0) ? -n : n;
+                }
+            }
+        }
+#endif
+    }
+    hit.normal = outN;
+    return true;
+}
+
+// Overload with voxelOccupancy leaf-skip: auto-confirms vtype == 2u leaves via L1-resident
+// voxelOccupancy without BDA/atlas fetches, while keeping pixel-exact cutout alpha-testing for
+// wildflowers, grass, iron bars, doors, trapdoors, and cobwebs within alphaMaxDist.
+bool rtTraceDetailedAlphaTestedNear(
+    usampler3D voxelOccupancy,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint mask,
+    sampler2D blockAtlas,
+    float alphaMaxDist,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    out RtHitInfo hit
+) {
+    hit.hitT = tMax;
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
+    hit.primIndex = 0u;
+    hit.bary = vec2(0.0);
+    hit.layer = 3u;
+
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || tMax <= max(tMin, 1e-4)) {
+        return false;
+    }
+    if (alphaMaxDist <= tMin) {
+        return rtTraceDetailedOpaque(originTlas, dir, tMin, tMax, mask, hit);
+    }
+
+    vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, tlas,
+        gl_RayFlagsCullBackFacingTrianglesEXT,
+        mask, originTlas, tMin, dir, tMax
+    );
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            float candT = rayQueryGetIntersectionTEXT(rq, false);
+            if (candT >= alphaMaxDist) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
+            uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            if (!rtIsValidTerrainCustomIndex(cIdx)
+                    || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
+            vec3 candWin = originWin + dir * (candT + 0.001);
+            if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
+                uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                if (candVType == 2u) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                    continue;
+                }
+                if (candVType == 0u) {
+                    vec3 candBackWin = originWin + dir * max(candT - 0.001, tMin);
+                    if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
+                        uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                        if (candBackType == 2u) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                            continue;
+                        }
+                    }
+                }
             }
             RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {

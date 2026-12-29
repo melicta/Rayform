@@ -171,16 +171,16 @@ void main() {
             float cuPathScale = distFade * extCu * (0.55 * cuEffThick) * invMuCu;
             float scatterLobeCu = mix(0.28, 0.10, stormAmt);
 
-            // 6 stratified 3D-Worley-matched cumulus slices (0.18..0.84) along the sun ray to eliminate
-            // oblique sun banding and faithfully resolve cumulus billow detail in both .r and .a.
-            const float SLICE_FRAC[6] = float[6](0.18, 0.31, 0.44, 0.57, 0.70, 0.84);
-            const float SLICE_W[6]    = float[6](0.13, 0.18, 0.21, 0.20, 0.16, 0.12);
+            // 4 stratified 3D-Worley-matched cumulus slices (0.20..0.82) along the sun ray with smooth
+            // bell-shaped height weighting (reusing precomputed pCuMid / cuPre at si == 1, sf == 0.44).
+            const float SLICE_FRAC[4] = float[4](0.20, 0.44, 0.64, 0.82);
+            const float SLICE_W[4]    = float[4](0.23, 0.33, 0.26, 0.18);
             float avgD3D = 0.0;
             float dMidCenter = 0.0;
-            for (int si = 0; si < 6; ++si) {
+            for (int si = 0; si < 4; ++si) {
                 float sf = SLICE_FRAC[si];
                 vec3 pSlice = pCuMid;
-                bool hitSlice = (si == 2);
+                bool hitSlice = (si == 1);
                 if (!hitSlice) {
                     float ts0, ts1;
                     if (intersectCloudSphereM(roCloud, rd, cuBaseR + sf * cuEffThick, ts0, ts1) && ts1 > 0.0) {
@@ -189,7 +189,7 @@ void main() {
                     }
                 }
                 if (hitSlice) {
-                    float covS = (si == 2)
+                    float covS = (si == 1)
                         ? evalCumulusShadowCoverageTap(cuPre, vec2(0.0), cloudNoise2D)
                         : evalCumulusLocalCoverage(
                             pSlice.xz - windL0Dir * (240.0 * sf),
@@ -201,7 +201,7 @@ void main() {
                         cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
                     );
                     avgD3D += dS * SLICE_W[si];
-                    if (si == 2) {
+                    if (si == 1) {
                         dMidCenter = dS;
                     }
                 }
@@ -210,29 +210,36 @@ void main() {
             float tauRays3D = max(cuPathScale * avgD3D, 0.0);
             shadowCuRays = clamp(exp(-tauRays3D), 0.0, 1.0);
 
-            // Derive soft penumbra (.a) heavily weighted toward the 6-slice 3D Worley center plus a tight
-            // 4-tap Worley-matched cross so ground shadows faithfully match cumulus billow edges.
+            // Derive soft penumbra (.a) heavily weighted toward the 4-slice 3D Worley center plus a tight
+            // checkerboard-alternated 2-tap diagonal axis (isotropic under bilinear BSM filtering; skipped
+            // in already-opaque overcast cores where tCenter <= 0.035).
             float tCenter = evalCloudShadowTransmittance(tauRays3D, scatterLobeCu, 0.24);
-            float sliceScale = (dMidCenter > 0.03) ? clamp(avgD3D / dMidCenter, 0.50, 1.20) : 0.82;
-            float tauTapScale = cuPathScale * sliceScale;
+            if (tCenter <= 0.035) {
+                shadowCuSoft = tCenter;
+            } else {
+                float sliceScale = (dMidCenter > 0.03) ? clamp(avgD3D / dMidCenter, 0.50, 1.20) : 0.82;
+                float tauTapScale = cuPathScale * sliceScale;
 
-            const float invSqrt2 = 0.70710678;
-            vec2 dA = (axParCu + axPerpCu) * invSqrt2;
-            vec2 dB = (axParCu - axPerpCu) * invSqrt2;
-            vec2 tapOffs[4] = vec2[4](dA, -dA, dB, -dB);
-            float t4Sum = 0.0;
-            for (int ti = 0; ti < 4; ++ti) {
-                vec2 off = tapOffs[ti];
-                float covT = evalCumulusShadowCoverageTap(cuPre, off, cloudNoise2D);
-                float dT = evalCumulusSliceDensity3D(
-                    covT, 0.44, pCuMid.xz + off, camCloudXZ, weather.advectL0AndL1XZ.xy,
+                const float invSqrt2 = 0.70710678;
+                vec2 tapAxis = ((((px.x ^ px.y) & 1) == 0) ? (axParCu + axPerpCu) : (axParCu - axPerpCu)) * invSqrt2;
+                float covP = evalCumulusShadowCoverageTap(cuPre, tapAxis, cloudNoise2D);
+                float dP = evalCumulusSliceDensity3D(
+                    covP, 0.44, pCuMid.xz + tapAxis, camCloudXZ, weather.advectL0AndL1XZ.xy,
                     weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
                     cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
                 );
-                t4Sum += evalCloudShadowTransmittance(max(tauTapScale * dT, 0.0), scatterLobeCu, 0.24);
+                float covN = evalCumulusShadowCoverageTap(cuPre, -tapAxis, cloudNoise2D);
+                float dN = evalCumulusSliceDensity3D(
+                    covN, 0.44, pCuMid.xz - tapAxis, camCloudXZ, weather.advectL0AndL1XZ.xy,
+                    weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
+                    cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
+                );
+                float t2Avg = 0.5 * (
+                    evalCloudShadowTransmittance(max(tauTapScale * dP, 0.0), scatterLobeCu, 0.24)
+                    + evalCloudShadowTransmittance(max(tauTapScale * dN, 0.0), scatterLobeCu, 0.24)
+                );
+                shadowCuSoft = 0.68 * tCenter + 0.32 * t2Avg;
             }
-            float t4Avg = 0.25 * t4Sum;
-            shadowCuSoft = 0.68 * tCenter + 0.32 * t4Avg;
         }
     }
 
@@ -265,23 +272,19 @@ void main() {
                 tauScaleAc * evalAltocumulusShadowDensityTap(acPre, vec2(0.0), cloudNoise2D),
                 scatterLobeAc, 0.28);
 
-            const float invSqrt2 = 0.70710678;
-            vec2 dA = (axParAc + axPerpAc) * invSqrt2;
-            vec2 dB = (axParAc - axPerpAc) * invSqrt2;
-            float tAc1 = evalCloudShadowTransmittance(
-                tauScaleAc * evalAltocumulusShadowDensityTap(acPre,  dA, cloudNoise2D),
-                scatterLobeAc, 0.28);
-            float tAc2 = evalCloudShadowTransmittance(
-                tauScaleAc * evalAltocumulusShadowDensityTap(acPre, -dA, cloudNoise2D),
-                scatterLobeAc, 0.28);
-            float tAc3 = evalCloudShadowTransmittance(
-                tauScaleAc * evalAltocumulusShadowDensityTap(acPre,  dB, cloudNoise2D),
-                scatterLobeAc, 0.28);
-            float tAc4 = evalCloudShadowTransmittance(
-                tauScaleAc * evalAltocumulusShadowDensityTap(acPre, -dB, cloudNoise2D),
-                scatterLobeAc, 0.28);
-
-            shadowAcSoft = 0.36 * tAc0 + 0.16 * (tAc1 + tAc2 + tAc3 + tAc4);
+            if (tAc0 <= 0.035) {
+                shadowAcSoft = tAc0;
+            } else {
+                const float invSqrt2 = 0.70710678;
+                vec2 acAxis = ((((px.x ^ px.y) & 1) == 0) ? (axParAc + axPerpAc) : (axParAc - axPerpAc)) * invSqrt2;
+                float tAc1 = evalCloudShadowTransmittance(
+                    tauScaleAc * evalAltocumulusShadowDensityTap(acPre,  acAxis, cloudNoise2D),
+                    scatterLobeAc, 0.28);
+                float tAc2 = evalCloudShadowTransmittance(
+                    tauScaleAc * evalAltocumulusShadowDensityTap(acPre, -acAxis, cloudNoise2D),
+                    scatterLobeAc, 0.28);
+                shadowAcSoft = 0.36 * tAc0 + 0.32 * (tAc1 + tAc2);
+            }
         }
     }
 

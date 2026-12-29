@@ -14,7 +14,7 @@ layout (binding = 1) uniform UB1 {
     float FogSkyEnd;
     float FogCloudsEnd;
     float AlphaCutout;
-    vec2 TextureSize;
+    ivec2 TextureSize;
     vec2 TexelSize;
     int UseRgss;
 };
@@ -75,16 +75,17 @@ float evalEmissionMask(uint matId, vec3 texRgb) {
 vec4 sampleTerrainRaw(vec2 uv, float eyeDepth, out float outLod) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
-    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
-    vec2 duTex = du / safePixelSize;
-    vec2 dvTex = dv / safePixelSize;
-    float maxDerivSq = max(dot(duTex, duTex), dot(dvTex, dvTex));
-    outLod = max(0.0, 0.5 * log2(max(maxDerivSq, 1e-12)));
-    // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip pixel-art snap
-    // ALU while keeping unconditional quad derivatives to avoid non-uniform derivative UB.
+    // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip log2 and
+    // pixel-art snap ALU entirely while keeping unconditional quad derivatives before discard.
     if (eyeDepth > 24.0) {
+        outLod = 0.0;
         return textureGrad(Sampler0, uv, du, dv);
     }
+    vec2 texSize = max(vec2(TextureSize), vec2(1.0));
+    vec2 duTex = du * texSize;
+    vec2 dvTex = dv * texSize;
+    float maxDerivSq = max(dot(duTex, duTex), dot(dvTex, dvTex));
+    outLod = max(0.0, 0.5 * log2(max(maxDerivSq, 1e-12)));
     float snapWeight = 1.0;
     if (AlphaCutout > 0.01) {
         // Smoothly disable hard UV snap as cutout texels approach mip 1 so 1px glass streaks and
@@ -94,7 +95,8 @@ vec4 sampleTerrainRaw(vec2 uv, float eyeDepth, out float outLod) {
             return textureGrad(Sampler0, uv, du, dv);
         }
     }
-    vec2 uvTexelCoords = uv / safePixelSize;
+    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
+    vec2 uvTexelCoords = uv * texSize;
     vec2 texelCenter = round(uvTexelCoords) - 0.5;
     vec2 texelOffset = uvTexelCoords - texelCenter;
 
@@ -107,10 +109,13 @@ vec4 sampleTerrainRaw(vec2 uv, float eyeDepth, out float outLod) {
 
 void main() {
     float texLod = 0.0;
-    vec4 texSample = sampleTerrainRaw(texCoord0, currUnjitteredClip.w, texLod);
+    float eyeDepth = currUnjitteredClip.w;
+    vec4 texSample = sampleTerrainRaw(texCoord0, eyeDepth, texLod);
     vec4 albedo = texSample * vertexColor;
     float effCutout = (AlphaCutout > 0.01)
-            ? mix(AlphaCutout, min(AlphaCutout, 0.22), clamp(texLod, 0.0, 1.5) / 1.5)
+            ? ((eyeDepth > 24.0)
+                ? min(AlphaCutout, 0.30)
+                : mix(AlphaCutout, min(AlphaCutout, 0.22), clamp(texLod, 0.0, 1.5) / 1.5))
             : AlphaCutout;
     if (albedo.a < effCutout) {
         discard;

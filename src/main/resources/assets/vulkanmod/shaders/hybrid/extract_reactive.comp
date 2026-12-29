@@ -6,7 +6,7 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform ExtractReactivePC {
-    vec4 jitterAndFlags; // xy = currJitterPx - prevJitterPx, z = hasPrevHistory (>0.5), w = unused
+    vec4 jitterAndFlags; // xy = currJitterPx - prevJitterPx, z = hasPrevHistory (>0.5), w = camMotionSpeed
 } pc;
 
 layout (binding = 0) uniform sampler2D inHdrColor;
@@ -64,8 +64,9 @@ void main() {
     }
     if (isMedTranslucentBand) {
         float motionPx = length(motion * srcSizeF);
-        float moveW = smoothstep(0.10, 1.40, motionPx);
-        float fastBoost = smoothstep(1.20, 4.00, motionPx);
+        float camMoveW = smoothstep(0.002, 0.03, pc.jitterAndFlags.w);
+        float moveW = max(smoothstep(0.10, 1.40, motionPx), camMoveW);
+        float fastBoost = max(smoothstep(1.20, 4.00, motionPx), smoothstep(0.025, 0.08, pc.jitterAndFlags.w));
         float fastReactive = max(a, min(a * 1.25, 0.65));
         float bandW = smoothstep(0.47, 0.51, a) * (1.0 - smoothstep(0.60, 0.64, a));
         a = mix(a, mix(a, fastReactive, fastBoost) * moveW, bandW);

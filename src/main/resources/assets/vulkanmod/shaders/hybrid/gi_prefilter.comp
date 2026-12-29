@@ -18,41 +18,35 @@ layout (binding = 3) uniform sampler2D inGiDiffuseHalf;
 
 layout (binding = 4, r11f_g11f_b10f) uniform writeonly image2D outGiPrefilteredHalf;
 
-const float16_t SPATIAL_W[9] = float16_t[9](
+const float16_t SPATIAL_W[3] = float16_t[3](
     1.0hf,
     0.7788hf, // exp(-1 * 0.25)
-    0.6065hf, // exp(-2 * 0.25)
-    0.4724hf, // unused
-    0.3679hf, // exp(-4 * 0.25)
-    0.2865hf, // exp(-5 * 0.25)
-    0.2231hf, // unused
-    0.1738hf, // unused
-    0.1353hf  // exp(-8 * 0.25)
+    0.6065hf  // exp(-2 * 0.25)
 );
 
-// Compact FP16 12x12 shared-memory tile for 8x8 workgroup + 2px apron
-shared f16vec3 sNorm[144];
-shared float sLinDepth[144]; // FP32 linDepth (negative for sky/OOB)
-shared f16vec3 sRad[144];
-shared uint sMat[144];       // precomputed material class (matClassOf)
+// Compact FP16 10x10 shared-memory tile for 8x8 workgroup + 1px apron
+shared f16vec3 sNorm[100];
+shared float sLinDepth[100]; // FP32 linDepth (negative for sky/OOB)
+shared f16vec3 sRad[100];
+shared uint sMat[100];       // precomputed material class (matClassOf)
 
 void main() {
     ivec2 giSize = params.renderAndGiSize.zw;
     ivec2 renderSize = params.renderAndGiSize.xy;
-    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 2;
-    int localIdx = int(gl_LocalInvocationIndex);
+    ivec2 subOff = ivec2(params.flags.z & 1, (params.flags.z >> 1) & 1);
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 1;
 
-    for (int idx = localIdx; idx < 144; idx += 64) {
-        int ty = idx / 12;
-        int tx = idx - ty * 12;
-        ivec2 p = tileOrigin + ivec2(tx, ty);
+    for (uint idx = gl_LocalInvocationIndex; idx < 100u; idx += 64u) {
+        uint ty = idx / 10u;
+        uint tx = idx - ty * 10u;
+        ivec2 p = tileOrigin + ivec2(int(tx), int(ty));
         if (p.x < 0 || p.y < 0 || p.x >= giSize.x || p.y >= giSize.y) {
             sNorm[idx] = f16vec3(0.0hf);
             sLinDepth[idx] = -1.0;
             sRad[idx] = f16vec3(0.0hf);
             sMat[idx] = 0u;
         } else {
-            ivec2 fullPx = clamp(p * 2, ivec2(0), renderSize - 1);
+            ivec2 fullPx = clamp(p * 2 + subOff, ivec2(0), renderSize - 1);
             float d = texelFetch(gDepth, fullPx, 0).r;
             if (d >= 0.999999) {
                 sNorm[idx] = f16vec3(0.0hf);
@@ -78,9 +72,9 @@ void main() {
         return;
     }
 
-    int cx = int(gl_LocalInvocationID.x) + 2;
-    int cy = int(gl_LocalInvocationID.y) + 2;
-    int cIdx = cy * 12 + cx;
+    int cx = int(gl_LocalInvocationID.x) + 1;
+    int cy = int(gl_LocalInvocationID.y) + 1;
+    int cIdx = cy * 10 + cx;
     float linCenter = sLinDepth[cIdx];
     if (linCenter < 0.0) {
         imageStore(outGiPrefilteredHalf, giPx, vec4(0.0));
@@ -115,8 +109,8 @@ void main() {
     }
     float gradY = 0.0;
     {
-        int idxU = cIdx - 12;
-        int idxD = cIdx + 12;
+        int idxU = cIdx - 10;
+        int idxD = cIdx + 10;
         float maxStep = linCenter * 0.35;
         bool okU = (sLinDepth[idxU] >= 0.0 && sMat[idxU] == centerMatClass
                 && dot(centerN, sNorm[idxU]) >= 0.85hf && abs(sLinDepth[idxU] - linCenter) <= maxStep);
@@ -146,7 +140,7 @@ void main() {
     float nbMax2 = 0.0;
     float nbCnt = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
-        int row = (cy + dy) * 12 + cx;
+        int row = (cy + dy) * 10 + cx;
         for (int dx = -1; dx <= 1; ++dx) {
             int rIdx = row + dx;
             float rDepth = sLinDepth[rIdx];
@@ -196,16 +190,16 @@ void main() {
         cRadH *= float16_t(maxTapEnergy / max(cEnergy, 1e-4));
     }
 
-    // FP32 accumulators (NUM-02): 25 bright FP16 taps must never overflow 65504 to +Inf before division.
+    // FP32 accumulators (NUM-02): bright FP16 taps must never overflow 65504 to +Inf before division.
     vec3 sumRad = vec3(cRadH);
     float sumW = 1.0;
     float invDepthScale = -1.44269504 / (linCenter * 0.14 * slopeFactor);
 
-    // 5x5 edge-aware bilateral prefilter from shared memory
-    for (int dy = -2; dy <= 2; ++dy) {
-        int rowBase = (cy + dy) * 12 + cx;
+    // Tight 3x3 (6x6 full-res) edge-aware bilateral prefilter from shared memory
+    for (int dy = -1; dy <= 1; ++dy) {
+        int rowBase = (cy + dy) * 10 + cx;
         int dy2 = dy * dy;
-        for (int dx = -2; dx <= 2; ++dx) {
+        for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) {
                 continue;
             }

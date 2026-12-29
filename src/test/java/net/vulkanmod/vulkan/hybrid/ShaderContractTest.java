@@ -536,6 +536,29 @@ class ShaderContractTest {
     }
 
     @Test
+    void reblurDualHistoryMomentsUseRgba16fContracts() throws IOException {
+        String svgfTempSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("svgf_temporal.comp")));
+        assertTrue(svgfTempSrc.contains("layout (binding = 12, rgba16f) uniform writeonly image2D outMomentsCurr"),
+                "svgf_temporal.comp must store ReBLUR dual-history moments in RGBA16F");
+        assertFalse(svgfTempSrc.contains("maxAllowedLum"),
+                "svgf_temporal.comp must never clamp current radiance down to stale history");
+
+        String specDenoiseSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("specular_denoise.comp")));
+        assertTrue(specDenoiseSrc.contains("layout (binding = 9, rgba16f) uniform writeonly image2D outSpecMoments"),
+                "specular_denoise.comp must store ReBLUR specular moments in RGBA16F");
+        assertTrue(specDenoiseSrc.contains("passIdx == 2"),
+                "specular_denoise.comp must support 2-pass spatial lobe-footprint filtering");
+
+        String svgfMgrSrc = Files.readString(Path.of("src/main/java/net/vulkanmod/vulkan/hybrid/SvgfDenoiserManager.java"));
+        assertFalse(svgfMgrSrc.contains("VK_FORMAT_R32G32_SFLOAT"),
+                "SvgfDenoiserManager must allocate moments in VK_FORMAT_R16G16B16A16_SFLOAT");
+
+        String specMgrSrc = Files.readString(Path.of("src/main/java/net/vulkanmod/vulkan/hybrid/rt/RtSpecularManager.java"));
+        assertFalse(specMgrSrc.contains("VK_FORMAT_R32G32_SFLOAT"),
+                "RtSpecularManager must allocate specularMoments in VK_FORMAT_R16G16B16A16_SFLOAT");
+    }
+
+    @Test
     void entityLightingHeaderDefinesCanonicalContractsWithoutRayQueryParameterBug() throws IOException {
         Path entityLighting = HYBRID_INCLUDES_DIR.resolve("entity_lighting.glsl");
         assertTrue(Files.isRegularFile(entityLighting), "Missing header: " + entityLighting);
@@ -718,6 +741,43 @@ class ShaderContractTest {
         assertTrue(
                 directSrc.contains("evalRestirLightContribAndPdf("),
                 "direct_lighting.comp must call evalRestirLightContribAndPdf("
+        );
+    }
+
+    @Test
+    void terrainShadersAndPipelineConfigsUseIvec2TextureSize() throws IOException {
+        List<String> terrainShaders = List.of(
+                "terrain_gbuffer.fsh",
+                "terrain_gbuffer_solid.fsh",
+                "shadow_terrain.fsh"
+        );
+        Pattern ivec2TextureSize = Pattern.compile("\\bivec2\\s+TextureSize\\s*;");
+        Pattern vec2TextureSize = Pattern.compile("\\bvec2\\s+TextureSize\\s*;");
+
+        for (String name : terrainShaders) {
+            Path path = HYBRID_SHADERS_DIR.resolve(name);
+            assertTrue(Files.isRegularFile(path), "Missing shader: " + path);
+            String src = stripGlslComments(Files.readString(path));
+            assertTrue(
+                    ivec2TextureSize.matcher(src).find(),
+                    name + " must declare `ivec2 TextureSize;` to match VRenderSystem.setTextureSize() int32 bytes"
+            );
+            assertFalse(
+                    vec2TextureSize.matcher(src).find(),
+                    name + " must not declare `vec2 TextureSize;` (reinterprets int32 atlas dims as subnormal floats)"
+            );
+        }
+
+        Path pipelineConfigs = Path.of("src/main/java/net/vulkanmod/render/shader/PipelineConfigs.java");
+        assertTrue(Files.isRegularFile(pipelineConfigs), "Missing source file: " + pipelineConfigs);
+        String pcSrc = stripGlslComments(Files.readString(pipelineConfigs));
+        assertTrue(
+                Pattern.compile("\\.addUniform\\(\\s*\"ivec2\"\\s*,\\s*\"TextureSize\"\\s*\\)").matcher(pcSrc).find(),
+                "PipelineConfigs.java must declare .addUniform(\"ivec2\", \"TextureSize\")"
+        );
+        assertFalse(
+                Pattern.compile("\\.addUniform\\(\\s*\"vec2\"\\s*,\\s*\"TextureSize\"\\s*\\)").matcher(pcSrc).find(),
+                "PipelineConfigs.java must not declare .addUniform(\"vec2\", \"TextureSize\")"
         );
     }
 

@@ -126,6 +126,25 @@ public class ShadowMap {
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
 
+    // Pre-allocated near-CSM visible section cache reused across intra-section static frames
+    // (zero per-frame allocations; kept separate from far-cascade scratch queues).
+    private StaticQueue<RenderSection>[] nearAreaQueues = new StaticQueue[0];
+    private StaticQueue<RenderSection>[] nearColoredAreaQueues = new StaticQueue[0];
+    private ChunkArea[] nearActiveAreas = new ChunkArea[256];
+    private int nearActiveAreaCount = 0;
+    private boolean nearCacheValid = false;
+    private boolean nearCacheHasColoredGlass = false;
+    private boolean nearCacheCollectColored = false;
+    private int nearCacheCamSecX = Integer.MIN_VALUE;
+    private int nearCacheCamSecY = Integer.MIN_VALUE;
+    private int nearCacheCamSecZ = Integer.MIN_VALUE;
+    private int nearCacheLevelMinY = Integer.MIN_VALUE;
+    private int nearCacheRenderDistance = -1;
+    private int nearCacheGridWidth = -1;
+    private int nearCacheGridHeight = -1;
+    private SectionGrid nearCacheSectionGrid = null;
+    private long nearCacheVoxelChangeGen = Long.MIN_VALUE;
+
     private boolean hasColoredGlassInRange = false;
     private boolean prevHasColoredGlass = false;
     private boolean coloredClearedOnce = false;
@@ -264,6 +283,7 @@ public class ShadowMap {
             this.farActive = false;
             this.lastProxyCount = 0;
             this.lastProxyDataPtr = 0L;
+            clearNearCache();
             clearShadowImagesIfNeeded(!this.clearedForNoSky);
             this.clearedForNoSky = true;
             return;
@@ -345,13 +365,14 @@ public class ShadowMap {
 
                 gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
                         farDist, farZNear, farZFar, this.farShadowView, this.farShadowVP, false,
-                        false, 0.0f, 0.0f, 0.0f);
+                        false, 0.0f, 0.0f, 0.0f, false, 0.0f);
                 this.farShadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
                     beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width);
                     try {
-                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex));
+                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex),
+                                this.activeAreas, this.activeAreaCount, this.areaQueues);
                     } finally {
                         try {
                             vkCmdEndRenderingKHR(cmd);
@@ -403,14 +424,54 @@ public class ShadowMap {
                     }
                 }
             } else {
-                // Cascade 0 (Near, every frame, 4096^2, +-64m)
+                // Cascade 0 (Near, every frame, 2048^2/4096^2, +-64m)
                 // Keep cullBehindCamera = false because irc_update.comp, diffuse_gi_dda.comp, and
                 // rt_specular_half.comp sample Near CSM behind the camera for secondary GI/reflection shadows.
                 // When RT is active, skip entity proxy draws into Near CSM because direct_lighting.comp
                 // traces hardware RT_MASK_ENTITY sun rays against 0-lag post-GBUFFER articulated OBBs.
-                gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                        DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, !this.bakedSkipColored,
-                        false, 0.0f, 0.0f, 0.0f);
+                int camSecX = Mth.floor(camX) >> 4;
+                int camSecY = Mth.floor(camY) >> 4;
+                int camSecZ = Mth.floor(camZ) >> 4;
+                int curRenderDist = worldRenderer.getRenderDistance();
+                long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
+                boolean collectColored = !this.bakedSkipColored;
+                boolean nearCacheHit = this.nearCacheValid
+                        && !this.shadowSunStepped
+                        && sectionGrid == this.nearCacheSectionGrid
+                        && camSecX == this.nearCacheCamSecX
+                        && camSecY == this.nearCacheCamSecY
+                        && camSecZ == this.nearCacheCamSecZ
+                        && levelMinY == this.nearCacheLevelMinY
+                        && curRenderDist == this.nearCacheRenderDistance
+                        && sectionGrid.getGridWidth() == this.nearCacheGridWidth
+                        && sectionGrid.getGridHeight() == this.nearCacheGridHeight
+                        && collectColored == this.nearCacheCollectColored
+                        && curVoxelChangeGen == this.nearCacheVoxelChangeGen;
+                if (nearCacheHit) {
+                    this.hasColoredGlassInRange = this.nearCacheHasColoredGlass;
+                } else {
+                    clearNearCache();
+                    // Cull around section center with +/-8m intra-section margin so camera movement
+                    // anywhere inside (camSecX, camSecY, camSecZ) never misses border shadow casters.
+                    double refCamX = (camSecX << 4) + 8.0;
+                    double refCamY = (camSecY << 4) + 8.0;
+                    double refCamZ = (camSecZ << 4) + 8.0;
+                    gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, refCamX, refCamY, refCamZ,
+                            DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, collectColored,
+                            false, 0.0f, 0.0f, 0.0f, true, 8.0f);
+                    this.nearCacheSectionGrid = sectionGrid;
+                    this.nearCacheCamSecX = camSecX;
+                    this.nearCacheCamSecY = camSecY;
+                    this.nearCacheCamSecZ = camSecZ;
+                    this.nearCacheLevelMinY = levelMinY;
+                    this.nearCacheRenderDistance = curRenderDist;
+                    this.nearCacheGridWidth = sectionGrid.getGridWidth();
+                    this.nearCacheGridHeight = sectionGrid.getGridHeight();
+                    this.nearCacheCollectColored = collectColored;
+                    this.nearCacheVoxelChangeGen = curVoxelChangeGen;
+                    this.nearCacheHasColoredGlass = this.hasColoredGlassInRange;
+                    this.nearCacheValid = true;
+                }
                 int proxyCount = 0;
                 if (!rtActive && proxyCollector != null) {
                     StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
@@ -427,7 +488,8 @@ public class ShadowMap {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
                     beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
                     try {
-                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex));
+                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex),
+                                this.nearActiveAreas, this.nearActiveAreaCount, this.nearAreaQueues);
                         if (!rtActive && proxyCount > 0) {
                             drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
                         }
@@ -455,7 +517,8 @@ public class ShadowMap {
                         beginColoredDynamicRendering(cmd, stack);
                         try {
                             if (!this.bakedSkipColored && this.hasColoredGlassInRange) {
-                                drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ);
+                                drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ,
+                                        this.nearActiveAreas, this.nearActiveAreaCount, this.nearColoredAreaQueues);
                             }
                         } finally {
                             try {
@@ -495,6 +558,7 @@ public class ShadowMap {
         this.clearedForNoSky = false;
         this.lastProxyCount = 0;
         this.lastProxyDataPtr = 0L;
+        clearNearCache();
     }
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
@@ -681,7 +745,8 @@ public class ShadowMap {
             double camX, double camY, double camZ,
             float distance, float zNear, float zFar,
             Matrix4f viewMat, Matrix4f vpMat, boolean collectColored,
-            boolean cullBehindCamera, float camFwdX, float camFwdY, float camFwdZ
+            boolean cullBehindCamera, float camFwdX, float camFwdY, float camFwdZ,
+            boolean writeToNearCache, float camIntraMargin
     ) {
         int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
         int camSecX = Mth.floor(camX) >> 4;
@@ -690,8 +755,8 @@ public class ShadowMap {
 
         final float vm00 = viewMat.m00(), vm01 = viewMat.m01(), vm02 = viewMat.m02();
         final float vm20 = viewMat.m20(), vm21 = viewMat.m21(), vm22 = viewMat.m22();
-        final float halfSpanX = distance * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f;
-        final float halfSpanZ = distance * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f;
+        final float halfSpanX = distance * (Math.abs(vm00) + Math.abs(vm01)) + 16.0f + camIntraMargin;
+        final float halfSpanZ = distance * (Math.abs(vm20) + Math.abs(vm21)) + 16.0f + camIntraMargin;
         final float zMinX = Math.min(-zFar * vm02, -zNear * vm02);
         final float zMaxX = Math.max(-zFar * vm02, -zNear * vm02);
         final float zMinZ = Math.min(-zFar * vm22, -zNear * vm22);
@@ -705,9 +770,11 @@ public class ShadowMap {
         final float m00 = vpMat.m00(), m10 = vpMat.m10(), m20 = vpMat.m20(), m30 = vpMat.m30();
         final float m01 = vpMat.m01(), m11 = vpMat.m11(), m21 = vpMat.m21(), m31 = vpMat.m31();
         final float m02 = vpMat.m02(), m12 = vpMat.m12(), m22 = vpMat.m22(), m32 = vpMat.m32();
-        final float ex = (Math.abs(m00) + Math.abs(m10) + Math.abs(m20)) * 8.0f + 0.001f;
-        final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * 8.0f + 0.001f;
-        final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * 8.0f + 0.001f;
+        final float halfExtent = 8.0f + camIntraMargin;
+        final float clipEps = (camIntraMargin > 0.0f) ? 0.02f : 0.001f;
+        final float ex = (Math.abs(m00) + Math.abs(m10) + Math.abs(m20)) * halfExtent + clipEps;
+        final float ey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * halfExtent + clipEps;
+        final float ez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * halfExtent + clipEps;
 
         final float sdx = this.shadowSunDir.x;
         final float sdy = this.shadowSunDir.y;
@@ -716,7 +783,7 @@ public class ShadowMap {
 
         final double sinSunY = Math.abs(sdy);
         final double cosSunY = Math.sqrt(Math.max(0.0, 1.0 - sinSunY * sinSunY));
-        final double minCasterTopY = camY - (distance * cosSunY + zFar * sinSunY) - 16.0;
+        final double minCasterTopY = camY - (distance * cosSunY + zFar * sinSunY) - 16.0 - camIntraMargin;
         final int minSecY = Math.max(0, (Mth.floor(minCasterTopY) - levelMinY) >> 4);
 
         final int stepX = sdx >= 0.0f ? -1 : 1;
@@ -726,7 +793,11 @@ public class ShadowMap {
         final int startZ = stepZ < 0 ? maxSecZ : minSecZ;
         final int endZ = stepZ < 0 ? minSecZ - 1 : maxSecZ + 1;
 
-        this.activeAreaCount = 0;
+        if (writeToNearCache) {
+            this.nearActiveAreaCount = 0;
+        } else {
+            this.activeAreaCount = 0;
+        }
 
         if (collectColored) {
             this.hasColoredGlassInRange = false;
@@ -777,16 +848,25 @@ public class ShadowMap {
                         continue;
                     }
 
-                    StaticQueue<RenderSection> queue = getQueueForArea(area);
+                    StaticQueue<RenderSection> queue = writeToNearCache
+                            ? getNearQueueForArea(area)
+                            : getQueueForArea(area);
                     if (queue.size() == 0) {
-                        addActiveArea(area);
+                        if (writeToNearCache) {
+                            addNearActiveArea(area);
+                        } else {
+                            addActiveArea(area);
+                        }
                     }
                     queue.add(section);
 
                     if (collectColored) {
                         VoxelSectionData vox = section.getVoxelSectionData();
                         if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
-                            getColoredQueueForArea(area).add(section);
+                            StaticQueue<RenderSection> cQueue = writeToNearCache
+                                    ? getNearColoredQueueForArea(area)
+                                    : getColoredQueueForArea(area);
+                            cQueue.add(section);
                             this.hasColoredGlassInRange = true;
                         }
                     }
@@ -794,21 +874,76 @@ public class ShadowMap {
             }
         }
 
-        for (int i = 1; i < this.activeAreaCount; i++) {
-            ChunkArea key = this.activeAreas[i];
+        ChunkArea[] targetAreas = writeToNearCache ? this.nearActiveAreas : this.activeAreas;
+        int targetCount = writeToNearCache ? this.nearActiveAreaCount : this.activeAreaCount;
+        for (int i = 1; i < targetCount; i++) {
+            ChunkArea key = targetAreas[i];
             var kp = key.getPosition();
             float keyProj = kp.x * sdx + kp.y * sdy + kp.z * sdz;
             int j = i - 1;
             while (j >= 0) {
-                var jp = this.activeAreas[j].getPosition();
+                var jp = targetAreas[j].getPosition();
                 if ((jp.x * sdx + jp.y * sdy + jp.z * sdz) >= keyProj) {
                     break;
                 }
-                this.activeAreas[j + 1] = this.activeAreas[j];
+                targetAreas[j + 1] = targetAreas[j];
                 j--;
             }
-            this.activeAreas[j + 1] = key;
+            targetAreas[j + 1] = key;
         }
+    }
+
+    private StaticQueue<RenderSection> getNearColoredQueueForArea(ChunkArea area) {
+        if (area.index >= this.nearColoredAreaQueues.length) {
+            int newSize = Math.max(area.index + 1, Math.max(64, this.nearColoredAreaQueues.length * 2));
+            this.nearColoredAreaQueues = Arrays.copyOf(this.nearColoredAreaQueues, newSize);
+        }
+        StaticQueue<RenderSection> queue = this.nearColoredAreaQueues[area.index];
+        if (queue == null) {
+            queue = new StaticQueue<>(512);
+            this.nearColoredAreaQueues[area.index] = queue;
+        }
+        return queue;
+    }
+
+    private StaticQueue<RenderSection> getNearQueueForArea(ChunkArea area) {
+        if (area.index >= this.nearAreaQueues.length) {
+            int newSize = Math.max(area.index + 1, Math.max(64, this.nearAreaQueues.length * 2));
+            this.nearAreaQueues = Arrays.copyOf(this.nearAreaQueues, newSize);
+        }
+        StaticQueue<RenderSection> queue = this.nearAreaQueues[area.index];
+        if (queue == null) {
+            queue = new StaticQueue<>(512);
+            this.nearAreaQueues[area.index] = queue;
+        }
+        return queue;
+    }
+
+    private void addNearActiveArea(ChunkArea area) {
+        if (this.nearActiveAreaCount >= this.nearActiveAreas.length) {
+            this.nearActiveAreas = Arrays.copyOf(this.nearActiveAreas, this.nearActiveAreas.length * 2);
+        }
+        this.nearActiveAreas[this.nearActiveAreaCount++] = area;
+    }
+
+    private void clearNearCache() {
+        for (int i = 0; i < this.nearActiveAreaCount; i++) {
+            ChunkArea area = this.nearActiveAreas[i];
+            if (area != null) {
+                if (area.index < this.nearAreaQueues.length && this.nearAreaQueues[area.index] != null) {
+                    this.nearAreaQueues[area.index].clear();
+                }
+                if (area.index < this.nearColoredAreaQueues.length && this.nearColoredAreaQueues[area.index] != null) {
+                    this.nearColoredAreaQueues[area.index].clear();
+                }
+            }
+            this.nearActiveAreas[i] = null;
+        }
+        this.nearActiveAreaCount = 0;
+        this.nearCacheValid = false;
+        this.nearCacheHasColoredGlass = false;
+        this.nearCacheSectionGrid = null;
+        this.nearCacheVoxelChangeGen = Long.MIN_VALUE;
     }
 
     private StaticQueue<RenderSection> getColoredQueueForArea(ChunkArea area) {
@@ -927,8 +1062,12 @@ public class ShadowMap {
         }
     }
 
-    private void drawShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ, IndirectBuffer indirectBuffer) {
-        if (this.activeAreaCount == 0) {
+    private void drawShadowGeometry(
+            Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ,
+            IndirectBuffer indirectBuffer,
+            ChunkArea[] areas, int areaCount, StaticQueue<RenderSection>[] queues
+    ) {
+        if (areaCount == 0) {
             return;
         }
 
@@ -997,14 +1136,17 @@ public class ShadowMap {
                 UBO sectionData = activePipeline.getUBO(2);
                 sectionData.setUseGlobalBuffer(false);
 
-                for (int i = 0; i < this.activeAreaCount; i++) {
-                    ChunkArea area = this.activeAreas[i];
+                for (int i = 0; i < areaCount; i++) {
+                    ChunkArea area = areas[i];
+                    if (area == null || area.index >= queues.length) {
+                        continue;
+                    }
                     DrawBuffers drawBuffers = area.getDrawBuffers();
-                    if (!drawBuffers.hasRenderType(renderType)) {
+                    if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(renderType)) {
                         continue;
                     }
 
-                    StaticQueue<RenderSection> queue = this.areaQueues[area.index];
+                    StaticQueue<RenderSection> queue = queues[area.index];
                     if (queue == null || queue.size() == 0) {
                         continue;
                     }
@@ -1110,8 +1252,11 @@ public class ShadowMap {
         }
     }
 
-    private void drawColoredShadowGeometry(Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ) {
-        if (this.coloredShadowPipeline == null || this.activeAreaCount == 0) {
+    private void drawColoredShadowGeometry(
+            Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ,
+            ChunkArea[] areas, int areaCount, StaticQueue<RenderSection>[] coloredQueues
+    ) {
+        if (this.coloredShadowPipeline == null || areaCount == 0) {
             return;
         }
 
@@ -1146,17 +1291,17 @@ public class ShadowMap {
             UBO sectionData = this.coloredShadowPipeline.getUBO(2);
             sectionData.setUseGlobalBuffer(false);
 
-            for (int i = 0; i < this.activeAreaCount; i++) {
-                ChunkArea area = this.activeAreas[i];
-                if (area.index >= this.coloredAreaQueues.length) {
+            for (int i = 0; i < areaCount; i++) {
+                ChunkArea area = areas[i];
+                if (area == null || area.index >= coloredQueues.length) {
                     continue;
                 }
-                StaticQueue<RenderSection> queue = this.coloredAreaQueues[area.index];
+                StaticQueue<RenderSection> queue = coloredQueues[area.index];
                 if (queue == null || queue.size() == 0) {
                     continue;
                 }
                 DrawBuffers drawBuffers = area.getDrawBuffers();
-                if (!drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
                     continue;
                 }
                 drawBuffers.bindBuffersForShadow(
@@ -1358,6 +1503,7 @@ public class ShadowMap {
             this.coloredShadowImage = null;
         }
         clearAreaQueues();
+        clearNearCache();
     }
 
     public void syncResourcesForRtMode() {

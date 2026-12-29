@@ -160,6 +160,8 @@ public final class RtSpecularManager {
     private final VulkanImage[] denoiseWriteBatch = new VulkanImage[2];
     private final VulkanImage[] spatialReadBatch = new VulkanImage[2];
     private final VulkanImage[] spatialWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] spatial2ReadBatch = new VulkanImage[1];
+    private final VulkanImage[] spatial2WriteBatch = new VulkanImage[1];
     private final VulkanImage[] finalReadBatch = new VulkanImage[1];
     private final VulkanImage[] clearReadBatch = new VulkanImage[5];
 
@@ -210,8 +212,9 @@ public final class RtSpecularManager {
         for (int i = 0; i < 2; i++) {
             this.specularHistory[i] = createClearableTarget(
                     "Hybrid SpecHistory_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+            // ReBLUR dual-history specular moments: vec4(fastLuma, sigma, histLen, filteredHitT) (8 B/px = 0 new VRAM)
             this.specularMoments[i] = createClearableTarget(
-                    "Hybrid SpecMoments_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R32G32_SFLOAT, false);
+                    "Hybrid SpecMoments_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false);
         }
         this.specularFiltered = createClearableTarget(
                 "Hybrid SpecFiltered", this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false);
@@ -950,7 +953,7 @@ public final class RtSpecularManager {
 
             this.tracePipeline.dispatchIndirect(cmd, frameIndex, this.specIndirectArgs.getId(), 0L);
 
-            // 3a. Pass 0: Temporal accumulation into UN-BLURRED specularHistory[writePing] + FP32 moments
+            // 3a. Pass 0: ReBLUR temporal accumulation into UN-BLURRED specularHistory[writePing] + RGBA16F moments
             this.denoiseReadBatch[0] = this.specularRawHalf;
             this.denoiseReadBatch[1] = this.specularHistory[readPing];
             this.denoiseReadBatch[2] = this.specularMoments[readPing];
@@ -978,21 +981,34 @@ public final class RtSpecularManager {
             this.denoisePipeline.pushConstantsInt4(cmd, 0, 0, 0, 0);
             this.denoisePipeline.dispatch(cmd, this.tileCountX, this.tileCountY, 1);
 
-            // 3b. Pass 1: Post-temporal roughness- & variance-guided spatial filter into specularFiltered
-            //     (never feeds spatial blur back into specularHistory[writePing])
+            // 3b. Pass 1 (step = 1): Hit-distance lobe-footprint spatial filter hist[writePing] -> hist[readPing]
+            //     (reuses dead hist[readPing] as scratch; hist[writePing] stays UN-BLURRED for next frame!)
             this.spatialReadBatch[0] = this.specularHistory[writePing];
             this.spatialReadBatch[1] = this.specularMoments[writePing];
-            this.spatialWriteBatch[0] = this.specularFiltered;
+            this.spatialWriteBatch[0] = this.specularHistory[readPing];
             this.spatialWriteBatch[1] = this.specularMoments[readPing];
             VulkanImage.batchTransitionToCompute(stack, cmd, this.spatialReadBatch, this.spatialWriteBatch);
 
             this.dInSpecHistDesc.setImage(this.specularHistory[writePing]);
-            this.dOutSpecHistDesc.setImage(this.specularFiltered);
+            this.dOutSpecHistDesc.setImage(this.specularHistory[readPing]);
             this.dInSpecMomentsDesc.setImage(this.specularMoments[writePing]);
             this.dOutSpecMomentsDesc.setImage(this.specularMoments[readPing]);
 
             this.denoisePipeline.bind(cmd, frameIndex);
-            this.denoisePipeline.pushConstantsInt4(cmd, 1, 0, 0, 0);
+            this.denoisePipeline.pushConstantsInt4(cmd, 1, 1, 0, 0);
+            this.denoisePipeline.dispatch(cmd, this.tileCountX, this.tileCountY, 1);
+
+            // 3c. Pass 2 (step = 2): Lobe-footprint spatial filter hist[readPing] -> specularFiltered
+            //     (constant downstream target, 0 new VRAM, 0 descriptor churn; sharp mirrors early-out)
+            this.spatial2ReadBatch[0] = this.specularHistory[readPing];
+            this.spatial2WriteBatch[0] = this.specularFiltered;
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.spatial2ReadBatch, this.spatial2WriteBatch);
+
+            this.dInSpecHistDesc.setImage(this.specularHistory[readPing]);
+            this.dOutSpecHistDesc.setImage(this.specularFiltered);
+
+            this.denoisePipeline.bind(cmd, frameIndex);
+            this.denoisePipeline.pushConstantsInt4(cmd, 2, 2, 0, 0);
             this.denoisePipeline.dispatch(cmd, this.tileCountX, this.tileCountY, 1);
 
             this.finalReadBatch[0] = this.specularFiltered;

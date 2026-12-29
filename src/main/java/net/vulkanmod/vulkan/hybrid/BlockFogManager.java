@@ -68,7 +68,8 @@ public class BlockFogManager {
 
     private VulkanImage volume;
     private VulkanImage meta;
-    private VulkanImage halfFog;
+    private final VulkanImage[] halfFog = new VulkanImage[2];
+    private int halfFogPing = 0;
 
     private ComputePipeline updatePipeline;
     private StorageBufferDescriptor uParamsDesc;
@@ -91,18 +92,30 @@ public class BlockFogManager {
     private ImageDescriptor mBeerShadowDesc;
     private StorageBufferDescriptor mAtmoParamsDesc;
     private StorageBufferDescriptor mDynLightsDesc;
+    private ImageDescriptor mMotionDesc;
+    private ImageDescriptor mPrevFogDesc;
+    private ImageDescriptor mBlueNoiseDesc;
     private AccelerationStructureDescriptor mTlasDesc;
     private boolean marchPipelineRtEnabled = false;
 
-    private final VulkanImage[] clearReadBatch = new VulkanImage[1];
+    private final VulkanImage[] clearHalfFogBatch = new VulkanImage[2];
+    private final VulkanImage[] clearVolBatch = new VulkanImage[2];
 
     private boolean pendingClear = true;
+    private boolean halfFogNeedsClear = true;
     private boolean halfFogInitialized = false;
+    private boolean halfFogHistoryValid = false;
+    private boolean marchedThisFrame = false;
     private boolean wasBlockFogEnabled = false;
     private boolean hasPrevCell = false;
     private int prevCamCellX;
     private int prevCamCellY;
     private int prevCamCellZ;
+
+    private VulkanImage frameBlueNoise;
+    private float frameJitterDeltaX = 0.0f;
+    private float frameJitterDeltaY = 0.0f;
+    private boolean frameHistoryAllowed = false;
 
     public void init(int renderWidth, int renderHeight, int framesNum) {
         updateDimensions(renderWidth, renderHeight);
@@ -119,9 +132,15 @@ public class BlockFogManager {
         if (HybridConfig.BLOCK_FOG_ENABLED) {
             ensureVolumeImages();
         }
-        this.halfFog = createHalfFog();
+        for (int i = 0; i < 2; i++) {
+            this.halfFog[i] = createHalfFog(i);
+        }
+        this.halfFogPing = 0;
         this.pendingClear = true;
+        this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
+        this.halfFogHistoryValid = false;
+        this.marchedThisFrame = false;
         this.wasBlockFogEnabled = HybridConfig.BLOCK_FOG_ENABLED;
         this.hasPrevCell = false;
     }
@@ -152,9 +171,9 @@ public class BlockFogManager {
         }
     }
 
-    private VulkanImage createHalfFog() {
+    private VulkanImage createHalfFog(int index) {
         return VulkanImage.builder(this.giWidth, this.giHeight)
-                .setName("Hybrid BlockFogHalf")
+                .setName("Hybrid BlockFogHalf_" + index)
                 .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(false)
@@ -183,6 +202,9 @@ public class BlockFogManager {
         this.mBeerShadowDesc = new ImageDescriptor(6, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.mAtmoParamsDesc = new StorageBufferDescriptor(7, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.mDynLightsDesc = new StorageBufferDescriptor(9, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.mMotionDesc = new ImageDescriptor(10, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mPrevFogDesc = new ImageDescriptor(11, "sampler2D", "halfFogPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.mBlueNoiseDesc = new ImageDescriptor(12, "sampler2D", "cloudNoise2D", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         buildMarchPipeline();
     }
 
@@ -193,6 +215,7 @@ public class BlockFogManager {
 
         ComputePipeline.Builder builder = ComputePipeline.builder("block_fog_march")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/block_fog_march.comp")
+                .setPushConstantSize(16)
                 .addStorageBuffer(this.mParamsDesc)
                 .addImageDescriptor(this.mDepthDesc)
                 .addImageDescriptor(this.mVolumeDesc)
@@ -201,7 +224,10 @@ public class BlockFogManager {
                 .addImageDescriptor(this.mVoxelOccDesc)
                 .addImageDescriptor(this.mBeerShadowDesc)
                 .addStorageBuffer(this.mAtmoParamsDesc)
-                .addStorageBuffer(this.mDynLightsDesc);
+                .addStorageBuffer(this.mDynLightsDesc)
+                .addImageDescriptor(this.mMotionDesc)
+                .addImageDescriptor(this.mPrevFogDesc)
+                .addImageDescriptor(this.mBlueNoiseDesc);
         if (useRt) {
             this.mTlasDesc = new AccelerationStructureDescriptor(8, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.mTlasDesc);
@@ -243,11 +269,19 @@ public class BlockFogManager {
         if (newGiW == this.giWidth && newGiH == this.giHeight) {
             return;
         }
-        this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
+        for (int i = 0; i < 2; i++) {
+            this.halfFog[i] = HybridResourceUtil.freeImage(this.halfFog[i]);
+        }
         this.giWidth = newGiW;
         this.giHeight = newGiH;
-        this.halfFog = createHalfFog();
+        for (int i = 0; i < 2; i++) {
+            this.halfFog[i] = createHalfFog(i);
+        }
+        this.halfFogPing = 0;
+        this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
+        this.halfFogHistoryValid = false;
+        this.marchedThisFrame = false;
     }
 
     public void recreateForFrames(int framesNum) {
@@ -255,31 +289,64 @@ public class BlockFogManager {
 
     public void resetHistory() {
         this.pendingClear = true;
+        this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
+        this.halfFogHistoryValid = false;
+        this.marchedThisFrame = false;
+        this.halfFogPing = 0;
         this.hasPrevCell = false;
         this.prevCamCellX = 0;
         this.prevCamCellY = 0;
         this.prevCamCellZ = 0;
     }
 
+    /**
+     * Supplies per-frame blue-noise, jitter delta, and history validity for {@code block_fog_march.comp}.
+     * Called once per frame before Window B with zero allocations.
+     */
+    public void prepareMarchFrame(
+            VulkanImage blueNoiseImg,
+            float jitterDeltaX,
+            float jitterDeltaY,
+            boolean historyAllowed
+    ) {
+        this.frameBlueNoise = blueNoiseImg;
+        this.frameJitterDeltaX = Float.isFinite(jitterDeltaX) ? jitterDeltaX : 0.0f;
+        this.frameJitterDeltaY = Float.isFinite(jitterDeltaY) ? jitterDeltaY : 0.0f;
+        this.frameHistoryAllowed = historyAllowed;
+    }
+
+    /**
+     * Flips the {@code halfFog[2]} ping-pong index after downstream composite and translucent passes
+     * have finished reading the current frame's {@link #getHalfFog()}.
+     */
+    public void commitFrame() {
+        if (this.marchedThisFrame) {
+            this.halfFogPing = 1 - this.halfFogPing;
+            this.halfFogHistoryValid = true;
+            this.marchedThisFrame = false;
+        }
+    }
+
     public boolean isVolumeActive() {
         return HybridConfig.BLOCK_FOG_ENABLED
                 && this.volume != null
                 && this.meta != null
-                && this.halfFog != null
+                && this.halfFog[0] != null
+                && this.halfFog[1] != null
                 && this.updatePipeline != null
                 && this.marchPipeline != null;
     }
 
     public boolean isMarchReady() {
-        return this.halfFog != null && this.marchPipeline != null;
+        return this.halfFog[0] != null && this.halfFog[1] != null && this.marchPipeline != null;
     }
 
     /**
-     * Performs one-time / teleport clears upfront before Window A.
+     * Performs one-time / teleport / reset clears upfront before Window A.
      * <ul>
-     *     <li>When {@code BLOCK_FOG_ENABLED} is {@code false}, zero-clears {@code halfFog} once
-     *         and transitions it to {@code SHADER_READ_ONLY_OPTIMAL}.</li>
+     *     <li>Always clears both {@code halfFog[0]} and {@code halfFog[1]} to zero and transitions
+     *         both to {@code SHADER_READ_ONLY_OPTIMAL} on init, resize, reset, teleport, or disable.</li>
      *     <li>When {@code BLOCK_FOG_ENABLED} is {@code true}, clears {@code volume} and {@code meta}
      *         if {@code pendingClear} or teleport threshold is hit, leaving them in {@code GENERAL}
      *         so the Window A pre-barrier synchronizes {@code TRANSFER_WRITE -> COMPUTE READ|WRITE}.</li>
@@ -290,22 +357,19 @@ public class BlockFogManager {
             int camCellX, int camCellY, int camCellZ
     ) {
         SharedDummyResources.ensureCleared(cmd);
-        if (this.halfFog == null) {
+        this.marchedThisFrame = false;
+        if (this.halfFog[0] == null || this.halfFog[1] == null) {
             return;
         }
         if (!HybridConfig.BLOCK_FOG_ENABLED) {
             if (this.wasBlockFogEnabled) {
+                this.halfFogNeedsClear = true;
                 this.halfFogInitialized = false;
+                this.halfFogHistoryValid = false;
                 this.wasBlockFogEnabled = false;
             }
-            if (!this.halfFogInitialized) {
-                try (MemoryStack stack = stackPush()) {
-                    batchTransitionToGeneralForClear(cmd, stack, this.halfFog);
-                    clearImage(cmd, stack, this.halfFog, 0.0f);
-                    this.clearReadBatch[0] = this.halfFog;
-                    VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
-                }
-                this.halfFogInitialized = true;
+            if (this.halfFogNeedsClear || !this.halfFogInitialized) {
+                clearBothHalfFog(cmd);
             }
             return;
         }
@@ -321,6 +385,8 @@ public class BlockFogManager {
             int dz = Math.abs(camCellZ - this.prevCamCellZ);
             if (dx > TELEPORT_CELLS || dy > TELEPORT_CELLS || dz > TELEPORT_CELLS) {
                 this.pendingClear = true;
+                this.halfFogNeedsClear = true;
+                this.halfFogHistoryValid = false;
             }
         }
         this.prevCamCellX = camCellX;
@@ -328,14 +394,34 @@ public class BlockFogManager {
         this.prevCamCellZ = camCellZ;
         this.hasPrevCell = true;
 
+        if (this.halfFogNeedsClear) {
+            clearBothHalfFog(cmd);
+        }
+
         if (this.pendingClear) {
             try (MemoryStack stack = stackPush()) {
-                batchTransitionToGeneralForClear(cmd, stack, this.volume, this.meta);
+                this.clearVolBatch[0] = this.volume;
+                this.clearVolBatch[1] = this.meta;
+                batchTransitionToGeneralForClear(cmd, stack, this.clearVolBatch, 2);
                 clearImage(cmd, stack, this.volume, 0.0f);
                 clearImage(cmd, stack, this.meta, 0);
             }
             this.pendingClear = false;
         }
+    }
+
+    private void clearBothHalfFog(VkCommandBuffer cmd) {
+        try (MemoryStack stack = stackPush()) {
+            this.clearHalfFogBatch[0] = this.halfFog[0];
+            this.clearHalfFogBatch[1] = this.halfFog[1];
+            batchTransitionToGeneralForClear(cmd, stack, this.clearHalfFogBatch, 2);
+            clearImage(cmd, stack, this.halfFog[0], 0.0f);
+            clearImage(cmd, stack, this.halfFog[1], 0.0f);
+            VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearHalfFogBatch);
+        }
+        this.halfFogNeedsClear = false;
+        this.halfFogInitialized = true;
+        this.halfFogHistoryValid = false;
     }
 
     public void dispatchVolumeUpdate(
@@ -435,15 +521,24 @@ public class BlockFogManager {
                 : (atmosphereManager != null && atmosphereManager.getDummyWhiteBsm() != null
                         ? atmosphereManager.getDummyWhiteBsm()
                         : SharedDummyResources.getWhite2D());
+        VulkanImage motionImg = gbuffer.getMotion() != null
+                ? gbuffer.getMotion()
+                : SharedDummyResources.getBlack2D();
+        VulkanImage blueNoiseImg = this.frameBlueNoise != null
+                ? this.frameBlueNoise
+                : SharedDummyResources.getWhite2D();
         this.mParamsDesc.setBuffer(paramsBuf);
         this.mDepthDesc.setImage(gbuffer.getDepth());
         this.mVolumeDesc.setImage(volImg);
-        this.mOutFogDesc.setImage(this.halfFog);
+        this.mOutFogDesc.setImage(this.halfFog[this.halfFogPing]);
         this.mShadowDesc.setImage(shadowMap.getDepthImage());
         this.mVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
         this.mBeerShadowDesc.setImage(bsmImg);
         this.mAtmoParamsDesc.setBuffer(atmoBuf);
         this.mDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+        this.mMotionDesc.setImage(motionImg);
+        this.mPrevFogDesc.setImage(this.halfFog[1 - this.halfFogPing]);
+        this.mBlueNoiseDesc.setImage(blueNoiseImg);
         if (this.mTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -453,10 +548,20 @@ public class BlockFogManager {
             this.mTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
         }
 
+        boolean historyValid = this.halfFogHistoryValid && this.frameHistoryAllowed;
         int gx = HybridResourceUtil.divUp(this.giWidth, 8);
         int gy = HybridResourceUtil.divUp(this.giHeight, 8);
-        this.marchPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+        this.marchPipeline.bind(cmd, frameIndex);
+        this.marchPipeline.pushConstantsFloat4(
+                cmd,
+                historyValid ? this.frameJitterDeltaX : 0.0f,
+                historyValid ? this.frameJitterDeltaY : 0.0f,
+                historyValid ? 1.0f : 0.0f,
+                0.0f
+        );
+        this.marchPipeline.dispatch(cmd, gx, gy, 1);
         this.halfFogInitialized = true;
+        this.marchedThisFrame = true;
     }
 
     private static StorageBuffer resolveAtmoParams(AtmosphereManager atmosphereManager, int frameIndex) {
@@ -502,9 +607,9 @@ public class BlockFogManager {
      * immediately before {@code vkCmdClearColorImage} (one-time init / teleport only).
      */
     private static void batchTransitionToGeneralForClear(VkCommandBuffer cmd, MemoryStack stack,
-                                                         VulkanImage... images) {
-        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(images.length, stack);
-        for (int i = 0; i < images.length; i++) {
+                                                         VulkanImage[] images, int count) {
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(count, stack);
+        for (int i = 0; i < count; i++) {
             VulkanImage image = images[i];
             int oldLayout = image.getCurrentLayout();
             // PA-03: canonical source scope (SHADER_READ_ONLY includes VERTEX_SHADER for
@@ -544,7 +649,11 @@ public class BlockFogManager {
     }
 
     public VulkanImage getHalfFog() {
-        return this.halfFog;
+        return this.halfFog[this.halfFogPing];
+    }
+
+    public VulkanImage getHalfFogPrev() {
+        return this.halfFog[1 - this.halfFogPing];
     }
 
     public VulkanImage getDummyVolume3D() {
@@ -556,6 +665,11 @@ public class BlockFogManager {
         this.marchPipeline = HybridResourceUtil.cleanUpPipeline(this.marchPipeline);
         this.volume = HybridResourceUtil.freeImage(this.volume);
         this.meta = HybridResourceUtil.freeImage(this.meta);
-        this.halfFog = HybridResourceUtil.freeImage(this.halfFog);
+        for (int i = 0; i < 2; i++) {
+            this.halfFog[i] = HybridResourceUtil.freeImage(this.halfFog[i]);
+        }
+        this.frameBlueNoise = null;
+        this.halfFogHistoryValid = false;
+        this.marchedThisFrame = false;
     }
 }

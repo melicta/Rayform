@@ -21,7 +21,7 @@ public class PipelineConfigs {
                                                                   .addUniform("float", "FogSkyEnd")
                                                                   .addUniform("float", "FogCloudsEnd")
                                                                   .addUniform("float", "AlphaCutout")
-                                                                  .addUniform("vec2", "TextureSize")
+                                                                  .addUniform("ivec2", "TextureSize")
                                                                   .addUniform("vec2", "TexelSize")
                                                                   .addUniform("int", "UseRgss")
                                                                   .build();

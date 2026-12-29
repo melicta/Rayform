@@ -90,6 +90,30 @@ vec3 sampleCosineHemisphere(vec3 n, float u1, float u2) {
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
 }
 
+// Burley (2020) hash-based Owen scrambling + 2D Sobol QMC sequence (pure uint ALU).
+uint laineKarrasPerm(uint x, uint seed) {
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+
+uint owenScramble(uint x, uint seed) {
+    return bitfieldReverse(laineKarrasPerm(bitfieldReverse(x), seed));
+}
+
+uint sobolDim1(uint idx) {
+    uint res = 0u;
+    for (uint v = 0x80000000u; idx != 0u; idx >>= 1u, v ^= v >> 1u) {
+        if ((idx & 1u) != 0u) {
+            res ^= v;
+        }
+    }
+    return res;
+}
+
 vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
     // Solid voxels store vec4(0.0) in inIrc and air voxels store vec4(rad, 1.0),
     // so hardware trilinear filtering + alpha normalization discards solid corners in 1 fetch.
@@ -412,7 +436,7 @@ float evalDistantSourceSunVis(
     if (length(hitCamRel.xz) < tlasRadius - 16.0) {
         return rtIsOccludedOpaque(
             originTlas + rayDir * hitT + surfN * 0.12, sunDir,
-            0.05, 192.0, RT_MASK_SOLID) ? 0.0 : 1.0;
+            0.05, 96.0, RT_MASK_SOLID) ? 0.0 : 1.0;
     }
     return (dot(primaryN, sunDir) <= 0.0) ? 0.0 : min(0.25, skyLight * 0.35);
 }
@@ -601,18 +625,20 @@ vec3 traceDiffuseRay(
             ? rayOrigin
             : (camRelPos + N * rtNBias + toCam * camPull);
     vec3 originTlas = rtOriginCamRel + params.tlasCamOffset.xyz;
-    float rtTmax = (camDist < 48.0 || camDist >= 96.0) ? 96.0 : 64.0;
+    float rtTmax = (camDist < 48.0) ? 96.0 : 64.0;
     bool distantSource = (camDist > 96.0);
     RtHitInfo hit;
     bool didHitRt = (camDist < 48.0)
-            ? rtTraceDetailedAlphaTestedNear(originTlas, rayDir, rtTMin, rtTmax,
-                    RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, blockAtlas, 16.0, hit)
+            ? rtTraceDetailedAlphaTestedNear(
+                    voxelOccupancy, originTlas, rayDir, rtTMin, rtTmax,
+                    RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, blockAtlas, 8.0,
+                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, hit)
             : rtTraceDetailedOpaque(originTlas, rayDir, rtTMin, rtTmax,
                     RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
     if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u && camDist < 36.0) {
         rayTint *= rtEvalColoredGlassTransmittance(
             voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, rtTMin, didHitRt ? hit.hitT : rtTmax,
-            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.82);
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.82, 2, 1);
     }
     if (!didHitRt) {
         vec3 endWin = rtOriginCamRel + rayDir * min(rtTmax * 0.95, 64.0) + params.voxelCamOffset.xyz;
@@ -951,7 +977,8 @@ void main() {
 
     ivec2 renderSize = params.renderAndGiSize.xy;
     int frameCounter = params.voxelOriginMod.w;
-    ivec2 fullPx = clamp(giPx * 2, ivec2(0), renderSize - 1);
+    ivec2 subOff = ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
+    ivec2 fullPx = clamp(giPx * 2 + subOff, ivec2(0), renderSize - 1);
 
     float depth = texelFetch(gDepth, fullPx, 0).r;
     if (depth >= 0.999999) {
@@ -972,24 +999,26 @@ void main() {
     vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, fullUV, depth);
 
     uint rng = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ uint(frameCounter) * 14293u ^ 0x9e3779b9u);
-    // Isotropic 512x512 blue noise (.b channel of cloudNoise2D) + R2 Cranley-Patterson temporal shift
-    // (eliminates diagonal IGN rank-1 lattice stripes; falls back to pixel-hashed R2 if 1x1 dummy bound).
-    float bn1;
-    float bn2;
+    // Burley (2020) per-pixel Owen-scrambled 2D Sobol QMC sampling:
+    // Every giPx's temporal sequence over 2/4/8/16/.../256 frames is an exact 2D (0,2)-net on
+    // the cosine hemisphere, while adjacent pixels have independent Owen tree scrambles seeded
+    // from giPx + spatial blue-noise rank (never a uniform Cranley-Patterson shift).
+    uint bnSeed = 0u;
     if (textureSize(blueNoiseTex, 0).x > 1) {
-        bn1 = texelFetch(blueNoiseTex, giPx & 511, 0).b;
-        bn2 = texelFetch(blueNoiseTex, (giPx + ivec2(257, 131)) & 511, 0).b;
-    } else {
-        uint pxSeed = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ 0x9e3779b9u);
-        bn1 = nextRand(pxSeed);
-        bn2 = nextRand(pxSeed);
+        bnSeed = uint(texelFetch(blueNoiseTex, giPx & 511, 0).b * 65535.0 + 0.5);
     }
-    float phaseF = float(frameCounter & 1023);
-    float u1 = fract(bn1 + fract(phaseF * 0.7548776662));
-    float u2 = fract(bn2 + fract(phaseF * 0.5698402910));
+    uint pxBase = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u ^ (bnSeed * 2654435761u) ^ 0x9e3779b9u);
+    uint pxSeed0 = hashUint(pxBase ^ 0x85ebca6bu);
+    uint pxSeed1 = hashUint(pxBase ^ 0xc2b2ae35u);
+    uint pxSeed2 = hashUint(pxBase ^ 0x27d4eb2fu);
+    uint sIdx = owenScramble(uint(frameCounter) & 255u, pxSeed0) & 255u;
+    uint sobolX = bitfieldReverse(sIdx);
+    uint sobolY = sobolDim1(sIdx);
+    float u1 = float(owenScramble(sobolX, pxSeed1) >> 8u) * (1.0 / 16777216.0);
+    float u2 = float(owenScramble(sobolY, pxSeed2) >> 8u) * (1.0 / 16777216.0);
 
-    // 1 stratified QMC cosine hemisphere ray per half-res GI pixel (R2 + IGN,
-    // denoised by 5x5 bilateral prefilter + 64-frame SVGF temporal + 3-pass A-Trous).
+    // 1 stratified Owen-scrambled 2D Sobol cosine hemisphere ray per half-res GI pixel
+    // (denoised by tight 3x3 bilateral prefilter + SVGF temporal + 3-pass A-Trous).
     vec3 avgRad = traceDiffuseRay(camRelPos, N, matId, skyLight, fullPx, renderSize, u1, u2, nextRand(rng), rng);
     float nightVision = getNightVisionScale();
     if (nightVision > 0.001) {

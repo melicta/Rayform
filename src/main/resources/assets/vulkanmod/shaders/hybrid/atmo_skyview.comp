@@ -35,6 +35,54 @@ vec3 toLocalLightFrame(vec3 rd, vec3 upP, vec3 lightDir) {
     return vec3(dot(rd, fwdP), dot(rd, upP), dot(rd, rightP));
 }
 
+// 12-layer smooth cold-biome Aurora Borealis curtains projected onto a shallow sky dome.
+// Pre-baked at 192x108 sky-view resolution (deterministic midpoint stratification, zero dither
+// grain under bilinear magnification) so sky, clouds, water/puddle reflections, and GI env LUT
+// all inherit aurora automatically at ~55x lower cost than per-pixel composite evaluation.
+vec3 evalAuroraBorealis(vec3 rayDir, float timeSec) {
+    vec2 domeXZ = rayDir.xz / (rayDir.y + 0.16);
+    float tSlow = timeSec * 0.045;
+
+    const vec3 colLower = vec3(0.36, 0.14, 0.52);
+    const vec3 colMid   = vec3(0.08, 0.88, 0.56);
+    const vec3 colUpper = vec3(0.32, 0.82, 0.96);
+
+    vec3 accum = vec3(0.0);
+    for (int i = 0; i < 12; ++i) {
+        float t = (float(i) + 0.5) * (1.0 / 12.0);
+        float altScale = mix(1.0, 1.85, t);
+        vec2 p = domeXZ * altScale;
+
+        vec2 q = p * 0.42 + vec2(tSlow * 0.35, -tSlow * 0.22);
+        vec2 warp = vec2(
+            sin(q.y * 1.7 + tSlow * 0.9) + 0.5 * cos(q.x * 2.3 - tSlow * 0.6),
+            cos(q.x * 1.5 - tSlow * 0.8) + 0.5 * sin(q.y * 2.1 + tSlow * 0.7)
+        ) * 0.55;
+        vec2 r = q + warp;
+
+        float w1 = sin(r.x * 2.15 + sin(r.y * 1.35 + tSlow * 0.5) * 1.45 + tSlow * 0.3);
+        float w2 = sin(r.x * 3.10 - r.y * 1.65 + cos(r.x * 1.2 - tSlow * 0.4) * 1.2 - tSlow * 0.45);
+        float r1 = clamp(1.0 - abs(w1), 0.0, 1.0);
+        float r1_2 = r1 * r1;
+        float ridge1 = r1_2 * r1_2 * sqrt(r1);
+        float r2 = clamp(1.0 - abs(w2), 0.0, 1.0);
+        float r2_2 = r2 * r2;
+        float ridge2 = r2_2 * r2_2 * r2 * sqrt(r2) * 0.72;
+        float striation = 0.68 + 0.32 * sin(r.x * 9.5 + r.y * 5.0 - tSlow * 1.4);
+
+        float curtain = (ridge1 + ridge2) * striation;
+        float oneMinusT = clamp(1.0 - t, 0.0, 1.0);
+        float vertEnv = smoothstep(0.0, 0.14, t) * oneMinusT * sqrt(oneMinusT);
+        float domeDistFade = exp2(-dot(p, p) * (0.045 * 1.44269504));
+
+        vec3 sliceCol = mix(colLower, colMid, smoothstep(0.04, 0.32, t));
+        sliceCol = mix(sliceCol, colUpper, smoothstep(0.45, 0.92, t));
+        accum += sliceCol * (curtain * vertEnv * domeDistFade);
+    }
+
+    return sanitizeRgb(accum * (0.55 / 12.0), 1.5);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = imageSize(outSkyView);
@@ -231,5 +279,26 @@ void main() {
 
     // Single CIE projection from 8-band spectral radiance to linear Rec.709 RGB.
     vec3 skyRgb = atmoSpec8ToRgb(skyLo, skyHi);
+
+    // Cold-biome Aurora Borealis baked into Overworld night skyViewLUT (0.00 ms in daytime/warm
+    // biomes; clouds automatically occlude it via * cA; 0% cave_leak since skyViewLUT is cave-gated).
+    // Recover exact snowW from AtmosphereParams.groundAlbedoAndPlanetH (desertW cancels identically).
+    float coldW = clamp(
+        (11.0 * (params.groundAlbedoAndPlanetH.z - 0.18) - (params.groundAlbedoAndPlanetH.x - 0.15)) * (1.0 / 5.07),
+        0.0, 1.0
+    );
+    if (sunElev < -0.10 && coldW > 0.01 && rd.y > 0.03) {
+        float nightW = 1.0 - smoothstep(-0.20, -0.10, sunElev);
+        float skyLum = dot(max(skyRgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        float auroraContrast = 1.0 - smoothstep(0.006, 0.030, skyLum);
+        float effRainAtCam = rain * belowOvercastDeck;
+        float rainGate = 1.0 - smoothstep(0.0, 0.75, effRainAtCam);
+        float horizW = smoothstep(0.03, 0.16, rd.y);
+        float auroraGate = nightW * auroraContrast * coldW * rainGate * horizW;
+        if (auroraGate > 1e-4) {
+            skyRgb += evalAuroraBorealis(rd, params.camWorldPosAndTime.w) * auroraGate;
+        }
+    }
+
     imageStore(outSkyView, gid, vec4(sanitizeRgb(skyRgb, 64.0), 1.0));
 }

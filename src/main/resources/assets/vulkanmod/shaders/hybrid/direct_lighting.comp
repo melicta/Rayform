@@ -988,13 +988,14 @@ void main() {
 
     float sunVis = 0.0;
     vec3 sunIrradiance = vec3(0.0);
-    if (sunTerm > 0.0 && params.sunColorAndIntensity.w > 0.001) {
+    float sunInt = params.sunColorAndIntensity.w;
+    if (sunTerm > 0.0 && sunInt > 0.001) {
         vec3 sunColorTint;
         bool testedEntityRt = false;
         sunVis = sampleShadowTent5x5(camRelPos, N, sunDir, skyLight, matId, sunColorTint, testedEntityRt);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
         uint rtFlagsSun = uint(params.tlasCamOffset.w + 0.5);
-        if (!testedEntityRt && camDist < 72.0 && sunVis > 0.01 && (rtFlagsSun & RT_FLAG_ACTIVE) != 0u
+        if (!testedEntityRt && camDist < 48.0 && sunInt > 0.12 && sunVis > 0.01 && (rtFlagsSun & RT_FLAG_ACTIVE) != 0u
                 && (rtFlagsSun & RT_FLAG_FULL_SUN) == 0u && (rtFlagsSun & RT_FLAG_HAS_ENTITIES) != 0u) {
             bool backlitLeaf = (matId == 2u || matId == 5u) && dot(N, sunDir) <= 0.0;
             vec3 entRayOrigin = camRelPos + params.tlasCamOffset.xyz
@@ -1030,7 +1031,7 @@ void main() {
         // 5-tap screen-space contact shadows for crisp foot/corner grounding (zero silhouette halos or flat-floor acne).
         // Skip on entities (matId 8u/9u): sunIrradiance bypasses SVGF, so temporally jittered 1-spp contact
         // shadows flicker on moving limbs/feet, while terrain pixels (matId == 1u) still receive crisp foot shadows.
-        if (sunVis > 0.01 && camDist < 24.0 && matId != 2u && matId != 5u && !isEntityMat(matId) && sunNdotL > 0.05) {
+        if (sunVis > 0.01 && sunInt > 0.12 && camDist < 24.0 && matId != 2u && matId != 5u && !isEntityMat(matId) && sunNdotL > 0.05) {
             // Deterministic spatial dither (no frame-varying offset) because sunIrradiance bypasses SVGF.
             float contactJitter = ignHash(vec2(px));
             float minDiff = max(0.015, camDist * 0.0015);

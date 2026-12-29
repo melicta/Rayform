@@ -325,6 +325,23 @@ public class UpscalerManager {
             float fovVerticalRad,
             boolean cameraCut
     ) {
+        upscale(cmd, frameIndex, gbuffer, hdrColor, jitterX, jitterY,
+                jitterDeltaX, jitterDeltaY, fovVerticalRad, cameraCut, 0.0f);
+    }
+
+    public void upscale(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VulkanImage hdrColor,
+            float jitterX,
+            float jitterY,
+            float jitterDeltaX,
+            float jitterDeltaY,
+            float fovVerticalRad,
+            boolean cameraCut,
+            float camMotionSpeed
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || hdrColor == null) {
             return;
@@ -389,13 +406,16 @@ public class UpscalerManager {
                         this.erMotionDesc.setImage(gbuffer.getMotion());
                         int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
                         int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
+                        float safeCamMotion = (!reset && Float.isFinite(camMotionSpeed) && camMotionSpeed > 0.0f)
+                                ? camMotionSpeed
+                                : 0.0f;
                         this.extractReactivePipeline.bind(cmd, frameIndex);
                         this.extractReactivePipeline.pushConstantsFloat4(
                                 cmd,
                                 reset ? 0.0f : jitterDeltaX,
                                 reset ? 0.0f : jitterDeltaY,
                                 reset ? 0.0f : 1.0f,
-                                0.0f
+                                safeCamMotion
                         );
                         this.extractReactivePipeline.dispatch(cmd, rx, ry, 1);
 

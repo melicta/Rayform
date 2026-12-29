@@ -584,6 +584,7 @@ bool traceHiZSsr(
     ivec2 halfSize,
     ivec2 hizSize,
     int dimMode,
+    int maxSteps,
     out vec3 outRad,
     out float outHitT,
     out float outBorderFade
@@ -666,7 +667,7 @@ bool traceHiZSsr(
     float minThick = max(0.03, camDist * 0.002);
     int mip = 1;
 
-    for (int iter = 0; iter < 40; ++iter) {
+    for (int iter = 0; iter < maxSteps; ++iter) {
         if (t >= aMax) {
             break;
         }
@@ -796,51 +797,72 @@ vec3 evalLightGridOneTapRt(vec3 winPos, vec3 hitNormal, vec3 camRelPos, uint rtF
         return vec3(0.0);
     }
 
-    uint slot = (count == 1u) ? 0u : min(uint(nextRand(rng) * float(count)), count - 1u);
-    uint lightIdx = cells[cellBase + 1u + slot];
-    if (int(lightIdx) >= totalLights) {
+    // 2-candidate RIS + firefly clamp (<= 12.0) to eliminate secondary RT specular speckles.
+    uint checks = min(count, 2u);
+    vec3 bestContrib = vec3(0.0);
+    vec3 bestPosCamRel = vec3(0.0);
+    uint bestFlags = 0u;
+    float bestWeight = 0.0;
+    float weightSum = 0.0;
+
+    for (uint i = 0u; i < checks; ++i) {
+        uint slot = (count <= 2u) ? i : min(uint(nextRand(rng) * float(count)), count - 1u);
+        uint lightIdx = cells[cellBase + 1u + slot];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lSampleGrid = sampleEmissivePatchPoint(l, vec2(nextRand(rng), nextRand(rng)));
+        vec3 lPosCamRel = lSampleGrid - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - camRelPos;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) {
+            continue;
+        }
+        float dist = sqrt(max(dist2, 1e-4));
+        vec3 L = toL / dist;
+        float ndotl = max(dot(hitNormal, L), 0.0);
+        if (ndotl <= 0.0) {
+            continue;
+        }
+        uint lFlags = getEmissiveLightFlags(l);
+        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, lFlags, -L);
+        if (dirW <= 0.001) {
+            continue;
+        }
+        float rRatio = dist / max(radius, 1.0);
+        float r4 = rRatio * rRatio * rRatio * rRatio;
+        float window = clamp(1.0 - r4, 0.0, 1.0);
+        window *= window;
+        float denom = dist2 + max(l.normalAndArea.w * 0.31831, 0.04) + 0.25;
+        float atten = window / denom * dirW;
+        vec3 cand = l.colorAndPower.rgb * (l.colorAndPower.w * 0.25 * ndotl * atten);
+        float candW = max(dot(cand, vec3(0.2126, 0.7152, 0.0722)), max(cand.r, max(cand.g, cand.b)) * 0.25);
+        if (candW <= 0.002) {
+            continue;
+        }
+        weightSum += candW;
+        if (bestWeight <= 0.0 || nextRand(rng) * weightSum < candW) {
+            bestContrib = cand;
+            bestPosCamRel = lPosCamRel;
+            bestFlags = lFlags;
+            bestWeight = candW;
+        }
+    }
+
+    if (bestWeight <= 0.0 || weightSum <= 1e-5) {
         return vec3(0.0);
     }
 
-    EmissiveLight l = lights[lightIdx];
-    vec3 lSampleGrid = sampleEmissivePatchPoint(l, vec2(nextRand(rng), nextRand(rng)));
-    vec3 lPosCamRel = lSampleGrid - params.lightGridCamOffset.xyz;
-    vec3 toL = lPosCamRel - camRelPos;
-    float dist2 = dot(toL, toL);
-    float radius = l.posAndRadius.w;
-    if (dist2 > radius * radius) {
-        return vec3(0.0);
-    }
-    float dist = sqrt(max(dist2, 1e-4));
-    vec3 L = toL / dist;
-    float ndotl = max(dot(hitNormal, L), 0.0);
-    if (ndotl <= 0.0) {
-        return vec3(0.0);
-    }
-    uint lFlags = getEmissiveLightFlags(l);
-    float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, lFlags, -L);
-    if (dirW <= 0.001) {
-        return vec3(0.0);
-    }
-    float rRatio = dist / max(radius, 1.0);
-    float r4 = rRatio * rRatio * rRatio * rRatio;
-    float window = clamp(1.0 - r4, 0.0, 1.0);
-    window *= window;
-    float denom = dist2 + max(l.normalAndArea.w * 0.31831, 0.04) + 0.25;
-    float atten = window / denom * dirW;
-    vec3 contrib = l.colorAndPower.rgb * (l.colorAndPower.w * 0.25 * ndotl * atten);
-    if (max(contrib.r, max(contrib.g, contrib.b)) <= 0.002) {
-        return vec3(0.0);
-    }
-
-    vec3 lightPosWin = lPosCamRel + params.voxelCamOffset.xyz;
+    vec3 lightPosWin = bestPosCamRel + params.voxelCamOffset.xyz;
     vec3 startWin = winPos + hitNormal * 0.08;
     vec3 delta = lightPosWin - startWin;
     float totalDist = length(delta);
     vec3 vis = vec3(1.0);
     if (totalDist > 0.20) {
         vec3 rayDir = delta / totalDist;
-        float tMax = isEmissiveAreaPatch(lFlags)
+        float tMax = isEmissiveAreaPatch(bestFlags)
                 ? rtClipTMaxToAreaSample(totalDist, true)
                 : rtClipTMaxToTargetVoxel(startWin, rayDir, lightPosWin, totalDist - 0.05);
         if (tMax > 0.002) {
@@ -848,7 +870,8 @@ vec3 evalLightGridOneTapRt(vec3 winPos, vec3 hitNormal, vec3 camRelPos, uint rtF
             vis = rtIsFastSecondaryOccluded(originTlas, rayDir, 0.002, tMax) ? vec3(0.0) : vec3(1.0);
         }
     }
-    return contrib * (float(count) * vis);
+    float risScale = min((weightSum / bestWeight) * (float(count) / float(checks)), 6.0);
+    return min(bestContrib * (risScale * vis), vec3(12.0));
 }
 #else
 // 32-step hierarchical voxel shadow ray toward the sun (used when HYBRID_USE_RT == 0 since
@@ -1089,9 +1112,11 @@ void main() {
     float rainWetness = clamp(params.voxelCamOffset.w, 0.0, 1.0);
     bool isWetWeather = (dimMode == 0 && rainWetness > 0.02);
     int frameCounter = params.voxelOriginMod.w;
-    int startQuadIdx = (frameCounter & 1) | (((frameCounter >> 1) & 1) << 1);
+    // Anchor flat specular quads at (0,0) to eliminate 4-frame box-blurring on static interiors,
+    // falling back to (1,0),(0,1),(1,1) only when (0,0) is non-specular (thin 1px bars/edges).
+    int startQuadIdx = 0;
     ivec2 basePx = hPx * 2;
-    ivec2 fullPx = min(basePx + ivec2(startQuadIdx & 1, startQuadIdx >> 1), renderSize - 1);
+    ivec2 fullPx = min(basePx, renderSize - 1);
     float winDepth = 1.0;
     vec3 camRelPos = vec3(0.0);
     vec3 N = vec3(0.0, 1.0, 0.0);
@@ -1109,11 +1134,8 @@ void main() {
     winWs.edgeGrad = vec2(0.0);
     winWs.porosity = 0.0;
 
-    // Deterministic 4-frame rotating quad-phase: anchor at hPx*2 + quadOff(frameIdx) first
-    // so static interiors achieve 4x temporal super-resolution and exact composite upsampling,
-    // falling back to other quad offsets only when the phase pixel is non-specular (thin 1px bars/edges).
     for (int step = 0; step < 4; ++step) {
-        int qIdx = (startQuadIdx + step) & 3;
+        int qIdx = step;
         ivec2 candPx = min(basePx + ivec2(qIdx & 1, qIdx >> 1), renderSize - 1);
         float candDepth = texelFetch(gDepth, candPx, 0).r;
         if (candDepth >= 0.999999) {
@@ -1251,12 +1273,17 @@ void main() {
     float originBias = max(0.04, camDist * 0.002);
     vec3 rayOrigin = camRelPos + N * originBias;
 
-    // Height-correlated Smith GGX dynamic-light + LightGrid representative-point specular with physical F0 and PI scale;
-    // demodulate by composite VNDF Fresnel weight so volumetric_composite applies Fresnel exactly once.
+    // Height-correlated Smith GGX dynamic-light + roughness-gated LightGrid representative-point specular.
+    // Gate evalLightGridDirectSpecular1Tap with smoothstep(0.24, 0.48, roughness) so sharp metals and
+    // polished/ice surfaces (r <= 0.24) resolve area emitters physically via VNDF RT/SSR without double-counting!
     vec3 unusedTotalRefl;
     vec3 compFWeight = max(evalGgxVndfCompositeWeight(max(dot(N, V), 1e-4), winF0, roughness, unusedTotalRefl), vec3(0.02));
+    float lgDirectSpecW = smoothstep(0.24, 0.48, roughness);
+    vec3 lgDirectSpec = (lgDirectSpecW > 1e-4)
+            ? (evalLightGridDirectSpecular1Tap(camRelPos, N, V, roughness, winF0, winMatId, rng) * lgDirectSpecW)
+            : vec3(0.0);
     vec3 dynDirectSpec = (evalDynamicLightsSpecularMax(camRelPos, N, V, max(roughness, 0.08), winF0, 8u, rng)
-            + evalLightGridDirectSpecular1Tap(camRelPos, N, V, roughness, winF0, winMatId, rng)) / compFWeight;
+            + lgDirectSpec) / compFWeight;
 
     if (vndfWeight <= 1e-4) {
         float packedA = float(winQuadIdx) + clamp(1.0 / SPEC_MAX_DIST, 0.005, 0.990);
@@ -1264,13 +1291,18 @@ void main() {
         return;
     }
 
-    // Stage 1: Stackless Hi-Z SSR (up to 48m, 40 iterations)
+    // Perf #4: rough polished surfaces (e.g., packed/blue ice r >= 0.20) use leaner 16-step SSR,
+    // 48m RT cap, voxelAlbedoEmit inside +-64m, and skip dim moonlight sun RT rays.
+    bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
+
+    // Stage 1: Stackless Hi-Z SSR (up to 48m; 16 steps for rough polished, 40 for sharp mirrors/metals)
     ivec2 hizSize = max(params.hizSizeAndFlags.xy, ivec2(1));
     vec3 ssrRad;
     float ssrT;
     float borderFade;
     bool ssrHit = traceHiZSsr(
         rayOrigin, R, eyeCamRel, camDist, fullPx, renderSize, halfSize, hizSize, dimMode,
+        isPolishedRough ? 16 : 40,
         ssrRad, ssrT, borderFade);
     vec3 originTlas = rayOrigin + params.tlasCamOffset.xyz;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
@@ -1297,15 +1329,18 @@ void main() {
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u && !skipDistPuddleTrace) {
         vec3 rayTint = vec3(1.0);
         RtHitInfo hit;
-        float rtMaxDist = mix(128.0, 64.0, smoothstep(32.0, 80.0, camDist));
-        // Enable alpha-tested RT for close metals, sharp low-roughness surfaces, and close puddles (<16m).
+        float rtMaxDist = isPolishedRough
+                ? 48.0
+                : mix(128.0, 64.0, smoothstep(32.0, 80.0, camDist));
+        // Enable distance-gated alpha-tested RT (<= 16m) for close metals, sharp low-roughness surfaces, and close puddles.
         bool useAlphaTestedRt = (winMatId == SPEC_MAT_METAL && camDist < 18.0)
             || (winWs.puddle > 0.02 && camDist < 16.0)
             || (winWs.puddle <= 0.02 && roughness < 0.12 && camDist < 18.0);
         bool didHitRt = useAlphaTestedRt
-            ? rtTraceDetailedAlphaTested(
-                originTlas, R, 0.005, rtMaxDist,
-                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, blockAtlas, hit)
+            ? rtTraceDetailedAlphaTestedNear(
+                voxelOccupancy, originTlas, R, 0.005, rtMaxDist,
+                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, blockAtlas, 16.0,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, hit)
             : rtTraceDetailedOpaque(
                 originTlas, R, 0.005, rtMaxDist,
                 RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
@@ -1326,7 +1361,8 @@ void main() {
             float hitDist = length(hitCamRel);
             bool insideVoxelWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
             ivec3 originMod = params.voxelOriginMod.xyz;
-            bool hasSun = (dimMode == 0 && params.sunColorAndIntensity.w > 0.001);
+            bool hasSun = (dimMode == 0 && params.sunColorAndIntensity.w > 0.001)
+                    && !(isPolishedRough && params.sunColorAndIntensity.w < 0.15);
             vec3 sunDir = hasSun ? normalize(params.sunDirAndElev.xyz) : vec3(0.0, 1.0, 0.0);
 
             if (rtIsEntityHit(hit.customIndex)) {
@@ -1376,15 +1412,20 @@ void main() {
                 ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
                 uint hitOcc = texelFetch(voxelOccupancy, hitTexCoord, 0).r;
                 vec4 ae = vec4(0.0);
-                float mipLod = clamp(log2(max(hit.hitT * 0.5, 1.0)), 0.0, 3.0);
-                vec3 fbAlb;
-                float fbEmit;
-                uint fbMat;
-                if (rtSampleDistantSurface(hit, blockAtlas, mipLod, fbAlb, fbEmit, fbMat)) {
-                    ae = vec4(fbAlb, fbEmit);
-                } else {
+                if (isPolishedRough) {
                     ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
                     ae.rgb = srgbToLinear(ae.rgb);
+                } else {
+                    float mipLod = clamp(log2(max(hit.hitT * 0.5, 1.0)), 0.0, 3.0);
+                    vec3 fbAlb;
+                    float fbEmit;
+                    uint fbMat;
+                    if (rtSampleDistantSurface(hit, blockAtlas, mipLod, fbAlb, fbEmit, fbMat)) {
+                        ae = vec4(fbAlb, fbEmit);
+                    } else {
+                        ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
+                        ae.rgb = srgbToLinear(ae.rgb);
+                    }
                 }
 
                 vec3 directSun = vec3(0.0);

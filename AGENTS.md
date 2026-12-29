@@ -29,8 +29,8 @@
 → Window B (WaitEvents2(winAEvent) split-barrier; ircVolume stays GENERAL):
     direct_lighting | froxel_raymarch | block_fog_march | cloud_temporal_resolve | sharc_resolve | hiz_build_p2
 → Post-WinB barrier (readInFragment=true: ircVolume, froxelAccum, aerialPerspectiveLUT, outCloud, outCloudMeta)
-→ diffuse_gi_dda (half) → gi_prefilter (half) → svgf_temporal → 3× svgf_atrous (step=1,2,5; 1 pipeline)
-→ rt_specular_half → specular_denoise → volumetric_composite (hdrColor + reactive .a + depthR32f + sky/cloud gMotion)
+→ diffuse_gi_dda (half) → gi_prefilter (half) → svgf_temporal → 3× svgf_atrous (step=1,2,4; 1 pipeline)
+→ rt_specular_half → 3-pass specular_denoise → volumetric_composite (hdrColor + reactive .a + depthR32f + sky/cloud gMotion)
 → TranslucentPassManager (1-pass dual-src / premult fallback → hdrColor; VTextureSelector 0..15/24)
 → ForwardEntityPassManager (blended/emissive entities, overlays, glint, signs, particles → hdrColor+gDepth, sig==3)
 → UpscalerManager (extract_reactive R8 + FSR3/DLSS/upscale_fallback → 3440×1440)
@@ -74,8 +74,8 @@
 | `ircVolume` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — solids `.a=0`; `sampleIrcAirOnly` divides by `.a` (no 1-blk leaks) |
 | `froxelRaw[0/1]`, `froxelAccum` | `R16G16B16A16_SFLOAT` | `128×64×64` (`FROXEL_NEAR=0.5`, `FROXEL_FAR=320.0`) |
 | `BlockFogManager.halfFog` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — `.a=min(sceneDepth,32.0)` for `2×2` depth upsample |
-| `SvgfDenoiserManager.moments[0/1]` | `R32G32_SFLOAT` | **MUST stay `RG32F`**. Single `svgf_atrous` pipeline (`{1,2,5}`), 16B PC `ivec4(w,h,step,0)`, bindings `0..3`, `shared f16vec4 sNormMat[100]` |
-| `RtSpecularManager` (`specularMoments[0/1]`, `specularFiltered`) | `R32G32_SFLOAT`, `RGBA16F` | Temporal variance moments + post-temporal spatial filtered specular (`specular_denoise.comp`) |
+| `SvgfDenoiserManager.moments[0/1]` | `R16G16B16A16_SFLOAT` | ReBLUR dual-history `vec4(mainM1,fastM1,sigma,histLen)`. Single `svgf_atrous` (`{1,2,4}`; pass 3 5-tap `+`), 16B PC, bindings `0..3` |
+| `RtSpecularManager` (`specularMoments[0/1]`, `specularFiltered`) | `R16G16B16A16_SFLOAT`, `RGBA16F` | ReBLUR `vec4(fastLuma,sigma,histLen,filteredHitT)` + 2-pass lobe spatial filter (`specular_denoise.comp`) |
 | `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a`=FSR3 reactive!** `volumetric_composite`=`0` (opaque & `8u/9u`); `TranslucentPassManager` dual-src blends `.a`; `ForwardEntityPassManager` (`sig==3`, `MAX`/alpha) preserves `.a`; `extract_reactive`=`R8_UNORM` (`0` entity, `0.35` silhouette, `0.85` wake) |
 | `handDepth` | `D32_SFLOAT` | Native-res depth for 1st-person hand (`upscaledHdr+handDepth`, `sig==3`) |
 | `depthR32f` | `R32_SFLOAT` | Written by `volumetric_composite.comp` for FSR 3 |

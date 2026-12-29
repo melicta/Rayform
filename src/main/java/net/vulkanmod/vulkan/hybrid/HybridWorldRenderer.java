@@ -124,7 +124,7 @@ public class HybridWorldRenderer {
     private final VulkanImage[] windowAReadBatch = new VulkanImage[13];
     private final VulkanImage[] windowAWriteBatch = new VulkanImage[7];
     private final VulkanImage[] windowARwBatch = new VulkanImage[3];
-    private final VulkanImage[] windowBReadBatch = new VulkanImage[7];
+    private final VulkanImage[] windowBReadBatch = new VulkanImage[8];
     private final VulkanImage[] windowBWriteBatch = new VulkanImage[9];
     private final VulkanImage[] windowBRwBatch = new VulkanImage[1];
     private final VulkanImage[] postWindowBReadBatch = new VulkanImage[12];
@@ -915,6 +915,10 @@ public class HybridWorldRenderer {
             }
             if (this.volumetricManager != null) {
                 this.volumetricManager.resetHistory();
+                BlockFogManager blockFogReset = this.volumetricManager.getBlockFog();
+                if (blockFogReset != null) {
+                    blockFogReset.resetHistory();
+                }
             }
         }
         if (cameraCut) {
@@ -1254,6 +1258,12 @@ public class HybridWorldRenderer {
                 boolean bfActive = blockFog != null && blockFog.isVolumeActive();
                 boolean bfMarchActive = bfActive
                         || (blockFog != null && blockFog.isMarchReady() && this.volumetricManager.isUnderwaterOverworld());
+                if (blockFog != null) {
+                    VulkanImage bfBlueNoise = (this.weatherSimulationManager != null)
+                            ? this.weatherSimulationManager.getCloudNoise2D()
+                            : null;
+                    blockFog.prepareMarchFrame(bfBlueNoise, jitterDeltaX, jitterDeltaY, this.hasPrevFrame && !cameraCut);
+                }
 
                 boolean specReady = this.rtSpecularManager != null && this.rtSpecularManager.prepareParams(
                         cmd,
@@ -1429,6 +1439,7 @@ public class HybridWorldRenderer {
                         this.windowBReadBatch[4] = this.volumetricManager.getCloudRawCurr();
                         this.windowBReadBatch[5] = this.volumetricManager.getCloudAuxCurr();
                         this.windowBReadBatch[6] = this.volumetricManager.getInCloudMetaActive();
+                        this.windowBReadBatch[7] = bfMarchActive ? blockFog.getHalfFogPrev() : null;
 
                         this.windowBWriteBatch[0] = this.directLightManager.getBlockIrradiance();
                         this.windowBWriteBatch[1] = this.directLightManager.getSunIrradiance();
@@ -1690,6 +1701,10 @@ public class HybridWorldRenderer {
             );
         }
 
+        if (pipelineReady && this.volumetricManager != null && this.volumetricManager.getBlockFog() != null) {
+            this.volumetricManager.getBlockFog().commitFrame();
+        }
+
         updateForwardLightingUniforms();
 
         if (pipelineReady && this.forwardEntityPassManager != null && this.volumetricManager != null) {
@@ -1706,6 +1721,21 @@ public class HybridWorldRenderer {
 
         if (pipelineReady && this.upscalerManager != null && this.volumetricManager != null) {
             float fovVerticalRad = 2.0f * (float) Math.atan(1.0 / Math.max(1e-4, Math.abs(this.currUnjitteredProj.m11())));
+            float camMotionSpeed = 0.0f;
+            if (this.hasPrevFrame && !cameraCut) {
+                float transDelta = this.cameraDelta.length();
+                float rotDelta = 0.0f;
+                if (this.hasPrevForward && validForward) {
+                    float dfx = this.currForward.x - this.prevForward.x;
+                    float dfy = this.currForward.y - this.prevForward.y;
+                    float dfz = this.currForward.z - this.prevForward.z;
+                    rotDelta = (float) Math.sqrt(dfx * dfx + dfy * dfy + dfz * dfz);
+                }
+                float sum = transDelta + rotDelta;
+                if (Float.isFinite(sum)) {
+                    camMotionSpeed = sum;
+                }
+            }
             this.upscalerManager.upscale(
                     cmd,
                     currentFrame,
@@ -1716,7 +1746,8 @@ public class HybridWorldRenderer {
                     jitterDeltaX,
                     jitterDeltaY,
                     fovVerticalRad,
-                    cameraCut
+                    cameraCut,
+                    camMotionSpeed
             );
         }
 

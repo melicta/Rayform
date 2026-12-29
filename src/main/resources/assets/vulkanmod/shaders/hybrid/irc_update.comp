@@ -890,12 +890,67 @@ void main() {
 
     uint rng = hashUint(uint(vCoord.x) * 73856093u ^ uint(vCoord.y) * 19349663u ^ uint(vCoord.z) * 83492791u ^ uint(frameCounter) * 2654435761u);
 
-    vec3 rad = traceIrcRay(startWin, vCoord, sampleUniformSphere(rng), centerOcc, rng);
+    vec3 d0 = sampleUniformSphere(rng);
+    vec3 rad = traceIrcRay(startWin, vCoord, d0, centerOcc, rng);
+    vec3 radSafe = sanitizeRgb(rad, 16.0);
+    vec3 prevSafe = sanitizeRgb(prevVal.rgb, 16.0);
 
     float baseAlpha = 0.06;
-    float alpha = needsInit ? 1.0 : min(cadenceAlphaCap, baseAlpha * cadenceAlphaScale);
-    vec3 prevSafe = sanitizeRgb(prevVal.rgb, 16.0);
-    vec3 radSafe = sanitizeRgb(rad, 16.0);
+    float alpha = min(cadenceAlphaCap, baseAlpha * cadenceAlphaScale);
+
+    if (needsInit) {
+        // Seed newly wrapped/re-initialized IRC voxels from valid 6-neighbor air/transparent cells
+        // (strictly inside [0, 128)^3, never across partial slabs/walls) blended smoothly at alpha = 0.35;
+        // when no valid air neighbors exist, trace an opposing stratified ray (-d0) to suppress 1-spp
+        // initialization variance and eliminate 1-block temporal flashes in ice shadows.
+        vec3 nbSum = vec3(0.0);
+        float nbCount = 0.0;
+        if (centerType == 0u || centerType == 3u || centerType == 7u) {
+            const ivec3 OFF6[6] = ivec3[6](
+                ivec3( 1,  0,  0), ivec3(-1,  0,  0),
+                ivec3( 0,  1,  0), ivec3( 0, -1,  0),
+                ivec3( 0,  0,  1), ivec3( 0,  0, -1)
+            );
+            for (int ni = 0; ni < 6; ++ni) {
+                ivec3 nv = vCoord + OFF6[ni];
+                if (any(lessThan(nv, ivec3(0))) || any(greaterThanEqual(nv, ivec3(128)))) {
+                    continue;
+                }
+                ivec3 ntc = (nv + originMod) & 127;
+                vec4 nVal = imageLoad(ioIrc, ntc);
+                if (nVal.a >= 0.5) {
+                    uint nType = texelFetch(voxelOccupancy, ntc, 0).r >> 28u;
+                    if (nType == 0u || nType == 3u || nType == 7u) {
+                        nbSum += sanitizeRgb(nVal.rgb, 16.0);
+                        nbCount += 1.0;
+                    }
+                }
+            }
+        }
+        if (nbCount > 0.0) {
+            prevSafe = nbSum / nbCount;
+            alpha = 0.35;
+        } else {
+            vec3 rad2 = sanitizeRgb(traceIrcRay(startWin, vCoord, -d0, centerOcc, rng), 16.0);
+            radSafe = 0.5 * (radSafe + rad2);
+            prevSafe = radSafe;
+            alpha = 1.0;
+        }
+    }
+
+    // Softly clamp single-update outlier spikes against running history/seed so a lone grazing
+    // sunlit/sky sample cannot flash a 1x1x1 IRC voxel bright white/blue inside dark ice shadows.
+    if (alpha < 0.999) {
+        float prevLum = dot(prevSafe, vec3(0.2126, 0.7152, 0.0722));
+        float radLum = dot(radSafe, vec3(0.2126, 0.7152, 0.0722));
+        float maxStepLum = max(prevLum * 3.0 + 0.15, 0.35);
+        if (radLum > maxStepLum) {
+            float excess = radLum - maxStepLum;
+            float clampedLum = maxStepLum + (maxStepLum * excess) / (maxStepLum + excess);
+            radSafe *= (clampedLum / max(radLum, 1e-6));
+        }
+    }
+
     vec3 blended = mix(prevSafe, radSafe, alpha);
-    imageStore(ioIrc, texCoord, vec4(blended, 1.0));
+    imageStore(ioIrc, texCoord, vec4(sanitizeRgb(blended, 16.0), 1.0));
 }

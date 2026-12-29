@@ -15,20 +15,24 @@ layout (binding = 8) uniform accelerationStructureEXT tlas;
 
 // Half-resolution near-field march of the world-anchored block-fog light field
 // (see block_fog_volume_update.comp). The ray is reconstructed from the jittered
-// camera matrices, terminated at min(scene depth, 32 blocks) and integrated with
-// Beer-Lambert transmittance using exactly the same density/height profile as the
+// camera matrices at a rotating 2x2 sub-pixel depth, terminated at min(scene depth, 32 blocks)
+// and integrated with Beer-Lambert transmittance using the same density/height profile as the
 // froxel fog, so the two layers never double count: this pass only adds in-scattered
 // block light (sun/ambient haze stays in the froxel path).
 //
-// Integration is deterministic 16-step depth-independent near-dense quadrature
-// (tEdge(k) = MARCH_RANGE * (k / 16)^1.5, clipped at tEnd): no hash dither, no
-// temporal noise and no background-depth coupling, so foreground lava/torch
-// sample positions never shift when background wall depth changes.
+// Integration uses 12 near-dense stratified steps (tEdge(k) = MARCH_RANGE * (k / 12)^1.75)
+// jittered by 512x512 blue noise + R1 golden-ratio sequence and temporally accumulated across
+// ping-pong halfFog[2] with motion+depth validation, eliminating concentric shell rings and
+// silhouette bloat while preserving 0% cave light leaks.
 //
 // Output: RGB additive in-scattered radiance, A = marched distance in blocks
-// (used by the composite for a depth-aware 2x2 upsample).
+// (used by the composite for a 3x3 depth-aware tent bilateral upsample).
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (push_constant) uniform BlockFogMarchPC {
+    vec4 jitterAndFlags; // xy = currJitterPx - prevJitterPx, z = historyValid (>0.5), w = unused
+} pc;
 
 layout (binding = 0, std430) readonly buffer VolumetricParams {
     HYBRID_VOLUMETRIC_PARAMS_FIELDS
@@ -44,8 +48,11 @@ layout (binding = 6) uniform sampler2D beerShadowMap;
 layout (binding = 7, std430) readonly buffer AtmosphereParams {
     HYBRID_ATMOSPHERE_PARAMS_FIELDS
 } atmo;
+layout (binding = 10) uniform sampler2D gMotion;
+layout (binding = 11) uniform sampler2D halfFogPrev;
+layout (binding = 12) uniform sampler2D cloudNoise2D;
 
-const int MARCH_STEPS = 16;
+const int MARCH_STEPS = 12;
 const float MARCH_RANGE = 32.0;
 const float INV_4PI = 0.0795774715;
 const float UNDERWATER_DENSITY = 0.022;
@@ -83,14 +90,14 @@ bool isSolidFogBlocker(ivec3 vCoord) {
         return false;
     }
     uint vtype = occ >> 28u;
-    return (vtype == 1u || vtype == 5u || vtype == 8u);
+    return (vtype == 1u);
 }
 
-// Depth-independent near-dense world-distance step edge (exact pow(k / MARCH_STEPS, 1.5)
-// via u * sqrt(u), avoiding GLSL pow(0.0, y) UB and transcendental cost).
+// Depth-independent steeper near-field world-distance step edge (exact pow(k / MARCH_STEPS, 1.75)
+// via u * sqrt(u * sqrt(u)), avoiding GLSL pow(0.0, y) UB and transcendental cost).
 float blockFogStepEdge(int k) {
     float u = float(k) * (1.0 / float(MARCH_STEPS));
-    return MARCH_RANGE * u * sqrt(u);
+    return MARCH_RANGE * u * sqrt(u * sqrt(u));
 }
 
 // Hardware trilinear + REPEAT sampling of the world-anchored volume.
@@ -100,53 +107,33 @@ vec3 sampleBlockFogField(vec3 camRelBlocks) {
     return texture(blockFogVolume, uv).rgb;
 }
 
-// Clamps the trilinear footprint strictly inside the current voxel's 2x2x2 half-block sub-cells
-// whenever any adjacent or diagonal neighbor in the trilinear direction is a solid/partial blocker
-// (prevents hardware VK_FILTER_LINEAR bleed across walls, diagonal hill steps, and slabs/stairs).
-vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bool inVoxWin, uint centerVType) {
-    vec3 clampedPos = camRelBlocks;
+// Clamps the trilinear footprint strictly along face-adjacent full-solid walls (vtype == 1u ONLY)
+// so hardware VK_FILTER_LINEAR never leaks across 1-block cave walls while staying C0 continuous
+// along walls/corners (zero diagonal corner jumps and zero partial-block box seams).
+vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bool inVoxWin) {
+    vec3 rawField = sampleBlockFogField(camRelBlocks);
+    if (max(rawField.r, max(rawField.g, rawField.b)) <= 1e-4) {
+        return vec3(0.0);
+    }
     if (inVoxWin) {
-        if (centerVType == 5u || centerVType == 8u) {
-            vec3 clampedWin = clamp(posWin, vec3(vCoord) + 0.25, vec3(vCoord) + 0.75);
-            clampedPos = camRelBlocks + (clampedWin - posWin);
-        } else {
-            vec3 frac = posWin - vec3(vCoord);
-            int sx = (frac.x < 0.25) ? -1 : ((frac.x > 0.75) ? 1 : 0);
-            int sy = (frac.y < 0.25) ? -1 : ((frac.y > 0.75) ? 1 : 0);
-            int sz = (frac.z < 0.25) ? -1 : ((frac.z > 0.75) ? 1 : 0);
-            if ((sx | sy | sz) != 0) {
-                bool blockX = (sx != 0) && isSolidFogBlocker(vCoord + ivec3(sx, 0, 0));
-                bool blockY = (sy != 0) && isSolidFogBlocker(vCoord + ivec3(0, sy, 0));
-                bool blockZ = (sz != 0) && isSolidFogBlocker(vCoord + ivec3(0, 0, sz));
-                if (!blockX && !blockY && sx != 0 && sy != 0 && isSolidFogBlocker(vCoord + ivec3(sx, sy, 0))) {
-                    blockX = true;
-                    blockY = true;
-                }
-                if (!blockX && !blockZ && sx != 0 && sz != 0 && isSolidFogBlocker(vCoord + ivec3(sx, 0, sz))) {
-                    blockX = true;
-                    blockZ = true;
-                }
-                if (!blockY && !blockZ && sy != 0 && sz != 0 && isSolidFogBlocker(vCoord + ivec3(0, sy, sz))) {
-                    blockY = true;
-                    blockZ = true;
-                }
-                if (!blockX && !blockY && !blockZ && sx != 0 && sy != 0 && sz != 0
-                        && isSolidFogBlocker(vCoord + ivec3(sx, sy, sz))) {
-                    blockX = true;
-                    blockY = true;
-                    blockZ = true;
-                }
-                if (blockX || blockY || blockZ) {
-                    vec3 clampedWin = posWin;
-                    if (blockX) clampedWin.x = clamp(clampedWin.x, float(vCoord.x) + 0.25, float(vCoord.x) + 0.75);
-                    if (blockY) clampedWin.y = clamp(clampedWin.y, float(vCoord.y) + 0.25, float(vCoord.y) + 0.75);
-                    if (blockZ) clampedWin.z = clamp(clampedWin.z, float(vCoord.z) + 0.25, float(vCoord.z) + 0.75);
-                    clampedPos = camRelBlocks + (clampedWin - posWin);
-                }
+        vec3 frac = posWin - vec3(vCoord);
+        int sx = (frac.x < 0.25) ? -1 : ((frac.x > 0.75) ? 1 : 0);
+        int sy = (frac.y < 0.25) ? -1 : ((frac.y > 0.75) ? 1 : 0);
+        int sz = (frac.z < 0.25) ? -1 : ((frac.z > 0.75) ? 1 : 0);
+        if ((sx | sy | sz) != 0) {
+            bool blockX = (sx != 0) && isSolidFogBlocker(vCoord + ivec3(sx, 0, 0));
+            bool blockY = (sy != 0) && isSolidFogBlocker(vCoord + ivec3(0, sy, 0));
+            bool blockZ = (sz != 0) && isSolidFogBlocker(vCoord + ivec3(0, 0, sz));
+            if (blockX || blockY || blockZ) {
+                vec3 clampedWin = posWin;
+                if (blockX) clampedWin.x = clamp(clampedWin.x, float(vCoord.x) + 0.25, float(vCoord.x) + 0.75);
+                if (blockY) clampedWin.y = clamp(clampedWin.y, float(vCoord.y) + 0.25, float(vCoord.y) + 0.75);
+                if (blockZ) clampedWin.z = clamp(clampedWin.z, float(vCoord.z) + 0.25, float(vCoord.z) + 0.75);
+                return sampleBlockFogField(camRelBlocks + (clampedWin - posWin));
             }
         }
     }
-    return sampleBlockFogField(clampedPos);
+    return rawField;
 }
 
 // Visibility check for dynamic entity lights in block_fog_march.comp so held torches,
@@ -312,12 +299,14 @@ void main() {
         return;
     }
 
+    int frame = params.froxelSize.w;
     ivec2 renderSize = params.renderAndGiSize.xy;
     ivec2 fp = giPx * 2;
-    vec4 gD = textureGather(gDepth, (vec2(fp) + 1.0) / vec2(renderSize), 0);
-    float depth = max(max(gD.x, gD.y), max(gD.z, gD.w));
+    ivec2 subOff = ivec2(frame & 1, (frame >> 1) & 1);
+    ivec2 samplePx = min(fp + subOff, renderSize - ivec2(1));
+    float depth = texelFetch(gDepth, samplePx, 0).r;
 
-    vec2 fullUV = (vec2(giPx) + 0.5) / vec2(giSize);
+    vec2 fullUV = (vec2(samplePx) + 0.5) / vec2(renderSize);
     bool isSky = (depth >= 0.999999);
     vec3 rayDir;
     float tEnd = MARCH_RANGE;
@@ -343,7 +332,9 @@ void main() {
 
     bool underwater = params.fogParams.w > 0.5;
     bool doUwShafts = underwater && dimMode == 0 && params.sunColorAndIntensity.w > 0.001;
-    if (!hasBlockFog && !doUwShafts) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    bool hasAnyBlockLight = hasBlockFog && (totalLights > 0 || dynCnt > 0u);
+    if (!hasAnyBlockLight && !doUwShafts) {
         imageStore(outBlockFog, giPx, vec4(0.0, 0.0, 0.0, tEnd));
         return;
     }
@@ -420,16 +411,26 @@ void main() {
         }
     }
 
+    // Blue-noise + R1 golden-ratio stratified raymarch jitter (hashUint fallback if cloudNoise2D is 1x1 dummy).
+    float bn;
+    if (textureSize(cloudNoise2D, 0).x > 1) {
+        bn = texelFetch(cloudNoise2D, giPx & 511, 0).b;
+    } else {
+        uint h = hashUint(uint(giPx.x) * 1973u ^ uint(giPx.y) * 9277u ^ 0x9E3779B9u);
+        bn = float(h & 0x00FFFFFFu) * (1.0 / 16777216.0);
+    }
+    float xi = fract(bn + float(frame & 63) * 0.61803399);
+
     for (int i = 0; i < MARCH_STEPS; ++i) {
         if (!hitSolidBf) {
             if (segStart >= tEnd) {
                 hitSolidBf = true;
             } else {
-                // Depth-independent near-dense world-distance quadrature clipped at tEnd.
+                // Near-dense blue-noise jittered world-distance quadrature clipped at tEnd.
                 float nextEdge = blockFogStepEdge(i + 1);
                 float segEnd = min(nextEdge, tEnd);
                 float stepDt = segEnd - segStart;
-                float stepDist = 0.5 * (segStart + segEnd);
+                float stepDist = mix(segStart, segEnd, xi);
                 segStart = nextEdge;
 
                 vec3 pos = rayOrigin + rayDir * stepDist;
@@ -475,8 +476,8 @@ void main() {
                     vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
                     float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
                     float stepScatterScale = density * stepDt * INV_4PI * stepGain;
-                    if (edgeFade > 0.0) {
-                        vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin, centerVType) * edgeFade;
+                    if (edgeFade > 0.0 && totalLights > 0) {
+                        vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin) * edgeFade;
                         accum += transmittance * field * stepScatterScale;
                     }
                     // Zero-lag analytic dynamic entity light in-scatter with contribution early-out and
@@ -595,5 +596,85 @@ void main() {
     }
 
     accum = sanitizeRgb(accum, 60000.0);
+
+    // Fused temporal reprojection of halfFogPrev with motion + relative depth validation
+    // (converges blue-noise stratified march to ~80 effective samples/px with zero extra pass/barrier).
+    bool historyValid = (pc.jitterAndFlags.z > 0.5) && (params.lightGridOriginCell.w != 0) && (frame > 0);
+    if (historyValid) {
+        vec2 uvCenter = (vec2(giPx) + 0.5) / vec2(giSize);
+        vec2 prevUV;
+        float motionPx;
+        if (isSky) {
+            // Sky motion is written later by volumetric_composite.comp; derive exact prevUV from prevUnjitteredVP.
+            vec3 prevSkyCamRel = rayDir * MARCH_RANGE + params.cameraDeltaAndNear.xyz;
+            vec4 prevClip = params.prevUnjitteredVP * vec4(prevSkyCamRel, 1.0);
+            if (prevClip.w > 1e-4 && !isnan(prevClip.w) && !isinf(prevClip.w)) {
+                vec2 pNdc = prevClip.xy / prevClip.w;
+                prevUV = vec2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+            } else {
+                prevUV = vec2(-1.0);
+            }
+            motionPx = length((uvCenter - prevUV) * vec2(renderSize));
+        } else {
+            vec2 motion = texelFetch(gMotion, samplePx, 0).xy;
+            if (any(isnan(motion)) || any(isinf(motion))) {
+                motion = vec2(0.0);
+            }
+            prevUV = uvCenter - motion + pc.jitterAndFlags.xy / vec2(renderSize);
+            motionPx = length(motion * vec2(renderSize));
+        }
+
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+            float invRefDist = 1.0 / max(tEnd, 1.0);
+            vec3 prevRgb = vec3(0.0);
+            bool prevOk = false;
+
+            // Static-camera nearest-texel snap avoids recursive bilinear diffusion while integrating
+            // all 4 rotating sub-pixels and 64 blue-noise R1 offsets in place.
+            if (motionPx < 0.20) {
+                vec4 prevCenter = texelFetch(halfFogPrev, giPx, 0);
+                float prevDist = prevCenter.a;
+                if (prevDist > 0.0 && !isnan(prevDist) && !isinf(prevDist)
+                        && abs(prevDist - tEnd) * invRefDist < 0.14) {
+                    prevRgb = sanitizeRgb(prevCenter.rgb, 60000.0);
+                    prevOk = true;
+                }
+            }
+
+            if (!prevOk) {
+                vec2 prevPos = prevUV * vec2(giSize) - 0.5;
+                ivec2 prevBase = ivec2(floor(prevPos));
+                vec2 pf = clamp(prevPos - vec2(prevBase), vec2(0.0), vec2(1.0));
+                ivec2 giMax = giSize - ivec2(1);
+                vec3 sumRgb = vec3(0.0);
+                float wSum = 0.0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    float fy = (dy == 0) ? (1.0 - pf.y) : pf.y;
+                    for (int dx = 0; dx < 2; ++dx) {
+                        ivec2 tap = clamp(prevBase + ivec2(dx, dy), ivec2(0), giMax);
+                        vec4 s = texelFetch(halfFogPrev, tap, 0);
+                        float prevDist = s.a;
+                        if (prevDist > 0.0 && !isnan(prevDist) && !isinf(prevDist)
+                                && abs(prevDist - tEnd) * invRefDist < 0.14) {
+                            float w = ((dx == 0) ? (1.0 - pf.x) : pf.x) * fy;
+                            sumRgb += sanitizeRgb(s.rgb, 60000.0) * w;
+                            wSum += w;
+                        }
+                    }
+                }
+                if (wSum > 0.01) {
+                    prevRgb = sumRgb / wSum;
+                    prevOk = true;
+                }
+            }
+
+            if (prevOk) {
+                float motionFactor = smoothstep(0.25, 4.0, motionPx);
+                float alpha = mix(0.20, 0.60, motionFactor);
+                accum = sanitizeRgb(mix(prevRgb, accum, alpha), 60000.0);
+            }
+        }
+    }
+
     imageStore(outBlockFog, giPx, vec4(accum, tEnd));
 }

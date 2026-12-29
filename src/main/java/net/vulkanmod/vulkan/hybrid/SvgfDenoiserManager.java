@@ -83,7 +83,8 @@ public class SvgfDenoiserManager {
     private void createImages() {
         for (int i = 0; i < 2; i++) {
             this.history[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
-            this.moments[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfMoments_" + i, this.width, this.height, VK_FORMAT_R32G32_SFLOAT, false, true);
+            // ReBLUR dual-history moments: vec4(mainM1, fastM1, sigma, histLen) (8 B/px = same VRAM as RG32F)
+            this.moments[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfMoments_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         }
         this.atrous = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfAtrous_0", this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.histPing = 0;
@@ -192,8 +193,9 @@ public class SvgfDenoiserManager {
         boolean validPrev = this.hasHistory && directLight.hasPrevFrameHistory();
         int giW = giManager.getGiWidth();
         int giH = giManager.getGiHeight();
+        int giSubOffPacked = giManager.getLastSubOffsetPacked();
 
-        writeParams(paramsBuf, giW, giH, 0, validPrev, invCurrMVP, cameraDelta, jitterDeltaX, jitterDeltaY);
+        writeParams(paramsBuf, giW, giH, 0, validPrev, giSubOffPacked, invCurrMVP, cameraDelta, jitterDeltaX, jitterDeltaY);
 
         int gx = HybridResourceUtil.divUp(this.width, 8);
         int gy = HybridResourceUtil.divUp(this.height, 8);
@@ -273,7 +275,7 @@ public class SvgfDenoiserManager {
     }
 
     private void writeParams(
-            StorageBuffer buf, int giW, int giH, int stepSize, boolean validPrev,
+            StorageBuffer buf, int giW, int giH, int stepSize, boolean validPrev, int giSubOffPacked,
             Matrix4f invCurrMVP, Vector3f cameraDelta,
             float jitterDeltaX, float jitterDeltaY
     ) {
@@ -284,8 +286,8 @@ public class SvgfDenoiserManager {
         this.paramWriter.reset(buf)
                 // offset 0: renderAndGiSize
                 .putIVec4(this.width, this.height, giW, giH)
-                // offset 16: flags (stepSize kept explicit at 0 for unused slot)
-                .putIVec4(stepSize, validPrev ? 1 : 0, this.frameCounter, 0)
+                // offset 16: flags (x=stepSize [unused=0], y=validPrev, z=frameCounter, w=giSubOffPacked [0..3])
+                .putIVec4(stepSize, validPrev ? 1 : 0, this.frameCounter, giSubOffPacked)
                 // offset 32: cameraDelta (zeroed if null)
                 .putVec4(cdx, cdy, cdz, 0.0f)
                 // offset 48: invCurrMVP (identity if null)

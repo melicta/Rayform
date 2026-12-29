@@ -2,6 +2,8 @@ package net.vulkanmod.config;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import net.vulkanmod.config.video.VideoModeSet;
 
 import java.io.FileReader;
@@ -12,6 +14,9 @@ import java.nio.file.Path;
 import java.util.Collections;
 
 public class Config {
+    private static final int CURRENT_CONFIG_VERSION = 1;
+    public int configVersion = CURRENT_CONFIG_VERSION;
+
     public VideoModeSet.VideoMode videoMode = VideoModeSet.getDummy().getVideoMode();
     public int windowMode = 0;
 
@@ -107,13 +112,32 @@ public class Config {
         Config.CONFIG_PATH = path;
 
         if (Files.exists(path)) {
+            boolean migrated = false;
             try (FileReader fileReader = new FileReader(path.toFile())) {
-                config = GSON.fromJson(fileReader, Config.class);
+                JsonElement root = JsonParser.parseReader(fileReader);
+                if (root != null && root.isJsonObject()) {
+                    boolean hasConfigVersion = root.getAsJsonObject().has("configVersion");
+                    config = GSON.fromJson(root, Config.class);
+                    if (config != null && !hasConfigVersion) {
+                        config.configVersion = 0;
+                    }
+                } else {
+                    config = null;
+                }
             } catch (IOException exception) {
                 throw new RuntimeException(exception.getMessage());
             }
             if (config == null) {
                 config = new Config();
+            } else if (config.configVersion < CURRENT_CONFIG_VERSION) {
+                if (config.hybridShadowResolution == 4096) {
+                    config.hybridShadowResolution = 0;
+                }
+                config.configVersion = CURRENT_CONFIG_VERSION;
+                migrated = true;
+            }
+            if (migrated) {
+                config.write();
             }
         }
         else {

@@ -499,7 +499,8 @@ vec3 rtEvalColoredGlassTransmittance(
     return totalTrans;
 }
 
-// Overload with voxelOccupancy verification (vtype == 7u) for callers that already bind voxelOccupancy.
+// Overload with voxelOccupancy verification (vtype == 7u) and caller-configurable
+// iteration/pane caps for callers that already bind voxelOccupancy.
 vec3 rtEvalColoredGlassTransmittance(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -510,7 +511,9 @@ vec3 rtEvalColoredGlassTransmittance(
     vec3 voxelCamOffset,
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod,
-    float glassTintStrength
+    float glassTintStrength,
+    int maxIters,
+    int maxPanes
 ) {
     if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
         return vec3(1.0);
@@ -521,7 +524,7 @@ vec3 rtEvalColoredGlassTransmittance(
     int glassHits = 0;
     ivec3 lastGlassVoxel = ivec3(-999999);
 
-    for (int iter = 0; iter < 6 && glassHits < 3; ++iter) {
+    for (int iter = 0; iter < maxIters && glassHits < maxPanes; ++iter) {
         rayQueryEXT rq;
         rayQueryInitializeEXT(
             rq, tlas,
@@ -600,6 +603,24 @@ vec3 rtEvalColoredGlassTransmittance(
     return totalTrans;
 }
 
+// Overload with voxelOccupancy verification (vtype == 7u) for callers that already bind voxelOccupancy.
+vec3 rtEvalColoredGlassTransmittance(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength
+) {
+    return rtEvalColoredGlassTransmittance(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, 6, 3);
+}
+
 // Fused single-loop closest-hit visibility & glass transmittance query:
 //   - Uses TlasBuilder sbtOffset (0 = solid terrain / opaque entity, 1 = cutout/leaves, 2 = glass / translucent entity)
 //     so unoccluded misses and opaque hits complete in 1 TLAS traversal instead of 2..3.
@@ -635,18 +656,27 @@ bool rtTraceVisibilityCombined(
     ivec3 lastGlassVoxel = ivec3(-999999);
     bool cleared = false;
 
+#ifdef RT_CUTOUT_ALPHA_TEST
+    // Keep pixel-exact cutout alpha-testing nearby (12m local lights, 16m sun/long rays),
+    // while skipping BDA+atlas fetches on vtype == 2u leaves (handled by outer 0.45 transmittance).
+    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 16.0 : 12.0;
+#endif
+
     for (int iter = 0; iter < 8; ++iter) {
         rayQueryEXT rq;
 #ifdef RT_CUTOUT_ALPHA_TEST
-        const float RT_CUTOUT_ALPHA_MAX_DIST = 28.0;
+        uint rqFlags = (tCur >= cutoutAlphaMaxDist)
+            ? (gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT)
+            : gl_RayFlagsCullBackFacingTrianglesEXT;
         rayQueryInitializeEXT(
             rq, tlas,
-            gl_RayFlagsCullBackFacingTrianglesEXT,
+            rqFlags,
             mask, originTlas, tCur, dir, tMax
         );
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                if (rayQueryGetIntersectionTEXT(rq, false) >= RT_CUTOUT_ALPHA_MAX_DIST) {
+                float candT = rayQueryGetIntersectionTEXT(rq, false);
+                if (candT >= cutoutAlphaMaxDist) {
                     rayQueryConfirmIntersectionEXT(rq);
                     continue;
                 }
@@ -655,6 +685,26 @@ bool rtTraceVisibilityCombined(
                         || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
                     rayQueryConfirmIntersectionEXT(rq);
                     continue;
+                }
+                // Check L1-resident voxelOccupancy BEFORE BDA/atlas fetches: leaves (vtype == 2u)
+                // are handled by the outer 0.45 dappled transmittance loop, never per-texel alpha.
+                vec3 candWin = originWin + dir * (candT + 0.001);
+                if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
+                    uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (candVType == 2u) {
+                        rayQueryConfirmIntersectionEXT(rq);
+                        continue;
+                    }
+                    if (candVType == 0u) {
+                        vec3 candBackWin = originWin + dir * max(candT - 0.001, tCur);
+                        if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
+                            uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                            if (candBackType == 2u) {
+                                rayQueryConfirmIntersectionEXT(rq);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
                 if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
@@ -765,8 +815,8 @@ bool rtTraceVisibilityCombined(
             continue;
         }
 
-        // sbtOffset == 1u: CUTOUT/LEAVES terrain -> alpha-tested within 28m (when RT_CUTOUT_ALPHA_TEST is enabled),
-        // falling back to voxelOccupancy classification beyond 28m or for dappled leaves.
+        // sbtOffset == 1u: CUTOUT/LEAVES terrain -> alpha-tested within cutoutAlphaMaxDist (when RT_CUTOUT_ALPHA_TEST is enabled),
+        // falling back to voxelOccupancy classification beyond cutoutAlphaMaxDist or for dappled leaves.
         vec3 hitWin = originWin + dir * (hitT + 0.001);
         if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
             ivec3 vCoord = ivec3(floor(hitWin));
@@ -774,7 +824,7 @@ bool rtTraceVisibilityCombined(
             uint occ = texelFetch(voxelOccupancy, tc, 0).r;
             uint vtype = occ >> 28u;
 #ifdef RT_CUTOUT_ALPHA_TEST
-            if (hitT < RT_CUTOUT_ALPHA_MAX_DIST) {
+            if (hitT < cutoutAlphaMaxDist) {
                 uint effType = vtype;
                 if (effType == 0u) {
                     vec3 backWinA = originWin + dir * max(hitT - 0.001, tCur);

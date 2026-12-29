@@ -9,7 +9,7 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform SpecDenoisePC {
-    ivec4 passInfo; // x = passIdx (0 = temporal accumulation into un-blurred history, 1 = post-temporal spatial filter)
+    ivec4 passInfo; // x = passIdx (0 = temporal, 1 = spatial step=1, 2 = spatial step=2), y = stepSize
 } pc;
 
 layout (binding = 0, std430) readonly buffer SpecularParams {
@@ -25,7 +25,7 @@ layout (binding = 6) uniform sampler2D inSpecHistory;
 
 layout (binding = 7, rgba16f) uniform writeonly image2D outSpecHistory;
 layout (binding = 8) uniform sampler2D inSpecMoments;
-layout (binding = 9, rg32f) uniform writeonly image2D outSpecMoments;
+layout (binding = 9, rgba16f) uniform writeonly image2D outSpecMoments;
 
 layout (binding = 10, std430) readonly buffer SpecTileFlagsBuf {
     uint flags[];
@@ -35,10 +35,13 @@ layout (binding = 11) uniform sampler2D prevDistHistory;
 
 const float SPEC_MAX_DIST = 160.0;
 
-// 10x10 shared-memory neighborhood cache for active 8x8 tiles
-shared f16vec4 sSpec[100];     // Pass 0: raw spec + quad/hitT; Pass 1: un-blurred temporal history + quad/reactive
-shared f16vec4 sNormMat[100];  // exact rgba16f gNormalMat at decoded full-res pixel
-shared float sDepth[100];      // FP32 gDepth at decoded full-res pixel
+// Shared-memory neighborhood cache for active 8x8 tiles:
+//   Pass 0 & Pass 1 (step=1): 10x10 (100 slots, halo = 1)
+//   Pass 2 (step=2):          12x12 (144 slots, halo = 2)
+shared f16vec4 sSpec[144];     // Pass 0: raw spec + quad/hitT; Pass 1/2: filtered/history spec + quad/reactive
+shared f16vec4 sNormMat[144];  // exact rgba16f gNormalMat at decoded full-res pixel
+shared float sDepth[144];      // FP32 gDepth at decoded full-res pixel
+shared float16_t sHitT[144];   // Pass 1/2: filteredHitT from RGBA16F moments.w for hitT-similarity weight
 shared mat4 sInvPrevVP;        // workgroup-shared inverse(prevUnjitteredVP) for plane-distance virtual reprojection
 
 vec3 rgbToYCoCg(vec3 c) {
@@ -66,27 +69,79 @@ float packQuadAndReactive(int quadIdx, float reactive) {
     return float(clamp(quadIdx, 0, 3)) + 0.005 + clamp(reactive, 0.0, 1.0) * 0.98;
 }
 
-float packHistLenAndHitT(float histLen, float hitT) {
-    float hInt = floor(clamp(histLen, 1.0, 32.0) + 0.5);
-    return hInt * 256.0 + clamp(hitT, 0.25, 250.0);
-}
-
-void unpackHistLenAndHitT(float packed, out float histLen, out float hitT) {
-    if (packed < 256.0 || isnan(packed) || isinf(packed)) {
-        histLen = 0.0;
-        hitT = SPEC_MAX_DIST;
-        return;
+// ReBLUR dual-history specular moments (RGBA16F): vec4(fastLuma, sigma, histLen, filteredHitT).
+vec4 sanitizeSpecMoments(vec4 raw) {
+    if (any(isnan(raw)) || any(isinf(raw))) {
+        return vec4(0.0, 0.0, 0.0, SPEC_MAX_DIST);
     }
-    histLen = clamp(floor(packed / 256.0), 1.0, 32.0);
-    hitT = clamp(packed - histLen * 256.0, 0.25, SPEC_MAX_DIST);
+    return vec4(
+        clamp(raw.x, 0.0, 250.0),
+        clamp(raw.y, 0.0, 250.0),
+        clamp(raw.z, 0.0, 32.0),
+        clamp(raw.w, 0.25, SPEC_MAX_DIST)
+    );
 }
 
-float estimateMaterialRoughness(uint matId) {
-    if (matId == 1u) return 0.04;
-    if (matId == SPEC_MAT_METAL) return 0.14;
-    if (matId == SPEC_MAT_POLISHED) return 0.22;
-    if (matId == SPEC_MAT_ENTITY_METAL) return 0.26;
-    return 0.45;
+// Computes effective roughness matching rt_specular_half.comp (rainWetness + Kaplanyan geometric specular AA
+// from already-loaded SMEM normals).
+float computeEffectiveRoughness(
+    uint matId,
+    vec3 currN,
+    float skyLight,
+    float centerDepth,
+    int cx,
+    int cy,
+    int tileDim
+) {
+    int dimMode = params.lightGridOriginCell.w & 0xFF;
+    float rainWetness = (dimMode == 0) ? clamp(params.voxelCamOffset.w, 0.0, 1.0) : 0.0;
+    float wetFactor = (rainWetness > 0.02 && skyLight > 0.55 && currN.y > 0.35)
+            ? (rainWetness * smoothstep(0.55, 0.90, skyLight) * smoothstep(0.35, 0.90, currN.y))
+            : 0.0;
+
+    float r;
+    if (matId == 1u) {
+        r = mix(0.075, 0.022, wetFactor);
+    } else if (matId == SPEC_MAT_METAL) {
+        r = mix(0.14, 0.08, wetFactor);
+    } else if (matId == SPEC_MAT_POLISHED) {
+        float puddleLike = (currN.y > 0.92 && skyLight > 0.72) ? wetFactor : 0.0;
+        r = mix(0.22, 0.04, puddleLike);
+    } else if (matId == SPEC_MAT_ENTITY_METAL) {
+        float entWet = (rainWetness > 0.02 && skyLight > 0.55 && currN.y > -0.15)
+                ? (rainWetness * smoothstep(0.55, 0.92, skyLight) * smoothstep(-0.15, 0.45, currN.y))
+                : 0.0;
+        r = mix(0.26, 0.10, entWet);
+    } else if (matId == SPEC_MAT_ENTITY) {
+        float entWet = (rainWetness > 0.02 && skyLight > 0.55 && currN.y > -0.15)
+                ? (rainWetness * smoothstep(0.55, 0.92, skyLight) * smoothstep(-0.15, 0.45, currN.y))
+                : 0.0;
+        r = mix(0.75, 0.14, entWet);
+    } else {
+        r = 0.45;
+    }
+
+    if (matId != 1u) {
+        float depthTol = max(1.0 - centerDepth, 1e-4) * 0.06;
+        int idxX = cy * tileDim + (cx + 1);
+        int idxY = (cy + 1) * tileDim + cx;
+        vec3 Nx = currN;
+        if (sSpec[idxX].a > 0.001hf && abs(sDepth[idxX] - centerDepth) < depthTol) {
+            vec4 nmX = vec4(sNormMat[idxX]);
+            if (unpackMatId(nmX.a) == matId && length(nmX.rgb) > 0.001) {
+                Nx = normalize(nmX.rgb);
+            }
+        }
+        vec3 Ny = currN;
+        if (sSpec[idxY].a > 0.001hf && abs(sDepth[idxY] - centerDepth) < depthTol) {
+            vec4 nmY = vec4(sNormMat[idxY]);
+            if (unpackMatId(nmY.a) == matId && length(nmY.rgb) > 0.001) {
+                Ny = normalize(nmY.rgb);
+            }
+        }
+        r = applyGeometricSpecularAA(r, currN, Nx, Ny);
+    }
+    return r;
 }
 
 // Validates a single previous-frame half-res tap against current surface geometry & material.
@@ -104,15 +159,11 @@ bool evalHistoryTap(
     float minNormDot,
     bool isVirtual,
     out vec3 tapRgb,
-    out float tapVar,
-    out float tapHistLen,
-    out float tapHitT,
+    out vec4 tapMom,
     out float tapNormW
 ) {
     tapRgb = vec3(0.0);
-    tapVar = 0.0;
-    tapHistLen = 0.0;
-    tapHitT = SPEC_MAX_DIST;
+    tapMom = vec4(0.0, 0.0, 0.0, SPEC_MAX_DIST);
     tapNormW = 0.0;
 
     vec4 hSample = texelFetch(inSpecHistory, tap, 0);
@@ -153,13 +204,12 @@ bool evalHistoryTap(
         }
     }
 
-    vec2 mSample = texelFetch(inSpecMoments, tap, 0).rg;
-    tapRgb = sanitizeRgb(hSample.rgb, 60000.0);
-    tapVar = sanitizeFloatMax(mSample.r, 40000.0);
-    unpackHistLenAndHitT(mSample.g, tapHistLen, tapHitT);
-    if (tapHistLen < 0.5) {
+    vec4 mSample = sanitizeSpecMoments(texelFetch(inSpecMoments, tap, 0));
+    if (mSample.z < 0.5) {
         return false;
     }
+    tapRgb = sanitizeRgb(hSample.rgb, 60000.0);
+    tapMom = mSample;
     float nd2 = nd * nd;
     tapNormW = nd2 * nd2;
     return true;
@@ -181,14 +231,10 @@ bool gatherBilateralHistory(
     float minNormDot,
     bool isVirtual,
     out vec3 outRgb,
-    out float outVar,
-    out float outHistLen,
-    out float outHitT
+    out vec4 outMom
 ) {
     outRgb = vec3(0.0);
-    outVar = 0.0;
-    outHistLen = 0.0;
-    outHitT = SPEC_MAX_DIST;
+    outMom = vec4(0.0, 0.0, 0.0, SPEC_MAX_DIST);
 
     if (any(lessThan(targetUV, vec2(0.0))) || any(greaterThanEqual(targetUV, vec2(1.0)))) {
         return false;
@@ -200,7 +246,7 @@ bool gatherBilateralHistory(
         float nw;
         if (evalHistoryTap(nearestTap, renderSize, camRelPos, currN, currMatId,
                 expectedPrevDist, distTol, planeTol, minNormDot, isVirtual,
-                outRgb, outVar, outHistLen, outHitT, nw)) {
+                outRgb, outMom, nw)) {
             return true;
         }
     }
@@ -210,25 +256,22 @@ bool gatherBilateralHistory(
     vec2 f = clamp(hp - vec2(base), vec2(0.0), vec2(1.0));
 
     vec3 rgbSum = vec3(0.0);
-    float varSum = 0.0;
-    float lenSum = 0.0;
-    float hitTSum = 0.0;
+    vec4 momSum = vec4(0.0);
     float wSum = 0.0;
 
     for (int dy = 0; dy < 2; ++dy) {
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), halfSize - 1);
             vec3 tRgb;
-            float tVar, tLen, tHitT, tNormW;
+            vec4 tMom;
+            float tNormW;
             if (evalHistoryTap(tap, renderSize, camRelPos, currN, currMatId,
                     expectedPrevDist, distTol, planeTol, minNormDot, isVirtual,
-                    tRgb, tVar, tLen, tHitT, tNormW)) {
+                    tRgb, tMom, tNormW)) {
                 float bl = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
                 float w = max(bl, 0.01) * tNormW;
                 rgbSum += tRgb * w;
-                varSum += tVar * w;
-                lenSum += tLen * w;
-                hitTSum += tHitT * w;
+                momSum += tMom * w;
                 wSum += w;
             }
         }
@@ -239,9 +282,7 @@ bool gatherBilateralHistory(
     }
     float invW = 1.0 / wSum;
     outRgb = rgbSum * invW;
-    outVar = varSum * invW;
-    outHistLen = lenSum * invW;
-    outHitT = hitTSum * invW;
+    outMom = sanitizeSpecMoments(momSum * invW);
     return true;
 }
 
@@ -267,15 +308,18 @@ void main() {
         return;
     }
 
-    // Workgroup-uniform active tile: cooperatively load 10x10 neighborhood into shared memory.
-    ivec2 tileOrigin = tileCoord * 8 - 1;
+    // Workgroup-uniform active tile: cooperatively load 10x10 (pass 0/1) or 12x12 (pass 2) into SMEM.
+    int halo = (passIdx == 2) ? 2 : 1;
+    int tileDim = 8 + halo * 2;
+    int tileElems = tileDim * tileDim;
+    ivec2 tileOrigin = tileCoord * 8 - halo;
     int localIdx = int(gl_LocalInvocationIndex);
     if (passIdx == 0 && localIdx == 0) {
         sInvPrevVP = inverse(params.prevUnjitteredVP);
     }
-    for (int idx = localIdx; idx < 100; idx += 64) {
-        int ty = idx / 10;
-        int tx = idx - ty * 10;
+    for (int idx = localIdx; idx < tileElems; idx += 64) {
+        int ty = idx / tileDim;
+        int tx = idx - ty * tileDim;
         ivec2 nHPx = tileOrigin + ivec2(tx, ty);
         bool validSlot = (nHPx.x >= 0 && nHPx.y >= 0 && nHPx.x < halfSize.x && nHPx.y < halfSize.y);
         if (validSlot) {
@@ -291,15 +335,21 @@ void main() {
                 sSpec[idx] = f16vec4(f16vec3(sanitizeRgb(nSample.rgb, 60000.0)), float16_t(nSample.a));
                 sNormMat[idx] = f16vec4(texelFetch(gNormalMat, nFullPx, 0));
                 sDepth[idx] = texelFetch(gDepth, nFullPx, 0).r;
+                if (passIdx != 0) {
+                    float mHitT = texelFetch(inSpecMoments, nHPx, 0).w;
+                    sHitT[idx] = float16_t(clamp(sanitizeFloat(mHitT), 0.25, SPEC_MAX_DIST));
+                }
             } else {
                 sSpec[idx] = f16vec4(0.0hf);
                 sNormMat[idx] = f16vec4(0.0hf);
                 sDepth[idx] = 1.0;
+                sHitT[idx] = float16_t(SPEC_MAX_DIST);
             }
         } else {
             sSpec[idx] = f16vec4(0.0hf);
             sNormMat[idx] = f16vec4(0.0hf);
             sDepth[idx] = 1.0;
+            sHitT[idx] = float16_t(SPEC_MAX_DIST);
         }
     }
     barrier();
@@ -308,9 +358,9 @@ void main() {
         return;
     }
 
-    int cx = int(gl_LocalInvocationID.x) + 1;
-    int cy = int(gl_LocalInvocationID.y) + 1;
-    int cIdx = cy * 10 + cx;
+    int cx = int(gl_LocalInvocationID.x) + halo;
+    int cy = int(gl_LocalInvocationID.y) + halo;
+    int cIdx = cy * tileDim + cx;
 
     f16vec4 center16 = sSpec[cIdx];
     float centerA = float(center16.a);
@@ -326,71 +376,111 @@ void main() {
     float centerDepth = sDepth[cIdx];
     vec4 centerNm = vec4(sNormMat[cIdx]);
     uint currMatId = unpackMatId(centerNm.a);
+    float skyLight = unpackSkyLight(centerNm.a);
     vec3 currN = (length(centerNm.rgb) > 0.001) ? normalize(centerNm.rgb) : vec3(0.0, 1.0, 0.0);
     float depthScale = max(1.0 - centerDepth, 1e-4);
-    float roughness = estimateMaterialRoughness(currMatId);
+    float roughness = computeEffectiveRoughness(currMatId, currN, skyLight, centerDepth, cx, cy, tileDim);
 
     // =========================================================================
-    // PASS 1: Post-temporal roughness- & variance-guided spatial filter -> specularFiltered
-    // (Never writes back into specularHistory, so spatial blur NEVER feeds back temporally!)
+    // PASS 1 (step = 1, 3x3) & PASS 2 (step = 2, 5-tap + cross):
+    // Hit-distance lobe-footprint ReBLUR spatial filter using fast linearized depth
+    // and combined single exp2(...) weight (zero mat4 reconstructions per tap;
+    // hist[writePing] stays 100% UN-BLURRED for next frame's temporal input!)
     // =========================================================================
     if (passIdx != 0) {
         vec3 centerRgb = vec3(center16.rgb);
         float centerLuma = dot(centerRgb, vec3(0.2126, 0.7152, 0.0722));
-        vec2 mSample = texelFetch(inSpecMoments, hPx, 0).rg;
-        float centerVar = sanitizeFloatMax(mSample.r, 40000.0);
-        float histLen, filtHitT;
-        unpackHistLenAndHitT(mSample.g, histLen, filtHitT);
+        vec4 cMom = sanitizeSpecMoments(texelFetch(inSpecMoments, hPx, 0));
+        float stdDev = cMom.y;
+        float histLen = max(cMom.z, 1.0);
+        float cHitT = clamp(cMom.w, 0.25, SPEC_MAX_DIST);
 
-        float roughBlur = smoothstep(0.05, 0.30, roughness);
-        float lowHistBoost = 1.0 - smoothstep(1.0, 8.0, histLen);
-        float stdDev = sqrt(max(centerVar, 0.0));
-        float relNoise = clamp(stdDev / max(centerLuma + 0.08, 0.08), 0.0, 1.5);
-        float spatialStrength = clamp(max(roughBlur * 0.85, lowHistBoost * 0.75) * clamp(relNoise * 1.15, 0.12, 1.0), 0.0, 1.0);
+        float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
+        float invWSlope = params.invCurrMVP[2][3];
+        float centerLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - centerDepth)), 1e-6);
+
+        // Hit-distance lobe footprint: razor-sharp on mirrors / close contact, smooth on rough/distant GGX lobes.
+        float lobeFactor = clamp(roughness * (cHitT / max(centerLinD + cHitT, 0.1)) * 6.0, 0.0, 1.0);
+
+        // Pass 2 early-out on razor-sharp mirrors & contact reflections (zero unnecessary blur).
+        if (passIdx == 2 && lobeFactor < 0.15 && histLen >= 4.0) {
+            imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(centerRgb, 60000.0), centerA));
+            return;
+        }
+
+        float lowHistBoost = 1.0 - smoothstep(1.0, 6.0, histLen);
+        float relNoise = clamp(stdDev / max(centerLuma + 0.06, 0.06), 0.0, 1.5);
+        float lobeWeight = (passIdx == 2)
+                ? max(smoothstep(0.06, 0.35, lobeFactor), lowHistBoost * 0.70)
+                : max(lobeFactor, lowHistBoost * 0.85);
+        float spatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * lobeFactor, 0.12, 1.0), 0.0, 1.0);
 
         if (spatialStrength <= 0.03) {
             imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(centerRgb, 60000.0), centerA));
             return;
         }
 
-        float phiLuma = max(3.0 * stdDev + 0.06, 0.06);
+        int stepSize = (passIdx == 2) ? 2 : 1;
+        float phiLuma = max(4.0 * stdDev + 0.08 * centerLuma + 0.04, 0.05);
+        float hitTScale = max(cHitT * 0.35, 0.5);
+        float invCenterLinD = 1.0 / max(centerLinD, 0.25);
+        float invPhiDepth = -1.44269504 / (0.055 * float(stepSize));
+        float invPhiHitT = -1.44269504 / hitTScale;
+        float invPhiLuma = -1.44269504 / phiLuma;
+
         vec3 filtSum = centerRgb;
         float wSum = 1.0;
 
-        for (int dy = -1; dy <= 1; ++dy) {
-            int row = (cy + dy) * 10 + cx;
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) {
-                    continue;
-                }
-                int nbIdx = row + dx;
-                f16vec4 nSpec = sSpec[nbIdx];
-                if (nSpec.a <= 0.001hf) {
-                    continue;
-                }
-                vec4 nNm = vec4(sNormMat[nbIdx]);
-                if (unpackMatId(nNm.a) != currMatId) {
-                    continue;
-                }
-                vec3 nN = (length(nNm.rgb) > 0.001) ? normalize(nNm.rgb) : vec3(0.0);
-                float nd = dot(currN, nN);
-                if (nd < 0.82) {
-                    continue;
-                }
-                float nDepth = sDepth[nbIdx];
-                float relDepth = abs(nDepth - centerDepth) / depthScale;
-                float wDepth = exp(-relDepth * 7.0);
-                float nd2 = nd * nd;
-                float nd4 = nd2 * nd2;
-                float wNorm = nd4 * nd4;
-                vec3 nRgb = vec3(nSpec.rgb);
-                float nLuma = dot(nRgb, vec3(0.2126, 0.7152, 0.0722));
-                float wLuma = exp(-abs(nLuma - centerLuma) / phiLuma);
-                float kBase = ((abs(dx) + abs(dy) == 1) ? 0.65 : 0.35) * spatialStrength;
-                float w = kBase * wDepth * wNorm * wLuma;
-                filtSum += nRgb * w;
-                wSum += w;
+        // Pass 1 (step=1): full 3x3 (8 neighbors); Pass 2 (step=2): 5-tap '+' cross (4 cardinal neighbors).
+        const ivec2 SPAT_OFFSETS[8] = ivec2[8](
+            ivec2(-1,  0), ivec2( 1,  0), ivec2( 0, -1), ivec2( 0,  1),
+            ivec2(-1, -1), ivec2( 1, -1), ivec2(-1,  1), ivec2( 1,  1)
+        );
+        int tapCount = (passIdx == 2) ? 4 : 8;
+
+        for (int ti = 0; ti < tapCount; ++ti) {
+            ivec2 off = SPAT_OFFSETS[ti] * stepSize;
+            int nbIdx = (cy + off.y) * tileDim + (cx + off.x);
+            f16vec4 nSpec = sSpec[nbIdx];
+            if (nSpec.a <= 0.001hf) {
+                continue;
             }
+            vec4 nNm = vec4(sNormMat[nbIdx]);
+            if (unpackMatId(nNm.a) != currMatId) {
+                continue;
+            }
+            vec3 nN = (length(nNm.rgb) > 0.001) ? normalize(nNm.rgb) : vec3(0.0);
+            float nd = dot(currN, nN);
+            if (nd < 0.84) {
+                continue;
+            }
+            float nDepth = sDepth[nbIdx];
+            float tapLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - nDepth)), 1e-6);
+            float relDepth = abs(tapLinD - centerLinD) * invCenterLinD;
+            if (relDepth > 0.18) {
+                continue;
+            }
+
+            // Sharp normal-cone weight (nd^16)
+            float nd2 = nd * nd;
+            float nd4 = nd2 * nd2;
+            float nd8 = nd4 * nd4;
+            float wNorm = nd8 * nd8;
+
+            // Combined single exp2(...) weight: depth-edge rejection + hitT similarity + luma edge-stopping
+            float nHitT = float(sHitT[nbIdx]);
+            vec3 nRgb = vec3(nSpec.rgb);
+            float nLuma = dot(nRgb, vec3(0.2126, 0.7152, 0.0722));
+            float wExp = exp2(
+                relDepth * invPhiDepth
+                + abs(nHitT - cHitT) * invPhiHitT
+                + abs(nLuma - centerLuma) * invPhiLuma
+            );
+
+            float kBase = ((ti < 4) ? 0.70 : 0.40) * spatialStrength;
+            float w = kBase * wNorm * wExp;
+            filtSum += nRgb * w;
+            wSum += w;
         }
 
         vec3 outRgb = filtSum / max(wSum, 1e-5);
@@ -398,22 +488,33 @@ void main() {
         return;
     }
 
+    vec2 uv = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, centerDepth);
+    vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
+    vec3 toSurf = camRelPos - eyeCamRel;
+    float camDist = length(toSurf);
+
     // =========================================================================
-    // PASS 0: Un-blurred temporal accumulation with variance-guided YCoCg clipping
+    // PASS 0: ReBLUR Dual-History Specular Temporal Accumulation
     // =========================================================================
     int winQuadIdx = clamp(int(floor(centerA)), 0, 3);
     vec3 rawRgb = vec3(center16.rgb);
-    vec3 rawYcc = rgbToYCoCg(rawRgb);
+    float rawLuma = clamp(dot(rawRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 250.0);
     float rawHitT = clamp(fract(centerA) * SPEC_MAX_DIST, 0.25, SPEC_MAX_DIST);
 
-    // Gather 3x3 neighborhood YCoCg mean/sigma & stabilized hitT WITHOUT blurring rawRgb.
-    vec3 yccSum = rawYcc;
-    vec3 yccSqSum = rawYcc * rawYcc;
-    float nbCount = 1.0;
+    // 1. Strictly spatial neighbor-only trimmed firefly pre-clamp on rawRgb BEFORE temporal accumulation.
+    // Excludes center from neighbor stats (and trims top-1 neighbor when nbValidCount >= 3) so isolated
+    // 1-texel fireflies are suppressed without ever attenuating multi-pixel reflections or clamping to history.
+    vec3 nbYccSum = vec3(0.0);
+    vec3 nbYccSqSum = vec3(0.0);
+    float nbLumSum = 0.0;
+    float nbLumSqSum = 0.0;
+    float nbLumMax = 0.0;
+    float nbValidCount = 0.0;
     float minHitT = rawHitT;
 
     for (int dy = -1; dy <= 1; ++dy) {
-        int row = (cy + dy) * 10 + cx;
+        int row = (cy + dy) * tileDim + cx;
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) {
                 continue;
@@ -435,26 +536,46 @@ void main() {
             if (relDepth > 0.16) {
                 continue;
             }
-            vec3 nYcc = rgbToYCoCg(vec3(nRaw.rgb));
-            yccSum += nYcc;
-            yccSqSum += nYcc * nYcc;
-            nbCount += 1.0;
+            vec3 nRgb = vec3(nRaw.rgb);
+            vec3 nYcc = rgbToYCoCg(nRgb);
+            float nLuma = clamp(dot(nRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 250.0);
+            nbYccSum += nYcc;
+            nbYccSqSum += nYcc * nYcc;
+            nbLumSum += nLuma;
+            nbLumSqSum += nLuma * nLuma;
+            nbLumMax = max(nbLumMax, nLuma);
+            nbValidCount += 1.0;
             float nHitT = clamp(fract(float(nRaw.a)) * SPEC_MAX_DIST, 0.25, SPEC_MAX_DIST);
             minHitT = min(minHitT, nHitT);
         }
     }
 
-    vec3 yccMean = yccSum / nbCount;
-    vec3 yccSigma = sqrt(max(yccSqSum / nbCount - yccMean * yccMean, vec3(0.0)));
+    if (nbValidCount >= 1.0) {
+        float statCnt = nbValidCount;
+        float statSum = nbLumSum;
+        float statSqSum = nbLumSqSum;
+        if (nbValidCount >= 3.0) {
+            statCnt = nbValidCount - 1.0;
+            statSum = max(nbLumSum - nbLumMax, 0.0);
+            statSqSum = max(nbLumSqSum - nbLumMax * nbLumMax, 0.0);
+        }
+        float nbMeanLum = statSum / statCnt;
+        float nbStdLum = sqrt(max(statSqSum / statCnt - nbMeanLum * nbMeanLum, 0.0));
+        float maxSpatLum = max(nbMeanLum * 3.0, nbMeanLum + 3.0 * nbStdLum) + 0.15;
+        if (rawLuma > maxSpatLum) {
+            rawRgb *= maxSpatLum / max(rawLuma, 1e-4);
+            rawLuma = maxSpatLum;
+        }
+    }
+
+    vec3 rawYcc = rgbToYCoCg(rawRgb);
+    float totalCnt = nbValidCount + 1.0;
+    vec3 yccMean = (nbYccSum + rawYcc) / totalCnt;
+    vec3 yccSigma = sqrt(max((nbYccSqSum + rawYcc * rawYcc) / totalCnt - yccMean * yccMean, vec3(0.0)));
     float stableHitT = mix(rawHitT, minHitT, 0.50);
 
     int envFlags = params.lightGridOriginCell.w;
     bool hasHistory = ((envFlags >> 8) & 1) != 0;
-    vec2 uv = (vec2(fullPx) + 0.5) / vec2(renderSize);
-    vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, centerDepth);
-    vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
-    vec3 toSurf = camRelPos - eyeCamRel;
-    float camDist = length(toSurf);
     vec3 rayDir = (camDist > 1e-4) ? (toSurf / camDist) : vec3(0.0, 0.0, -1.0);
 
     vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
@@ -466,19 +587,19 @@ void main() {
     float planeTol = currIsEntity ? max(camDist * 0.08, 0.25) : max(camDist * 0.04, 0.15);
     float minNormDot = currIsEntity ? 0.78 : 0.85;
 
-    // 1. Bilateral surface-motion history gather
+    // 2. Bilateral surface-motion history gather (provides stabilized hitT + fallback)
     vec3 surfRgb = vec3(0.0);
-    float surfVar = 0.0;
-    float surfLen = 0.0;
-    float surfHitT = stableHitT;
+    vec4 surfMom = vec4(0.0, 0.0, 0.0, stableHitT);
     bool surfValid = hasHistory && gatherBilateralHistory(
             prevSurfUV, uv, renderSize, halfSize, camRelPos, currN, currMatId,
             expectedPrevDist, distTol, planeTol, minNormDot, false,
-            surfRgb, surfVar, surfLen, surfHitT);
+            surfRgb, surfMom);
 
-    // 2. Stabilized hitT -> virtual-hit parallax UV + plane-distance validated bilateral gather
-    float reprojHitT = surfValid ? mix(stableHitT, surfHitT, 0.75) : stableHitT;
-    vec3 prevVirtCamRel = (camRelPos + rayDir * reprojHitT) + params.cameraDeltaAndPad.xyz;
+    // 3. Coherent ReBLUR virtual-hit parallax reprojection (dominant reflection distance factor)
+    float rClamped = clamp(roughness, 0.02, 1.0);
+    float domFactor = (1.0 - rClamped) * (sqrt(1.0 - rClamped) + rClamped);
+    float reprojHitT = surfValid ? mix(stableHitT, surfMom.w, 0.75) : stableHitT;
+    vec3 prevVirtCamRel = (camRelPos + rayDir * (reprojHitT * domFactor)) + params.cameraDeltaAndPad.xyz;
     vec4 prevVirtClip = params.prevUnjitteredVP * vec4(prevVirtCamRel, 1.0);
     vec2 prevVirtUV = vec2(-1.0);
     if (prevVirtClip.w > 0.001) {
@@ -487,88 +608,111 @@ void main() {
                    - params.jitterDeltaAndEnv.zw / vec2(renderSize);
     }
 
-    float virtWeight = exp(-roughness * 8.0);
     vec3 virtRgb = vec3(0.0);
-    float virtVar = 0.0;
-    float virtLen = 0.0;
-    float virtHitT = reprojHitT;
-    bool virtValid = hasHistory && (virtWeight > 0.04) && gatherBilateralHistory(
+    vec4 virtMom = vec4(0.0, 0.0, 0.0, reprojHitT);
+    bool virtValid = hasHistory && (domFactor > 0.10) && gatherBilateralHistory(
             prevVirtUV, uv, renderSize, halfSize, camRelPos, currN, currMatId,
             expectedPrevDist, distTol, planeTol, minNormDot, true,
-            virtRgb, virtVar, virtLen, virtHitT);
+            virtRgb, virtMom);
 
-    bool histValid = surfValid || virtValid;
+    float surfMotionPx = length((prevSurfUV - uv) * vec2(renderSize));
+    float parallaxPx = (all(greaterThanEqual(prevVirtUV, vec2(0.0))) && all(lessThan(prevVirtUV, vec2(1.0))))
+            ? length((prevVirtUV - prevSurfUV) * vec2(renderSize))
+            : surfMotionPx;
+
+    // Exclusive selection: prefer virtValid exclusively (NO mix(surf, virt, 0.33) double-image smear!).
+    // On fallback to surfValid, decay prevHistLen by exp(-parallaxPx * 0.35).
+    bool histValid = false;
     vec3 histRgb = rawRgb;
-    float prevVar = 0.0;
+    float prevFastLuma = rawLuma;
+    float prevSigma = yccSigma.x;
     float prevHistLen = 0.0;
     float prevHitT = stableHitT;
     vec2 chosenPrevUV = uv;
 
-    if (surfValid && virtValid) {
-        histRgb = mix(surfRgb, virtRgb, virtWeight);
-        prevVar = mix(surfVar, virtVar, virtWeight);
-        prevHistLen = mix(surfLen, virtLen, virtWeight);
-        prevHitT = mix(surfHitT, virtHitT, virtWeight);
-        chosenPrevUV = mix(prevSurfUV, prevVirtUV, virtWeight);
-    } else if (virtValid) {
+    if (virtValid) {
+        histValid = true;
         histRgb = virtRgb;
-        prevVar = virtVar;
-        prevHistLen = virtLen;
-        prevHitT = virtHitT;
+        prevFastLuma = virtMom.x;
+        prevSigma = virtMom.y;
+        prevHistLen = virtMom.z;
+        prevHitT = virtMom.w;
         chosenPrevUV = prevVirtUV;
     } else if (surfValid) {
+        histValid = true;
         histRgb = surfRgb;
-        prevVar = surfVar;
-        prevHistLen = surfLen;
-        prevHitT = surfHitT;
+        prevFastLuma = surfMom.x;
+        prevSigma = surfMom.y;
+        prevHistLen = surfMom.z * exp(-parallaxPx * 0.35);
+        prevHitT = surfMom.w;
         chosenPrevUV = prevSurfUV;
     }
 
+    // 4. Dual-History Fast EMA + clipAmount + motion/parallax confidence reset
     float motionPx = histValid ? length((chosenPrevUV - uv) * vec2(renderSize)) : 0.0;
-    float maxHistLen = (currMatId == 1u)
-            ? mix(12.0, 4.0, smoothstep(0.5, 5.0, motionPx))
-            : mix(14.0, 28.0, smoothstep(0.06, 0.35, roughness));
-    float historyLen = histValid ? min(prevHistLen + 1.0, maxHistLen) : 1.0;
-    float minAlpha = (currMatId == 1u)
-            ? mix(0.08, 0.25, smoothstep(0.5, 5.0, motionPx))
-            : mix(0.07, 0.04, smoothstep(0.06, 0.35, roughness));
-    float alpha = histValid ? clamp(max(1.0 / historyLen, minAlpha), 0.04, 1.0) : 1.0;
+    float moveMetric = max(motionPx, parallaxPx);
+    float moveT = smoothstep(0.5, 4.0, moveMetric);
+    float maxHistLen = mix(16.0, 4.0, moveT);
+    float minAlpha = mix(0.08, 0.25, moveT);
 
-    // Variance-guided mean +- k*sigma YCoCg clipping (eliminates raw 1-spp min/max light strobing)
-    float currLuma = clamp(dot(rawRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 200.0);
     vec3 clampedHist = rawRgb;
-    float varLuma = yccSigma.x * yccSigma.x;
+    vec3 accumRgb = rawRgb;
+    float fastLuma = rawLuma;
+    float sigma = clamp(yccSigma.x, 0.0, 250.0);
+    float historyLen = 1.0;
+    float resetFactor = 0.0;
 
     if (histValid) {
-        float prevLuma = clamp(dot(histRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 200.0);
-        float delta = currLuma - prevLuma;
-        // Finch (2009) incremental EWMA variance (algebraically >= 0, zero FP32/FP16 cancellation)
-        varLuma = (1.0 - alpha) * (prevVar + alpha * delta * delta);
-        float temporalSigma = sqrt(max(varLuma, 0.0));
+        float prevLuma = clamp(dot(histRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 250.0);
 
-        float kClip = mix(1.4, 3.0, smoothstep(1.0, 12.0, historyLen))
+        float alphaFast = max(1.0 / (prevHistLen + 1.0), 0.35);
+        fastLuma = mix(prevFastLuma, rawLuma, alphaFast);
+        float lumShift = abs(fastLuma - prevLuma)
+                / max(0.45 * prevSigma + 0.04 * max(prevLuma, fastLuma) + 0.02, 1e-4);
+        float lagReset = smoothstep(1.2, 2.8, lumShift);
+
+        // Strictly spatial YCoCg clipping (NO temporalSigma clip inflation locking in stale reflections!)
+        float kClip = mix(1.4, 2.8, smoothstep(1.0, 12.0, prevHistLen + 1.0))
                     * mix(0.85, 1.25, smoothstep(0.05, 0.35, roughness));
-        vec3 clipHalf = max(yccSigma * kClip, vec3(0.02 + temporalSigma * 0.35, 0.015 + temporalSigma * 0.20, 0.015 + temporalSigma * 0.20));
-        vec3 histYcc = clamp(rgbToYCoCg(histRgb), yccMean - clipHalf, yccMean + clipHalf);
+        vec3 clipHalf = yccSigma * kClip + vec3(0.02, 0.015, 0.015);
+        vec3 rawHistYcc = rgbToYCoCg(histRgb);
+        vec3 histYcc = clamp(rawHistYcc, yccMean - clipHalf, yccMean + clipHalf);
         clampedHist = yCoCgToRgb(histYcc);
+
+        float clipAmount = length(rawHistYcc - histYcc) / max(prevLuma + 0.05, 0.05);
+        resetFactor = max(lagReset, smoothstep(0.25, 0.75, clipAmount));
+
+        float effPrevLen = mix(prevHistLen, min(prevHistLen, 1.5), resetFactor);
+        historyLen = min(effPrevLen + 1.0, maxHistLen);
+        float alpha = clamp(max(1.0 / historyLen, minAlpha), 0.08, 1.0);
+
+        // Accumulate UN-BLURRED raw radiance into outSpecHistory FIRST
+        accumRgb = mix(clampedHist, rawRgb, alpha);
+
+        // Finch (2009) incremental EWMA variance (algebraically >= 0, zero FP32/FP16 cancellation)
+        float delta = rawLuma - prevLuma;
+        float varLuma = (1.0 - alpha) * (prevSigma * prevSigma + alpha * delta * delta);
+        if (historyLen < 4.0) {
+            varLuma = max(varLuma, yccSigma.x * yccSigma.x);
+        }
+        sigma = clamp(sqrt(max(sanitizeFloat(varLuma), 0.0)), 0.0, 250.0);
     }
 
-    // Accumulate UN-BLURRED raw radiance into outSpecHistory FIRST
-    vec3 accumRgb = mix(clampedHist, rawRgb, alpha);
-    float filteredHitT = histValid ? mix(prevHitT, stableHitT, 0.20) : stableHitT;
+    float filteredHitT = histValid ? mix(prevHitT, stableHitT, mix(0.20, 0.50, resetFactor)) : stableHitT;
 
     // Parallax-divergence reactive hint: drops to 0.0 on static camera so FSR3/DLSS supersamples cleanly
-    float parallaxPx = (all(greaterThanEqual(prevVirtUV, vec2(0.0))) && all(lessThan(prevVirtUV, vec2(1.0))))
-            ? length((prevVirtUV - prevSurfUV) * vec2(renderSize))
-            : motionPx;
-    float lumaNew = dot(rawRgb, vec3(0.2126, 0.7152, 0.0722));
     float lumaHist = dot(clampedHist, vec3(0.2126, 0.7152, 0.0722));
-    float lumaDiv = abs(lumaNew - lumaHist) / max(lumaNew + 0.15, 0.15);
-    float parallaxHint = smoothstep(0.35, 5.0, parallaxPx) * (0.45 + 0.45 * virtWeight);
+    float lumaDiv = abs(rawLuma - lumaHist) / max(rawLuma + 0.15, 0.15);
+    float parallaxHint = smoothstep(0.35, 5.0, parallaxPx) * (0.45 + 0.45 * domFactor);
     float reactiveHint = clamp(
             parallaxHint + lumaDiv * smoothstep(0.25, 2.0, motionPx + parallaxPx) * 0.55 + (histValid ? 0.0 : 0.45),
             0.0, 0.90);
 
     imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(accumRgb, 60000.0), packQuadAndReactive(winQuadIdx, reactiveHint)));
-    imageStore(outSpecMoments, hPx, vec4(sanitizeFloatMax(varLuma, 40000.0), packHistLenAndHitT(historyLen, filteredHitT), 0.0, 0.0));
+    imageStore(outSpecMoments, hPx, vec4(
+        sanitizeFloatMax(fastLuma, 250.0),
+        sanitizeFloatMax(sigma, 250.0),
+        clamp(sanitizeFloat(historyLen), 1.0, 32.0),
+        clamp(sanitizeFloat(filteredHitT), 0.25, SPEC_MAX_DIST)
+    ));
 }

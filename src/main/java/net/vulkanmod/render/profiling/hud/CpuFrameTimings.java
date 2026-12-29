@@ -177,6 +177,20 @@ public final class CpuFrameTimings {
         this.lastPacingSleepMs = ms;
     }
 
+    /**
+     * Records low-latency pacing sleep into both {@link #lastPacingSleepMs} and the non-active
+     * {@link CpuSpan#FENCE_WAIT} wait bucket so Perf HUD {@code Act + Wait} reconciles with
+     * wall-clock {@code Avg Frm}.
+     */
+    public void recordPacingSleepNs(long sleepNs) {
+        if (sleepNs <= 0L) {
+            this.lastPacingSleepMs = 0.0f;
+            return;
+        }
+        this.lastPacingSleepMs = (float) (sleepNs * 1e-6);
+        addSpanNs(CpuSpan.FENCE_WAIT, sleepNs);
+    }
+
     public void clear() {
         Arrays.fill(this.currentAccumNs, 0L);
         Arrays.fill(this.activeStartNs, 0L);

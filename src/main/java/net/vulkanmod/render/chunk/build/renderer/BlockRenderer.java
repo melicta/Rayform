@@ -13,9 +13,12 @@ import net.minecraft.core.Direction;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.block.AbstractCandleBlock;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
+import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.IronBarsBlock;
 import net.minecraft.world.level.block.SculkSensorBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.SculkSensorPhase;
 import net.minecraft.world.level.levelgen.SingleThreadedRandomSource;
@@ -45,6 +48,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     private static final int MAX_RAW_EMISSIVE_QUADS = 32;
     public static final int MAX_PATCHES_PER_BLOCK = 4;
     private static final int CANDLE_FLAME_RGB24 = 0xFFC85C;
+    private static final float QUANT_LSB = 1.0f / 2048.0f;
 
     private Vector3f pos;
 
@@ -217,6 +221,14 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     }
 
     protected void endRenderQuad(MutableQuadViewImpl quad) {
+        Block block = this.blockState.getBlock();
+        boolean isIronBars = block instanceof IronBarsBlock;
+        if (isIronBars && (block instanceof StainedGlassPaneBlock || block == Blocks.GLASS_PANE)) {
+            if (isInwardGlassPaneBackSheet(quad)) {
+                return;
+            }
+        }
+
         this.emittedAnyQuadForBlock = true;
 
         final TriState aoMode = quad.ambientOcclusion();
@@ -245,7 +257,6 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         TerrainBufferBuilder bb = null;
         int prevAttr = -1;
         int overrideAttr = -1;
-        Block block = this.blockState.getBlock();
         if (block instanceof AbstractFurnaceBlock && this.blockState.getValue(AbstractFurnaceBlock.LIT)) {
             if (quad.lightFace() == this.blockState.getValue(AbstractFurnaceBlock.FACING)) {
                 overrideAttr = (9 << 4) | HybridConfig.MAT_EMISSIVE_WARM;
@@ -295,7 +306,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         }
 
         try {
-            bufferQuad(terrainBuilder, effectiveRenderType, this.pos, quad, this.quadLightData);
+            bufferQuad(terrainBuilder, effectiveRenderType, this.pos, quad, this.quadLightData, isIronBars);
         } finally {
             if (prevAttr != -1) {
                 bb.setMaterialAttr(prevAttr);
@@ -369,6 +380,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         boolean isFurnace = block instanceof AbstractFurnaceBlock && state.getValue(AbstractFurnaceBlock.LIT);
         int furnaceFacingOrd = isFurnace ? state.getValue(AbstractFurnaceBlock.FACING).ordinal() : -1;
         boolean isCandle = block instanceof AbstractCandleBlock;
+        boolean isTorch = block instanceof BaseTorchBlock;
 
         // Pass 1: Analyze sprites (lock-free cache hit) and determine block-wide contrast / explicit signals
         boolean anyExplicitQuad = false;
@@ -608,7 +620,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         float maxSpan = Math.max(spanX, Math.max(spanY, spanZ));
 
         // Case A: Compact small/crossed omnidirectional emitter (torches, candles, lanterns, end rods, blossoms)
-        boolean isSmallOmni = isCandle
+        boolean isSmallOmni = isCandle || isTorch
                 || (!state.isSolidRender() && activeBuckets >= 3 && (totalArea < 0.45f || maxSpan < 0.48f));
         // Case B: Symmetric 5- or 6-face exposed uniform full cube (or 4+ faces on a solid cube with at least
         // one opposite face pair, e.g. wall-adjacent magma/glowstone, keeping emission smooth and radial).
@@ -1012,10 +1024,37 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     }
 
     public void bufferQuad(TerrainBuilder terrainBuilder, Vector3f pos, ModelQuadView quad, QuadLightData quadLightData) {
-        bufferQuad(terrainBuilder, this.renderType, pos, quad, quadLightData);
+        bufferQuad(terrainBuilder, this.renderType, pos, quad, quadLightData, false);
     }
 
-    private void bufferQuad(TerrainBuilder terrainBuilder, TerrainRenderType effectiveRenderType, Vector3f pos, ModelQuadView quad, QuadLightData quadLightData) {
+    private static boolean isInwardGlassPaneBackSheet(MutableQuadViewImpl quad) {
+        Vector3fc fn = quad.faceNormal();
+        float nx = fn.x();
+        float nz = fn.z();
+        if (Math.abs(nx) > 0.9f) {
+            float qx = 0.25f * (quad.x(0) + quad.x(1) + quad.x(2) + quad.x(3));
+            return (Math.abs(qx - 0.4375f) < 0.005f && nx > 0.5f)
+                    || (Math.abs(qx - 0.5625f) < 0.005f && nx < -0.5f);
+        }
+        if (Math.abs(nz) > 0.9f) {
+            float qz = 0.25f * (quad.z(0) + quad.z(1) + quad.z(2) + quad.z(3));
+            return (Math.abs(qz - 0.4375f) < 0.005f && nz > 0.5f)
+                    || (Math.abs(qz - 0.5625f) < 0.005f && nz < -0.5f);
+        }
+        return false;
+    }
+
+    private static float preserveSubLsbOffset(float c) {
+        float nearestSixteenth = Math.round(c * 16.0f) * 0.0625f;
+        float delta = c - nearestSixteenth;
+        float absDelta = Math.abs(delta);
+        if (absDelta > 1e-6f && absDelta < 0.0004f) {
+            return nearestSixteenth + Math.copySign(QUANT_LSB, delta);
+        }
+        return c;
+    }
+
+    private void bufferQuad(TerrainBuilder terrainBuilder, TerrainRenderType effectiveRenderType, Vector3f pos, ModelQuadView quad, QuadLightData quadLightData, boolean preserveSubLsbOffsets) {
         QuadFacing quadFacing = quad.getQuadFacing();
 
         if (effectiveRenderType == TerrainRenderType.TRANSLUCENT || !this.backFaceCulling) {
@@ -1035,9 +1074,17 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         bufferBuilder.ensureCapacity();
 
         for (byte i = 0; i < 4; ++i) {
-            final float x = pos.x() + quad.getX(idx);
-            final float y = pos.y() + quad.getY(idx);
-            final float z = pos.z() + quad.getZ(idx);
+            float qx = quad.getX(idx);
+            float qy = quad.getY(idx);
+            float qz = quad.getZ(idx);
+            if (preserveSubLsbOffsets) {
+                qx = preserveSubLsbOffset(qx);
+                qy = preserveSubLsbOffset(qy);
+                qz = preserveSubLsbOffset(qz);
+            }
+            final float x = pos.x() + qx;
+            final float y = pos.y() + qy;
+            final float z = pos.z() + qz;
 
             final int quadColor = quad.getColor(idx);
 

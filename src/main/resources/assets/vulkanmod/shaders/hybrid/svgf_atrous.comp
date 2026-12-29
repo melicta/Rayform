@@ -158,20 +158,73 @@ void main() {
         f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
         float16_t centerLum = luminance16(centerSample.rgb);
 
-        float phiDist = max(0.05 * centerDist, 0.03);
+        // Silhouette-safe min-abs one-sided world-distance gradients from existing SMEM (zero extra fetches).
+        float gradMaxStep = min(max(centerDist * 0.18, 0.12), 0.75);
+        float gradClamp = centerDist * 0.15;
+        float gradX = 0.0;
+        {
+            int idxL = cIdx - 1;
+            int idxR = cIdx + 1;
+            float dLVal = sDist[idxL];
+            float dRVal = sDist[idxR];
+            bool okL = (dLVal <= 1e8 && sNormMat[idxL].a == centerMatClass
+                    && dot(centerN, sNormMat[idxL].rgb) >= 0.85hf
+                    && abs(dLVal - centerDist) <= gradMaxStep);
+            bool okR = (dRVal <= 1e8 && sNormMat[idxR].a == centerMatClass
+                    && dot(centerN, sNormMat[idxR].rgb) >= 0.85hf
+                    && abs(dRVal - centerDist) <= gradMaxStep);
+            if (okL && okR) {
+                float dL = centerDist - dLVal;
+                float dR = dRVal - centerDist;
+                gradX = (abs(dL) < abs(dR)) ? dL : dR;
+            } else if (okL) {
+                gradX = centerDist - dLVal;
+            } else if (okR) {
+                gradX = dRVal - centerDist;
+            }
+            gradX = clamp(gradX, -gradClamp, gradClamp);
+        }
+        float gradY = 0.0;
+        {
+            int idxU = cIdx - 10;
+            int idxD = cIdx + 10;
+            float dUVal = sDist[idxU];
+            float dDVal = sDist[idxD];
+            bool okU = (dUVal <= 1e8 && sNormMat[idxU].a == centerMatClass
+                    && dot(centerN, sNormMat[idxU].rgb) >= 0.85hf
+                    && abs(dUVal - centerDist) <= gradMaxStep);
+            bool okD = (dDVal <= 1e8 && sNormMat[idxD].a == centerMatClass
+                    && dot(centerN, sNormMat[idxD].rgb) >= 0.85hf
+                    && abs(dDVal - centerDist) <= gradMaxStep);
+            if (okU && okD) {
+                float dU = centerDist - dUVal;
+                float dD = dDVal - centerDist;
+                gradY = (abs(dU) < abs(dD)) ? dU : dD;
+            } else if (okU) {
+                gradY = centerDist - dUVal;
+            } else if (okD) {
+                gradY = dDVal - centerDist;
+            }
+            gradY = clamp(gradY, -gradClamp, gradClamp);
+        }
+
+        float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
+        float phiDist = min(max(0.022 * centerDist, 0.025), 1.25) * min(slopePad, 2.5);
         float maxVarDistDiff = phiDist * 6.0;
         float varSum = float(centerSample.a);
         float varWsum = 1.0;
         for (int dy = -1; dy <= 1; ++dy) {
             float wy = float(KERNEL[abs(dy)]);
             int row = (cy + dy) * 10 + cx;
+            float predY = centerDist + float(dy) * gradY;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) {
                     continue;
                 }
                 int nbIdx = row + dx;
                 float nbDist = sDist[nbIdx];
-                if (nbDist > 1e8 || abs(centerDist - nbDist) > maxVarDistDiff) {
+                float predDist = predY + float(dx) * gradX;
+                if (nbDist > 1e8 || abs(nbDist - predDist) > maxVarDistDiff) {
                     continue;
                 }
                 f16vec4 nbNm = sNormMat[nbIdx];
@@ -199,6 +252,7 @@ void main() {
         for (int dy = -1; dy <= 1; ++dy) {
             float16_t wy = KERNEL[abs(dy)];
             int row = (cy + dy) * 10 + cx;
+            float predY = centerDist + float(dy) * gradY;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) {
                     continue;
@@ -207,6 +261,11 @@ void main() {
                 float nbDist = sDist[nbIdx];
                 f16vec4 nbNm = sNormMat[nbIdx];
                 if (nbDist > 1e8 || nbNm.a != centerMatClass) {
+                    continue;
+                }
+                float predDist = predY + float(dx) * gradX;
+                float distDiff = abs(nbDist - predDist);
+                if (distDiff > maxVarDistDiff) {
                     continue;
                 }
                 f16vec4 sv = sVal[nbIdx];
@@ -219,7 +278,7 @@ void main() {
                 float16_t nd16 = nd8 * nd8;
                 float16_t wNorm = nd16 * nd16;
                 float16_t wDistLum = float16_t(exp2(
-                    abs(centerDist - nbDist) * invPhiDist
+                    distDiff * invPhiDist
                     + float(abs(centerLum - sLum)) * invPhiLum
                 ));
 
@@ -234,14 +293,9 @@ void main() {
         }
 
         float invW = 1.0 / max(float(sumW), 1e-4);
-        vec3 outRgb = vec3(sumColor) * invW;
-        float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
-        imageStore(outAtrous, px, vec4(
-            max(sanitizeFloat(outRgb.x), 0.0),
-            max(sanitizeFloat(outRgb.y), 0.0),
-            max(sanitizeFloat(outRgb.z), 0.0),
-            outVar
-        ));
+        vec3 outRgb = sanitizeRgb(vec3(sumColor) * invW, B10G11R11_MAX_SAFE);
+        float outVar = isLastPass ? 0.0 : clamp(sanitizeFloat(sumVar * (invW * invW)), 0.0, 62500.0);
+        imageStore(outAtrous, px, vec4(outRgb, outVar));
         return;
     }
 
@@ -360,8 +414,59 @@ void main() {
         f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
         float16_t centerLum = luminance16(centerSample.rgb);
 
+        // Silhouette-safe min-abs one-sided world-distance gradients from existing 12x12 SMEM (zero extra fetches).
+        float gradMaxStep = min(max(centerDist * 0.18, 0.12), 0.75);
+        float gradClamp = centerDist * 0.15;
+        float gradX = 0.0;
+        {
+            int idxL = cIdx - 1;
+            int idxR = cIdx + 1;
+            float dLVal = sDist[idxL];
+            float dRVal = sDist[idxR];
+            bool okL = (dLVal <= 1e8 && sNormMat[idxL].a == centerMatClass
+                    && dot(centerN, sNormMat[idxL].rgb) >= 0.85hf
+                    && abs(dLVal - centerDist) <= gradMaxStep);
+            bool okR = (dRVal <= 1e8 && sNormMat[idxR].a == centerMatClass
+                    && dot(centerN, sNormMat[idxR].rgb) >= 0.85hf
+                    && abs(dRVal - centerDist) <= gradMaxStep);
+            if (okL && okR) {
+                float dL = centerDist - dLVal;
+                float dR = dRVal - centerDist;
+                gradX = (abs(dL) < abs(dR)) ? dL : dR;
+            } else if (okL) {
+                gradX = centerDist - dLVal;
+            } else if (okR) {
+                gradX = dRVal - centerDist;
+            }
+            gradX = clamp(gradX, -gradClamp, gradClamp);
+        }
+        float gradY = 0.0;
+        {
+            int idxU = cIdx - 12;
+            int idxD = cIdx + 12;
+            float dUVal = sDist[idxU];
+            float dDVal = sDist[idxD];
+            bool okU = (dUVal <= 1e8 && sNormMat[idxU].a == centerMatClass
+                    && dot(centerN, sNormMat[idxU].rgb) >= 0.85hf
+                    && abs(dUVal - centerDist) <= gradMaxStep);
+            bool okD = (dDVal <= 1e8 && sNormMat[idxD].a == centerMatClass
+                    && dot(centerN, sNormMat[idxD].rgb) >= 0.85hf
+                    && abs(dDVal - centerDist) <= gradMaxStep);
+            if (okU && okD) {
+                float dU = centerDist - dUVal;
+                float dD = dDVal - centerDist;
+                gradY = (abs(dU) < abs(dD)) ? dU : dD;
+            } else if (okU) {
+                gradY = centerDist - dUVal;
+            } else if (okD) {
+                gradY = dDVal - centerDist;
+            }
+            gradY = clamp(gradY, -gradClamp, gradClamp);
+        }
+
+        float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
         float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + max(0.015, float(centerLum) * 0.08);
-        float phiDist = max(0.05 * centerDist, 0.03) * 2.0;
+        float phiDist = min(max(0.022 * centerDist, 0.025) * 2.0, 2.5) * min(slopePad, 2.5);
         float maxDistDiff = phiDist * 6.0;
         float invPhiDist = -1.44269504 / phiDist;
         float invPhiLum = -1.44269504 / phiLum;
@@ -373,13 +478,15 @@ void main() {
         for (int dy = -1; dy <= 1; ++dy) {
             float16_t wy = KERNEL[abs(dy)];
             int row = (cy + dy * 2) * 12 + cx;
+            float predY = centerDist + float(dy * 2) * gradY;
             for (int dx = -1; dx <= 1; ++dx) {
                 if (dx == 0 && dy == 0) {
                     continue;
                 }
                 int nbIdx = row + dx * 2;
                 float nbDist = sDist[nbIdx];
-                float distDiff = abs(centerDist - nbDist);
+                float predDist = predY + float(dx * 2) * gradX;
+                float distDiff = abs(nbDist - predDist);
                 if (nbDist > 1e8 || distDiff > maxDistDiff) {
                     continue;
                 }
@@ -416,18 +523,14 @@ void main() {
         }
 
         float invW = 1.0 / max(float(sumW), 1e-4);
-        vec3 outRgb = vec3(sumColor) * invW;
-        float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
-        imageStore(outAtrous, px, vec4(
-            max(sanitizeFloat(outRgb.x), 0.0),
-            max(sanitizeFloat(outRgb.y), 0.0),
-            max(sanitizeFloat(outRgb.z), 0.0),
-            outVar
-        ));
+        vec3 outRgb = sanitizeRgb(vec3(sumColor) * invW, B10G11R11_MAX_SAFE);
+        float outVar = isLastPass ? 0.0 : clamp(sanitizeFloat(sumVar * (invW * invW)), 0.0, 62500.0);
+        imageStore(outAtrous, px, vec4(outRgb, outVar));
         return;
     }
 
-    // stepSize > 2 (pass 3, step == 4): direct texelFetch, skip SMEM load and variance output on last pass.
+    // stepSize > 2 (pass 3, step == 4): isotropic full 8-neighbor 3x3 direct texelFetch (eliminates
+    // axis-aligned '+' ripple), guarded by converged low-variance early-skip so static pixels skip Pass 3.
     if (!inBounds) {
         return;
     }
@@ -452,9 +555,9 @@ void main() {
     f16vec4 centerSample = sanitizeAtrous(texelFetch(inAtrous, px, 0));
     float16_t centerLum = luminance16(centerSample.rgb);
     float centerLumF = float(centerLum);
-    // Converged low-variance early-skip (luminance-relative so dim/moonlit surfaces still denoise).
-    if (float(centerSample.a) < max(1e-6, centerLumF * centerLumF * 1e-5)) {
-        imageStore(outAtrous, px, vec4(vec3(centerSample.rgb), isLastPass ? 0.0 : float(centerSample.a)));
+    // Converged low-variance early-skip (~2% std, luminance-relative so dim/moonlit surfaces still denoise).
+    if (float(centerSample.a) < max(2.5e-6, centerLumF * centerLumF * 4e-4)) {
+        imageStore(outAtrous, px, vec4(sanitizeRgb(vec3(centerSample.rgb), B10G11R11_MAX_SAFE), isLastPass ? 0.0 : float(centerSample.a)));
         return;
     }
 
@@ -463,73 +566,154 @@ void main() {
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
+    // Fetch the 4 cardinal taps' distance & normal first (zero extra fetches) to derive a monotone
+    // two-sided depth-plane gradient across (-step, +step) without silhouette self-validation.
+    const ivec2 CARDINAL_OFFSETS[4] = ivec2[4](
+        ivec2(-1,  0), ivec2( 1,  0), ivec2( 0, -1), ivec2( 0,  1)
+    );
+    float cardDist[4];
+    float16_t cardNd[4];
+    ivec2 cardSp[4];
+    bool cardGeoOk[4];
+    for (int i = 0; i < 4; ++i) {
+        ivec2 sp = px + CARDINAL_OFFSETS[i] * stepSize;
+        cardSp[i] = sp;
+        cardDist[i] = 1e9;
+        cardNd[i] = 0.0hf;
+        cardGeoOk[i] = false;
+        if (sp.x >= 0 && sp.y >= 0 && sp.x < size.x && sp.y < size.y) {
+            float d = texelFetch(currDistHistory, sp, 0).r;
+            if (d <= 1e8) {
+                vec4 sNm = texelFetch(gNormalMat, sp, 0);
+                if (matClassOf(unpackMatId(sNm.a)) == centerMatClass) {
+                    float16_t nd = clamp(dot(centerN, f16vec3(sNm.rgb)), 0.0hf, 1.0hf);
+                    cardDist[i] = d;
+                    cardNd[i] = nd;
+                    cardGeoOk[i] = (nd >= 0.75hf);
+                }
+            }
+        }
+    }
+
+    float fStep = float(stepSize);
+    float gradStepMax = min(max(centerDist * 0.25, 0.20), 1.25) * fStep;
+    float gradStepClamp = min(centerDist * 0.15, 0.75) * fStep;
+    float gradXStep = 0.0;
+    if (cardGeoOk[0] && cardGeoOk[1] && cardNd[0] >= 0.85hf && cardNd[1] >= 0.85hf) {
+        float dL = centerDist - cardDist[0];
+        float dR = cardDist[1] - centerDist;
+        if (abs(dL) <= gradStepMax && abs(dR) <= gradStepMax && dL * dR > 0.0) {
+            gradXStep = clamp((abs(dL) < abs(dR)) ? dL : dR, -gradStepClamp, gradStepClamp);
+        }
+    }
+    float gradYStep = 0.0;
+    if (cardGeoOk[2] && cardGeoOk[3] && cardNd[2] >= 0.85hf && cardNd[3] >= 0.85hf) {
+        float dU = centerDist - cardDist[2];
+        float dD = cardDist[3] - centerDist;
+        if (abs(dU) <= gradStepMax && abs(dD) <= gradStepMax && dU * dD > 0.0) {
+            gradYStep = clamp((abs(dU) < abs(dD)) ? dU : dD, -gradStepClamp, gradStepClamp);
+        }
+    }
+
+    float gradPerPx = (abs(gradXStep) + abs(gradYStep)) / fStep;
+    float slopePad = 1.0 + gradPerPx / max(centerDist * 0.04, 0.02);
     float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + max(0.015, centerLumF * 0.08);
-    float phiDist = max(0.05 * centerDist, 0.03) * float(stepSize);
+    float phiDist = min(max(0.022 * centerDist, 0.025) * fStep, 1.25 * fStep) * min(slopePad, 2.5);
     float maxDistDiff = phiDist * 6.0;
     float invPhiDist = -1.44269504 / phiDist;
     float invPhiLum = -1.44269504 / phiLum;
 
-    vec3 sumColor = vec3(centerSample.rgb);  // FP32 accumulator (NUM-02): 9 bright FP16 taps must not overflow to +Inf
+    vec3 sumColor = vec3(centerSample.rgb);  // FP32 accumulator (NUM-02): bright FP16 taps must not overflow to +Inf
     float sumVar = float(centerSample.a);
     float sumW = 1.0;
 
-    for (int dy = -1; dy <= 1; ++dy) {
-        float16_t wy = KERNEL[abs(dy)];
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            ivec2 sp = px + ivec2(dx, dy) * stepSize;
-            if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) {
-                continue;
-            }
+    const float16_t CARDINAL_W = KERNEL[1];
+    const float16_t DIAGONAL_W = KERNEL[1] * KERNEL[1];
 
-            float sDist = texelFetch(currDistHistory, sp, 0).r;
-            float distDiff = abs(centerDist - sDist);
-            if (sDist > 1e8 || distDiff > maxDistDiff) {
-                continue;
-            }
-
-            vec4 sNm = texelFetch(gNormalMat, sp, 0);
-            if (matClassOf(unpackMatId(sNm.a)) != centerMatClass) {
-                continue;
-            }
-            f16vec3 sN = f16vec3(sNm.rgb);
-            float16_t nd = clamp(dot(centerN, sN), 0.0hf, 1.0hf);
-            if (nd < 0.75hf) {
-                continue;
-            }
-            f16vec4 sv = f16vec4(texelFetch(inAtrous, sp, 0));
-            float16_t sLum = luminance16(sv.rgb);
-
-            float16_t nd2 = nd * nd;
-            float16_t nd4 = nd2 * nd2;
-            float16_t nd8 = nd4 * nd4;
-            float16_t nd16 = nd8 * nd8;
-            float16_t nd32 = nd16 * nd16;
-            float16_t wNorm = nd32 * nd32;
-            float16_t wDistLum = float16_t(exp2(
-                distDiff * invPhiDist
-                + float(abs(centerLum - sLum)) * invPhiLum
-            ));
-
-            float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
-            sumColor += vec3(sv.rgb) * float(w);
-            if (!isLastPass) {
-                float wf = float(w);
-                sumVar += float(sv.a) * (wf * wf);
-            }
-            sumW += float(w);
+    // 4 cardinal taps (reuse already-fetched distance & normal)
+    for (int i = 0; i < 4; ++i) {
+        if (!cardGeoOk[i]) {
+            continue;
         }
+        ivec2 off = CARDINAL_OFFSETS[i];
+        float predDist = centerDist + float(off.x) * gradXStep + float(off.y) * gradYStep;
+        float distDiff = abs(cardDist[i] - predDist);
+        if (distDiff > maxDistDiff) {
+            continue;
+        }
+        f16vec4 sv = sanitizeAtrous(texelFetch(inAtrous, cardSp[i], 0));
+        float16_t sLum = luminance16(sv.rgb);
+
+        float16_t nd = cardNd[i];
+        float16_t nd2 = nd * nd;
+        float16_t nd4 = nd2 * nd2;
+        float16_t nd8 = nd4 * nd4;
+        float16_t nd16 = nd8 * nd8;
+        float16_t nd32 = nd16 * nd16;
+        float16_t wNorm = nd32 * nd32;
+        float16_t wDistLum = float16_t(exp2(
+            distDiff * invPhiDist
+            + float(abs(centerLum - sLum)) * invPhiLum
+        ));
+
+        float16_t w = CARDINAL_W * wNorm * wDistLum;
+        sumColor += vec3(sv.rgb) * float(w);
+        if (!isLastPass) {
+            float wf = float(w);
+            sumVar += float(sv.a) * (wf * wf);
+        }
+        sumW += float(w);
+    }
+
+    // 4 diagonal taps (completes isotropic 3x3 at step=4 matching Passes 1 & 2)
+    const ivec2 DIAG_OFFSETS[4] = ivec2[4](
+        ivec2(-1, -1), ivec2( 1, -1), ivec2(-1,  1), ivec2( 1,  1)
+    );
+    for (int i = 0; i < 4; ++i) {
+        ivec2 off = DIAG_OFFSETS[i];
+        ivec2 sp = px + off * stepSize;
+        if (sp.x < 0 || sp.y < 0 || sp.x >= size.x || sp.y >= size.y) {
+            continue;
+        }
+        float sDist = texelFetch(currDistHistory, sp, 0).r;
+        float predDist = centerDist + float(off.x) * gradXStep + float(off.y) * gradYStep;
+        float distDiff = abs(sDist - predDist);
+        if (sDist > 1e8 || distDiff > maxDistDiff) {
+            continue;
+        }
+        vec4 sNm = texelFetch(gNormalMat, sp, 0);
+        if (matClassOf(unpackMatId(sNm.a)) != centerMatClass) {
+            continue;
+        }
+        float16_t nd = clamp(dot(centerN, f16vec3(sNm.rgb)), 0.0hf, 1.0hf);
+        if (nd < 0.75hf) {
+            continue;
+        }
+        f16vec4 sv = sanitizeAtrous(texelFetch(inAtrous, sp, 0));
+        float16_t sLum = luminance16(sv.rgb);
+
+        float16_t nd2 = nd * nd;
+        float16_t nd4 = nd2 * nd2;
+        float16_t nd8 = nd4 * nd4;
+        float16_t nd16 = nd8 * nd8;
+        float16_t nd32 = nd16 * nd16;
+        float16_t wNorm = nd32 * nd32;
+        float16_t wDistLum = float16_t(exp2(
+            distDiff * invPhiDist
+            + float(abs(centerLum - sLum)) * invPhiLum
+        ));
+
+        float16_t w = DIAGONAL_W * wNorm * wDistLum;
+        sumColor += vec3(sv.rgb) * float(w);
+        if (!isLastPass) {
+            float wf = float(w);
+            sumVar += float(sv.a) * (wf * wf);
+        }
+        sumW += float(w);
     }
 
     float invW = 1.0 / max(float(sumW), 1e-4);
-    vec3 outRgb = vec3(sumColor) * invW;
-    float outVar = isLastPass ? 0.0 : max(sanitizeFloat(sumVar * (invW * invW)), 0.0);
-    imageStore(outAtrous, px, vec4(
-        max(sanitizeFloat(outRgb.x), 0.0),
-        max(sanitizeFloat(outRgb.y), 0.0),
-        max(sanitizeFloat(outRgb.z), 0.0),
-        outVar
-    ));
+    vec3 outRgb = sanitizeRgb(vec3(sumColor) * invW, B10G11R11_MAX_SAFE);
+    float outVar = isLastPass ? 0.0 : clamp(sanitizeFloat(sumVar * (invW * invW)), 0.0, 62500.0);
+    imageStore(outAtrous, px, vec4(outRgb, outVar));
 }

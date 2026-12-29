@@ -64,7 +64,7 @@ const ivec3 VOLUME_DIM = ivec3(128, 64, 128);
 const ivec3 VOLUME_MASK = ivec3(127, 63, 127);
 const ivec3 VOLUME_HALF = ivec3(64, 32, 64);
 
-const float EMA_ALPHA = 0.25;
+const float EMA_ALPHA = 0.35;
 const float MAX_CELL_LUMINANCE = 6.0;
 const int MAX_CANDIDATES = 4;
 const int MAX_VIS_STEPS = 64;
@@ -287,10 +287,17 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) 
                 if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                     return vec3(0.0);
                 }
-            } else if (vtype == 5u || vtype == 6u) {
+            } else if (vtype == 5u) {
                 float subT;
                 if (intersectSubVoxelAabb(startWin, invDir, vCoord, occ, subT) && (subT < targetDist)) {
                     return vec3(0.0);
+                }
+            } else if (vtype == 6u) {
+                if ((iter > 0 || vCoord != startVoxel) && vCoord != targetVoxel) {
+                    transmittance *= 0.85;
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
+                    }
                 }
             } else if (vtype == 8u) {
                 float subT;
@@ -328,7 +335,7 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         return vec3(0.0);
     }
 
-    // Hoisted solid-start check: skips LightGrid lookup, sorting, and all 4 traces on solid underground cells.
+    // Hoisted solid-start check: skips LightGrid lookup, sorting, and all candidate traces on solid underground cells.
     vec3 startWin = centerRel + params.voxelCamOffset.xyz;
     if (isStartInsideSolid(startWin)) {
         return vec3(0.0);
@@ -344,9 +351,9 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         return vec3(0.0);
     }
 
-    float bestScore[4] = float[4](0.0, 0.0, 0.0, 0.0);
-    vec3 bestPosRel[4];
-    vec3 bestColor[4];
+    float bestScore[MAX_CANDIDATES] = float[MAX_CANDIDATES](0.0, 0.0, 0.0, 0.0);
+    vec3 bestPosRel[MAX_CANDIDATES];
+    vec3 bestColor[MAX_CANDIDATES];
 
     for (uint i = 0u; i < count; ++i) {
         uint lightIdx = cells[cellBase + 1u + i];
@@ -378,15 +385,15 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
             continue;
         }
         float window = scatterWindow(distSq, radius);
-        float denom = distSq + max(l.normalAndArea.w * 0.31831, 0.04) + 0.25;
+        float denom = distSq + max(l.normalAndArea.w * 0.31831, 0.16) + 0.65;
         float score = (l.colorAndPower.w * strength / denom) * window * dirW;
-        if (score <= bestScore[3]) {
+        if (score <= bestScore[MAX_CANDIDATES - 1]) {
             continue;
         }
-        bestScore[3] = score;
-        bestPosRel[3] = lPosCamRel;
-        bestColor[3] = l.colorAndPower.rgb;
-        for (int k = 3; k > 0; --k) {
+        bestScore[MAX_CANDIDATES - 1] = score;
+        bestPosRel[MAX_CANDIDATES - 1] = lPosCamRel;
+        bestColor[MAX_CANDIDATES - 1] = l.colorAndPower.rgb;
+        for (int k = MAX_CANDIDATES - 1; k > 0; --k) {
             if (bestScore[k] > bestScore[k - 1]) {
                 float ts = bestScore[k];
                 bestScore[k] = bestScore[k - 1];
@@ -462,7 +469,7 @@ void main() {
         float((h >> 20u) & 1023u) * (1.0 / 1024.0)
     );
     vec3 r3 = fract(r3Seed + float(updateRound) * R3_ALPHA);
-    vec3 centerRel = cellCenterRel + (r3 - 0.5) * 0.36;
+    vec3 centerRel = cellCenterRel + (r3 - 0.5) * 0.44;
 
     vec3 value = gatherBlockScatter(centerRel, worldCell);
 

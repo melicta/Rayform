@@ -68,6 +68,11 @@ public class Renderer {
             !"false".equalsIgnoreCase(System.getProperty("vulkanmod.lowLatencyPacing", "true"));
     private static final float PACING_GPU_CUSHION_MS = 2.0f;
     private static final float PACING_MAX_GPU_FRACTION = 0.65f;
+    private static final float PACING_EXCESS_DRAIN_GAIN = 0.20f;
+    private static final float PACING_MAX_DRAIN_PER_FRAME_MS = 1.0f;
+    private static final float PACING_NEAR_ZERO_FENCE_MS = 0.75f;
+    private static final float PACING_NEAR_ZERO_BACKOFF_GAIN = 0.50f;
+    private static final float PACING_MIN_SLEEP_MS = 0.15f;
     private static final long PACING_SPIN_RESERVE_NS = 250_000L;
 
     public static void initRenderer() {
@@ -149,11 +154,18 @@ public class Renderer {
 
     private float emaGpuMs = 0.0f;
     private float emaCpuActiveMs = 0.0f;
+    private float emaCpuFrameMs = 0.0f;
+    private float emaPacingSleepMs = 0.0f;
     private boolean hasGpuEma = false;
     private boolean hasCpuActiveEma = false;
+    private boolean hasCpuFrameEma = false;
+    private boolean hasPacingSleepEma = false;
     private float lastPacingSleepMs = 0.0f;
     private long lastPacingGpuCompletedFrames = -1L;
     private long frameActiveWorkStartNs = 0L;
+    private long prevPacingFrameStartNs = 0L;
+    private float prevPacingTotalWaitMs = 0.0f;
+    private float currentFrameWaitMs = 0.0f;
 
     public Renderer() {
         device = Vulkan.getVkDevice();
@@ -326,6 +338,13 @@ public class Renderer {
                 applyPendingHybridToggle();
             }
 
+            if (isTopLevel) {
+                long frameStartNs = System.nanoTime();
+                updateCpuFrameEma(frameStartNs);
+                this.prevPacingFrameStartNs = frameStartNs;
+                this.currentFrameWaitMs = 0.0f;
+            }
+
             Profiler p = Profiler.getMainProfiler();
             p.pop();
             p.push("Frame_fence");
@@ -345,8 +364,10 @@ public class Renderer {
                 gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
                 if (isTopLevel && attempt == 0) {
+                    this.currentFrameWaitMs += fenceWaitMs;
                     updateGpuPacingEma();
                     applyLowLatencyPacing(fenceWaitMs);
+                    this.currentFrameWaitMs += this.lastPacingSleepMs;
 
                     if (!swapChainUpdate) {
                         GLFW.glfwPollEvents();
@@ -366,6 +387,7 @@ public class Renderer {
 
                 int vkResult;
                 int acquiredIdx;
+                long acquireStartNs = System.nanoTime();
                 CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.ACQUIRE);
                 try (MemoryStack stack = stackPush()) {
                     IntBuffer pImageIndex = stack.callocInt(1);
@@ -376,6 +398,9 @@ public class Renderer {
                     acquiredIdx = pImageIndex.get(0);
                 } finally {
                     CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.ACQUIRE);
+                }
+                if (isTopLevel) {
+                    this.currentFrameWaitMs += (float) ((System.nanoTime() - acquireStartNs) * 1e-6);
                 }
 
                 if (vkResult == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -416,6 +441,7 @@ public class Renderer {
             }
 
             if (isTopLevel) {
+                this.prevPacingTotalWaitMs = this.currentFrameWaitMs;
                 this.frameActiveWorkStartNs = System.nanoTime();
             }
 
@@ -1116,12 +1142,37 @@ public class Renderer {
     private void resetPacingState() {
         this.emaGpuMs = 0.0f;
         this.emaCpuActiveMs = 0.0f;
+        this.emaCpuFrameMs = 0.0f;
+        this.emaPacingSleepMs = 0.0f;
         this.hasGpuEma = false;
         this.hasCpuActiveEma = false;
+        this.hasCpuFrameEma = false;
+        this.hasPacingSleepEma = false;
         this.lastPacingSleepMs = 0.0f;
         this.lastPacingGpuCompletedFrames = -1L;
         this.frameActiveWorkStartNs = 0L;
+        this.prevPacingFrameStartNs = 0L;
+        this.prevPacingTotalWaitMs = 0.0f;
+        this.currentFrameWaitMs = 0.0f;
         CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+    }
+
+    private void updateCpuFrameEma(long frameStartNs) {
+        if (this.prevPacingFrameStartNs == 0L) {
+            return;
+        }
+        long wallNs = frameStartNs - this.prevPacingFrameStartNs;
+        if (wallNs > 50_000L && wallNs < 200_000_000L) {
+            float wallMs = (float) (wallNs * 1e-6);
+            float cpuFrameMs = Math.max(0.0f, wallMs - this.prevPacingTotalWaitMs);
+            if (!this.hasCpuFrameEma) {
+                this.emaCpuFrameMs = cpuFrameMs;
+                this.hasCpuFrameEma = true;
+            } else {
+                float alpha = (cpuFrameMs > this.emaCpuFrameMs) ? 0.30f : 0.15f;
+                this.emaCpuFrameMs += alpha * (cpuFrameMs - this.emaCpuFrameMs);
+            }
+        }
     }
 
     private void updateGpuPacingEma() {
@@ -1169,7 +1220,7 @@ public class Renderer {
         if (!LOW_LATENCY_PACING || framesNum != 2 || !this.hasGpuEma || !this.hasCpuActiveEma
                 || gpuPassProfiler.getCompletedFrames() < 4L) {
             this.lastPacingSleepMs = 0.0f;
-            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            CpuFrameTimings.getInstance().recordPacingSleepNs(0L);
             return;
         }
 
@@ -1178,39 +1229,74 @@ public class Renderer {
                 ? Math.min(this.emaGpuMs, (float) avgGpuMs)
                 : this.emaGpuMs;
 
-        float effectiveSlackMs = lastFenceWaitMs + this.lastPacingSleepMs;
-        if (effectiveGpuMs <= 4.0f
-                || effectiveGpuMs <= this.emaCpuActiveMs + 2.5f
-                || effectiveSlackMs <= 2.0f) {
+        if (effectiveGpuMs <= 4.0f) {
+            this.emaPacingSleepMs = 0.0f;
+            this.hasPacingSleepEma = false;
             this.lastPacingSleepMs = 0.0f;
-            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            CpuFrameTimings.getInstance().recordPacingSleepNs(0L);
             return;
         }
 
-        float targetSleepMs = Math.min(
+        float cpuEstMs = this.hasCpuFrameEma
+                ? Math.max(this.emaCpuActiveMs, this.emaCpuFrameMs)
+                : this.emaCpuActiveMs;
+
+        // Total observed GPU-sync slack = vkWaitForFences wait + previous frame pacing sleep.
+        // Smooth EMA tracking with proportional excess-wait subtraction prevents period-2
+        // sawtooth limit cycles without discontinuous drop-to-zero resets.
+        float observedSlackMs = lastFenceWaitMs + this.lastPacingSleepMs;
+        float maxSlackCapMs = Math.max(0.0f, effectiveGpuMs + 1.5f - cpuEstMs);
+        float maxSleepCapMs = Math.min(
                 effectiveGpuMs * PACING_MAX_GPU_FRACTION,
-                Math.max(0.0f, effectiveGpuMs - this.emaCpuActiveMs - PACING_GPU_CUSHION_MS)
+                Math.max(0.0f, maxSlackCapMs - PACING_GPU_CUSHION_MS * 0.5f)
+        );
+        float idealSteadySleepMs = Math.max(
+                0.0f,
+                Math.min(observedSlackMs - PACING_GPU_CUSHION_MS, maxSleepCapMs)
         );
 
-        if (this.lastPacingSleepMs > 0.0f && lastFenceWaitMs < 0.75f) {
-            targetSleepMs = Math.max(0.0f, targetSleepMs - (1.25f - lastFenceWaitMs));
+        if (!this.hasPacingSleepEma) {
+            this.emaPacingSleepMs = idealSteadySleepMs;
+            this.hasPacingSleepEma = true;
+        } else {
+            float alpha = (idealSteadySleepMs < this.emaPacingSleepMs) ? 0.25f : 0.15f;
+            this.emaPacingSleepMs += alpha * (idealSteadySleepMs - this.emaPacingSleepMs);
+            this.emaPacingSleepMs = Math.max(0.0f, Math.min(this.emaPacingSleepMs, maxSleepCapMs));
         }
 
-        if (targetSleepMs < 0.15f) {
+        // Compute remaining sleep budget AFTER subtracting excess fence wait above the
+        // unavoidable equilibrium fence wait at maxSleepCapMs (clamped by maxSlackCapMs so
+        // single-frame GPU hitches never inflate targetFenceMs and still sleep 0 ms).
+        // Draining only PACING_EXCESS_DRAIN_GAIN (0.20) of excess per frame gives eigenvalue +0.80:
+        // monotonic convergence with zero overshoot, zero latch-off, and zero period-2 oscillation.
+        float expectedSteadySlackMs = Math.min(observedSlackMs, maxSlackCapMs);
+        float targetFenceMs = Math.max(PACING_GPU_CUSHION_MS, expectedSteadySlackMs - maxSleepCapMs);
+        float excessFenceMs = lastFenceWaitMs - targetFenceMs;
+        float targetSleepMs;
+        if (excessFenceMs > 0.0f) {
+            float drainMs = Math.min(PACING_MAX_DRAIN_PER_FRAME_MS, PACING_EXCESS_DRAIN_GAIN * excessFenceMs);
+            targetSleepMs = this.emaPacingSleepMs - excessFenceMs + drainMs;
+        } else {
+            float nearZeroDeficitMs = Math.max(0.0f, PACING_NEAR_ZERO_FENCE_MS - lastFenceWaitMs);
+            targetSleepMs = this.emaPacingSleepMs - PACING_NEAR_ZERO_BACKOFF_GAIN * nearZeroDeficitMs;
+        }
+
+        targetSleepMs = Math.max(0.0f, Math.min(targetSleepMs, maxSleepCapMs));
+        if (targetSleepMs < PACING_MIN_SLEEP_MS) {
             this.lastPacingSleepMs = 0.0f;
-            CpuFrameTimings.getInstance().setLastPacingSleepMs(0.0f);
+            CpuFrameTimings.getInstance().recordPacingSleepNs(0L);
             return;
         }
 
-        float actualSleepMs = sleepPreciseMs(targetSleepMs);
-        this.lastPacingSleepMs = actualSleepMs;
-        CpuFrameTimings.getInstance().setLastPacingSleepMs(actualSleepMs);
+        long actualSleepNs = sleepPreciseNanos(targetSleepMs);
+        this.lastPacingSleepMs = (float) (actualSleepNs * 1e-6);
+        CpuFrameTimings.getInstance().recordPacingSleepNs(actualSleepNs);
     }
 
-    private static float sleepPreciseMs(float targetMs) {
+    private static long sleepPreciseNanos(float targetMs) {
         long sleepNanos = (long) (targetMs * 1_000_000.0);
         if (sleepNanos <= 0L) {
-            return 0.0f;
+            return 0L;
         }
         long startNs = System.nanoTime();
         long deadlineNs = startNs + sleepNanos;
@@ -1225,7 +1311,7 @@ public class Renderer {
                 Thread.onSpinWait();
             }
         }
-        return (float) ((System.nanoTime() - startNs) * 1e-6);
+        return Math.max(0L, System.nanoTime() - startNs);
     }
 
     private void waitFences() {

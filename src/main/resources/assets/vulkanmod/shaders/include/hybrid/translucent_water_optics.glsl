@@ -106,9 +106,11 @@ vec4 traceWaterSSR(
     vec3 toEyeVec = eyeCamRel - originCamRel;
     float origLen = length(toEyeVec);
     vec3 toCam = (origLen > 1e-4) ? (toEyeVec / origLen) : vec3(0.0, 0.0, 1.0);
-    if (dot(R, toCam) > 0.35 || R.y > 0.88) {
+    float rDotCam = dot(R, toCam);
+    if (rDotCam > 0.40 || R.y > 0.88) {
         return vec4(0.0);
     }
+    float backRayFade = 1.0 - smoothstep(0.15, 0.40, rDotCam);
 
     vec4 clip0 = mvp * vec4(originCamRel, 1.0);
     if (clip0.w <= 0.05) {
@@ -151,11 +153,11 @@ vec4 traceWaterSSR(
         return vec4(0.0);
     }
 
-    const int STEPS = 14;
+    const int STEPS = 10;
     float jitter = ignHash(fragCoord);
     float sPrev = 0.0;
     float tPrev = 0.0;
-    int refineBudget = 4;
+    int refineBudget = 2;
 
     for (int i = 0; i < STEPS; ++i) {
         float u = (float(i) + 0.35 + 0.65 * jitter) / float(STEPS);
@@ -178,7 +180,7 @@ vec4 traceWaterSSR(
                 float hi = sCurr;
                 vec2 hitUV = suv;
                 float hitD = sceneD;
-                for (int b = 0; b < 4; ++b) {
+                for (int b = 0; b < 3; ++b) {
                     float mid = 0.5 * (lo + hi);
                     vec2 uvm = uvStart + duv * mid;
                     float zm = mix(z0, z1, mid);
@@ -201,7 +203,7 @@ vec4 traceWaterSSR(
                     if (rayDist >= sceneDist - 0.18 && deltaD < thicknessTol) {
                         float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
                         float thickFade = 1.0 - smoothstep(thicknessTol * 0.65, thicknessTol, deltaD);
-                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFade);
+                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFade * backRayFade);
                     }
                     // Fallback: if sPrev was behind a foreground occluder, check if coarse endpoint sCurr itself is a tight hit
                     float fineTolC = max(0.45, min(tCurr * 0.14 + stepWorld * 0.25, 3.5));
@@ -209,7 +211,7 @@ vec4 traceWaterSSR(
                     if (dot(suv - uv0, suv - uv0) >= 2.5e-7 && rayDistC >= sceneDistC - 0.18 && deltaDC < fineTolC) {
                         float edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
                         float thickFadeC = 1.0 - smoothstep(fineTolC * 0.65, fineTolC, deltaDC);
-                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFadeC);
+                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFadeC * backRayFade);
                     }
                     // Only spend refineBudget when refinement failed on a non-foreground candidate;
                     // foreground occluder rejections (ray passed behind a closer object) never exhaust budget.
