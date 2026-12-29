@@ -157,6 +157,39 @@ public final class ForwardEntityPassManager {
     private int lastScissorW;
     private int lastScissorH;
 
+    // Active dynamic-rendering scope state (registered with Renderer so flushCmds() can
+    // suspend/resume the pass across a mid-replay command buffer submit). Zero-alloc: the
+    // scope object is created once and its targets are plain fields.
+    private VulkanImage scopeHdr;
+    private VulkanImage scopeDepth;
+    private int scopeWidth;
+    private int scopeHeight;
+    private VkCommandEncoder scopeEncoder;
+    private boolean scopeRenderingOpen;
+    private final Renderer.DynamicRenderScope forwardScope = new Renderer.DynamicRenderScope() {
+        @Override
+        public void suspend(VkCommandBuffer cmd) {
+            if (ForwardEntityPassManager.this.scopeRenderingOpen) {
+                vkCmdEndRenderingKHR(cmd);
+                ForwardEntityPassManager.this.scopeRenderingOpen = false;
+            }
+        }
+
+        @Override
+        public void resume(VkCommandBuffer cmd) {
+            ForwardEntityPassManager self = ForwardEntityPassManager.this;
+            if (self.scopeRenderingOpen || self.scopeHdr == null || self.scopeDepth == null) {
+                return;
+            }
+            try (MemoryStack stack = stackPush()) {
+                self.beginForwardRendering(stack, cmd);
+            }
+            if (self.scopeEncoder != null) {
+                self.scopeEncoder.invalidateCachedPipelineState();
+            }
+        }
+    };
+
     public ForwardEntityPassManager() {
         allocateArena(INITIAL_ARENA_BYTES);
         this.drawPool = new DeferredDraw[INITIAL_DRAW_POOL];
@@ -494,62 +527,20 @@ public final class ForwardEntityPassManager {
             Renderer.pushDebugSection("Hybrid_ForwardEntities");
             renderer.endRenderPass(cmd);
 
+            this.scopeHdr = hdrColor;
+            this.scopeDepth = gDepth;
+            this.scopeWidth = renderWidth;
+            this.scopeHeight = renderHeight;
+            this.scopeEncoder = encoder;
             try (MemoryStack stack = stackPush()) {
-                transitionColorForAttachment(stack, cmd, hdrColor);
-                transitionDepthForAttachment(stack, cmd, gDepth);
-
-                VkRenderingAttachmentInfo.Buffer colorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
-                colorAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
-                colorAtt.imageView(hdrColor.getImageView());
-                colorAtt.imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-                colorAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
-                colorAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
-
-                VkRenderingAttachmentInfo depthAtt = VkRenderingAttachmentInfo.calloc(stack);
-                depthAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
-                depthAtt.imageView(gDepth.getImageView());
-                depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                depthAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
-                depthAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
-
-                VkRect2D renderArea = VkRect2D.malloc(stack);
-                renderArea.offset().set(0, 0);
-                renderArea.extent().set(renderWidth, renderHeight);
-
-                VkRenderingInfo info = VkRenderingInfo.calloc(stack);
-                info.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
-                info.renderArea(renderArea);
-                info.layerCount(1);
-                info.pColorAttachments(colorAtt);
-                info.pDepthAttachment(depthAtt);
-
-                vkCmdBeginRenderingKHR(cmd, info);
-                renderingStarted = true;
-                renderer.setDynamicRenderingActive(true);
-                renderer.setActiveTargetSignature(RenderTargetKind.LINEAR_HDR_FORWARD);
-                renderer.setBoundFramebuffer(gbuffer.asFramebuffer());
-
-                VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
-                viewport.x(0.0f);
-                viewport.y(renderHeight);
-                viewport.width(renderWidth);
-                viewport.height(-renderHeight);
-                viewport.minDepth(0.0f);
-                viewport.maxDepth(1.0f);
-                vkCmdSetViewport(cmd, 0, viewport);
-
-                VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
-                scissor.offset().set(0, 0);
-                scissor.extent().set(renderWidth, renderHeight);
-                vkCmdSetScissor(cmd, 0, scissor);
+                beginForwardRendering(stack, cmd);
             }
+            renderingStarted = true;
+            renderer.beginDynamicRenderScope(this.forwardScope);
+            renderer.setActiveTargetSignature(RenderTargetKind.LINEAR_HDR_FORWARD);
+            renderer.setBoundFramebuffer(gbuffer.asFramebuffer());
 
             encoder.invalidateCachedPipelineState();
-            this.lastScissorEnabled = false;
-            this.lastScissorX = 0;
-            this.lastScissorY = 0;
-            this.lastScissorW = renderWidth;
-            this.lastScissorH = renderHeight;
 
             GpuBufferSlice projSlice = RenderSystem.getProjectionMatrixBuffer();
             GpuBufferSlice fogSlice = RenderSystem.getShaderFog();
@@ -564,16 +555,23 @@ public final class ForwardEntityPassManager {
             this.replaying = false;
             if (renderingStarted) {
                 try {
-                    vkCmdEndRenderingKHR(cmd);
+                    // Renderer.flushCmds() may have suspended/resumed us on the re-begun command
+                    // buffer (same VkCommandBuffer handle): only end if the pass is still open.
+                    this.forwardScope.suspend(cmd);
                 } finally {
+                    renderer.endDynamicRenderScope(this.forwardScope);
                     renderer.setDynamicRenderingActive(prevDyn);
                     renderer.setActiveTargetSignature(prevSig);
                     renderer.setBoundFramebuffer(null);
                 }
             }
+            this.scopeRenderingOpen = false;
+            this.scopeHdr = null;
+            this.scopeDepth = null;
+            this.scopeEncoder = null;
             try (MemoryStack stack = stackPush()) {
-                transitionToShaderRead(stack, cmd, hdrColor, false);
-                transitionToShaderRead(stack, cmd, gDepth, true);
+                transitionToShaderRead(stack, cmd, hdrColor);
+                transitionToShaderRead(stack, cmd, gDepth);
             }
             for (int i = 0; i < MAX_CAPTURED_TEXTURES; i++) {
                 VTextureSelector.bindTexture(i, this.savedTextures[i]);
@@ -846,94 +844,81 @@ public final class ForwardEntityPassManager {
         return -1;
     }
 
-    private static void transitionColorForAttachment(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
-        int cur = img.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-            img.transitionLayout2(
-                    stack, cmd,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                    cur, cur
-            );
-            return;
-        }
-        long srcStage;
-        long srcAccess;
-        if (cur == VK_IMAGE_LAYOUT_UNDEFINED) {
-            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-            srcAccess = 0L;
-        } else if (cur == VK_IMAGE_LAYOUT_GENERAL) {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
-        } else if (cur == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            srcStage = VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_TRANSFER_READ_BIT_KHR;
-        } else {
-            srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR;
-            srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-        }
-        img.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
+    /**
+     * Transitions the scope targets to attachment layouts (same-layout barriers make prior
+     * attachment writes from a pre-flush submission visible) and opens dynamic rendering with
+     * {@code LOAD_OP_LOAD} + full viewport/scissor. Used by both initial begin and
+     * {@link Renderer#flushCmds()} resume.
+     */
+    private void beginForwardRendering(MemoryStack stack, VkCommandBuffer cmd) {
+        VulkanImage hdrColor = this.scopeHdr;
+        VulkanImage gDepth = this.scopeDepth;
+        int renderWidth = this.scopeWidth;
+        int renderHeight = this.scopeHeight;
+
+        hdrColor.transitionTo(stack, cmd, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-        );
-    }
-
-    private static void transitionDepthForAttachment(MemoryStack stack, VkCommandBuffer cmd, VulkanImage depth) {
-        int cur = depth.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-            depth.transitionLayout2(
-                    stack, cmd,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                    cur, cur
-            );
-            return;
-        }
-        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-        long srcAccess = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? 0L
-                : (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR
-                        | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-                        | VK_ACCESS_2_SHADER_READ_BIT_KHR);
-        depth.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
+        gDepth.transitionTo(stack, cmd, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-        );
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR);
+
+        VkRenderingAttachmentInfo.Buffer colorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
+        colorAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
+        colorAtt.imageView(hdrColor.getImageView());
+        colorAtt.imageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        colorAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+        colorAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+
+        VkRenderingAttachmentInfo depthAtt = VkRenderingAttachmentInfo.calloc(stack);
+        depthAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
+        depthAtt.imageView(gDepth.getImageView());
+        depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        depthAtt.loadOp(VK_ATTACHMENT_LOAD_OP_LOAD);
+        depthAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
+
+        VkRect2D renderArea = VkRect2D.malloc(stack);
+        renderArea.offset().set(0, 0);
+        renderArea.extent().set(renderWidth, renderHeight);
+
+        VkRenderingInfo info = VkRenderingInfo.calloc(stack);
+        info.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_INFO_KHR);
+        info.renderArea(renderArea);
+        info.layerCount(1);
+        info.pColorAttachments(colorAtt);
+        info.pDepthAttachment(depthAtt);
+
+        vkCmdBeginRenderingKHR(cmd, info);
+        this.scopeRenderingOpen = true;
+
+        VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
+        viewport.x(0.0f);
+        viewport.y(renderHeight);
+        viewport.width(renderWidth);
+        viewport.height(-renderHeight);
+        viewport.minDepth(0.0f);
+        viewport.maxDepth(1.0f);
+        vkCmdSetViewport(cmd, 0, viewport);
+
+        VkRect2D.Buffer scissor = VkRect2D.malloc(1, stack);
+        scissor.offset().set(0, 0);
+        scissor.extent().set(renderWidth, renderHeight);
+        vkCmdSetScissor(cmd, 0, scissor);
+
+        this.lastScissorEnabled = false;
+        this.lastScissorX = 0;
+        this.lastScissorY = 0;
+        this.lastScissorW = renderWidth;
+        this.lastScissorH = renderHeight;
     }
 
-    private static void transitionToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img, boolean isDepth) {
-        int cur = img.getCurrentLayout();
-        if (cur == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    private static void transitionToShaderRead(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img) {
+        if (img.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             return;
         }
-        long srcStage = isDepth
-                ? (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR)
-                : VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
-        long srcAccess = isDepth
-                ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-                : VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
-        img.transitionLayout2(
-                stack, cmd,
-                srcStage, srcAccess,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                cur, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-        );
+        // gDepth is sampled by rain_streak.vsh downstream -> VERTEX in dst scope.
+        img.transitionTo(stack, cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VulkanImage.SHADER_READ_STAGES, VK_ACCESS_2_SHADER_READ_BIT_KHR);
     }
 
     private static int alignUp(int value, int align) {

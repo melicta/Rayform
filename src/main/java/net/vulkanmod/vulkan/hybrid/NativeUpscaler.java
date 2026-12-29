@@ -37,9 +37,26 @@ public final class NativeUpscaler {
     private static final boolean IS_WINDOWS_X64 = IS_X64 && IS_WINDOWS_OS;
     private static final boolean IS_LINUX_X64 = IS_X64 && OS_NAME.contains("linux");
 
-    private static final boolean LOADED = loadNativeLibrary();
+    // ARCH-14: lazy native load (never extract/load shared libraries during <clinit> so constants
+    // like MODE_FSR3 / MODE_DLSS remain side-effect free in unit tests and early startup).
+    private static volatile boolean loadAttempted = false;
+    private static volatile boolean loaded = false;
+    private static final Object LOAD_LOCK = new Object();
 
     private NativeUpscaler() {
+    }
+
+    /** Lazily extracts and loads the native upscaler library at most once. */
+    public static boolean ensureLoaded() {
+        if (!loadAttempted) {
+            synchronized (LOAD_LOCK) {
+                if (!loadAttempted) {
+                    loaded = loadNativeLibrary();
+                    loadAttempted = true;
+                }
+            }
+        }
+        return loaded;
     }
 
     private static boolean loadNativeLibrary() {
@@ -306,7 +323,7 @@ public final class NativeUpscaler {
     }
 
     public static boolean isLoaded() {
-        return LOADED;
+        return ensureLoaded();
     }
 
     public static String[] getRequiredInstanceExtensions(boolean wantDlss) {
@@ -314,7 +331,7 @@ public final class NativeUpscaler {
     }
 
     public static String[] getRequiredInstanceExtensions(boolean wantDlss, String dlssPluginPath) {
-        if (!LOADED) {
+        if (!ensureLoaded()) {
             return new String[0];
         }
         String[] exts = nGetRequiredInstanceExtensions(wantDlss, dlssPluginPath != null ? dlssPluginPath : "");
@@ -327,7 +344,7 @@ public final class NativeUpscaler {
 
     public static String[] getRequiredDeviceExtensions(
             VkInstance instance, VkPhysicalDevice physicalDevice, boolean wantDlss, String dlssPluginPath) {
-        if (!LOADED || instance == null || physicalDevice == null) {
+        if (!ensureLoaded() || instance == null || physicalDevice == null) {
             return new String[0];
         }
         String[] exts = nGetRequiredDeviceExtensions(
@@ -355,7 +372,7 @@ public final class NativeUpscaler {
             String dlssPluginPath,
             boolean enableNgxLogging
     ) {
-        if (!LOADED || instance == null || physicalDevice == null || device == null) {
+        if (!ensureLoaded() || instance == null || physicalDevice == null || device == null) {
             return 0L;
         }
         return nCreateContext(
@@ -378,11 +395,11 @@ public final class NativeUpscaler {
     }
 
     public static int getActiveMode(long handle) {
-        return (LOADED && handle != 0L) ? nGetActiveMode(handle) : MODE_NONE;
+        return (loaded && handle != 0L) ? nGetActiveMode(handle) : MODE_NONE;
     }
 
     public static String getActiveInfo(long handle) {
-        if (!LOADED || handle == 0L) {
+        if (!loaded || handle == 0L) {
             return "";
         }
         String info = nGetActiveInfo(handle);
@@ -423,7 +440,7 @@ public final class NativeUpscaler {
             long reactiveView,
             int reactiveFormat
     ) {
-        if (!LOADED || handle == 0L) {
+        if (!loaded || handle == 0L) {
             return false;
         }
         return nDispatch(
@@ -441,14 +458,14 @@ public final class NativeUpscaler {
     }
 
     public static boolean resizeContext(long handle, int renderW, int renderH, int displayW, int displayH) {
-        if (!LOADED || handle == 0L) {
+        if (!loaded || handle == 0L) {
             return false;
         }
         return nResizeContext(handle, renderW, renderH, displayW, displayH);
     }
 
     public static void destroyContext(long handle) {
-        if (LOADED && handle != 0L) {
+        if (loaded && handle != 0L) {
             nDestroyContext(handle);
         }
     }

@@ -1,8 +1,6 @@
 #ifndef HYBRID_ATMOSPHERE_GLSL
 #define HYBRID_ATMOSPHERE_GLSL
 
-const mat2 HYBRID_CAUSTIC_ROT = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
-
 vec3 getDimBackdrop(int dimMode, vec3 envFogLin) {
     if (dimMode == 1) {
         return max(envFogLin * 1.15, vec3(0.085, 0.018, 0.012));
@@ -37,28 +35,6 @@ vec3 evalOverworldSkyColor(vec3 rayDir, vec3 sunDir, vec3 sunColor, float rawEle
     return procSky;
 }
 
-vec2 causticHash22(ivec2 p) {
-    uvec2 q = uvec2(p) * uvec2(1597334673u, 3812015801u);
-    q = (q.x ^ q.y) * uvec2(1597334673u, 3812015801u);
-    return vec2(q & 0x00FFFFFFu) * (1.0 / 16777216.0);
-}
-
-float voronoiCaustic(vec2 p, float t) {
-    ivec2 n = ivec2(floor(p));
-    vec2 f = p - vec2(n);
-    float md = 1.0;
-    for (int j = -1; j <= 1; ++j) {
-        for (int i = -1; i <= 1; ++i) {
-            ivec2 g = ivec2(i, j);
-            vec2 h = causticHash22(n + g);
-            vec2 o = 0.5 + 0.42 * sin(t * 1.15 + 6.2831853 * h);
-            vec2 r = vec2(g) + o - f;
-            md = min(md, dot(r, r));
-        }
-    }
-    return sqrt(md);
-}
-
 // Analytical 3-wave Hessian Jacobian caustics with depth-dependent focal length & subtle RGB dispersion.
 vec3 evalWaveHessianCausticsRgb(vec2 xz, float depthM, float timeSec) {
     vec2 p = mod(xz, 2048.0);
@@ -85,10 +61,6 @@ vec3 evalWaveHessianCausticsRgb(vec2 xz, float depthM, float timeSec) {
     vec3 fRgb = fBase * vec3(0.95, 1.00, 1.06);
     vec3 det = (vec3(1.0) + fRgb * Hxx) * (vec3(1.0) + fRgb * Hyy) - (fRgb * Hxy) * (fRgb * Hxy);
     return clamp(vec3(1.0) / max(abs(det), vec3(0.22)) - vec3(0.85), vec3(0.0), vec3(2.6));
-}
-
-float evalSurfaceCaustics(vec2 xz, float timeSec) {
-    return dot(evalWaveHessianCausticsRgb(xz, 2.0, timeSec), vec3(0.2126, 0.7152, 0.0722));
 }
 
 #endif

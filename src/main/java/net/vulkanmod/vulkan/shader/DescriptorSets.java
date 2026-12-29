@@ -90,22 +90,23 @@ public class DescriptorSets {
         if (!imageDescriptor.isReadOnlyLayout) {
             return;
         }
-        if (this.pipeline instanceof ComputePipeline) {
-            if (image.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-                Renderer renderer = Renderer.getInstance();
-                if (renderer != null
-                        && (renderer.getBoundRenderPass() != null
-                        || renderer.isMrtBound()
-                        || renderer.isDynamicRenderingActive())) {
-                    Initializer.LOGGER.error(
-                            "Pipeline {}: compute image descriptor {} (binding {}) expected SHADER_READ_ONLY_OPTIMAL "
-                                    + "but image {} is in layout {} during active render pass; skipping implicit transition",
-                            pipeline.name, imageDescriptor.name, imageDescriptor.getBinding(),
-                            image.name, image.getCurrentLayout());
-                    return;
-                }
-                image.readOnlyLayout();
-            }
+        if (image.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            return;
+        }
+        // ARCH-12: guard BOTH ComputePipeline and GraphicsPipeline against recording implicit
+        // layout transitions (or diverging onto ImageUploadHelper's CB) while a render pass or
+        // dynamic rendering scope is active.
+        Renderer renderer = Renderer.getInstance();
+        if (renderer != null
+                && (renderer.getBoundRenderPass() != null
+                || renderer.isMrtBound()
+                || renderer.isDynamicRenderingActive())) {
+            String stageKind = (this.pipeline instanceof ComputePipeline) ? "compute" : "graphics";
+            Initializer.LOGGER.error(
+                    "Pipeline {}: {} image descriptor {} (binding {}) expected SHADER_READ_ONLY_OPTIMAL "
+                            + "but image {} is in layout {} during active render pass; skipping implicit transition",
+                    pipeline.name, stageKind, imageDescriptor.name, imageDescriptor.getBinding(),
+                    image.name, image.getCurrentLayout());
             return;
         }
         image.readOnlyLayout();

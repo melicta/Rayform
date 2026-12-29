@@ -188,13 +188,13 @@ void main() {
         }
         float blurredVar = max(0.0, varSum / max(varWsum, 1e-4));
 
-        float phiLum = 4.5 * sqrt(max(blurredVar, 1e-6)) + 0.12;
+        float phiLum = 4.5 * sqrt(max(blurredVar, 1e-6)) + max(0.015, float(centerLum) * 0.08);
         float invPhiDist = -1.44269504 / phiDist;
         float invPhiLum = -1.44269504 / phiLum;
 
-        f16vec3 sumColor = centerSample.rgb;
+        vec3 sumColor = vec3(centerSample.rgb);  // FP32 accumulator (NUM-02): 9 bright FP16 taps must not overflow to +Inf
         float sumVar = float(centerSample.a);
-        float16_t sumW = 1.0hf;
+        float sumW = 1.0;
 
         for (int dy = -1; dy <= 1; ++dy) {
             float16_t wy = KERNEL[abs(dy)];
@@ -224,12 +224,12 @@ void main() {
                 ));
 
                 float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
-                sumColor += sv.rgb * w;
+                sumColor += vec3(sv.rgb) * float(w);
                 if (!isLastPass) {
                     float wf = float(w);
                     sumVar += float(sv.a) * (wf * wf);
                 }
-                sumW += w;
+                sumW += float(w);
             }
         }
 
@@ -360,15 +360,15 @@ void main() {
         f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
         float16_t centerLum = luminance16(centerSample.rgb);
 
-        float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + 0.07;
+        float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + max(0.015, float(centerLum) * 0.08);
         float phiDist = max(0.05 * centerDist, 0.03) * 2.0;
         float maxDistDiff = phiDist * 6.0;
         float invPhiDist = -1.44269504 / phiDist;
         float invPhiLum = -1.44269504 / phiLum;
 
-        f16vec3 sumColor = centerSample.rgb;
+        vec3 sumColor = vec3(centerSample.rgb);  // FP32 accumulator (NUM-02): 9 bright FP16 taps must not overflow to +Inf
         float sumVar = float(centerSample.a);
-        float16_t sumW = 1.0hf;
+        float sumW = 1.0;
 
         for (int dy = -1; dy <= 1; ++dy) {
             float16_t wy = KERNEL[abs(dy)];
@@ -406,12 +406,12 @@ void main() {
                 ));
 
                 float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
-                sumColor += sv.rgb * w;
+                sumColor += vec3(sv.rgb) * float(w);
                 if (!isLastPass) {
                     float wf = float(w);
                     sumVar += float(sv.a) * (wf * wf);
                 }
-                sumW += w;
+                sumW += float(w);
             }
         }
 
@@ -427,7 +427,7 @@ void main() {
         return;
     }
 
-    // stepSize > 2 (pass 3, step == 5): direct texelFetch, skip SMEM load and variance output on last pass.
+    // stepSize > 2 (pass 3, step == 4): direct texelFetch, skip SMEM load and variance output on last pass.
     if (!inBounds) {
         return;
     }
@@ -463,15 +463,15 @@ void main() {
     float16_t nLen2 = dot(nRaw, nRaw);
     f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
-    float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + 0.07;
+    float phiLum = 4.5 * sqrt(max(float(centerSample.a), 1e-6)) + max(0.015, centerLumF * 0.08);
     float phiDist = max(0.05 * centerDist, 0.03) * float(stepSize);
     float maxDistDiff = phiDist * 6.0;
     float invPhiDist = -1.44269504 / phiDist;
     float invPhiLum = -1.44269504 / phiLum;
 
-    f16vec3 sumColor = centerSample.rgb;
+    vec3 sumColor = vec3(centerSample.rgb);  // FP32 accumulator (NUM-02): 9 bright FP16 taps must not overflow to +Inf
     float sumVar = float(centerSample.a);
-    float16_t sumW = 1.0hf;
+    float sumW = 1.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
         float16_t wy = KERNEL[abs(dy)];
@@ -514,12 +514,12 @@ void main() {
             ));
 
             float16_t w = (KERNEL[abs(dx)] * wy) * wNorm * wDistLum;
-            sumColor += sv.rgb * w;
+            sumColor += vec3(sv.rgb) * float(w);
             if (!isLastPass) {
                 float wf = float(w);
                 sumVar += float(sv.a) * (wf * wf);
             }
-            sumW += w;
+            sumW += float(w);
         }
     }
 

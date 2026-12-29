@@ -10,8 +10,11 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.material.FogType;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.util.MappedBuffer;
+import org.lwjgl.system.MemoryUtil;
 
 /**
  * Shared dimension, fog, night-vision, and environment fog-color queries extracted verbatim
@@ -37,24 +40,56 @@ public final class EnvironmentState {
     }
 
     /**
-     * Classifies the active dimension. Checks {@link Level#NETHER}/{@code hasCeiling()} and
-     * {@link Level#END} <em>before</em> {@code hasSkyLight()} because MC 1.21.11 sets
-     * {@code has_skylight: true} on {@code minecraft:the_end}.
+     * Classifies the active dimension (vanilla and custom modded dimensions).
+     *
+     * <p>Checks {@link Level#NETHER}/{@link Level#END} and {@link DimensionType} skybox / ceiling /
+     * cardinal-light / end-flashes properties <em>before</em> {@code hasSkyLight()} because:
+     * <ul>
+     *   <li>MC 1.21.11 sets {@code has_skylight: true} on {@code minecraft:the_end}.</li>
+     *   <li>Custom modded dimensions without an Overworld skybox (e.g. {@link DimensionType.Skybox#NONE}
+     *       space/void worlds, {@link DimensionType.Skybox#END} realms, or {@code !hasSkyLight()}
+     *       dimensions) must not be forced into Earth clouds/Rayleigh atmosphere.</li>
+     * </ul>
      */
     public static int getDimensionMode(Level level) {
         if (level == null) {
             return DIM_OVERWORLD;
         }
-        if (level.dimension() == Level.NETHER || level.dimensionType().hasCeiling()) {
+        if (level.dimension() == Level.NETHER) {
             return DIM_NETHER;
         }
         if (level.dimension() == Level.END) {
             return DIM_END;
         }
-        if (level.dimensionType().hasSkyLight()) {
+        DimensionType dimType = level.dimensionType();
+        if (dimType == null) {
             return DIM_OVERWORLD;
         }
-        return DIM_END;
+        return classifyDimensionType(dimType);
+    }
+
+    /**
+     * Pure classification of a {@link DimensionType} for custom modded dimensions (also testable
+     * without constructing a full {@link Level}).
+     */
+    public static int classifyDimensionType(DimensionType dimType) {
+        if (dimType == null) {
+            return DIM_OVERWORLD;
+        }
+        if (dimType.hasCeiling()
+                || dimType.cardinalLightType() == DimensionType.CardinalLightType.NETHER) {
+            return DIM_NETHER;
+        }
+        DimensionType.Skybox skybox = dimType.skybox();
+        if (skybox == DimensionType.Skybox.END
+                || skybox == DimensionType.Skybox.NONE
+                || dimType.hasEndFlashes()) {
+            return DIM_END;
+        }
+        if (!dimType.hasSkyLight()) {
+            return DIM_END;
+        }
+        return DIM_OVERWORLD;
     }
 
     public static int getFogMode(Minecraft mc) {
@@ -250,13 +285,12 @@ public final class EnvironmentState {
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
-        if (VRenderSystem.shaderFogColor != null && VRenderSystem.shaderFogColor.buffer != null) {
-            var fb = VRenderSystem.shaderFogColor.buffer.asFloatBuffer();
-            if (fb.capacity() >= 3) {
-                r = fb.get(0);
-                g = fb.get(1);
-                b = fb.get(2);
-            }
+        MappedBuffer fog = VRenderSystem.shaderFogColor;
+        // VER-02: zero-alloc direct reads (no per-frame asFloatBuffer() view objects).
+        if (fog != null && fog.ptr != 0L && fog.buffer != null && fog.buffer.capacity() >= 3 * Float.BYTES) {
+            r = MemoryUtil.memGetFloat(fog.ptr);
+            g = MemoryUtil.memGetFloat(fog.ptr + Float.BYTES);
+            b = MemoryUtil.memGetFloat(fog.ptr + 2L * Float.BYTES);
         }
         if (!Float.isFinite(r) || !Float.isFinite(g) || !Float.isFinite(b)) {
             r = 0.0f;

@@ -13,6 +13,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.BlockAndTintGetter;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.Fluid;
 import net.minecraft.world.level.material.FluidState;
@@ -32,6 +33,7 @@ import net.vulkanmod.render.vertex.TerrainBufferBuilder;
 import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.render.vertex.format.I32_SNorm;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.util.ColorUtil;
 import org.joml.Vector3f;
 
@@ -232,7 +234,12 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
             updateQuad(this.modelQuad, blockPos, lightPipeline, Direction.UP);
             updateColor(r, g, b, brightness);
 
-            putQuad(modelQuad, bufferBuilder, x0, y0, z0, false);
+            boolean skipTopUnderIce = HybridConfig.ENABLED
+                    && fluidState.is(FluidTags.WATER)
+                    && (upState.is(Blocks.ICE) || upState.is(Blocks.FROSTED_ICE));
+            if (!skipTopUnderIce) {
+                putQuad(modelQuad, bufferBuilder, x0, y0, z0, false);
+            }
 
             mBlockPosUp.set(posX, posY + 1, posZ);
             if (fluidState.shouldRenderBackwardUpFace(region, mBlockPosUp)) {
@@ -493,6 +500,15 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
     }
 
     private void updateColor(float r, float g, float b, float brightness) {
+        if (HybridConfig.ENABLED) {
+            // RAD-01: Preserve fluid biome tint without vanilla directional shade or corner AO.
+            int packed = ColorUtil.RGBA.pack(r, g, b, 1.0f);
+            this.quadColors[0] = packed;
+            this.quadColors[1] = packed;
+            this.quadColors[2] = packed;
+            this.quadColors[3] = packed;
+            return;
+        }
         QuadLightData quadLightData = resources.quadLightData;
 
         for (int i = 0; i < 4; i++) {

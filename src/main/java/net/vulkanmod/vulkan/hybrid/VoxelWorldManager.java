@@ -470,10 +470,10 @@ public class VoxelWorldManager {
 
     private static void fillTransferDstBarrier(VkImageMemoryBarrier2 barrier, VulkanImage image) {
         int oldLayout = image.getCurrentLayout();
-        long srcStage = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
-        long srcAccess = oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0L : VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        // PA-03: canonical source scope includes VERTEX_SHADER (rain_streak.vsh samples
+        // uVoxelOccupancy in the vertex stage of the previous frame) -> no WAR on reset clears.
+        long srcStage = VulkanImage.srcStageForLayout(oldLayout);
+        long srcAccess = VulkanImage.srcAccessForLayout(oldLayout);
         barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
         barrier.srcStageMask(srcStage);
         barrier.srcAccessMask(srcAccess);
@@ -496,7 +496,7 @@ public class VoxelWorldManager {
         barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
         barrier.srcStageMask(VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR);
         barrier.srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
-        barrier.dstStageMask(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR);
+        barrier.dstStageMask(VulkanImage.SHADER_READ_STAGES);
         barrier.dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
         barrier.oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         barrier.newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);

@@ -686,6 +686,13 @@ public abstract class Options {
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.skyPalette.tooltip"))
                 .setImpact(PerformanceImpact.LOW);
 
+        var physicalCelestialScaleOption = new SwitchOption(
+                Component.literal("Physical Celestial Scale"),
+                HybridConfig::setPhysicalCelestialScale,
+                () -> HybridConfig.PHYSICAL_CELESTIAL_SCALE)
+                .setTooltip(v -> Component.literal("ON: true 0.53 deg astronomical Sun/Moon discs. OFF: enlarged Minecraft Sun/Moon discs."))
+                .setImpact(PerformanceImpact.LOW);
+
         var dynamicWeatherOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.dynamicWeather"),
                 HybridConfig::setDynamicWeatherEnabled,
@@ -816,16 +823,21 @@ public abstract class Options {
                         upscalerOption,
                         dlssPresetOption,
                         new CyclingOption<>(Component.translatable("vulkanmod.options.hybrid.shadowResolution"),
-                                new Integer[]{1024, 2048, 4096, 8192},
+                                new Integer[]{HybridConfig.AUTO_SHADOW_RESOLUTION, 1024, 2048, 4096, 8192},
                                 HybridConfig::setShadowResolution,
                                 () -> {
+                                    if (HybridConfig.SHADOW_RESOLUTION_AUTO) {
+                                        return HybridConfig.AUTO_SHADOW_RESOLUTION;
+                                    }
                                     int res = HybridConfig.SHADOW_RESOLUTION;
                                     if (res <= 1024) return 1024;
                                     if (res <= 2048) return 2048;
                                     if (res <= 4096) return 4096;
                                     return 8192;
                                 })
-                                .setTranslator(v -> Component.literal(v + "x" + v))
+                                .setTranslator(v -> v == HybridConfig.AUTO_SHADOW_RESOLUTION
+                                        ? Component.literal("Auto (" + HybridConfig.defaultShadowResolution(rtModeOption.getNewValue()) + ")")
+                                        : Component.literal(v + "x" + v))
                                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.shadowResolution.tooltip"))
                                 .setImpact(PerformanceImpact.MEDIUM)
                 }),
@@ -860,6 +872,7 @@ public abstract class Options {
                 new OptionBlock("", new Option<?>[]{
                         cloudQualityOption,
                         skyPaletteOption,
+                        physicalCelestialScaleOption,
                         dynamicWeatherOption,
                         cloudShadowsOption,
                         cloudCoverageBiasOption,

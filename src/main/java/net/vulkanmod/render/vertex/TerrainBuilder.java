@@ -340,7 +340,8 @@ public class TerrainBuilder {
                 || blockState.is(BlockTags.SAPLINGS)
                 || blockState.is(BlockTags.CROPS)
                 || blockState.is(BlockTags.REPLACEABLE_BY_TREES)
-                || blockState.is(BlockTags.CLIMBABLE))) {
+                || blockState.is(BlockTags.CLIMBABLE)
+                || blockState.is(Blocks.COBWEB))) {
             materialId = HybridConfig.MAT_FOLIAGE;
         } else {
             String descId = block.getDescriptionId();
@@ -359,7 +360,8 @@ public class TerrainBuilder {
     }
 
     private static boolean isMetalBlock(Block block, String descId) {
-        if (descId.contains("oxidized_") || descId.contains("weathered_")) {
+        if (descId.contains("oxidized_") || descId.contains("weathered_")
+                || descId.contains("_ore") || descId.contains("raw_")) {
             return false;
         }
         return block instanceof WeatheringCopper
@@ -367,16 +369,7 @@ public class TerrainBuilder {
                 || block instanceof AbstractCauldronBlock
                 || block == Blocks.IRON_BLOCK
                 || block == Blocks.GOLD_BLOCK
-                || block == Blocks.DIAMOND_BLOCK
-                || block == Blocks.EMERALD_BLOCK
                 || block == Blocks.NETHERITE_BLOCK
-                || block == Blocks.LAPIS_BLOCK
-                || block == Blocks.REDSTONE_BLOCK
-                || block == Blocks.AMETHYST_BLOCK
-                || block == Blocks.BUDDING_AMETHYST
-                || block == Blocks.RAW_IRON_BLOCK
-                || block == Blocks.RAW_GOLD_BLOCK
-                || block == Blocks.RAW_COPPER_BLOCK
                 || block == Blocks.IRON_BARS
                 || block == Blocks.IRON_CHAIN
                 || block == Blocks.IRON_DOOR
@@ -386,19 +379,17 @@ public class TerrainBuilder {
                 || block == Blocks.HOPPER
                 || block == Blocks.BELL
                 || block == Blocks.LIGHTNING_ROD
-                || block == Blocks.ANCIENT_DEBRIS
-                || block == Blocks.GILDED_BLACKSTONE
-                || descId.contains("iron_ore")
-                || descId.contains("gold_ore")
-                || descId.contains("copper_ore")
-                || descId.contains("diamond_ore")
-                || descId.contains("emerald_ore")
-                || descId.contains("lapis_ore")
                 || descId.contains("copper");
     }
 
     private static boolean isPolishedBlock(Block block, String descId) {
         return block instanceof GlazedTerracottaBlock
+                || block == Blocks.DIAMOND_BLOCK
+                || block == Blocks.EMERALD_BLOCK
+                || block == Blocks.AMETHYST_BLOCK
+                || block == Blocks.BUDDING_AMETHYST
+                || block == Blocks.LAPIS_BLOCK
+                || block == Blocks.REDSTONE_BLOCK
                 || block == Blocks.PACKED_ICE
                 || block == Blocks.BLUE_ICE
                 || block == Blocks.OBSIDIAN

@@ -511,9 +511,9 @@ class HybridConfigTest {
         assertTrue(HybridConfig.CloudQuality.BALANCED.enableCongestus);
 
         assertEquals(1, HybridConfig.CloudQuality.HIGH.scaleDiv);
-        assertEquals(1, HybridConfig.CloudQuality.HIGH.checkerDim);
-        assertFalse(HybridConfig.CloudQuality.HIGH.useCheckerboard);
-        assertEquals(32, HybridConfig.CloudQuality.HIGH.maxSteps);
+        assertEquals(2, HybridConfig.CloudQuality.HIGH.checkerDim);
+        assertTrue(HybridConfig.CloudQuality.HIGH.useCheckerboard);
+        assertEquals(48, HybridConfig.CloudQuality.HIGH.maxSteps);
         assertTrue(HybridConfig.CloudQuality.HIGH.enableCongestus);
     }
 
@@ -528,6 +528,39 @@ class HybridConfigTest {
         assertTrue(config.hybridCloudShadows);
         assertEquals(1.5f, config.hybridVolumetricRaysIntensity, 1e-6f);
         assertFalse(config.hybridAtmoAsync);
+        assertEquals(HybridConfig.AUTO_SHADOW_RESOLUTION, config.hybridShadowResolution);
+        assertFalse(config.hybridScenicTonemap);
+        assertTrue(config.hybridPhysicalCelestialScale);
+    }
+
+    @Test
+    void autoShadowResolutionAndArtFlagDefaultsMatchContract() {
+        Config autoCfg = new Config();
+        assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION,
+                HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.HYBRID));
+        assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.OFF));
+
+        Config overrideCfg = new Config();
+        overrideCfg.hybridShadowResolution = 4096;
+        assertEquals(4096, HybridConfig.parseShadowResolution(overrideCfg, HybridConfig.RtMode.HYBRID));
+
+        boolean prevScenic = HybridConfig.SCENIC_TONEMAP;
+        boolean prevPhysCelestial = HybridConfig.PHYSICAL_CELESTIAL_SCALE;
+        try {
+            HybridConfig.setScenicTonemap(true);
+            assertTrue(HybridConfig.SCENIC_TONEMAP);
+            HybridConfig.setScenicTonemap(false);
+            assertFalse(HybridConfig.SCENIC_TONEMAP);
+
+            HybridConfig.setPhysicalCelestialScale(false);
+            assertFalse(HybridConfig.PHYSICAL_CELESTIAL_SCALE);
+            HybridConfig.setPhysicalCelestialScale(true);
+            assertTrue(HybridConfig.PHYSICAL_CELESTIAL_SCALE);
+        } finally {
+            HybridConfig.SCENIC_TONEMAP = prevScenic;
+            HybridConfig.PHYSICAL_CELESTIAL_SCALE = prevPhysCelestial;
+        }
     }
 
     @Test

@@ -30,7 +30,8 @@ public final class TlasBuilder {
 
     public static final int INITIAL_INSTANCE_CAPACITY = 8192;
     public static final int MAX_ENTITY_PROXIES = 512;
-    private static final int MAX_UPDATE_STREAK = 64;
+    // PREFER_FAST_TRACE refits degrade BVH quality faster under entity motion; force a full rebuild every 16 refits.
+    private static final int MAX_UPDATE_STREAK = 16;
     public static final float ANCHOR_SNAP_BLOCKS = 64.0f;
     public static final float ANCHOR_RECENTER_DIST = 128.0f;
 
@@ -39,7 +40,7 @@ public final class TlasBuilder {
     public static final int RT_ENTITY_GLASS_BIT = 0x00200000;
 
     private static final int TLAS_BUILD_FLAGS =
-            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
                     | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 
     private static final int INSTANCE_SIZE = VkAccelerationStructureInstanceKHR.SIZEOF;
@@ -391,6 +392,19 @@ public final class TlasBuilder {
                                 ? RtBufferUtil.MASK_COLORED_GLASS
                                 : RtBufferUtil.MASK_ENTITY;
                         int sbtOffset = isTranslucent ? 2 : 0;
+                        float det = r00 * (r11 * r22 - r12 * r21)
+                                - r01 * (r10 * r22 - r12 * r20)
+                                + r02 * (r10 * r21 - r11 * r20);
+                        if (det < 0.0f) {
+                            r03 += r00;
+                            r13 += r10;
+                            r23 += r20;
+                            r00 = -r00;
+                            r10 = -r10;
+                            r20 = -r20;
+                        }
+                        // UNIT_CUBE_INDICES has outward CCW winding; with det > 0 and FRONT_COUNTERCLOCKWISE
+                        // (without CULL_DISABLE), rays originating inside a convex entity OBB exit backfaces cleanly.
                         writeInstanceAffineRaw(
                                 dstBase + (long) instanceCount * INSTANCE_SIZE,
                                 r00, r01, r02, r03,
@@ -399,7 +413,7 @@ public final class TlasBuilder {
                                 customIndex,
                                 instanceMask,
                                 sbtOffset,
-                                VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
+                                VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR,
                                 this.entityBoxBlasDevAddr
                         );
                         instanceCount++;
@@ -685,16 +699,23 @@ public final class TlasBuilder {
             );
 
             long asSize = RtBufferUtil.alignUp(Math.max(256L, sizesInfo.accelerationStructureSize()), 256L);
+            // PA-01: MemoryManager.initFrame() runs freeBuffers() BEFORE doFrameOps(), so retiring the
+            // backing VkBuffer via scheduleFree() would destroy it before the TLAS that lives in it.
+            // Retire both in ONE ordered frame op: destroy the AS first, then free the buffer through
+            // MemoryManager.freeBuffer() (same VMA destroy + device-memory accounting as scheduleFree()).
             long oldTlasHandle = this.tlasHandles[frameIndex];
-            if (oldTlasHandle != VK_NULL_HANDLE) {
+            Buffer oldTlasBuf = this.tlasBuffers[frameIndex];
+            if (oldTlasHandle != VK_NULL_HANDLE || oldTlasBuf != null) {
+                long oldBufId = oldTlasBuf != null ? oldTlasBuf.getId() : VK_NULL_HANDLE;
+                long oldBufAlloc = oldTlasBuf != null ? oldTlasBuf.getAllocation() : VK_NULL_HANDLE;
                 MemoryManager.getInstance().addFrameOp(() -> {
-                    if (DeviceManager.vkDevice != null) {
+                    if (oldTlasHandle != VK_NULL_HANDLE && DeviceManager.vkDevice != null) {
                         vkDestroyAccelerationStructureKHR(DeviceManager.vkDevice, oldTlasHandle, null);
                     }
+                    MemoryManager.freeBuffer(oldBufId, oldBufAlloc);
                 });
-            }
-            if (this.tlasBuffers[frameIndex] != null) {
-                this.tlasBuffers[frameIndex].scheduleFree();
+                this.tlasHandles[frameIndex] = VK_NULL_HANDLE;
+                this.tlasBuffers[frameIndex] = null;
             }
 
             Buffer buf = RtBufferUtil.createRtBuffer(

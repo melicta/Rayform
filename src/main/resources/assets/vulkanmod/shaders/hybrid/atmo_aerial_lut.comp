@@ -103,12 +103,19 @@ void main() {
     vec4 accumHi = vec4(0.0);
     float prevDistKm = 0.0;
 
-    // Compress macro landscape distances only near the horizon (|rd.y| <= 0.25); steep upward
-    // cave-opening rays and steep downward pit rays use true 1x physical meters.
+    // Horizontal macro distance scaling (ATMO_AERIAL_DIST_SCALE = 10.0, matching CLOUD_SCALE)
+    // gated by elevation so steep vertical rays and caves remain 1.0x physical meters.
+    // Attenuate near-field Mie over physical [0, 320m] where froxelAccum already integrates
+    // shadowed near-field Mie aerosol, while keeping scaled Rayleigh + Ozone aerial perspective intact.
     float horizScale = 1.0 - smoothstep(0.25, 0.78, abs(rd.y));
+    float mieOmega0 = mix(0.91, 0.992, rain);
+    float invMieOmega0 = 1.0 / mieOmega0;
+    float prevPhysDistM = 0.0;
     for (int z = 0; z < halfSlices; ++z) {
         float tNorm = float(z) / float(max(halfSlices - 1, 1));
         float distM = (tNorm * tNorm) * apMaxDistM;
+        float physMidM = 0.5 * (prevPhysDistM + distM);
+        prevPhysDistM = distM;
         float macroRamp = smoothstep(32.0, 128.0, distM);
         float effDistM = distM + (ATMO_AERIAL_DIST_SCALE - 1.0) * max(distM - 32.0, 0.0) * macroRamp * horizScale;
         float distKm = effDistM * 0.001;
@@ -121,6 +128,17 @@ void main() {
             float pR = length(p);
             float alt = max(pR - ATMO_BOTTOM_RADIUS_KM, 0.0);
             AtmoMediumSpec8 m = sampleAtmoMediumSpec8(alt, turbidity, rain);
+
+            float apMieWeight = smoothstep(240.0, 320.0, physMidM);
+            float dropMieFrac = 1.0 - apMieWeight;
+            if (dropMieFrac > 1e-5) {
+                vec4 dropExtLo = (m.mieScat.lo * invMieOmega0) * dropMieFrac;
+                vec4 dropExtHi = (m.mieScat.hi * invMieOmega0) * dropMieFrac;
+                m.mieScat.lo *= apMieWeight;
+                m.mieScat.hi *= apMieWeight;
+                m.extinction.lo = max(m.extinction.lo - dropExtLo, m.rayleighScat.lo);
+                m.extinction.hi = max(m.extinction.hi - dropExtHi, m.rayleighScat.hi);
+            }
 
             vec4 stepTransLo = exp(-m.extinction.lo * dt);
             vec4 stepTransHi = exp(-m.extinction.hi * dt);

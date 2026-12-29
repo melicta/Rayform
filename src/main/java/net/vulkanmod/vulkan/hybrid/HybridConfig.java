@@ -98,7 +98,9 @@ public final class HybridConfig {
 	public enum CloudQuality {
 		PERFORMANCE(2, 2, 24, false),
 		BALANCED(1, 2, 32, true),
-		HIGH(1, 1, 32, true);
+		// F-01: HIGH keeps full-res clouds but re-enables the 2x2 checkerboard (SMEM fast-path in
+		// cloud_temporal_resolve) and spends the saved march budget on 48 steps.
+		HIGH(1, 2, 48, true);
 
 		public final int scaleDiv;
 		public final int checkerDim;
@@ -298,11 +300,6 @@ public final class HybridConfig {
 		BLOCK_FOG_CALIBRATION_MAX
 	);
 
-	public static volatile int SHADOW_RESOLUTION = parseShadowResolution(
-		STARTUP_CONFIG
-	);
-	public static final float SHADOW_DISTANCE = 64.0f;
-
 	public static volatile RtMode RT_MODE = RtMode.parse(
 		resolveString(
 			"vulkanmod.hybrid.rtMode",
@@ -310,6 +307,19 @@ public final class HybridConfig {
 			"hybrid"
 		)
 	);
+	/** {@code Config.hybridShadowResolution == 0} selects the RT-mode-dependent auto default. */
+	public static final int AUTO_SHADOW_RESOLUTION = 0;
+	/** Near-CSM default with {@code RT_MODE == OFF} (raster shadows carry the full sun term). */
+	public static final int LEGACY_DEFAULT_SHADOW_RESOLUTION = 4096;
+	/** F-06: default near-CSM resolution when RT shadows are active (RT_MODE != OFF). */
+	public static final int RT_DEFAULT_SHADOW_RESOLUTION = 2048;
+	// Declared after RT_MODE: the auto default depends on the resolved RT mode (static init order).
+	public static volatile boolean SHADOW_RESOLUTION_AUTO = isShadowResolutionAuto(STARTUP_CONFIG);
+	public static volatile int SHADOW_RESOLUTION = parseShadowResolution(
+		STARTUP_CONFIG,
+		RT_MODE
+	);
+	public static final float SHADOW_DISTANCE = 64.0f;
 	public static volatile int RT_RADIUS_CHUNKS = parseIntClamped(
 		"vulkanmod.hybrid.rtRadius",
 		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridRtRadius : 12,
@@ -402,6 +412,29 @@ public final class HybridConfig {
 		0.0f,
 		3.0f
 	);
+	/**
+	 * Opt-in scenic tonemap. {@code false} (default) = pure physical {@code agxTonemap};
+	 * {@code true} = artistic scenic grade. {@code -Dvulkanmod.hybrid.scenicTonemap}.
+	 */
+	public static volatile boolean SCENIC_TONEMAP = parseBooleanProperty(
+		"vulkanmod.hybrid.scenicTonemap",
+		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridScenicTonemap
+	);
+	/**
+	 * {@code true} (default) = physical celestial discs (Sun 0.2665 deg / Moon 0.259 deg angular radius);
+	 * {@code false} = legacy enlarged Minecraft discs. {@code -Dvulkanmod.hybrid.physicalCelestialScale}.
+	 */
+	public static volatile boolean PHYSICAL_CELESTIAL_SCALE = parseBooleanProperty(
+		"vulkanmod.hybrid.physicalCelestialScale",
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridPhysicalCelestialScale
+	);
+	public static final float PHYSICAL_SUN_ANGULAR_RADIUS_DEG = 0.2665f;
+	public static final float PHYSICAL_MOON_ANGULAR_RADIUS_DEG = 0.259f;
+	/**
+	 * Reserved no-op flag retained for {@code vulkanmod_settings.json} and {@code HybridConfigTest}
+	 * compatibility; atmosphere LUT dispatches currently run inline on the graphics queue.
+	 */
+	@Deprecated(forRemoval = false)
 	public static volatile boolean ATMO_ASYNC_COMPUTE = parseBooleanProperty(
 		"vulkanmod.hybrid.atmoAsync",
 		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridAtmoAsync
@@ -554,10 +587,19 @@ public final class HybridConfig {
 	}
 
 	public static void setShadowResolution(int resolution) {
-		int clamped = Math.clamp(resolution, 1024, 8192);
-		SHADOW_RESOLUTION = clamped;
-		if (Initializer.CONFIG != null) {
-			Initializer.CONFIG.hybridShadowResolution = clamped;
+		if (resolution <= AUTO_SHADOW_RESOLUTION) {
+			SHADOW_RESOLUTION_AUTO = true;
+			SHADOW_RESOLUTION = defaultShadowResolution(RT_MODE);
+			if (Initializer.CONFIG != null) {
+				Initializer.CONFIG.hybridShadowResolution = AUTO_SHADOW_RESOLUTION;
+			}
+		} else {
+			SHADOW_RESOLUTION_AUTO = false;
+			int clamped = Math.clamp(resolution, 1024, 8192);
+			SHADOW_RESOLUTION = clamped;
+			if (Initializer.CONFIG != null) {
+				Initializer.CONFIG.hybridShadowResolution = clamped;
+			}
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
@@ -683,8 +725,19 @@ public final class HybridConfig {
 		if (Initializer.CONFIG != null) {
 			Initializer.CONFIG.hybridRtMode = resolved.name().toLowerCase(Locale.ROOT);
 		}
+		boolean shadowResChanged = false;
+		if (SHADOW_RESOLUTION_AUTO) {
+			int autoRes = defaultShadowResolution(resolved);
+			if (SHADOW_RESOLUTION != autoRes) {
+				SHADOW_RESOLUTION = autoRes;
+				shadowResChanged = true;
+			}
+		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
+			if (shadowResChanged) {
+				hwr.scheduleShadowResolutionResize();
+			}
 			if (prevOff != (resolved == RtMode.OFF)) {
 				hwr.scheduleRtReinit();
 			} else if (resolved != prevMode) {
@@ -795,6 +848,8 @@ public final class HybridConfig {
 		}
 	}
 
+	/** @deprecated Reserved no-op flag retained for config/test compatibility. */
+	@Deprecated(forRemoval = false)
 	public static void setAtmoAsyncCompute(boolean enabled) {
 		ATMO_ASYNC_COMPUTE = enabled;
 		if (Initializer.CONFIG != null) {
@@ -1004,12 +1059,36 @@ public final class HybridConfig {
 		return cfg == null || cfg.hybridJitter;
 	}
 
-	private static int parseShadowResolution(Config cfg) {
+	private static boolean isShadowResolutionAuto(Config cfg) {
 		String raw = System.getProperty("vulkanmod.hybrid.shadowResolution");
-		int res = cfg != null ? cfg.hybridShadowResolution : 4096;
 		if (raw != null && !raw.isBlank()) {
 			try {
-				res = Integer.parseInt(raw.trim());
+				return Integer.parseInt(raw.trim()) <= AUTO_SHADOW_RESOLUTION;
+			} catch (NumberFormatException ignored) {
+				// Fall through to JSON config
+			}
+		}
+		return cfg == null || cfg.hybridShadowResolution <= AUTO_SHADOW_RESOLUTION;
+	}
+
+	/**
+	 * Resolves the near-CSM resolution: CLI {@code -Dvulkanmod.hybrid.shadowResolution} wins, then an
+	 * explicit (non-zero) JSON value; otherwise ({@code 0} = auto) the default is
+	 * {@value #RT_DEFAULT_SHADOW_RESOLUTION} when RT shadows are enabled and
+	 * {@value #LEGACY_DEFAULT_SHADOW_RESOLUTION} with {@code RT_MODE == OFF}.
+	 */
+	static int parseShadowResolution(Config cfg, RtMode rtMode) {
+		String raw = System.getProperty("vulkanmod.hybrid.shadowResolution");
+		int res = defaultShadowResolution(rtMode);
+		if (cfg != null && cfg.hybridShadowResolution > AUTO_SHADOW_RESOLUTION) {
+			res = cfg.hybridShadowResolution;
+		}
+		if (raw != null && !raw.isBlank()) {
+			try {
+				int parsed = Integer.parseInt(raw.trim());
+				res = (parsed <= AUTO_SHADOW_RESOLUTION)
+					? defaultShadowResolution(rtMode)
+					: parsed;
 			} catch (NumberFormatException ignored) {
 				Initializer.LOGGER.warn(
 					"[HybridConfig] Invalid shadowResolution '{}'; using {}",
@@ -1019,6 +1098,26 @@ public final class HybridConfig {
 			}
 		}
 		return Math.clamp(res, 1024, 8192);
+	}
+
+	public static int defaultShadowResolution(RtMode rtMode) {
+		return (rtMode == null || rtMode == RtMode.OFF)
+			? LEGACY_DEFAULT_SHADOW_RESOLUTION
+			: RT_DEFAULT_SHADOW_RESOLUTION;
+	}
+
+	public static void setScenicTonemap(boolean enabled) {
+		SCENIC_TONEMAP = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridScenicTonemap = enabled;
+		}
+	}
+
+	public static void setPhysicalCelestialScale(boolean enabled) {
+		PHYSICAL_CELESTIAL_SCALE = enabled;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridPhysicalCelestialScale = enabled;
+		}
 	}
 
 	private static int parseIntClamped(

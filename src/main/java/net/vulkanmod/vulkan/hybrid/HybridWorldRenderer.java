@@ -30,7 +30,6 @@ import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.vulkan.shader.SpirvCompiler;
-import net.vulkanmod.vulkan.shader.Uniforms;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
@@ -75,33 +74,6 @@ public class HybridWorldRenderer {
 
     private static final int HALTON_SEQUENCE_LENGTH = 16;
 
-    private static final MappedBuffer currUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
-    private static final MappedBuffer prevUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
-    private static final MappedBuffer invCurrUnjitteredVPBuffer = new MappedBuffer(16 * Float.BYTES);
-    private static final MappedBuffer invCurrMVPBuffer = new MappedBuffer(16 * Float.BYTES);
-    private static final MappedBuffer cameraDeltaBuffer = new MappedBuffer(3 * Float.BYTES);
-    private static final MappedBuffer renderSizeBuffer = new MappedBuffer(2 * Float.BYTES);
-    private static final MappedBuffer voxelCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer voxelOriginModBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer lightGridCamOffsetBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer lightGridOriginInfoBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer sunColorAndElevBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final int MAX_MOVING_ENTITIES = MovingEntityTracker.MAX_TRACKED_ENTITIES;
-    private static final MappedBuffer hybridCamDelta4Buffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridRenderSize4Buffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridMovingEntityMetaBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridMovingEntitiesBuffer = new MappedBuffer(MAX_MOVING_ENTITIES * 12 * Float.BYTES);
-    private static final MappedBuffer hybridPartPrevMatsBuffer = new MappedBuffer(ModelPartMotionTracker.PART_MATS_FLOAT_COUNT * Float.BYTES);
-    private static final MappedBuffer hybridPartSelfLitBuffer = new MappedBuffer(ModelPartMotionTracker.PART_FLAGS_VEC4_COUNT * 4 * Float.BYTES);
-    private static final MappedBuffer hybridPartMetallicBuffer = new MappedBuffer(ModelPartMotionTracker.PART_FLAGS_VEC4_COUNT * 4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardSunDirBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardSunColBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardSkyAmbBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardDynPosBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardDynColBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardBlockColBuffer = new MappedBuffer(4 * Float.BYTES);
-    private static final MappedBuffer hybridForwardBlockPosBuffer = new MappedBuffer(4 * Float.BYTES);
-
     private static HybridWorldRenderer instance;
 
     private final FrameLightingContext frameContext = new FrameLightingContext();
@@ -143,6 +115,7 @@ public class HybridWorldRenderer {
     private RainParticleManager rainParticleManager;
     private PostProcessManager postProcessManager;
     private VulkanImage handDepth;
+    private boolean usingSwapChainHandDepth = false;
     private GraphicsPipeline debugCompositePipeline;
     private StorageBufferDescriptor debugLightGridDesc;
     private int bakedCompositeColorFormat = VK_FORMAT_UNDEFINED;
@@ -215,34 +188,7 @@ public class HybridWorldRenderer {
     private boolean handPassOpen = false;
 
     public static void registerUniforms() {
-        Uniforms.mat4f_uniformMap.put("CurrUnjitteredVP", HybridWorldRenderer::getCurrUnjitteredVP);
-        Uniforms.mat4f_uniformMap.put("PrevUnjitteredVP", HybridWorldRenderer::getPrevUnjitteredVP);
-        Uniforms.mat4f_uniformMap.put("InvCurrUnjitteredVP", HybridWorldRenderer::getInvCurrUnjitteredVP);
-        Uniforms.mat4f_uniformMap.put("InvCurrMVP", HybridWorldRenderer::getInvCurrMVP);
-        Uniforms.mat4f_uniformMap.put("ShadowVP", ShadowMap::getShadowVP);
-        Uniforms.vec3f_uniformMap.put("CameraDelta", HybridWorldRenderer::getCameraDelta);
-        Uniforms.vec2f_uniformMap.put("RenderSize", HybridWorldRenderer::getRenderSize);
-        Uniforms.vec4f_uniformMap.put("VoxelCamOffset", HybridWorldRenderer::getVoxelCamOffset);
-        Uniforms.vec4f_uniformMap.put("VoxelOriginMod", HybridWorldRenderer::getVoxelOriginMod);
-        Uniforms.vec4f_uniformMap.put("LightGridCamOffset", HybridWorldRenderer::getLightGridCamOffset);
-        Uniforms.vec4f_uniformMap.put("LightGridOriginInfo", HybridWorldRenderer::getLightGridOriginInfo);
-        Uniforms.vec4f_uniformMap.put("SunColorAndElev", HybridWorldRenderer::getSunColorAndElev);
-        Uniforms.vec4f_uniformMap.put("HybridCamDelta4", () -> hybridCamDelta4Buffer);
-        Uniforms.vec4f_uniformMap.put("HybridRenderSize4", () -> hybridRenderSize4Buffer);
-        Uniforms.vec4f_uniformMap.put("HybridMovingEntityMeta", () -> hybridMovingEntityMetaBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridMovingEntities", () -> hybridMovingEntitiesBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridPartPrevMats", () -> hybridPartPrevMatsBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridPartSelfLit", () -> hybridPartSelfLitBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridPartMetallic", () -> hybridPartMetallicBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardSunDir", () -> hybridForwardSunDirBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardSunCol", () -> hybridForwardSunColBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardSkyAmb", () -> hybridForwardSkyAmbBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardDynPos", () -> hybridForwardDynPosBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardDynCol", () -> hybridForwardDynColBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardBlockCol", () -> hybridForwardBlockColBuffer);
-        Uniforms.vec4f_uniformMap.put("HybridForwardBlockPos", () -> hybridForwardBlockPosBuffer);
-        Uniforms.vec1i_uniformMap.put("HybridDebugView", () -> HybridConfig.DEBUG_VIEW.ordinal());
-        TranslucentPassManager.registerUniforms();
+        HybridUniformBank.registerUniforms();
     }
 
     public static HybridWorldRenderer getInstance() {
@@ -251,6 +197,7 @@ public class HybridWorldRenderer {
 
     public void init() {
         instance = this;
+        HybridUniformBank.ensureAllocated();
         HybridConfig.logStartupConfig();
 
         SwapChain swapChain = Renderer.getInstance().getSwapChain();
@@ -376,6 +323,10 @@ public class HybridWorldRenderer {
     }
 
     private void ensureCompositePipelinesMatchFormat() {
+        ensureCompositePipelinesMatchFormat(false);
+    }
+
+    private void ensureCompositePipelinesMatchFormat(boolean alreadyIdle) {
         Framebuffer mainFb = Renderer.getInstance().getMainPass().getMainFramebuffer();
         if (mainFb == null) {
             return;
@@ -386,13 +337,13 @@ public class HybridWorldRenderer {
             return;
         }
         if (this.postProcessManager != null) {
-            this.postProcessManager.ensurePresentPipelineMatchesFormat(colorFormat);
+            this.postProcessManager.ensurePresentPipelineMatchesFormat(colorFormat, alreadyIdle);
         }
         if (this.debugCompositePipeline == null
                 || colorFormat != this.bakedCompositeColorFormat
                 || depthFormat != this.bakedCompositeDepthFormat) {
-            if (this.debugCompositePipeline != null) {
-                vkDeviceWaitIdle(DeviceManager.vkDevice);
+            if (this.debugCompositePipeline != null && !alreadyIdle) {
+                Vulkan.waitIdle();
             }
             createDebugCompositePipeline();
         }
@@ -453,7 +404,7 @@ public class HybridWorldRenderer {
             this.forwardEntityPassManager.resetFrame();
         }
         this.pendingPostProcessAndPresent = false;
-        MemoryUtil.memPutFloat(hybridMovingEntityMetaBuffer.ptr, 0.0f);
+        MemoryUtil.memPutFloat(HybridUniformBank.getHybridMovingEntityMeta().ptr, 0.0f);
         if (this.upscalerManager != null) {
             this.upscalerManager.requestReset();
         }
@@ -560,10 +511,14 @@ public class HybridWorldRenderer {
     }
 
     public void onResize(int swapWidth, int swapHeight) {
+        onResizeInternal(swapWidth, swapHeight, false);
+    }
+
+    private void onResizeInternal(int swapWidth, int swapHeight, boolean alreadyIdle) {
         if (swapWidth <= 0 || swapHeight <= 0) {
             return;
         }
-        ensureCompositePipelinesMatchFormat();
+        ensureCompositePipelinesMatchFormat(alreadyIdle);
 
         int newDisplayW = swapWidth;
         int newDisplayH = swapHeight;
@@ -578,12 +533,7 @@ public class HybridWorldRenderer {
         this.renderWidth = newWidth;
         this.renderHeight = newHeight;
         updateRenderSizeUniform();
-        float invW = 1.0f / Math.max(1, this.renderWidth);
-        float invH = 1.0f / Math.max(1, this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.renderWidth);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, this.currJitterX * invW);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, this.currJitterY * invH);
+        restoreRenderSizeUniform();
 
         if (this.mrtGbuffer != null) {
             this.mrtGbuffer.resize(this.renderWidth, this.renderHeight);
@@ -610,10 +560,10 @@ public class HybridWorldRenderer {
             this.rainParticleManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         }
         if (this.upscalerManager != null) {
-            this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+            this.upscalerManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, alreadyIdle);
         }
         if (this.postProcessManager != null) {
-            this.postProcessManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+            this.postProcessManager.resize(this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight, alreadyIdle);
         }
         freeHandDepthTarget();
         createHandDepthTarget();
@@ -676,28 +626,26 @@ public class HybridWorldRenderer {
         this.pendingCamY = camY;
         this.pendingCamZ = camZ;
 
-        this.currUnjitteredVP.getToAddress(currUnjitteredVPBuffer.ptr);
-        this.prevUnjitteredVP.getToAddress(prevUnjitteredVPBuffer.ptr);
-        this.invCurrMVP.getToAddress(invCurrMVPBuffer.ptr);
+        this.currUnjitteredVP.getToAddress(HybridUniformBank.getCurrUnjitteredVP().ptr);
+        this.prevUnjitteredVP.getToAddress(HybridUniformBank.getPrevUnjitteredVP().ptr);
+        this.invCurrMVP.getToAddress(HybridUniformBank.getInvCurrMVP().ptr);
 
         this.cameraDelta.set(
                 (float) (camX - this.prevCamX),
                 (float) (camY - this.prevCamY),
                 (float) (camZ - this.prevCamZ)
         );
-        MemoryUtil.memPutFloat(cameraDeltaBuffer.ptr, this.cameraDelta.x);
-        MemoryUtil.memPutFloat(cameraDeltaBuffer.ptr + 4L, this.cameraDelta.y);
-        MemoryUtil.memPutFloat(cameraDeltaBuffer.ptr + 8L, this.cameraDelta.z);
-        MemoryUtil.memPutFloat(hybridCamDelta4Buffer.ptr, this.cameraDelta.x);
-        MemoryUtil.memPutFloat(hybridCamDelta4Buffer.ptr + 4L, this.cameraDelta.y);
-        MemoryUtil.memPutFloat(hybridCamDelta4Buffer.ptr + 8L, this.cameraDelta.z);
-        MemoryUtil.memPutFloat(hybridCamDelta4Buffer.ptr + 12L, 0.0f);
+        long camDeltaPtr = HybridUniformBank.getCameraDelta().ptr;
+        MemoryUtil.memPutFloat(camDeltaPtr, this.cameraDelta.x);
+        MemoryUtil.memPutFloat(camDeltaPtr + 4L, this.cameraDelta.y);
+        MemoryUtil.memPutFloat(camDeltaPtr + 8L, this.cameraDelta.z);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridCamDelta4(),
+                this.cameraDelta.x, this.cameraDelta.y, this.cameraDelta.z, 0.0f);
         float invW = 1.0f / Math.max(1, this.renderWidth);
         float invH = 1.0f / Math.max(1, this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.renderWidth);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, this.currJitterX * invW);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, this.currJitterY * invH);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridRenderSize4(),
+                (float) this.renderWidth, (float) this.renderHeight,
+                this.currJitterX * invW, this.currJitterY * invH);
     }
 
     public void beginShadowAndGbuffer(ClientLevel level, double camX, double camY, double camZ, float partialTick) {
@@ -718,73 +666,7 @@ public class HybridWorldRenderer {
 
         renderer.endRenderPass(cmd);
 
-        if (this.pendingRenderScaleResize) {
-            this.pendingRenderScaleResize = false;
-            Vulkan.waitIdle();
-            onResize(swapChain.getWidth(), swapChain.getHeight());
-        }
-        if (this.pendingUpscalerReinit) {
-            this.pendingUpscalerReinit = false;
-            if (this.upscalerManager != null) {
-                this.upscalerManager.reinitBackend();
-                this.hasPrevFrame = false;
-                this.frameWasFirst = true;
-            }
-        }
-        if (this.pendingShadowResize) {
-            this.pendingShadowResize = false;
-            if (this.shadowMap != null) {
-                this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION);
-            }
-        }
-        if (this.pendingCloudResize) {
-            this.pendingCloudResize = false;
-            Vulkan.waitIdle();
-            if (this.volumetricManager != null) {
-                this.volumetricManager.resizeClouds();
-            }
-        }
-        if (this.pendingRtReinit || this.pendingRtPipelineReinit) {
-            boolean fullRebuild = this.pendingRtReinit;
-            this.pendingRtReinit = false;
-            this.pendingRtPipelineReinit = false;
-            Vulkan.waitIdle();
-            if (fullRebuild && this.rtAccelerationManager != null) {
-                this.rtAccelerationManager.init(Renderer.getFramesNum());
-            }
-            if (this.sharcRadianceCache != null) {
-                this.sharcRadianceCache.rebuildPipelinesForRt();
-            }
-            if (this.rtSpecularManager != null) {
-                this.rtSpecularManager.rebuildPipelinesForRt();
-            }
-            if (this.shadowMap != null) {
-                this.shadowMap.syncResourcesForRtMode();
-            }
-            if (this.directLightManager != null) {
-                this.directLightManager.rebuildPipelinesForRt();
-            }
-            if (this.giManager != null) {
-                this.giManager.rebuildPipelinesForRt();
-            }
-            if (this.volumetricManager != null) {
-                this.volumetricManager.rebuildPipelinesForRt();
-            }
-            if (this.translucentPassManager != null) {
-                this.translucentPassManager.rebuildPipelineForRt();
-            }
-            if (this.rainParticleManager != null) {
-                this.rainParticleManager.rebuildPipelinesForRt();
-            }
-            if (fullRebuild && this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
-                Minecraft mcReinit = Minecraft.getInstance();
-                if (mcReinit != null && mcReinit.levelRenderer != null) {
-                    mcReinit.levelRenderer.allChanged();
-                }
-            }
-            this.hasPrevFrame = false;
-            this.frameWasFirst = true;
-        }
+        applyPendingReconfigurations(swapChain);
 
         if (this.renderWidth <= 0 || this.renderHeight <= 0
                 || this.displayWidth <= 0 || this.displayHeight <= 0) {
@@ -808,7 +690,7 @@ public class HybridWorldRenderer {
 
         this.movingEntityTracker.update(
                 level, camX, camY, camZ, partialTick, firstPerson, cameraEntity,
-                hybridMovingEntityMetaBuffer, hybridMovingEntitiesBuffer);
+                HybridUniformBank.getHybridMovingEntityMeta(), HybridUniformBank.getHybridMovingEntities());
         this.modelPartMotionTracker.beginFrame(
                 level, camX, camY, camZ,
                 this.prevCamX, this.prevCamY, this.prevCamZ,
@@ -816,9 +698,9 @@ public class HybridWorldRenderer {
                 partialTick,
                 firstPerson,
                 cameraEntity,
-                hybridPartPrevMatsBuffer,
-                hybridPartSelfLitBuffer,
-                hybridPartMetallicBuffer
+                HybridUniformBank.getHybridPartPrevMats(),
+                HybridUniformBank.getHybridPartSelfLit(),
+                HybridUniformBank.getHybridPartMetallic()
         );
         if (this.forwardEntityPassManager != null) {
             this.forwardEntityPassManager.resetFrame();
@@ -836,12 +718,44 @@ public class HybridWorldRenderer {
                 weatherHumidity = simHum;
             }
         }
-        this.frameContext.weatherHumidity = weatherHumidity;
+
+        // ARCH-03 Phase 1: populate all pre-shadow FrameLightingContext fields BEFORE shadowMap.render()
+        // so ShadowMap, CelestialState, and G-Buffer passes observe fresh environment/camera/voxel/grid state.
+        int giW = this.giManager != null ? this.giManager.getGiWidth() : Math.max(1, this.renderWidth / 2);
+        int giH = this.giManager != null ? this.giManager.getGiHeight() : Math.max(1, this.renderHeight / 2);
+        this.frameContext.populatePreShadow(
+                frameIndex,
+                this.frameCounter,
+                this.renderWidth,
+                this.renderHeight,
+                this.displayWidth,
+                this.displayHeight,
+                giW,
+                giH,
+                camX, camY, camZ,
+                this.cameraDelta.x, this.cameraDelta.y, this.cameraDelta.z,
+                this.currJitterX, this.currJitterY,
+                this.prevJitterX, this.prevJitterY,
+                this.hasPrevFrame && !this.frameWasFirst,
+                this.currUnjitteredVP,
+                this.invCurrUnjitteredVP,
+                this.prevUnjitteredVP,
+                this.invCurrMVP,
+                this.currJitteredVP,
+                this.voxelWorldManager,
+                this.lightGridManager,
+                this.celestialState,
+                weatherHumidity,
+                mcBegin,
+                level
+        );
 
         boolean rtActive = this.rtAccelerationManager != null && this.rtAccelerationManager.isActive();
         if (this.shadowMap != null) {
             this.shadowMap.render(level, camX, camY, camZ, partialTick, rtActive, this.entityPartProxyCollector);
         }
+        // ARCH-03 Phase 2a: publish sun/moon/far-cascade/colored-shadow outputs immediately after shadowMap.render().
+        this.frameContext.populateShadowOutputs(this.shadowMap);
         if (rtActive) {
             this.rtAccelerationManager.updateBlas(cmd, frameIndex, level, camX, camY, camZ);
         }
@@ -858,35 +772,38 @@ public class HybridWorldRenderer {
 
     private void updateWorldVolumeUniforms(double camX, double camY, double camZ) {
         this.currUnjitteredVP.invert(this.invCurrUnjitteredVP);
-        this.invCurrUnjitteredVP.getToAddress(invCurrUnjitteredVPBuffer.ptr);
+        this.invCurrUnjitteredVP.getToAddress(HybridUniformBank.getInvCurrUnjitteredVP().ptr);
 
         if (this.voxelWorldManager != null) {
             int vx = this.voxelWorldManager.getOriginBlockX();
             int vy = this.voxelWorldManager.getOriginBlockY();
             int vz = this.voxelWorldManager.getOriginBlockZ();
-            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr, (float) (camX - vx));
-            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 4L, (float) (camY - vy));
-            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 8L, (float) (camZ - vz));
-            MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 12L,
+            HybridUniformBank.putVec4(HybridUniformBank.getVoxelCamOffset(),
+                    (float) (camX - vx),
+                    (float) (camY - vy),
+                    (float) (camZ - vz),
                     this.frameContext != null ? this.frameContext.waterSurfaceY : (float) camY);
-            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr, (float) (vx & 127));
-            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 4L, (float) (vy & 127));
-            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 8L, (float) (vz & 127));
-            MemoryUtil.memPutFloat(voxelOriginModBuffer.ptr + 12L, (float) ((HybridConfig.RT_RADIUS_CHUNKS + 1) * 16));
+            HybridUniformBank.putVec4(HybridUniformBank.getVoxelOriginMod(),
+                    (float) (vx & 127),
+                    (float) (vy & 127),
+                    (float) (vz & 127),
+                    (float) ((HybridConfig.RT_RADIUS_CHUNKS + 1) * 16));
         }
 
         if (this.lightGridManager != null) {
             int gx = this.lightGridManager.getGridOriginBlockX();
             int gy = this.lightGridManager.getGridOriginBlockY();
             int gz = this.lightGridManager.getGridOriginBlockZ();
-            MemoryUtil.memPutFloat(lightGridCamOffsetBuffer.ptr, (float) (camX - gx));
-            MemoryUtil.memPutFloat(lightGridCamOffsetBuffer.ptr + 4L, (float) (camY - gy));
-            MemoryUtil.memPutFloat(lightGridCamOffsetBuffer.ptr + 8L, (float) (camZ - gz));
-            MemoryUtil.memPutFloat(lightGridCamOffsetBuffer.ptr + 12L, 0.0f);
-            MemoryUtil.memPutFloat(lightGridOriginInfoBuffer.ptr, (float) this.lightGridManager.getGridOriginCellX());
-            MemoryUtil.memPutFloat(lightGridOriginInfoBuffer.ptr + 4L, (float) this.lightGridManager.getGridOriginCellY());
-            MemoryUtil.memPutFloat(lightGridOriginInfoBuffer.ptr + 8L, (float) this.lightGridManager.getGridOriginCellZ());
-            MemoryUtil.memPutFloat(lightGridOriginInfoBuffer.ptr + 12L, (float) this.lightGridManager.getActiveLightCount());
+            HybridUniformBank.putVec4(HybridUniformBank.getLightGridCamOffset(),
+                    (float) (camX - gx),
+                    (float) (camY - gy),
+                    (float) (camZ - gz),
+                    0.0f);
+            HybridUniformBank.putVec4(HybridUniformBank.getLightGridOriginInfo(),
+                    (float) this.lightGridManager.getGridOriginCellX(),
+                    (float) this.lightGridManager.getGridOriginCellY(),
+                    (float) this.lightGridManager.getGridOriginCellZ(),
+                    (float) this.lightGridManager.getActiveLightCount());
         }
     }
 
@@ -1020,16 +937,19 @@ public class HybridWorldRenderer {
 
         this.frameContext.populateEnvironment(mc, level);
         this.frameContext.invCurrUnjitteredVP.set(this.invCurrUnjitteredVP);
-        this.frameContext.dtSec = (float) dtSec;
         this.frameContext.celestial = this.celestialState;
+        float biomeTemp;
+        float biomeHum;
+        float coldBiomeW;
+        boolean biomeRain;
         if (level != null && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD) {
             this.eyeBlockPos.set(Mth.floor(this.pendingCamX), Mth.floor(this.pendingCamY), Mth.floor(this.pendingCamZ));
             var biome = level.getBiome(this.eyeBlockPos).value();
             float rawTemp = biome.getBaseTemperature();
             float coldTarget = Float.isFinite(rawTemp) ? Math.clamp((0.25f - rawTemp) / 0.45f, 0.0f, 1.0f) : 0.0f;
             float targetTemp = Float.isFinite(rawTemp) ? Math.clamp(rawTemp, 0.0f, 1.5f) : 0.65f;
-            this.frameContext.biomeHasRain = biome.hasPrecipitation();
-            float targetHum = this.frameContext.biomeHasRain
+            biomeRain = biome.hasPrecipitation();
+            float targetHum = biomeRain
                     ? Math.clamp(0.45f + this.frameContext.rainLevel * 0.45f, 0.0f, 1.0f)
                     : 0.12f;
             if (!this.hasSmoothBiome || cameraCut || dtSec <= 0.0) {
@@ -1043,26 +963,27 @@ public class HybridWorldRenderer {
                 this.smoothBiomeHum += (targetHum - this.smoothBiomeHum) * alpha;
                 this.smoothedColdBiomeWeight += (coldTarget - this.smoothedColdBiomeWeight) * alpha;
             }
-            this.frameContext.biomeTemperature = this.smoothBiomeTemp;
-            this.frameContext.biomeHumidity = this.smoothBiomeHum;
-            this.frameContext.coldBiomeWeight = this.smoothedColdBiomeWeight;
+            biomeTemp = this.smoothBiomeTemp;
+            biomeHum = this.smoothBiomeHum;
+            coldBiomeW = this.smoothedColdBiomeWeight;
         } else {
-            this.frameContext.biomeTemperature = 0.65f;
-            this.frameContext.biomeHumidity = 0.0f;
-            this.frameContext.biomeHasRain = false;
-            this.frameContext.coldBiomeWeight = 0.0f;
+            biomeTemp = 0.65f;
+            biomeHum = 0.0f;
+            biomeRain = false;
+            coldBiomeW = 0.0f;
             this.smoothBiomeTemp = 0.65f;
             this.smoothBiomeHum = 0.45f;
             this.smoothedColdBiomeWeight = 0.0f;
             this.hasSmoothBiome = false;
         }
+        float waterSurfaceY;
         if (this.frameContext.isUnderwater && this.frameContext.dimMode == EnvironmentState.DIM_OVERWORLD && level != null) {
-            this.frameContext.waterSurfaceY = EnvironmentState.findWaterSurfaceY(
+            waterSurfaceY = EnvironmentState.findWaterSurfaceY(
                     level, this.pendingCamX, this.pendingCamY, this.pendingCamZ, this.eyeBlockPos);
         } else {
-            this.frameContext.waterSurfaceY = (float) this.pendingCamY;
+            waterSurfaceY = (float) this.pendingCamY;
         }
-        MemoryUtil.memPutFloat(voxelCamOffsetBuffer.ptr + 12L, this.frameContext.waterSurfaceY);
+        MemoryUtil.memPutFloat(HybridUniformBank.getVoxelCamOffset().ptr + 12L, waterSurfaceY);
         if (this.giManager != null) {
             this.giManager.setFrameContext(this.frameContext);
         }
@@ -1114,10 +1035,27 @@ public class HybridWorldRenderer {
                 }
             }
         }
-        this.frameContext.rainWetness = this.smoothRainWetness;
 
         float jitterDeltaX = (this.hasPrevFrame && !cameraCut) ? (this.currJitterX - this.prevJitterX) : 0.0f;
         float jitterDeltaY = (this.hasPrevFrame && !cameraCut) ? (this.currJitterY - this.prevJitterY) : 0.0f;
+
+        // ARCH-03 Phase 2b: finalize all remaining FrameLightingContext fields before any compute,
+        // translucent, rain, or post-process pass runs.
+        this.frameContext.populatePostGbuffer(
+                currentFrame,
+                timeSec,
+                (float) dtSec,
+                cameraCut,
+                jitterDeltaX,
+                jitterDeltaY,
+                this.smoothEyeSkyLight,
+                this.smoothRainWetness,
+                waterSurfaceY,
+                biomeTemp,
+                biomeHum,
+                coldBiomeW,
+                biomeRain
+        );
 
         if (this.dynamicEntityLightManager != null) {
             var mainCam = (mc != null && mc.gameRenderer != null) ? mc.gameRenderer.getMainCamera() : null;
@@ -1681,10 +1619,11 @@ public class HybridWorldRenderer {
         if (this.shadowMap != null) {
             var sunColor = this.shadowMap.getSunColor();
             float intensity = this.shadowMap.getSunIntensity();
-            MemoryUtil.memPutFloat(sunColorAndElevBuffer.ptr, sunColor.x * intensity);
-            MemoryUtil.memPutFloat(sunColorAndElevBuffer.ptr + 4L, sunColor.y * intensity);
-            MemoryUtil.memPutFloat(sunColorAndElevBuffer.ptr + 8L, sunColor.z * intensity);
-            MemoryUtil.memPutFloat(sunColorAndElevBuffer.ptr + 12L, this.shadowMap.getRawSunElevation());
+            HybridUniformBank.putVec4(HybridUniformBank.getSunColorAndElev(),
+                    sunColor.x * intensity,
+                    sunColor.y * intensity,
+                    sunColor.z * intensity,
+                    this.shadowMap.getRawSunElevation());
         }
 
         if (pipelineReady && this.translucentPassManager != null && this.volumetricManager != null) {
@@ -1774,50 +1713,6 @@ public class HybridWorldRenderer {
                 && this.upscalerManager != null && this.upscalerManager.getUpscaledHdr() != null
                 && this.shadowMap != null && this.voxelWorldManager != null
                 && this.giManager != null && this.lightGridManager != null) {
-            this.frameContext.camX = this.pendingCamX;
-            this.frameContext.camY = this.pendingCamY;
-            this.frameContext.camZ = this.pendingCamZ;
-            this.frameContext.camDeltaX = this.cameraDelta.x;
-            this.frameContext.camDeltaY = this.cameraDelta.y;
-            this.frameContext.camDeltaZ = this.cameraDelta.z;
-            this.frameContext.timeSec = timeSec;
-            this.frameContext.eyeSkyLight = this.smoothEyeSkyLight;
-            this.frameContext.jitterX = this.currJitterX;
-            this.frameContext.jitterY = this.currJitterY;
-            this.frameContext.currUnjitteredVP.set(this.currUnjitteredVP);
-            this.frameContext.currJitteredVP.set(this.currJitteredVP);
-            this.frameContext.shadowVP.set(this.shadowMap.getShadowVPMatrix());
-            this.frameContext.farShadowVP.set(this.shadowMap.getFarShadowVPMatrix());
-            var farOff = this.shadowMap.getFarCamOffset();
-            this.frameContext.farShadowCamOffX = farOff.x;
-            this.frameContext.farShadowCamOffY = farOff.y;
-            this.frameContext.farShadowCamOffZ = farOff.z;
-            this.frameContext.farCascadeActive = this.shadowMap.getFarDepthImage() != null
-                    && !HybridConfig.skipFarShadowMap();
-            var sDir = this.shadowMap.getSunDirection();
-            var sCol = this.shadowMap.getSunColor();
-            this.frameContext.sunDirX = sDir.x;
-            this.frameContext.sunDirY = sDir.y;
-            this.frameContext.sunDirZ = sDir.z;
-            this.frameContext.rawSunElevation = this.shadowMap.getRawSunElevation();
-            this.frameContext.sunColorR = sCol.x;
-            this.frameContext.sunColorG = sCol.y;
-            this.frameContext.sunColorB = sCol.z;
-            this.frameContext.sunIntensity = this.shadowMap.getSunIntensity();
-            this.frameContext.voxelCamOffsetX = (float) (this.pendingCamX - this.voxelWorldManager.getOriginBlockX());
-            this.frameContext.voxelCamOffsetY = (float) (this.pendingCamY - this.voxelWorldManager.getOriginBlockY());
-            this.frameContext.voxelCamOffsetZ = (float) (this.pendingCamZ - this.voxelWorldManager.getOriginBlockZ());
-            this.frameContext.voxelOriginModX = this.voxelWorldManager.getOriginBlockX() & 127;
-            this.frameContext.voxelOriginModY = this.voxelWorldManager.getOriginBlockY() & 127;
-            this.frameContext.voxelOriginModZ = this.voxelWorldManager.getOriginBlockZ() & 127;
-            this.frameContext.gridCamOffsetX = (float) (this.pendingCamX - this.lightGridManager.getGridOriginBlockX());
-            this.frameContext.gridCamOffsetY = (float) (this.pendingCamY - this.lightGridManager.getGridOriginBlockY());
-            this.frameContext.gridCamOffsetZ = (float) (this.pendingCamZ - this.lightGridManager.getGridOriginBlockZ());
-            this.frameContext.gridOriginCellX = this.lightGridManager.getGridOriginCellX();
-            this.frameContext.gridOriginCellY = this.lightGridManager.getGridOriginCellY();
-            this.frameContext.gridOriginCellZ = this.lightGridManager.getGridOriginCellZ();
-            this.frameContext.activeLightCount = this.lightGridManager.getActiveLightCount();
-
             if (this.weatherSimulationManager != null && this.weatherSimulationManager.isActiveThisFrame()) {
                 this.rainParticleManager.setExternalWeatherWind(
                         this.weatherSimulationManager.getLocalWindX(),
@@ -1890,8 +1785,10 @@ public class HybridWorldRenderer {
         Renderer renderer = Renderer.getInstance();
         if (!Renderer.isRecording()) {
             this.handPassOpen = false;
+            restoreRenderSizeUniform();
             if (renderer != null) {
                 renderer.setHybridHandPassActive(false);
+                renderer.setDynamicRenderingActive(false);
                 renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
             }
             return;
@@ -1912,11 +1809,10 @@ public class HybridWorldRenderer {
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
         this.tonemapHudActive = true;
-        if (pipelineReady && this.postProcessManager != null && this.upscalerManager != null && this.volumetricManager != null) {
+        if (pipelineReady && this.postProcessManager != null && this.upscalerManager != null) {
             this.postProcessManager.runExposureAndBloom(
                     cmd,
                     currentFrame,
-                    this.volumetricManager.getHdrColor(),
                     this.upscalerManager.getUpscaledHdr(),
                     this.displayWidth,
                     this.displayHeight,
@@ -1935,6 +1831,10 @@ public class HybridWorldRenderer {
 
         // Switch back to native SwapChain for final full-res composite / debug view and vanilla HUD/GUI.
         renderer.getMainPass().rebindMainTarget();
+        if (this.usingSwapChainHandDepth) {
+            VRenderSystem.clearDepth(1.0);
+            Renderer.clearAttachments(cmd, GL11.GL_DEPTH_BUFFER_BIT);
+        }
 
         if (pipelineReady) {
             Renderer.pushDebugSection("Hybrid_DebugComposite");
@@ -1962,10 +1862,36 @@ public class HybridWorldRenderer {
         this.worldFrameCounter++;
     }
 
+    private VulkanImage getReusableSwapChainDepth(Renderer renderer) {
+        if (renderer == null) {
+            return null;
+        }
+        SwapChain swapChain = renderer.getSwapChain();
+        if (swapChain == null || swapChain.getDepthFormat() != MrtGbuffer.DEPTH_FORMAT) {
+            return null;
+        }
+        VulkanImage scDepth = swapChain.getDepthAttachment();
+        if (scDepth == null || scDepth.getId() == 0L
+                || scDepth.format != MrtGbuffer.DEPTH_FORMAT
+                || scDepth.width != this.displayWidth
+                || scDepth.height != this.displayHeight) {
+            return null;
+        }
+        return scDepth;
+    }
+
     private void createHandDepthTarget() {
         if (this.displayWidth <= 0 || this.displayHeight <= 0) {
             return;
         }
+        // F-08: Reuse SwapChain.depthAttachment when its format matches LINEAR_HDR_FORWARD (D32_SFLOAT)
+        // to reclaim ~18.9 MiB VRAM at 3440x1440; fall back to a dedicated D32_SFLOAT target if D24S8.
+        if (getReusableSwapChainDepth(Renderer.getInstance()) != null) {
+            freeHandDepthTarget();
+            this.usingSwapChainHandDepth = true;
+            return;
+        }
+        this.usingSwapChainHandDepth = false;
         if (this.handDepth != null && this.handDepth.width == this.displayWidth && this.handDepth.height == this.displayHeight) {
             return;
         }
@@ -1986,6 +1912,20 @@ public class HybridWorldRenderer {
         }
     }
 
+    private VulkanImage resolveHandDepthTarget(Renderer renderer) {
+        VulkanImage scDepth = getReusableSwapChainDepth(renderer);
+        if (scDepth != null) {
+            if (this.handDepth != null) {
+                freeHandDepthTarget();
+            }
+            this.usingSwapChainHandDepth = true;
+            return scDepth;
+        }
+        this.usingSwapChainHandDepth = false;
+        createHandDepthTarget();
+        return this.handDepth;
+    }
+
     private void beginNativeHandPass(VkCommandBuffer cmd, Renderer renderer, VulkanImage upscaledHdr) {
         openNativeHandPass(cmd, renderer, upscaledHdr, true);
     }
@@ -1998,101 +1938,34 @@ public class HybridWorldRenderer {
     }
 
     private void openNativeHandPass(VkCommandBuffer cmd, Renderer renderer, VulkanImage upscaledHdr, boolean clearDepth) {
-        createHandDepthTarget();
-        if (this.handDepth == null || upscaledHdr == null) {
+        VulkanImage activeHandDepth = resolveHandDepthTarget(renderer);
+        if (activeHandDepth == null || upscaledHdr == null) {
             return;
         }
         renderer.endRenderPass(cmd);
 
         try (MemoryStack stack = stackPush()) {
-            int hdrCur = upscaledHdr.getCurrentLayout();
-            long hdrSrcStage;
-            long hdrSrcAccess;
-            switch (hdrCur) {
-                case VK_IMAGE_LAYOUT_UNDEFINED -> {
-                    hdrSrcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-                    hdrSrcAccess = 0L;
-                }
-                case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL -> {
-                    hdrSrcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
-                    hdrSrcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
-                }
-                case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL -> {
-                    hdrSrcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                    hdrSrcAccess = 0L;
-                }
-                case VK_IMAGE_LAYOUT_GENERAL -> {
-                    hdrSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-                    hdrSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                            | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-                }
-                default -> {
-                    hdrSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-                    hdrSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                            | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
-                            | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-                }
-            }
-
-            int dCur = this.handDepth.getCurrentLayout();
-            int dOldLayout = clearDepth ? VK_IMAGE_LAYOUT_UNDEFINED : dCur;
-            long dSrcStage = (dCur == VK_IMAGE_LAYOUT_UNDEFINED)
-                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                    : (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR);
-            long dSrcAccess = (dCur == VK_IMAGE_LAYOUT_UNDEFINED)
-                    ? 0L
-                    : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
-
             VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(2, stack);
+            int barrierCount = VulkanImage.appendTransition(
+                    barriers, 0, upscaledHdr,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+            );
 
-            VkImageMemoryBarrier2 hdrBarrier = barriers.get(0);
-            hdrBarrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
-            hdrBarrier.srcStageMask(hdrSrcStage);
-            hdrBarrier.srcAccessMask(hdrSrcAccess);
-            hdrBarrier.dstStageMask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR);
-            hdrBarrier.dstAccessMask(VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR);
-            hdrBarrier.oldLayout(hdrCur);
-            hdrBarrier.newLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            hdrBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-            hdrBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-            hdrBarrier.image(upscaledHdr.getId());
-            hdrBarrier.subresourceRange()
-                    .aspectMask(upscaledHdr.aspect)
-                    .baseMipLevel(0)
-                    .levelCount(VK_REMAINING_MIP_LEVELS)
-                    .baseArrayLayer(0)
-                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
+            int dCur = activeHandDepth.getCurrentLayout();
+            int dOldLayout = clearDepth ? VK_IMAGE_LAYOUT_UNDEFINED : dCur;
+            VulkanImage.fillBarrier2(
+                    barriers.get(barrierCount++), activeHandDepth,
+                    VulkanImage.srcStageForLayout(dCur),
+                    VulkanImage.srcAccessForLayout(dCur),
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
+                    dOldLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            );
+            activeHandDepth.setCurrentLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
 
-            VkImageMemoryBarrier2 depthBarrier = barriers.get(1);
-            depthBarrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
-            depthBarrier.srcStageMask(dSrcStage);
-            depthBarrier.srcAccessMask(dSrcAccess);
-            depthBarrier.dstStageMask(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR);
-            depthBarrier.dstAccessMask(VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR);
-            depthBarrier.oldLayout(dOldLayout);
-            depthBarrier.newLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-            depthBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-            depthBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
-            depthBarrier.image(this.handDepth.getId());
-            depthBarrier.subresourceRange()
-                    .aspectMask(this.handDepth.aspect)
-                    .baseMipLevel(0)
-                    .levelCount(VK_REMAINING_MIP_LEVELS)
-                    .baseArrayLayer(0)
-                    .layerCount(VK_REMAINING_ARRAY_LAYERS);
-
-            VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-            depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-            depInfo.pImageMemoryBarriers(barriers);
-
-            vkCmdPipelineBarrier2KHR(cmd, depInfo);
-            upscaledHdr.setCurrentLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            this.handDepth.setCurrentLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            VulkanImage.flushImageBarriers(stack, cmd, barriers, barrierCount);
 
             VkRenderingAttachmentInfo.Buffer colorAtt = VkRenderingAttachmentInfo.calloc(1, stack);
             colorAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
@@ -2103,7 +1976,7 @@ public class HybridWorldRenderer {
 
             VkRenderingAttachmentInfo depthAtt = VkRenderingAttachmentInfo.calloc(stack);
             depthAtt.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
-            depthAtt.imageView(this.handDepth.getImageView());
+            depthAtt.imageView(activeHandDepth.getImageView());
             depthAtt.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             depthAtt.loadOp(clearDepth ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
             depthAtt.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
@@ -2129,10 +2002,8 @@ public class HybridWorldRenderer {
 
             // Match HybridRenderSize4.xy to native display resolution while rendering the 1st-person hand
             // so shaders without _hybridCamRelPos (e.g. held maps using text shaders) compute valid screen UVs.
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.displayWidth);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.displayHeight);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, 0.0f);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, 0.0f);
+            HybridUniformBank.putVec4(HybridUniformBank.getHybridRenderSize4(),
+                    (float) this.displayWidth, (float) this.displayHeight, 0.0f, 0.0f);
 
             VkViewport.Buffer viewport = VkViewport.malloc(1, stack);
             viewport.x(0.0f);
@@ -2175,24 +2046,37 @@ public class HybridWorldRenderer {
             }
             if (cmd != null && this.upscalerManager != null && this.upscalerManager.getUpscaledHdr() != null) {
                 VulkanImage upscaledHdr = this.upscalerManager.getUpscaledHdr();
+                VulkanImage sharedDepth = this.usingSwapChainHandDepth ? getReusableSwapChainDepth(renderer) : null;
                 try (MemoryStack stack = stackPush()) {
-                    upscaledHdr.transitionLayout2(
-                            stack, cmd,
-                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
-                            VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                    );
+                    if (sharedDepth != null) {
+                        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(2, stack);
+                        int count = VulkanImage.appendTransition(
+                                barriers, 0, upscaledHdr,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR
+                        );
+                        VulkanImage.fillBarrier2(
+                                barriers.get(count++), sharedDepth,
+                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
+                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
+                                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
+                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                        );
+                        VulkanImage.flushImageBarriers(stack, cmd, barriers, count);
+                    } else {
+                        upscaledHdr.transitionTo(
+                                stack, cmd,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR
+                        );
+                    }
                 }
             }
-            float invW = 1.0f / Math.max(1, this.renderWidth);
-            float invH = 1.0f / Math.max(1, this.renderHeight);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.renderWidth);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.renderHeight);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, this.currJitterX * invW);
-            MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, this.currJitterY * invH);
+            restoreRenderSizeUniform();
             VRenderSystem.enableCull();
             GlStateManager._disableBlend();
             GlStateManager._enableDepthTest();
@@ -2265,41 +2149,27 @@ public class HybridWorldRenderer {
             skyAmbB = Mth.lerp(overcastMix, baseB, luma) * overcastScale;
         }
 
-        MemoryUtil.memPutFloat(hybridForwardSunDirBuffer.ptr, sunDirX);
-        MemoryUtil.memPutFloat(hybridForwardSunDirBuffer.ptr + 4L, sunDirY);
-        MemoryUtil.memPutFloat(hybridForwardSunDirBuffer.ptr + 8L, sunDirZ);
-        MemoryUtil.memPutFloat(hybridForwardSunDirBuffer.ptr + 12L, sunIntensity);
-
-        MemoryUtil.memPutFloat(hybridForwardSunColBuffer.ptr, sunColR);
-        MemoryUtil.memPutFloat(hybridForwardSunColBuffer.ptr + 4L, sunColG);
-        MemoryUtil.memPutFloat(hybridForwardSunColBuffer.ptr + 8L, sunColB);
-        MemoryUtil.memPutFloat(hybridForwardSunColBuffer.ptr + 12L, rainWetness);
-
-        MemoryUtil.memPutFloat(hybridForwardSkyAmbBuffer.ptr, skyAmbR);
-        MemoryUtil.memPutFloat(hybridForwardSkyAmbBuffer.ptr + 4L, skyAmbG);
-        MemoryUtil.memPutFloat(hybridForwardSkyAmbBuffer.ptr + 8L, skyAmbB);
-        MemoryUtil.memPutFloat(hybridForwardSkyAmbBuffer.ptr + 12L, (float) dimMode);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardSunDir(),
+                sunDirX, sunDirY, sunDirZ, sunIntensity);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardSunCol(),
+                sunColR, sunColG, sunColB, rainWetness);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardSkyAmb(),
+                skyAmbR, skyAmbG, skyAmbB, (float) dimMode);
 
         if (this.dynamicEntityLightManager != null && this.dynamicEntityLightManager.hasDominantLight()) {
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr, this.dynamicEntityLightManager.getDominantLightPosX());
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 4L, this.dynamicEntityLightManager.getDominantLightPosY());
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 8L, this.dynamicEntityLightManager.getDominantLightPosZ());
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 12L, this.dynamicEntityLightManager.getDominantLightRadius());
-
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr, this.dynamicEntityLightManager.getDominantLightColorR());
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 4L, this.dynamicEntityLightManager.getDominantLightColorG());
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 8L, this.dynamicEntityLightManager.getDominantLightColorB());
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 12L, this.dynamicEntityLightManager.getDominantLightPower());
+            HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardDynPos(),
+                    this.dynamicEntityLightManager.getDominantLightPosX(),
+                    this.dynamicEntityLightManager.getDominantLightPosY(),
+                    this.dynamicEntityLightManager.getDominantLightPosZ(),
+                    this.dynamicEntityLightManager.getDominantLightRadius());
+            HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardDynCol(),
+                    this.dynamicEntityLightManager.getDominantLightColorR(),
+                    this.dynamicEntityLightManager.getDominantLightColorG(),
+                    this.dynamicEntityLightManager.getDominantLightColorB(),
+                    this.dynamicEntityLightManager.getDominantLightPower());
         } else {
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 4L, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 8L, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynPosBuffer.ptr + 12L, 0.0f);
-
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 4L, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 8L, 0.0f);
-            MemoryUtil.memPutFloat(hybridForwardDynColBuffer.ptr + 12L, 0.0f);
+            HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardDynPos(), 0.0f, 0.0f, 0.0f, 0.0f);
+            HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardDynCol(), 0.0f, 0.0f, 0.0f, 0.0f);
         }
 
         if (this.lightGridManager != null) {
@@ -2330,14 +2200,16 @@ public class HybridWorldRenderer {
                 aboveCloudOvercastAtten = Mth.lerp(altW * covW, 1.0f, targetAtten);
             }
         }
-        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr, this.forwardBlockLightTint[0]);
-        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 4L, this.forwardBlockLightTint[1]);
-        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 8L, this.forwardBlockLightTint[2]);
-        MemoryUtil.memPutFloat(hybridForwardBlockColBuffer.ptr + 12L, aboveCloudOvercastAtten);
-        MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr, this.forwardBlockLightPos[0]);
-        MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr + 4L, this.forwardBlockLightPos[1]);
-        MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr + 8L, this.forwardBlockLightPos[2]);
-        MemoryUtil.memPutFloat(hybridForwardBlockPosBuffer.ptr + 12L, this.forwardBlockLightPos[3]);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardBlockCol(),
+                this.forwardBlockLightTint[0],
+                this.forwardBlockLightTint[1],
+                this.forwardBlockLightTint[2],
+                aboveCloudOvercastAtten);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridForwardBlockPos(),
+                this.forwardBlockLightPos[0],
+                this.forwardBlockLightPos[1],
+                this.forwardBlockLightPos[2],
+                this.forwardBlockLightPos[3]);
     }
 
     /**
@@ -2436,13 +2308,96 @@ public class HybridWorldRenderer {
         this.screenshotHelper.finalizeScreenshotAndQuitIfRequested(submittedFence, swapChain, this.worldFrameCounter);
     }
 
+    private void restoreRenderSizeUniform() {
+        float invW = 1.0f / Math.max(1, this.renderWidth);
+        float invH = 1.0f / Math.max(1, this.renderHeight);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridRenderSize4(),
+                (float) this.renderWidth, (float) this.renderHeight,
+                this.currJitterX * invW, this.currJitterY * invH);
+    }
+
+    /**
+     * ARCH-06: Drains all 6 pending reconfiguration flags behind at most a single
+     * {@link Vulkan#waitIdle()} call per frame.
+     */
+    private void applyPendingReconfigurations(SwapChain swapChain) {
+        boolean doRenderScale = this.pendingRenderScaleResize;
+        boolean doUpscaler = this.pendingUpscalerReinit;
+        boolean doShadow = this.pendingShadowResize;
+        boolean doCloud = this.pendingCloudResize;
+        boolean doRtFull = this.pendingRtReinit;
+        boolean doRtPipe = this.pendingRtPipelineReinit;
+        if (!doRenderScale && !doUpscaler && !doShadow && !doCloud && !doRtFull && !doRtPipe) {
+            return;
+        }
+        this.pendingRenderScaleResize = false;
+        this.pendingUpscalerReinit = false;
+        this.pendingShadowResize = false;
+        this.pendingCloudResize = false;
+        this.pendingRtReinit = false;
+        this.pendingRtPipelineReinit = false;
+
+        Vulkan.waitIdle();
+
+        if (doRenderScale) {
+            onResizeInternal(swapChain.getWidth(), swapChain.getHeight(), true);
+        }
+        if (doUpscaler && this.upscalerManager != null) {
+            this.upscalerManager.reinitBackend(true);
+            this.hasPrevFrame = false;
+            this.frameWasFirst = true;
+        }
+        if (doShadow && this.shadowMap != null) {
+            this.shadowMap.resizeNearCascade(HybridConfig.SHADOW_RESOLUTION, true);
+        }
+        if (doCloud && this.volumetricManager != null) {
+            this.volumetricManager.resizeClouds();
+        }
+        if (doRtFull || doRtPipe) {
+            if (doRtFull && this.rtAccelerationManager != null) {
+                this.rtAccelerationManager.init(Renderer.getFramesNum());
+            }
+            if (this.sharcRadianceCache != null) {
+                this.sharcRadianceCache.rebuildPipelinesForRt();
+            }
+            if (this.rtSpecularManager != null) {
+                this.rtSpecularManager.rebuildPipelinesForRt();
+            }
+            if (this.shadowMap != null) {
+                this.shadowMap.syncResourcesForRtMode();
+            }
+            if (this.directLightManager != null) {
+                this.directLightManager.rebuildPipelinesForRt();
+            }
+            if (this.giManager != null) {
+                this.giManager.rebuildPipelinesForRt();
+            }
+            if (this.volumetricManager != null) {
+                this.volumetricManager.rebuildPipelinesForRt();
+            }
+            if (this.translucentPassManager != null) {
+                this.translucentPassManager.rebuildPipelineForRt();
+            }
+            if (this.rainParticleManager != null) {
+                this.rainParticleManager.rebuildPipelinesForRt();
+            }
+            if (doRtFull && this.rtAccelerationManager != null && this.rtAccelerationManager.isActive()) {
+                Minecraft mcReinit = Minecraft.getInstance();
+                if (mcReinit != null && mcReinit.levelRenderer != null) {
+                    mcReinit.levelRenderer.allChanged();
+                }
+            }
+            this.hasPrevFrame = false;
+            this.frameWasFirst = true;
+        }
+    }
+
     private void updateRenderSizeUniform() {
-        MemoryUtil.memPutFloat(renderSizeBuffer.ptr, (float) this.renderWidth);
-        MemoryUtil.memPutFloat(renderSizeBuffer.ptr + 4L, (float) this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr, (float) this.renderWidth);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 4L, (float) this.renderHeight);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 8L, 0.0f);
-        MemoryUtil.memPutFloat(hybridRenderSize4Buffer.ptr + 12L, 0.0f);
+        long rsPtr = HybridUniformBank.getRenderSize().ptr;
+        MemoryUtil.memPutFloat(rsPtr, (float) this.renderWidth);
+        MemoryUtil.memPutFloat(rsPtr + 4L, (float) this.renderHeight);
+        HybridUniformBank.putVec4(HybridUniformBank.getHybridRenderSize4(),
+                (float) this.renderWidth, (float) this.renderHeight, 0.0f, 0.0f);
     }
 
     private static float halton(int index, int base) {
@@ -2540,6 +2495,7 @@ public class HybridWorldRenderer {
             this.mrtGbuffer = null;
         }
         SharedDummyResources.cleanUp();
+        HybridUniformBank.free();
         this.screenshotHelper.cleanUp();
         this.movingEntityTracker.reset();
         this.modelPartMotionTracker.reset();
@@ -2578,47 +2534,47 @@ public class HybridWorldRenderer {
     }
 
     public static MappedBuffer getCurrUnjitteredVP() {
-        return currUnjitteredVPBuffer;
+        return HybridUniformBank.getCurrUnjitteredVP();
     }
 
     public static MappedBuffer getPrevUnjitteredVP() {
-        return prevUnjitteredVPBuffer;
+        return HybridUniformBank.getPrevUnjitteredVP();
     }
 
     public static MappedBuffer getCameraDelta() {
-        return cameraDeltaBuffer;
+        return HybridUniformBank.getCameraDelta();
     }
 
     public static MappedBuffer getRenderSize() {
-        return renderSizeBuffer;
+        return HybridUniformBank.getRenderSize();
     }
 
     public static MappedBuffer getInvCurrUnjitteredVP() {
-        return invCurrUnjitteredVPBuffer;
+        return HybridUniformBank.getInvCurrUnjitteredVP();
     }
 
     public static MappedBuffer getInvCurrMVP() {
-        return invCurrMVPBuffer;
+        return HybridUniformBank.getInvCurrMVP();
     }
 
     public static MappedBuffer getSunColorAndElev() {
-        return sunColorAndElevBuffer;
+        return HybridUniformBank.getSunColorAndElev();
     }
 
     public static MappedBuffer getVoxelCamOffset() {
-        return voxelCamOffsetBuffer;
+        return HybridUniformBank.getVoxelCamOffset();
     }
 
     public static MappedBuffer getVoxelOriginMod() {
-        return voxelOriginModBuffer;
+        return HybridUniformBank.getVoxelOriginMod();
     }
 
     public static MappedBuffer getLightGridCamOffset() {
-        return lightGridCamOffsetBuffer;
+        return HybridUniformBank.getLightGridCamOffset();
     }
 
     public static MappedBuffer getLightGridOriginInfo() {
-        return lightGridOriginInfoBuffer;
+        return HybridUniformBank.getLightGridOriginInfo();
     }
 
     public VoxelWorldManager getVoxelWorldManager() {

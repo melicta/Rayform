@@ -15,7 +15,11 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.DirectionalBlock;
+import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.MultifaceBlock;
 import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.block.RedstoneLampBlock;
 import net.minecraft.world.level.block.SlabBlock;
@@ -308,11 +312,11 @@ public final class HybridBenchmarkHelper {
             Initializer.LOGGER.info("{}", profiler.formatBenchReport(label));
         }
         HybridWorldRenderer hybrid = Renderer.getInstance() != null ? Renderer.getInstance().getHybridWorldRenderer() : null;
-        UpscalerManager up = hybrid != null ? hybrid.getUpscalerManager() : null;
-        if (up != null) {
+        PostProcessManager pp = hybrid != null ? hybrid.getPostProcessManager() : null;
+        if (pp != null) {
             Initializer.LOGGER.info("[HybridExposure] adaptedExp={}, rawAvgLum={}",
-                    String.format(java.util.Locale.ROOT, "%.3f", up.getLastAdaptedExposure()),
-                    String.format(java.util.Locale.ROOT, "%.4f", up.getLastAvgLum()));
+                    String.format(java.util.Locale.ROOT, "%.3f", pp.getLastAdaptedExposure()),
+                    String.format(java.util.Locale.ROOT, "%.4f", pp.getLastAvgLum()));
         }
         restoreOptionsIfSaved();
     }
@@ -340,6 +344,8 @@ public final class HybridBenchmarkHelper {
                 || scene.startsWith("sky_")
                 || scene.startsWith("cloud_")
                 || scene.startsWith("weather_")
+                || "cave_sealed".equals(scene)
+                || "specular_suite".equals(scene)
                 || "night_full_moon".equals(scene)
                 || "night_crescent_clouds".equals(scene);
         if (!isWeatherCloudScene || isRainScene) {
@@ -371,6 +377,10 @@ public final class HybridBenchmarkHelper {
             case "cave" -> setupCaveScene(level, player, false);
             case "cave_far" -> setupCaveScene(level, player, true);
             case "cave_leak" -> setupCaveLeakScene(level, player);
+            case "cave_sealed" -> setupCaveSealedScene(level, player);
+            case "shifted_panel" -> setupShiftedPanelScene(level, player);
+            case "specular_suite" -> setupSpecularSuiteScene(level, player);
+            case "water_optics_transition" -> setupWaterOpticsTransitionScene(level, player);
             case "partial" -> setupPartialScene(level, player);
             case "showcase" -> setupShowcaseScene(level, player, false);
             case "underwater" -> setupShowcaseScene(level, player, true);
@@ -886,6 +896,323 @@ public final class HybridBenchmarkHelper {
         targetZ = 7.5;
         targetYaw = 0.0f;
         targetPitch = 0.0f;
+        lockedDayTime = 4500L;
+    }
+
+    private static void setupCaveSealedScene(ServerLevel level, ServerPlayer player) {
+        // 100% enclosed 0-lux deep chamber at Y = 16 during noon thunderstorm (rain=1, thunder=1)
+        // with zero interior lights to verify 0% sky/atmosphere/wetness/puddle-sparkle/dynamic-fog leak.
+        applyCloudOverrides(-1.0f, -1.0f, -1.0f, -1);
+        float effRain = HybridConfig.TEST_RAIN >= 0.0f ? HybridConfig.TEST_RAIN : 1.0f;
+        float effThunder = HybridConfig.TEST_THUNDER >= 0.0f ? HybridConfig.TEST_THUNDER : 1.0f;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        level.setWeatherParameters(0, 12000, effRain > 0.01f, effThunder > 0.01f);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+
+        final int minX = -10, maxX = 10;
+        final int minY = 13, maxY = 23;
+        final int minZ = -10, maxZ = 10;
+        for (int cz = -1; cz <= 1; cz++) {
+            for (int cx = -1; cx <= 1; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState deepslate = Blocks.DEEPSLATE.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState polishedDeepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState ironBlock = Blocks.IRON_BLOCK.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        // 2-block-thick solid enclosure around interior [-8..8] x [15..21] x [-8..8]
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    boolean interior = (x >= minX + 2 && x <= maxX - 2
+                            && y >= minY + 2 && y <= maxY - 2
+                            && z >= minZ + 2 && z <= maxZ - 2);
+                    if (interior) {
+                        level.setBlock(pos.set(x, y, z), air, 2);
+                    } else if (y == minY + 1 && Math.abs(x) <= 7 && Math.abs(z) <= 7) {
+                        // Mix matte, polished, and metallic floor strips to catch any leaked wetness/env specular.
+                        BlockState floorBlock = (x >= -2 && x <= 0) ? polishedDeepslate
+                                : ((x >= 1 && x <= 3) ? ironBlock : deepslate);
+                        level.setBlock(pos.set(x, y, z), floorBlock, 2);
+                    } else {
+                        level.setBlock(pos.set(x, y, z), (((x + y + z) & 1) == 0) ? deepslate : stone, 2);
+                    }
+                }
+            }
+        }
+
+        targetX = 0.5;
+        targetY = 16.5;
+        targetZ = -5.5;
+        targetYaw = 0.0f;
+        targetPitch = 6.0f;
+        lockedDayTime = 6000L;
+    }
+
+    private static void setupShiftedPanelScene(ServerLevel level, ServerPlayer player) {
+        clearBenchWeather(level);
+        // Dark enclosed chamber with directional wall/ceiling emissive panels and lit furnaces
+        // to verify face-local emission centroids, forward hemisphere falloff, and dark backfaces.
+        final int minX = -10, maxX = 10;
+        final int minY = 110, maxY = 118;
+        final int minZ = -10, maxZ = 10;
+
+        for (int cz = -1; cz <= 1; cz++) {
+            for (int cx = -1; cx <= 1; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState deepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState air = Blocks.AIR.defaultBlockState();
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    boolean shell = (x == minX || x == maxX || y == minY || y == maxY || z == minZ || z == maxZ);
+                    if (shell) {
+                        level.setBlock(pos.set(x, y, z), (y == minY) ? deepslate : stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos.set(x, y, z), air, 2);
+                    }
+                }
+            }
+        }
+
+        // Center divider wall (x = 0, z in [1..9], y in [minY+1..maxY-1]) separating left/right emitter bays
+        for (int y = minY + 1; y <= maxY - 1; y++) {
+            for (int z = 1; z <= 9; z++) {
+                level.setBlock(pos.set(0, y, z), stoneBricks, 2);
+            }
+        }
+
+        // Left bay: lit furnace facing NORTH (-Z toward camera) on back wall + lit smoker facing EAST on left wall
+        BlockState litFurnaceNorth = Blocks.FURNACE.defaultBlockState()
+                .setValue(AbstractFurnaceBlock.FACING, Direction.NORTH)
+                .setValue(AbstractFurnaceBlock.LIT, true);
+        BlockState litSmokerEast = Blocks.SMOKER.defaultBlockState()
+                .setValue(AbstractFurnaceBlock.FACING, Direction.EAST)
+                .setValue(AbstractFurnaceBlock.LIT, true);
+        level.setBlock(pos.set(-4, minY + 2, maxZ - 1), litFurnaceNorth, 2);
+        level.setBlock(pos.set(minX + 1, minY + 2, 4), litSmokerEast, 2);
+
+        // Right bay: lit furnace facing SOUTH (away from camera, backface should stay dark!) + blast furnace facing WEST
+        BlockState litFurnaceSouth = Blocks.FURNACE.defaultBlockState()
+                .setValue(AbstractFurnaceBlock.FACING, Direction.SOUTH)
+                .setValue(AbstractFurnaceBlock.LIT, true);
+        BlockState litBlastWest = Blocks.BLAST_FURNACE.defaultBlockState()
+                .setValue(AbstractFurnaceBlock.FACING, Direction.WEST)
+                .setValue(AbstractFurnaceBlock.LIT, true);
+        level.setBlock(pos.set(4, minY + 2, 5), litFurnaceSouth, 2);
+        level.setBlock(pos.set(maxX - 1, minY + 2, 4), litBlastWest, 2);
+
+        // Thin directional wall & ceiling emissive panels (glow lichen flush on back wall and ceiling)
+        BlockState lichenSouth = Blocks.GLOW_LICHEN.defaultBlockState()
+                .setValue(MultifaceBlock.getFaceProperty(Direction.SOUTH), true);
+        BlockState lichenUp = Blocks.GLOW_LICHEN.defaultBlockState()
+                .setValue(MultifaceBlock.getFaceProperty(Direction.UP), true);
+        for (int x = -6; x <= -2; x++) {
+            level.setBlock(pos.set(x, minY + 5, maxZ - 1), lichenSouth, 2);
+        }
+        for (int x = 3; x <= 6; x++) {
+            level.setBlock(pos.set(x, maxY - 1, 3), lichenUp, 2);
+        }
+
+        // Directional ceiling end rods & hanging lantern
+        BlockState endRodDown = Blocks.END_ROD.defaultBlockState()
+                .setValue(DirectionalBlock.FACING, Direction.DOWN);
+        level.setBlock(pos.set(-4, maxY - 1, 2), endRodDown, 2);
+        level.setBlock(pos.set(5, maxY - 1, 2),
+                Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, true), 2);
+
+        targetX = 0.5;
+        targetY = minY + 2.5;
+        targetZ = -7.5;
+        targetYaw = 0.0f;
+        targetPitch = 4.0f;
+        lockedDayTime = 18000L;
+    }
+
+    private static void setupSpecularSuiteScene(ServerLevel level, ServerPlayer player) {
+        // Outdoor specular & reflection regression suite: smooth/rough metals, polished stone,
+        // water pool, stained glass backed by an opaque wall, rain puddles, thin bars/flowers, and distant torches.
+        applyCloudOverrides(0.45f, 0.30f, 10.0f, -1);
+        float effRain = HybridConfig.TEST_RAIN >= 0.0f ? HybridConfig.TEST_RAIN : 0.85f;
+        float effThunder = HybridConfig.TEST_THUNDER >= 0.0f ? HybridConfig.TEST_THUNDER : 0.0f;
+        activeSceneRain = effRain;
+        activeSceneThunder = effThunder;
+        level.setWeatherParameters(0, 12000, effRain > 0.01f, effThunder > 0.01f);
+        level.setRainLevel(effRain);
+        level.setThunderLevel(effThunder);
+
+        final int minX = -16, maxX = 16;
+        final int floorY = 116;
+        final int minZ = -14, maxZ = 24;
+
+        for (int cz = -1; cz <= 2; cz++) {
+            for (int cx = -1; cx <= 1; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState polishedDeepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState polishedGranite = Blocks.POLISHED_GRANITE.defaultBlockState();
+        BlockState polishedDiorite = Blocks.POLISHED_DIORITE.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                for (int y = floorY; y <= floorY + 18; y++) {
+                    level.setBlock(pos.set(x, y, z), air, 2);
+                }
+                boolean inPool = (x >= 2 && x <= 10 && z >= 0 && z <= 9);
+                if (inPool) {
+                    level.setBlock(pos.set(x, floorY - 3, z), polishedDeepslate, 2);
+                    level.setBlock(pos.set(x, floorY - 2, z), water, 2);
+                    level.setBlock(pos.set(x, floorY - 1, z), water, 2);
+                } else {
+                    BlockState tile = (((x + z) & 1) == 0) ? stoneBricks : polishedDeepslate;
+                    level.setBlock(pos.set(x, floorY - 1, z), tile, 2);
+                }
+            }
+        }
+
+        // Underwater accents in pool
+        level.setBlock(pos.set(4, floorY - 3, 4), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(8, floorY - 3, 6), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+
+        // Metal & polished stone material showcase gallery on left (-X) side
+        BlockState[] gallery = {
+                Blocks.IRON_BLOCK.defaultBlockState(),
+                Blocks.GOLD_BLOCK.defaultBlockState(),
+                Blocks.COPPER_BLOCK.defaultBlockState(),
+                Blocks.EXPOSED_COPPER.defaultBlockState(),
+                Blocks.WEATHERED_COPPER.defaultBlockState(),
+                Blocks.NETHERITE_BLOCK.defaultBlockState(),
+                polishedGranite,
+                polishedDiorite,
+                Blocks.POLISHED_ANDESITE.defaultBlockState()
+        };
+        for (int i = 0; i < gallery.length; i++) {
+            int gx = -10 + i;
+            for (int dy = 0; dy < 3; dy++) {
+                level.setBlock(pos.set(gx, floorY + dy, 4), gallery[i], 2);
+            }
+            // Floor strip in front for grazing reflections
+            level.setBlock(pos.set(gx, floorY - 1, 2), gallery[i], 2);
+            level.setBlock(pos.set(gx, floorY - 1, 3), gallery[i], 2);
+        }
+
+        // Stained glass wall directly against an opaque backing wall (z = 11 backed by stone at z = 12)
+        BlockState[] stainedGlass = {
+                Blocks.RED_STAINED_GLASS.defaultBlockState(),
+                Blocks.BLUE_STAINED_GLASS.defaultBlockState(),
+                Blocks.LIME_STAINED_GLASS.defaultBlockState(),
+                Blocks.CYAN_STAINED_GLASS.defaultBlockState()
+        };
+        for (int x = -6; x <= 6; x++) {
+            for (int dy = 0; dy < 4; dy++) {
+                level.setBlock(pos.set(x, floorY + dy, 12), stoneBricks, 2);
+                if (x >= -4 && x <= 3 && dy < 3) {
+                    level.setBlock(pos.set(x, floorY + dy, 11), stainedGlass[(x + 4) & 3], 2);
+                }
+            }
+        }
+
+        // Thin alpha-tested / fine geometry near puddles (iron bars + flowers on grass pad)
+        for (int x = -3; x <= 0; x++) {
+            level.setBlock(pos.set(x, floorY, 6), Blocks.IRON_BARS.defaultBlockState(), 2);
+            level.setBlock(pos.set(x, floorY + 1, 6), Blocks.IRON_BARS.defaultBlockState(), 2);
+        }
+        level.setBlock(pos.set(-2, floorY - 1, 1), Blocks.GRASS_BLOCK.defaultBlockState(), 2);
+        level.setBlock(pos.set(-2, floorY, 1), Blocks.POPPY.defaultBlockState(), 2);
+        level.setBlock(pos.set(-1, floorY - 1, 1), Blocks.GRASS_BLOCK.defaultBlockState(), 2);
+        level.setBlock(pos.set(-1, floorY, 1), Blocks.DANDELION.defaultBlockState(), 2);
+
+        // Distant small torches on stone posts (18..22m away) for temporal specular stability
+        int[][] torchPosts = {{-8, 18}, {0, 20}, {8, 18}, {-4, 22}, {4, 22}};
+        for (int[] tp : torchPosts) {
+            level.setBlock(pos.set(tp[0], floorY, tp[1]), stoneBricks, 2);
+            level.setBlock(pos.set(tp[0], floorY + 1, tp[1]), stoneBricks, 2);
+            level.setBlock(pos.set(tp[0], floorY + 2, tp[1]), Blocks.TORCH.defaultBlockState(), 2);
+        }
+
+        targetX = 0.0;
+        targetY = floorY + 2.4;
+        targetZ = -6.5;
+        targetYaw = 0.0f;
+        targetPitch = 14.0f;
+        lockedDayTime = 3500L;
+    }
+
+    private static void setupWaterOpticsTransitionScene(ServerLevel level, ServerPlayer player) {
+        clearBenchWeather(level);
+        // Deep sunlit water basin framing the air/water boundary, Beer-Lambert absorption depth,
+        // and the ~48.6-degree underwater Snell's window total-internal-reflection cone overhead.
+        final int minX = -14, maxX = 14;
+        final int floorY = 108;
+        final int waterTopY = 114;
+        final int minZ = -14, maxZ = 14;
+
+        for (int cz = -1; cz <= 1; cz++) {
+            for (int cx = -1; cx <= 1; cx++) {
+                level.getChunk(cx, cz);
+            }
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState sandstone = Blocks.SMOOTH_SANDSTONE.defaultBlockState();
+        BlockState prismarine = Blocks.PRISMARINE_BRICKS.defaultBlockState();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+
+        for (int y = floorY; y <= waterTopY + 12; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    pos.set(x, y, z);
+                    boolean rim = (x == minX || x == maxX || z == minZ || z == maxZ);
+                    if (y == floorY) {
+                        level.setBlock(pos, (((x + z) & 2) == 0) ? sandstone : prismarine, 2);
+                    } else if (y <= waterTopY) {
+                        level.setBlock(pos, rim ? stoneBricks : water, 2);
+                    } else if (y == waterTopY + 1 && rim) {
+                        level.setBlock(pos, stoneBricks, 2);
+                    } else {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Stepped half-submerged sandstone pier crossing the air/water boundary + underwater sea lanterns
+        for (int y = floorY + 1; y <= waterTopY + 2; y++) {
+            for (int x = -2; x <= 2; x++) {
+                level.setBlock(pos.set(x, y, 8), (y <= waterTopY) ? prismarine : sandstone, 2);
+            }
+        }
+        level.setBlock(pos.set(-3, floorY, 3), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(3, floorY, 3), Blocks.SEA_LANTERN.defaultBlockState(), 2);
+        level.setBlock(pos.set(0, floorY, 6), Blocks.GLOWSTONE.defaultBlockState(), 2);
+
+        // Camera slightly beneath water surface looking upward at -24 deg to capture Snell's window + surface boundary
+        targetX = 0.5;
+        targetY = waterTopY - 0.85;
+        targetZ = -2.5;
+        targetYaw = 0.0f;
+        targetPitch = -24.0f;
         lockedDayTime = 4500L;
     }
 

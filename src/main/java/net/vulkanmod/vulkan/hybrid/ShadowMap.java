@@ -42,7 +42,6 @@ import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
-import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkRect2D;
@@ -82,9 +81,6 @@ public class ShadowMap {
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 48; // 3 vec4 rows (row-major 3x4 OBB transform)
-
-    private static final MappedBuffer shadowVPBuffer = new MappedBuffer(16 * Float.BYTES);
-    private static final MappedBuffer sunDirectionBuffer = new MappedBuffer(3 * Float.BYTES);
 
     private final Matrix4f shadowView = new Matrix4f();
     private final Matrix4f shadowProj = new Matrix4f();
@@ -129,16 +125,6 @@ public class ShadowMap {
     private StaticQueue<RenderSection>[] coloredAreaQueues = new StaticQueue[0];
     private ChunkArea[] activeAreas = new ChunkArea[256];
     private int activeAreaCount = 0;
-    public static final int DIM_OVERWORLD = EnvironmentState.DIM_OVERWORLD;
-    public static final int DIM_NETHER = EnvironmentState.DIM_NETHER;
-    public static final int DIM_END = EnvironmentState.DIM_END;
-
-    public static final int FOG_NONE = EnvironmentState.FOG_NONE;
-    public static final int FOG_WATER = EnvironmentState.FOG_WATER;
-    public static final int FOG_LAVA = EnvironmentState.FOG_LAVA;
-    public static final int FOG_POWDER_SNOW = EnvironmentState.FOG_POWDER_SNOW;
-    public static final int FOG_BLINDNESS = EnvironmentState.FOG_BLINDNESS;
-    public static final int FOG_DARKNESS = EnvironmentState.FOG_DARKNESS;
 
     private boolean hasColoredGlassInRange = false;
     private boolean prevHasColoredGlass = false;
@@ -150,22 +136,6 @@ public class ShadowMap {
     private boolean bakedSkipNear = false;
     private int lastProxyCount = 0;
     private long lastProxyDataPtr = 0L;
-
-    public static int getDimensionMode(ClientLevel level) {
-        return EnvironmentState.getDimensionMode(level);
-    }
-
-    public static int getFogMode(Minecraft mc) {
-        return EnvironmentState.getFogMode(mc);
-    }
-
-    public static float getNightVisionScale(Minecraft mc) {
-        return EnvironmentState.getNightVisionScale(mc);
-    }
-
-    public static void readEnvFogColor(int dimMode, float[] outRgb) {
-        EnvironmentState.readEnvFogColor(dimMode, outRgb);
-    }
 
     public void init() {
         this.resolution = Math.clamp(HybridConfig.SHADOW_RESOLUTION, 1024, 8192);
@@ -283,7 +253,7 @@ public class ShadowMap {
             return;
         }
 
-        boolean hasSkyLight = (level != null && getDimensionMode(level) == DIM_OVERWORLD);
+        boolean hasSkyLight = (level != null && EnvironmentState.getDimensionMode(level) == EnvironmentState.DIM_OVERWORLD);
         this.skyLightActive = hasSkyLight;
         if (!hasSkyLight) {
             this.celestialState.setNoSky();
@@ -376,7 +346,7 @@ public class ShadowMap {
                 gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
                         farDist, farZNear, farZFar, this.farShadowView, this.farShadowVP, false,
                         false, 0.0f, 0.0f, 0.0f);
-                this.farShadowVP.getToAddress(shadowVPBuffer.ptr);
+                this.farShadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
                     beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width);
@@ -392,7 +362,7 @@ public class ShadowMap {
                     transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
                 }
                 clearAreaQueues();
-                this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+                this.shadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
             }
 
             if (this.bakedSkipNear) {
@@ -600,10 +570,10 @@ public class ShadowMap {
         boolean paused = Minecraft.getInstance().isPaused();
         float rainLevel = this.frameContext != null
                 ? this.frameContext.rainLevel
-                : EnvironmentState.getRainLevel(level, DIM_OVERWORLD, partialTick);
+                : EnvironmentState.getRainLevel(level, EnvironmentState.DIM_OVERWORLD, partialTick);
         float thunderLevel = this.frameContext != null
                 ? this.frameContext.thunderLevel
-                : EnvironmentState.getThunderLevel(level, DIM_OVERWORLD, partialTick);
+                : EnvironmentState.getThunderLevel(level, EnvironmentState.DIM_OVERWORLD, partialTick);
         float weatherHumidity = this.frameContext != null
                 ? this.frameContext.weatherHumidity
                 : 0.5f;
@@ -620,10 +590,6 @@ public class ShadowMap {
         this.sunColor.set(this.celestialState.getShadowLightColor());
         this.sunIntensity = this.celestialState.getShadowLightIntensity();
         this.rawSunElevation = this.celestialState.getSunElevation();
-
-        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr, this.sunDirection.x);
-        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 4L, this.sunDirection.y);
-        MemoryUtil.memPutFloat(sunDirectionBuffer.ptr + 8L, this.sunDirection.z);
 
         // Quantize shadow-map sun direction in ~0.14 deg steps while keeping sky sunDirection smooth,
         // so light-space texel snapping stays mathematically rock-solid between steps.
@@ -652,7 +618,7 @@ public class ShadowMap {
 
         buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, DISTANCE, this.resolution, SHADOW_Z_NEAR, SHADOW_Z_FAR,
                 this.shadowView, this.shadowProj, this.shadowVP);
-        this.shadowVP.getToAddress(shadowVPBuffer.ptr);
+        this.shadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
     }
 
     private void buildSnappedOrthoMatrix(
@@ -896,17 +862,12 @@ public class ShadowMap {
 
     private void beginDepthDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target, int resolution) {
         int currentLayout = target.getCurrentLayout();
-        long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-
-        // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED with srcAccess=0
-        // to allow hardware fast-clear / ZCull metadata discard.
+        // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED to allow hardware
+        // fast-clear / ZCull metadata discard while ordering against any prior layout consumer.
         target.transitionLayout2(
                 stack, cmd,
-                srcStage, 0L,
+                VulkanImage.srcStageForLayout(currentLayout),
+                VulkanImage.srcAccessForLayout(currentLayout),
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -1073,27 +1034,20 @@ public class ShadowMap {
     }
 
     private void transitionDepthToShaderRead(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target) {
-        target.transitionLayout2(
+        target.transitionTo(
                 stack, cmd,
-                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VulkanImage.SHADER_READ_STAGES,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR
         );
     }
 
     private void beginColoredDynamicRendering(VkCommandBuffer cmd, MemoryStack stack) {
         int currentLayout = this.coloredShadowImage.getCurrentLayout();
-        long srcStage = currentLayout == VK_IMAGE_LAYOUT_UNDEFINED
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                        | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
         this.coloredShadowImage.transitionLayout2(
                 stack, cmd,
-                srcStage, 0L,
+                VulkanImage.srcStageForLayout(currentLayout),
+                VulkanImage.srcAccessForLayout(currentLayout),
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
@@ -1229,14 +1183,11 @@ public class ShadowMap {
     }
 
     private void transitionColoredToShaderRead(VkCommandBuffer cmd, MemoryStack stack) {
-        this.coloredShadowImage.transitionLayout2(
+        this.coloredShadowImage.transitionTo(
                 stack, cmd,
-                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
-                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                VK_ACCESS_2_SHADER_READ_BIT_KHR,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VulkanImage.SHADER_READ_STAGES,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR
         );
     }
 
@@ -1469,6 +1420,10 @@ public class ShadowMap {
     }
 
     public void resizeNearCascade(int newResolution) {
+        resizeNearCascade(newResolution, false);
+    }
+
+    public void resizeNearCascade(int newResolution, boolean alreadyIdle) {
         int clamped = Math.clamp(newResolution, 1024, 8192);
         if (clamped == this.resolution && this.depthImage != null) {
             return;
@@ -1477,7 +1432,9 @@ public class ShadowMap {
         if (this.bakedSkipNear) {
             return;
         }
-        Vulkan.waitIdle();
+        if (!alreadyIdle) {
+            Vulkan.waitIdle();
+        }
         if (this.depthImage != null) {
             this.depthImage.free();
             this.depthImage = null;
@@ -1597,11 +1554,7 @@ public class ShadowMap {
     }
 
     public static MappedBuffer getShadowVP() {
-        return shadowVPBuffer;
-    }
-
-    public static MappedBuffer getSunDirectionUniform() {
-        return sunDirectionBuffer;
+        return HybridUniformBank.getShadowVP();
     }
 
     public int getProxyCount() {

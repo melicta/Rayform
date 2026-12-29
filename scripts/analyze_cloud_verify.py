@@ -215,16 +215,21 @@ def analyze_png(path: Path) -> Dict[str, object]:
                 horizon_jump = delta
         prev_row_lum = cur_row_lum
 
-    # Full-frame mean luminance (used for cave_leak invariant).
+    # Full-frame mean & p99 luminance (used for cave_leak and cave_sealed zero-leak invariants).
+    full_lums: List[float] = []
     full_sum = 0.0
     full_cnt = 0
     for y in range(0, height, y_step_full):
         row = rows[y]
         for x in range(0, width, x_step):
             off = x * bpp
-            full_sum += _luma(row[off] * inv255, row[off + 1] * inv255, row[off + 2] * inv255)
+            lum = _luma(row[off] * inv255, row[off + 1] * inv255, row[off + 2] * inv255)
+            full_lums.append(lum)
+            full_sum += lum
             full_cnt += 1
+    full_lums.sort()
     full_mean_lum = full_sum / full_cnt if full_cnt else 0.0
+    full_p99_luma = _percentile(full_lums, 0.99)
 
     return {
         "file": path.name,
@@ -234,6 +239,7 @@ def analyze_png(path: Path) -> Dict[str, object]:
         "mean_lum": round(mean_lum, 5),
         "median_lum": round(median_lum, 5),
         "p95_lum": round(p95_lum, 5),
+        "p99_luma": round(full_p99_luma, 5),
         "clipped_pct": round(clipped_pct, 3),
         "contrast_std": round(contrast_std, 5),
         "rb_ratio": round(rb_ratio, 4),
@@ -415,6 +421,17 @@ def evaluate_checks(
         )
     else:
         add("cave_leak_no_warm_wall_leak", None, "missing cave_leak.png")
+
+    # 7. Optional sealed 0-lux deep cave check (when cave_sealed.png is present)
+    if "cave_sealed" in images:
+        p99 = float(images["cave_sealed"].get("p99_luma", images["cave_sealed"]["p95_lum"]))
+        mean_lum = float(images["cave_sealed"]["full_mean_lum"])
+        top_mean = float(images["cave_sealed"]["mean_lum"])
+        add(
+            "cave_sealed_zero_leak",
+            (p99 < 0.04 and mean_lum < 0.025 and top_mean < 0.025),
+            f"p99_luma={p99:.5f}, full_mean_lum={mean_lum:.5f}, mean_lum={top_mean:.5f}",
+        )
 
     return checks
 

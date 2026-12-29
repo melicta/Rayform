@@ -45,7 +45,7 @@ float evalDynamicLightAtten(float dist2, float radius) {
 float evalDynamicLightNdotL(vec3 N, vec3 L, uint matId) {
     float raw = dot(N, L);
     if (matId == 2u || matId == 5u) {
-        return max(abs(raw), 0.30);
+        return max(raw, 0.0) * 0.65 + max(-raw, 0.0) * 0.35;
     }
     if (matId == 8u) {
         // Energy-conserving wrap diffuse (wrap = 0.25) for soft organic skin/fur/fabric
@@ -77,59 +77,6 @@ vec3 evalDynamicLightsDiffuseMax(vec3 camRelPos, vec3 N, uint matId, uint maxLig
             continue;
         }
         accum += dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
-    }
-    return accum;
-}
-
-vec3 evalDynamicLightsDiffuse(vec3 camRelPos, vec3 N, uint matId) {
-    return evalDynamicLightsDiffuseMax(camRelPos, N, matId, 32u);
-}
-
-vec3 evalDynamicLightsSpecular(vec3 camRelPos, vec3 N, vec3 V, float roughness, vec3 F0) {
-    uint cnt = min(dynLights.meta.x, 32u);
-    if (cnt == 0u) {
-        return vec3(0.0);
-    }
-    float NdotV = max(dot(N, V), 1e-4);
-    float r = clamp(roughness, 0.04, 1.0);
-    float a = r * r;
-    float a2 = a * a;
-    float k = ((r + 1.0) * (r + 1.0)) * 0.125;
-    float denomV = NdotV * (1.0 - k) + k;
-
-    vec3 accum = vec3(0.0);
-    for (uint i = 0u; i < cnt; ++i) {
-        DynamicLight dl = dynLights.lights[i];
-        vec3 toL = dl.posCamRelAndRadius.xyz - camRelPos;
-        float dist2 = dot(toL, toL);
-        float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
-        if (atten <= 0.0) {
-            continue;
-        }
-        vec3 L = toL * inversesqrt(max(dist2, 1e-6));
-        float NdotL = max(dot(N, L), 0.0);
-        if (NdotL <= 0.0) {
-            continue;
-        }
-        vec3 hRaw = V + L;
-        float hLen2 = dot(hRaw, hRaw);
-        if (hLen2 <= 1e-8) {
-            continue;
-        }
-        vec3 H = hRaw * inversesqrt(hLen2);
-        float NdotH = max(dot(N, H), 0.0);
-        float VdotH = max(dot(V, H), 0.0);
-
-        float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-        float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-5);
-        float denomL = NdotL * (1.0 - k) + k;
-        float visNdotL = NdotL / max(4.0 * denomV * denomL, 1e-5);
-
-        float c = clamp(1.0 - VdotH, 0.0, 1.0);
-        float c2 = c * c;
-        vec3 F = F0 + (vec3(1.0) - F0) * (c2 * c2 * c);
-        float specScalar = clamp(D * visNdotL, 0.0, 12.0);
-        accum += dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * specScalar) * F;
     }
     return accum;
 }

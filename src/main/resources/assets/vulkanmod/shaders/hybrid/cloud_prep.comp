@@ -160,19 +160,16 @@ void main() {
             );
 
             float cuAltM = max((cuBaseR + 0.30 * cuEffThick) - CLOUD_PLANET_RADIUS_M, 600.0);
-            float rPerpCu = clamp(cuAltM * (angRad + 0.22), 260.0, 620.0);
-            float rParCu  = clamp(rPerpCu / max(muSafe, 0.38), rPerpCu, 1150.0);
+            float rPerpCu = clamp(cuAltM * (angRad + 0.06), 80.0, 220.0);
+            float rParCu  = clamp(rPerpCu / max(muSafe, 0.42), rPerpCu, 360.0);
             vec2 axParCu  = sunHoriz * rParCu;
             vec2 axPerpCu = sunPerp * rPerpCu;
 
-            float rawExtRatio = max(weather.l0OpticsAndShadow.x, 0.0) * 10.0;
-            float extScaleCu = (rawExtRatio > 1e-4) ? pow(rawExtRatio, 0.55) : 0.0;
-            float tauScaleCu = distFade * 0.085 * extScaleCu * (cuEffThick * 0.045) * invMuSoft;
+            // Unified physical cumulus extinction & obliquity shared by both .r (god rays) and .a (ground shadows)
+            float extCu = max(weather.l0OpticsAndShadow.x, 0.0);
+            float invMuCu = 1.0 / max(abs(rd.y), 0.14);
+            float cuPathScale = distFade * extCu * (0.55 * cuEffThick) * invMuCu;
             float scatterLobeCu = mix(0.28, 0.10, stormAmt);
-
-            float cov0 = evalCumulusShadowCoverageTap(cuPre, vec2(0.0), cloudNoise2D);
-            float tauCenter = max(tauScaleCu * evalCumulusShadowDensityFromCov(cov0, cuPre.stBlend), 0.0);
-            float tCenter = evalCloudShadowTransmittance(tauCenter, scatterLobeCu, 0.24);
 
             // 3-slice 3D-Worley-matched cumulus optical depth along the sun ray for crisp cloud-break god rays (.r)
             float covRay0 = evalCumulusLocalCoverage(
@@ -213,10 +210,16 @@ void main() {
                 );
             }
             float avgD3D = dRay0 * 0.32 + dRay1 * 0.42 + dRay2 * 0.26;
-            float extCoeffRays = (rawExtRatio > 1e-4) ? (0.10 * pow(rawExtRatio, 0.35)) : 0.0;
-            float invMuRays = 1.0 / max(abs(rd.y), 0.12);
-            float tauRays3D = max(distFade * extCoeffRays * (0.55 * cuEffThick) * invMuRays * avgD3D, 0.0);
+            float tauRays3D = max(cuPathScale * avgD3D, 0.0);
             shadowCuRays = clamp(exp(-tauRays3D), 0.0, 1.0);
+
+            // Derive soft penumbra (.a) from the exact same physical optical depth law so ground cloud shadows
+            // match crepuscular shafts in both location and transmittance.
+            float cov0 = evalCumulusShadowCoverageTap(cuPre, vec2(0.0), cloudNoise2D);
+            float dCov0 = evalCumulusShadowDensityFromCov(cov0, cuPre.stBlend);
+            float colFill = (dCov0 > 0.05) ? clamp(avgD3D / dCov0, 0.08, 0.45) : 0.18;
+            float tauScaleCu = cuPathScale * colFill;
+            float tCenter = evalCloudShadowTransmittance(tauRays3D, scatterLobeCu, 0.24);
 
             if (cuPre.stBlend <= 0.001) {
                 // 9-tap concentric Gaussian transmittance disk:
@@ -262,7 +265,7 @@ void main() {
 
                 float tInnerAvg = 0.25 * (tIn0 + tIn1 + tIn2 + tIn3);
                 float tOuterAvg = 0.25 * (tOut0 + tOut1 + tOut2 + tOut3);
-                shadowCuSoft = 0.24 * tCenter + 0.46 * tInnerAvg + 0.30 * tOuterAvg;
+                shadowCuSoft = 0.50 * tCenter + 0.34 * tInnerAvg + 0.16 * tOuterAvg;
             } else {
                 // 5-tap deterministic cross during stratus/overcast (stBlend > 0.001) to keep fetches tight
                 const float diag85 = 0.85 * 0.70710678;
@@ -286,7 +289,7 @@ void main() {
                     scatterLobeCu, 0.24);
 
                 float tDiagAvg = 0.25 * (tD0 + tD1 + tD2 + tD3);
-                shadowCuSoft = 0.36 * tCenter + 0.64 * tDiagAvg;
+                shadowCuSoft = 0.52 * tCenter + 0.48 * tDiagAvg;
             }
         }
     }
@@ -305,8 +308,8 @@ void main() {
             );
 
             float acAltM = max((acBaseR + 0.50 * acThick) - CLOUD_PLANET_RADIUS_M, 1500.0);
-            float rPerpAc = clamp(acAltM * (angRad + 0.16), 380.0, 900.0);
-            float rParAc  = clamp(rPerpAc / max(muSafe, 0.42), rPerpAc, 1400.0);
+            float rPerpAc = clamp(acAltM * (angRad + 0.10), 220.0, 560.0);
+            float rParAc  = clamp(rPerpAc / max(muSafe, 0.42), rPerpAc, 850.0);
             vec2 axParAc  = sunHoriz * rParAc;
             vec2 axPerpAc = sunPerp * rPerpAc;
 

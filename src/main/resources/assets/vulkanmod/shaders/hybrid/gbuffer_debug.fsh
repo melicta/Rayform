@@ -121,9 +121,9 @@ vec3 raymarchVoxelVolume(vec2 uv) {
         uint occ = texelFetch(VoxelOccupancy, texCoord, 0).r;
         if (occ != 0u) {
             vec4 ae = texelFetch(VoxelAlbedoEmit, texCoord, 0);
-            vec3 srgb = pow(max(ae.rgb, vec3(0.0)), vec3(1.0 / 2.2));
+            vec3 linAlb = srgbToLinear(ae.rgb);
             float ndl = max(dot(hitNormal, normalize(vec3(0.4, 0.85, 0.35))), 0.25);
-            hitColor = srgb * ndl + ae.rgb * (ae.a * 2.5);
+            hitColor = linearToSrgb(linAlb * ndl + linAlb * (ae.a * 2.5));
 
             if (uv.x > 0.5) {
                 uint lc = sampleLightGridCount(p - rayDir * 0.05);

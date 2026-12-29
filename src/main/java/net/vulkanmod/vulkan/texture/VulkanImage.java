@@ -546,7 +546,21 @@ public class VulkanImage {
         }
     }
 
-    private static long srcStageForLayout(int oldLayout) {
+    /**
+     * Every pipeline stage that may sample an image in {@code SHADER_READ_ONLY_OPTIMAL} /
+     * {@code DEPTH_STENCIL_READ_ONLY_OPTIMAL}: vertex ({@code rain_streak.vsh}), fragment, compute.
+     */
+    public static final long SHADER_READ_STAGES = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
+            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
+            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+
+    /**
+     * Canonical Sync2 source stage for an image whose tracked layout is {@code oldLayout}.
+     * Single source of truth for all hybrid managers (no per-manager switch tables):
+     * {@code SHADER_READ_ONLY_OPTIMAL} / {@code DEPTH_STENCIL_READ_ONLY_OPTIMAL} always include
+     * {@code VERTEX_SHADER_BIT} so WAR hazards against {@code rain_streak.vsh} are covered.
+     */
+    public static long srcStageForLayout(int oldLayout) {
         return switch (oldLayout) {
             case VK_IMAGE_LAYOUT_UNDEFINED -> VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
             case VK_IMAGE_LAYOUT_GENERAL ->
@@ -564,13 +578,13 @@ public class VulkanImage {
             case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK12.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ->
                     VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
                             | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR
-                            | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+                            | SHADER_READ_STAGES;
             default -> VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT_KHR;
         };
     }
 
-    private static long srcAccessForLayout(int oldLayout) {
+    /** Canonical Sync2 source access mask for an image whose tracked layout is {@code oldLayout}. */
+    public static long srcAccessForLayout(int oldLayout) {
         return switch (oldLayout) {
             case VK_IMAGE_LAYOUT_UNDEFINED,
                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -632,7 +646,66 @@ public class VulkanImage {
         }
     }
 
-    private static void fillBarrier2(VkImageMemoryBarrier2 barrier, VulkanImage image,
+    /**
+     * Appends one {@code VkImageMemoryBarrier2} transitioning {@code image} from its tracked layout
+     * to {@code newLayout} (source stage/access derived from {@link #srcStageForLayout} /
+     * {@link #srcAccessForLayout}) and advances the tracked layout. Always emits a barrier, even
+     * when {@code oldLayout == newLayout} (same-layout WAW/RAW dependency); callers skip as needed.
+     *
+     * @return the new barrier count ({@code count + 1})
+     */
+    public static int appendTransition(VkImageMemoryBarrier2.Buffer barriers, int count, VulkanImage image,
+                                       int newLayout, long dstStage, long dstAccess) {
+        int oldLayout = image.currentLayout;
+        fillBarrier2(barriers.get(count), image,
+                srcStageForLayout(oldLayout), srcAccessForLayout(oldLayout),
+                dstStage, dstAccess, oldLayout, newLayout);
+        image.currentLayout = newLayout;
+        return count + 1;
+    }
+
+    /**
+     * Same as {@link #appendTransition} but with an explicit source scope (e.g. native SDK writes or
+     * a conservative {@code ALL_COMMANDS/MEMORY_WRITE} after a failed external dispatch).
+     */
+    public static int appendTransition(VkImageMemoryBarrier2.Buffer barriers, int count, VulkanImage image,
+                                       long srcStage, long srcAccess,
+                                       int newLayout, long dstStage, long dstAccess) {
+        int oldLayout = image.currentLayout;
+        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+            srcAccess = 0L;
+        }
+        fillBarrier2(barriers.get(count), image, srcStage, srcAccess, dstStage, dstAccess, oldLayout, newLayout);
+        image.currentLayout = newLayout;
+        return count + 1;
+    }
+
+    /** Submits {@code count} barriers from {@code barriers} as one {@code vkCmdPipelineBarrier2KHR} (no-op when 0). */
+    public static void flushImageBarriers(MemoryStack stack, VkCommandBuffer cmd,
+                                          VkImageMemoryBarrier2.Buffer barriers, int count) {
+        if (count <= 0) {
+            return;
+        }
+        barriers.limit(count);
+        VkDependencyInfoKHR dependencyInfo = VkDependencyInfoKHR.calloc(stack);
+        dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+        dependencyInfo.pImageMemoryBarriers(barriers);
+        KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, dependencyInfo);
+    }
+
+    /**
+     * Single-image convenience: transitions from the tracked layout to {@code newLayout} using the
+     * canonical source tables (always emits, including same-layout dependencies).
+     */
+    public void transitionTo(MemoryStack stack, VkCommandBuffer cmd, int newLayout, long dstStage, long dstAccess) {
+        int oldLayout = this.currentLayout;
+        transitionLayout2(stack, cmd,
+                srcStageForLayout(oldLayout), srcAccessForLayout(oldLayout),
+                dstStage, dstAccess, oldLayout, newLayout);
+    }
+
+    public static void fillBarrier2(VkImageMemoryBarrier2 barrier, VulkanImage image,
                                      long srcStage, long srcAccess,
                                      long dstStage, long dstAccess,
                                      int oldLayout, int newLayout) {

@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid.rt;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.render.chunk.buffer.UploadManager;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Synchronization;
 import net.vulkanmod.vulkan.Vulkan;
@@ -50,6 +51,33 @@ public final class SectionBlasPool {
     private static final double COMPACT_RATIO_THRESHOLD = 0.90;
     private static final int MAX_PAGES = 64;
     private static final int MAX_ASYNC_DEFERRED_DESTROYS = 4096;
+    /** Completely empty 32 MiB pages kept resident as warm hysteresis (F-05 VRAM ratchet). */
+    private static final int WARM_PAGES = 2;
+    private static final int PAGE_RECLAIM_INTERVAL_FRAMES = 60;
+    private static final int MAX_PAGE_RECLAIMS_PER_PASS = 2;
+    /** Buffers read by async compute BLAS builds, retired only after the compute timeline passes. */
+    private static final int MAX_DEFERRED_BUFFER_FREES = 256;
+    /** Entries beyond {@code RT_RADIUS_CHUNKS + EVICT_MARGIN} are evicted to the dormant table (F-10). */
+    private static final int EVICT_MARGIN_CHUNKS = 3;
+    /** Dormant sections within {@code RT_RADIUS_CHUNKS + RESTORE_MARGIN} are re-queued (hysteresis). */
+    private static final int RESTORE_MARGIN_CHUNKS = 2;
+    private static final int RESIDENCY_RETRY_FRAMES = 30;
+    private static final int DORMANT_INITIAL_CAPACITY = 16384;
+    private static final int DORMANT_MAX_CAPACITY = 1 << 18;
+
+    /**
+     * Owner of {@link SectionVertexMetaBuffer} slots ({@link RtAccelerationManager}). Lets the pool
+     * release/re-acquire meta slots when evicting/restoring out-of-radius sections without allocation.
+     */
+    public interface SlotHost {
+        /** @return a free meta slot or {@code -1} if saturated */
+        int acquireSlot();
+
+        void releaseSlot(int slot);
+
+        void writeSlot(int slot, int areaIndex, int layer, long vertDevAddr, int firstVert, int flags,
+                       int secX, int secY, int secZ);
+    }
 
     private static final int AS_STORAGE_USAGE =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
@@ -70,6 +98,10 @@ public final class SectionBlasPool {
             this.size = size;
             this.freeOffsets[0] = 0L;
             this.freeSizes[0] = size;
+        }
+
+        boolean isEmpty() {
+            return this.freeCount == 1 && this.freeOffsets[0] == 0L && this.freeSizes[0] == this.size;
         }
 
         long alloc(long reqSize) {
@@ -165,6 +197,13 @@ public final class SectionBlasPool {
     private boolean lastCamSecValid = false;
     private long earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
     private long latestInRadiusFirstBuildTimeline = 0L;
+    private SlotHost slotHost;
+    private boolean residencyValid = false;
+    private int residencyCamSecX = 0;
+    private int residencyCamSecZ = 0;
+    private int lastResidencyRadius = -1;
+    private long lastResidencyFrame = 0L;
+    private boolean loggedDormantFull = false;
 
     // Async compute resources (Phase 0b)
     private long asyncCommandPool = VK_NULL_HANDLE;
@@ -176,6 +215,29 @@ public final class SectionBlasPool {
     private long lastSubmittedTimelineValue = 0L;
     private long completedTimelineValue = 0L;
     private int framesNum = 0;
+    // Timeline signaled by UploadManager on every TransferQueue upload batch; waited by the async
+    // compute BLAS submit at ACCELERATION_STRUCTURE_BUILD (replaces the CPU waitFences() stall).
+    private long uploadTimelineSemaphore = VK_NULL_HANDLE;
+
+    // Buffers (scratch, reallocated/released terrain AreaBuffers, reclaimed AS pages) that async compute
+    // may still read: retired via scheduleFree() only once the compute timeline reaches dbTimeline.
+    private final Buffer[] dbBuffer = new Buffer[MAX_DEFERRED_BUFFER_FREES];
+    private final long[] dbTimeline = new long[MAX_DEFERRED_BUFFER_FREES];
+    private int dbCount = 0;
+
+    // Dormant (evicted / not-yet-resident) section layers: keep the latest vertex slice so sections
+    // re-entering RT radius are re-queued without a chunk rebuild. SoA, grown only on demand.
+    private final Long2IntOpenHashMap keyToDormant = new Long2IntOpenHashMap(DORMANT_INITIAL_CAPACITY);
+    private long[] dormantKey = new long[DORMANT_INITIAL_CAPACITY];
+    private long[] dormantVertDevAddr = new long[DORMANT_INITIAL_CAPACITY];
+    private long[] dormantVertBufSize = new long[DORMANT_INITIAL_CAPACITY];
+    private int[] dormantSecX = new int[DORMANT_INITIAL_CAPACITY];
+    private int[] dormantSecY = new int[DORMANT_INITIAL_CAPACITY];
+    private int[] dormantSecZ = new int[DORMANT_INITIAL_CAPACITY];
+    private int[] dormantFirstVert = new int[DORMANT_INITIAL_CAPACITY];
+    private int[] dormantVertCount = new int[DORMANT_INITIAL_CAPACITY];
+    private byte[] dormantFlags = new byte[DORMANT_INITIAL_CAPACITY];
+    private int dormantCount = 0;
 
     // Deferred async AS destroy ring
     private final long[] ddTimeline = new long[MAX_ASYNC_DEFERRED_DESTROYS];
@@ -194,6 +256,7 @@ public final class SectionBlasPool {
     private final int[] entrySecY = new int[MAX_ENTRIES];
     private final int[] entrySecZ = new int[MAX_ENTRIES];
     private final int[] entrySlot = new int[MAX_ENTRIES];
+    private final byte[] entryMetaFlags = new byte[MAX_ENTRIES];
 
     private final long[] entryAsHandle = new long[MAX_ENTRIES];
     private final long[] entryAsDevAddr = new long[MAX_ENTRIES];
@@ -212,6 +275,7 @@ public final class SectionBlasPool {
     private final long[] pendingNewTimeline = new long[MAX_ENTRIES];
     private final long[] pendingNewGen = new long[MAX_ENTRIES];
     private final int[] pendingPromoteList = new int[MAX_ENTRIES];
+    private final boolean[] entryInPromoteList = new boolean[MAX_ENTRIES];
     private int pendingPromoteCount = 0;
 
     private final long[] pendingVertDevAddr = new long[MAX_ENTRIES];
@@ -222,6 +286,7 @@ public final class SectionBlasPool {
     private final boolean[] entryActive = new boolean[MAX_ENTRIES];
     private final boolean[] entryQueuedDirty = new boolean[MAX_ENTRIES];
     private final int[] entryActiveListPos = new int[MAX_ENTRIES];
+    private final int[] entryDirtyPos = new int[MAX_ENTRIES];
 
     private final int[] freeEntries = new int[MAX_ENTRIES];
     private int freeEntryTop = 0;
@@ -260,7 +325,12 @@ public final class SectionBlasPool {
 
     public SectionBlasPool() {
         this.keyToEntry.defaultReturnValue(INVALID_ENTRY);
+        this.keyToDormant.defaultReturnValue(-1);
         resetEntryArrays();
+    }
+
+    public void setSlotHost(SlotHost host) {
+        this.slotHost = host;
     }
 
     public static long packKey(int areaIndex, int inAreaIndex, int layer) {
@@ -314,6 +384,9 @@ public final class SectionBlasPool {
             pollAsyncTimeline();
             drainAsyncDeferredDestroys();
         }
+        // Compute queue is idle (or never used): every deferred buffer can follow the graphics frame ring.
+        flushAllDeferredBufferFrees();
+        clearDormant();
         for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
             if (this.ddActive[i]) {
                 scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
@@ -349,15 +422,19 @@ public final class SectionBlasPool {
         this.keyToEntry.clear();
         resetEntryArrays();
         this.lastCamSecValid = false;
+        this.residencyValid = false;
         this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
         this.latestInRadiusFirstBuildTimeline = 0L;
         this.blasChangeGen++;
     }
 
     /**
-     * Enqueues or updates a section layer BLAS build.
+     * Enqueues or updates a section layer BLAS build. Sections beyond
+     * {@code RT_RADIUS_CHUNKS + EVICT_MARGIN_CHUNKS} (or arriving while {@link #MAX_ENTRIES} is
+     * saturated) are parked in the dormant table and re-queued by {@link #updateResidency()}.
      *
-     * @return the assigned {@link SectionVertexMetaBuffer} slot or entry index
+     * @param metaFlags {@link SectionVertexMetaBuffer} flags written for the assigned slot
+     * @return the assigned {@link SectionVertexMetaBuffer} slot, or {@code -1}
      */
     public int enqueueBuild(
             int areaIndex,
@@ -366,11 +443,11 @@ public final class SectionBlasPool {
             int secY,
             int secZ,
             int layer,
-            int slot,
             long vertDevAddr,
             long vertBufSize,
             int firstVert,
-            int vertCount
+            int vertCount,
+            int metaFlags
     ) {
         if (!this.initialized || vertDevAddr == 0L || vertCount < 4 || (vertCount & 3) != 0) {
             return INVALID_ENTRY;
@@ -378,42 +455,58 @@ public final class SectionBlasPool {
         long key = packKey(areaIndex, inAreaIndex, layer);
         int e = this.keyToEntry.get(key);
         if (e == INVALID_ENTRY) {
-            if (this.freeEntryTop == 0) {
+            if (isSectionBeyondEvictRadius(secX, secZ) || this.freeEntryTop == 0) {
+                storeDormant(key, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, metaFlags);
                 return INVALID_ENTRY;
             }
-            e = this.freeEntries[--this.freeEntryTop];
-            this.keyToEntry.put(key, e);
-            this.entryKey[e] = key;
-            this.entryAreaIndex[e] = areaIndex;
-            this.entryInAreaIndex[e] = inAreaIndex;
-            this.entryLayer[e] = layer;
-            this.entrySlot[e] = slot;
-            this.entryActive[e] = true;
-            this.entryActiveListPos[e] = this.activeEntryCount;
-            this.activeEntries[this.activeEntryCount++] = e;
-            this.entryAsHandle[e] = VK_NULL_HANDLE;
-            this.entryAsDevAddr[e] = 0L;
-            this.entryPageIdx[e] = -1;
-            this.entryReadyTimeline[e] = 0L;
-            this.pendingNewHandle[e] = VK_NULL_HANDLE;
-        } else if (slot >= 0) {
+            removeDormant(key);
+            e = activateEntry(key, areaIndex, inAreaIndex, layer);
+        }
+        return assignSlotAndQueue(e, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, metaFlags);
+    }
+
+    private int activateEntry(long key, int areaIndex, int inAreaIndex, int layer) {
+        int e = this.freeEntries[--this.freeEntryTop];
+        this.keyToEntry.put(key, e);
+        this.entryKey[e] = key;
+        this.entryAreaIndex[e] = areaIndex;
+        this.entryInAreaIndex[e] = inAreaIndex;
+        this.entryLayer[e] = layer;
+        this.entrySlot[e] = -1;
+        this.entryActive[e] = true;
+        this.entryActiveListPos[e] = this.activeEntryCount;
+        this.activeEntries[this.activeEntryCount++] = e;
+        this.entryAsHandle[e] = VK_NULL_HANDLE;
+        this.entryAsDevAddr[e] = 0L;
+        this.entryPageIdx[e] = -1;
+        this.entryReadyTimeline[e] = 0L;
+        this.pendingNewHandle[e] = VK_NULL_HANDLE;
+        return e;
+    }
+
+    private int assignSlotAndQueue(int e, int secX, int secY, int secZ, long vertDevAddr, long vertBufSize,
+                                   int firstVert, int vertCount, int metaFlags) {
+        int slot = this.entrySlot[e];
+        if (slot < 0 && this.slotHost != null) {
+            slot = this.slotHost.acquireSlot();
             this.entrySlot[e] = slot;
         }
-
         this.entrySecX[e] = secX;
         this.entrySecY[e] = secY;
         this.entrySecZ[e] = secZ;
+        this.entryMetaFlags[e] = (byte) metaFlags;
         this.pendingVertDevAddr[e] = vertDevAddr;
         this.pendingVertBufSize[e] = vertBufSize;
         this.pendingFirstVert[e] = firstVert;
         this.pendingVertCount[e] = vertCount;
         this.entryGen[e]++;
 
-        if (!this.entryQueuedDirty[e]) {
-            this.entryQueuedDirty[e] = true;
-            this.dirtyEntries[this.dirtyCount++] = e;
+        markEntryDirty(e);
+        if (slot >= 0 && this.slotHost != null) {
+            this.slotHost.writeSlot(slot, this.entryAreaIndex[e], this.entryLayer[e], vertDevAddr, firstVert,
+                    metaFlags, secX, secY, secZ);
         }
-        return e;
+        return slot;
     }
 
     public int getSlotForKey(int areaIndex, int inAreaIndex, int layer) {
@@ -425,11 +518,20 @@ public final class SectionBlasPool {
         if (newVertDevAddr == 0L) {
             return;
         }
-        for (int i = 0; i < this.dirtyCount; i++) {
-            int e = this.dirtyEntries[i];
-            if (this.entryActive[e] && this.entryAreaIndex[e] == areaIndex && this.entryLayer[e] == layer) {
+        // Update ALL active entries (not only dirty ones): pending* is the source of truth when an entry is
+        // evicted to the dormant table, so it must never keep the retired AreaBuffer address.
+        for (int i = 0; i < this.activeEntryCount; i++) {
+            int e = this.activeEntries[i];
+            if (this.entryAreaIndex[e] == areaIndex && this.entryLayer[e] == layer) {
                 this.pendingVertDevAddr[e] = newVertDevAddr;
                 this.pendingVertBufSize[e] = newVertBufSize;
+            }
+        }
+        for (int d = 0; d < this.dormantCount; d++) {
+            long key = this.dormantKey[d];
+            if (unpackKeyArea(key) == areaIndex && unpackKeyLayer(key) == layer) {
+                this.dormantVertDevAddr[d] = newVertDevAddr;
+                this.dormantVertBufSize[d] = newVertBufSize;
             }
         }
     }
@@ -438,11 +540,17 @@ public final class SectionBlasPool {
         if (newVertDevAddr == 0L) {
             return;
         }
-        for (int i = 0; i < this.dirtyCount; i++) {
-            int e = this.dirtyEntries[i];
-            if (this.entryActive[e] && this.entryLayer[e] == layer) {
+        for (int i = 0; i < this.activeEntryCount; i++) {
+            int e = this.activeEntries[i];
+            if (this.entryLayer[e] == layer) {
                 this.pendingVertDevAddr[e] = newVertDevAddr;
                 this.pendingVertBufSize[e] = newVertBufSize;
+            }
+        }
+        for (int d = 0; d < this.dormantCount; d++) {
+            if (unpackKeyLayer(this.dormantKey[d]) == layer) {
+                this.dormantVertDevAddr[d] = newVertDevAddr;
+                this.dormantVertBufSize[d] = newVertBufSize;
             }
         }
     }
@@ -452,6 +560,7 @@ public final class SectionBlasPool {
      */
     public int removeEntry(int areaIndex, int inAreaIndex, int layer) {
         long key = packKey(areaIndex, inAreaIndex, layer);
+        removeDormant(key);
         int e = this.keyToEntry.remove(key);
         if (e == INVALID_ENTRY) {
             return -1;
@@ -462,6 +571,11 @@ public final class SectionBlasPool {
     }
 
     public void removeAreaEntries(int areaIndex, java.util.function.IntConsumer freedSlotCallback) {
+        for (int d = this.dormantCount - 1; d >= 0; d--) {
+            if (unpackKeyArea(this.dormantKey[d]) == areaIndex) {
+                removeDormantAt(d);
+            }
+        }
         int count = 0;
         for (int i = 0; i < this.activeEntryCount; i++) {
             int e = this.activeEntries[i];
@@ -499,6 +613,12 @@ public final class SectionBlasPool {
             pollAsyncTimeline();
             promoteCompletedAsyncBuilds();
             drainAsyncDeferredDestroys();
+            drainDeferredBufferFrees();
+        }
+
+        updateResidency();
+        if ((this.frameCounter % PAGE_RECLAIM_INTERVAL_FRAMES) == 0L) {
+            reclaimEmptyPages();
         }
 
         if (!DeviceManager.rtCapabilities.snormVertexSupported()) {
@@ -582,6 +702,82 @@ public final class SectionBlasPool {
         return this.blasChangeGen;
     }
 
+    public int getDormantEntryCount() {
+        return this.dormantCount;
+    }
+
+    public int getActivePageCount() {
+        int n = 0;
+        for (int i = 0; i < this.pageCount; i++) {
+            if (this.pages[i] != null) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Retires a buffer that async compute BLAS builds may still be reading (e.g., a reallocated or
+     * released terrain {@code AreaBuffer}, or a grown scratch buffer). When async compute is in flight,
+     * queues the buffer behind the latest submitted compute timeline value and forwards it to
+     * {@link Buffer#scheduleFree()} only after the compute queue has moved past that epoch.
+     */
+    public void deferBufferFree(Buffer buffer) {
+        deferBufferFree(buffer, this.lastSubmittedTimelineValue);
+    }
+
+    private void deferBufferFree(Buffer buffer, long requiredTimeline) {
+        if (buffer == null) {
+            return;
+        }
+        if (!this.asyncEnabled || requiredTimeline <= this.completedTimelineValue) {
+            buffer.scheduleFree();
+            return;
+        }
+        if (this.dbCount >= MAX_DEFERRED_BUFFER_FREES) {
+            waitAsyncQueueIdle();
+            pollAsyncTimeline();
+            drainDeferredBufferFrees();
+            if (requiredTimeline <= this.completedTimelineValue || this.dbCount >= MAX_DEFERRED_BUFFER_FREES) {
+                buffer.scheduleFree();
+                return;
+            }
+        }
+        this.dbBuffer[this.dbCount] = buffer;
+        this.dbTimeline[this.dbCount] = requiredTimeline;
+        this.dbCount++;
+    }
+
+    private void drainDeferredBufferFrees() {
+        int i = 0;
+        while (i < this.dbCount) {
+            if (this.dbTimeline[i] <= this.completedTimelineValue) {
+                Buffer buf = this.dbBuffer[i];
+                int last = --this.dbCount;
+                this.dbBuffer[i] = this.dbBuffer[last];
+                this.dbTimeline[i] = this.dbTimeline[last];
+                this.dbBuffer[last] = null;
+                this.dbTimeline[last] = 0L;
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            } else {
+                i++;
+            }
+        }
+    }
+
+    private void flushAllDeferredBufferFrees() {
+        for (int i = 0; i < this.dbCount; i++) {
+            if (this.dbBuffer[i] != null) {
+                this.dbBuffer[i].scheduleFree();
+                this.dbBuffer[i] = null;
+            }
+            this.dbTimeline[i] = 0L;
+        }
+        this.dbCount = 0;
+    }
+
     public void cleanUp() {
         if (this.asyncEnabled) {
             waitAsyncQueueIdle();
@@ -629,6 +825,8 @@ public final class SectionBlasPool {
             this.scratchBuffer = null;
         }
         this.scratchSize = 0L;
+        flushAllDeferredBufferFrees();
+        clearDormant();
 
         this.keyToEntry.clear();
         resetEntryArrays();
@@ -638,6 +836,8 @@ public final class SectionBlasPool {
         this.lastSubmittedTimelineValue = 0L;
         this.asyncEnabled = false;
         this.lastCamSecValid = false;
+        this.residencyValid = false;
+        this.lastResidencyRadius = -1;
         this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
         this.latestInRadiusFirstBuildTimeline = 0L;
         this.blasChangeGen++;
@@ -655,16 +855,30 @@ public final class SectionBlasPool {
             // Re-queue selected builds so they run once compute queue catches up.
             for (int i = 0; i < buildCount; i++) {
                 int e = this.selectedBuildIndices[i];
-                if (this.entryActive[e] && !this.entryQueuedDirty[e] && this.dirtyCount < this.dirtyEntries.length) {
-                    this.entryQueuedDirty[e] = true;
-                    this.dirtyEntries[this.dirtyCount++] = e;
+                if (this.entryActive[e]) {
+                    markEntryDirty(e);
                 }
             }
             return;
         }
 
-        // Ensure TransferQueue vertex/index uploads have completed before async compute queue reads them.
-        Synchronization.INSTANCE.waitFences();
+        // F-02: GPU-wait on TransferQueue vertex/index uploads via the Vulkan 1.2 upload timeline
+        // semaphore instead of a CPU Synchronization.INSTANCE.waitFences() stall.
+        long waitUploadSem = VK_NULL_HANDLE;
+        long waitUploadVal = 0L;
+        if (this.uploadTimelineSemaphore != VK_NULL_HANDLE && UploadManager.INSTANCE != null) {
+            if (UploadManager.INSTANCE.hasPendingUploads()) {
+                UploadManager.INSTANCE.flushForAsyncCompute();
+            }
+            if (UploadManager.INSTANCE.getRtUploadTimeline() == this.uploadTimelineSemaphore) {
+                waitUploadVal = UploadManager.INSTANCE.getRtUploadTimelineValue();
+                if (waitUploadVal > 0L) {
+                    waitUploadSem = this.uploadTimelineSemaphore;
+                }
+            }
+        } else {
+            Synchronization.INSTANCE.waitFences();
+        }
 
         VkCommandBuffer cmd = this.asyncCmdBuffers[slot];
         long fence = this.asyncFences[slot];
@@ -691,6 +905,13 @@ public final class SectionBlasPool {
                     .pNext(timelineInfo.address())
                     .pCommandBuffers(stack.pointers(cmd))
                     .pSignalSemaphores(stack.longs(this.timelineSemaphore));
+
+            if (waitUploadSem != VK_NULL_HANDLE) {
+                timelineInfo.pWaitSemaphoreValues(stack.longs(waitUploadVal));
+                submitInfo.waitSemaphoreCount(1)
+                        .pWaitSemaphores(stack.longs(waitUploadSem))
+                        .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR));
+            }
 
             ComputeQueue computeQueue = DeviceManager.getComputeQueue();
             int res = vkQueueSubmit(computeQueue.vkQueue(), submitInfo, fence);
@@ -887,7 +1108,7 @@ public final class SectionBlasPool {
                             RtBufferUtil.barrierAsBuildToCompaction(stack, cmd);
                             batchLen = 0;
                         }
-                        growScratchBuffer(Math.max(this.scratchSize * 2L, scratchReqSize + scratchAlign));
+                        growScratchBuffer(Math.max(this.scratchSize * 2L, scratchReqSize + scratchAlign), timelineValue);
                         scratchBaseAddr = this.scratchBuffer.getDeviceAddress();
                         scratchEndAddr = scratchBaseAddr + this.scratchSize;
                         scratchCursor = 0L;
@@ -1159,8 +1380,7 @@ public final class SectionBlasPool {
         while (i < this.dirtyCount) {
             int e = this.dirtyEntries[i];
             if (!this.entryActive[e]) {
-                this.entryQueuedDirty[e] = false;
-                this.dirtyEntries[i] = this.dirtyEntries[--this.dirtyCount];
+                unmarkEntryDirty(e);
                 continue;
             }
             int dSecX = this.entrySecX[e] - camSecX;
@@ -1195,20 +1415,33 @@ public final class SectionBlasPool {
             i++;
         }
 
-        // Remove selected entries from dirty queue
+        // Remove selected entries from dirty queue in O(1) each
         for (int s = 0; s < selected; s++) {
-            int e = this.selectedBuildIndices[s];
-            this.entryQueuedDirty[e] = false;
+            unmarkEntryDirty(this.selectedBuildIndices[s]);
         }
-        int write = 0;
-        for (int r = 0; r < this.dirtyCount; r++) {
-            int e = this.dirtyEntries[r];
-            if (this.entryQueuedDirty[e]) {
-                this.dirtyEntries[write++] = e;
-            }
-        }
-        this.dirtyCount = write;
         return selected;
+    }
+
+    private void markEntryDirty(int e) {
+        if (!this.entryQueuedDirty[e]) {
+            this.entryQueuedDirty[e] = true;
+            this.entryDirtyPos[e] = this.dirtyCount;
+            this.dirtyEntries[this.dirtyCount++] = e;
+        }
+    }
+
+    private void unmarkEntryDirty(int e) {
+        if (!this.entryQueuedDirty[e]) {
+            return;
+        }
+        this.entryQueuedDirty[e] = false;
+        int pos = this.entryDirtyPos[e];
+        int last = this.dirtyEntries[--this.dirtyCount];
+        if (pos < this.dirtyCount) {
+            this.dirtyEntries[pos] = last;
+            this.entryDirtyPos[last] = pos;
+        }
+        this.entryDirtyPos[e] = -1;
     }
 
     private void replacePendingNewAs(
@@ -1229,7 +1462,9 @@ public final class SectionBlasPool {
                     this.pendingNewSize[e],
                     this.pendingNewTimeline[e]
             );
-        } else {
+        }
+        if (!this.entryInPromoteList[e]) {
+            this.entryInPromoteList[e] = true;
             this.pendingPromoteList[this.pendingPromoteCount++] = e;
         }
         this.pendingNewHandle[e] = handle;
@@ -1247,6 +1482,7 @@ public final class SectionBlasPool {
         for (int i = 0; i < this.pendingPromoteCount; i++) {
             int e = this.pendingPromoteList[i];
             if (this.pendingNewHandle[e] == VK_NULL_HANDLE) {
+                this.entryInPromoteList[e] = false;
                 continue;
             }
             if (!this.entryActive[e]) {
@@ -1258,6 +1494,7 @@ public final class SectionBlasPool {
                         this.pendingNewTimeline[e]
                 );
                 this.pendingNewHandle[e] = VK_NULL_HANDLE;
+                this.entryInPromoteList[e] = false;
                 continue;
             }
             if (this.pendingNewTimeline[e] <= this.completedTimelineValue) {
@@ -1277,6 +1514,7 @@ public final class SectionBlasPool {
                 this.entryAsSize[e] = this.pendingNewSize[e];
                 this.entryReadyTimeline[e] = this.pendingNewTimeline[e];
                 this.pendingNewHandle[e] = VK_NULL_HANDLE;
+                this.entryInPromoteList[e] = false;
                 if (isEntryInLastCamRadius(e)) {
                     promotedInRadius = true;
                 }
@@ -1294,6 +1532,7 @@ public final class SectionBlasPool {
         if (!this.entryActive[e]) {
             return;
         }
+        unmarkEntryDirty(e);
         boolean hasPendingNew = this.pendingNewHandle[e] != VK_NULL_HANDLE;
         boolean hadAs = (this.entryAsHandle[e] != VK_NULL_HANDLE) || hasPendingNew;
         long safeTimeline = 0L;
@@ -1314,7 +1553,6 @@ public final class SectionBlasPool {
             this.pendingNewHandle[e] = VK_NULL_HANDLE;
         }
         this.entryActive[e] = false;
-        this.entryQueuedDirty[e] = false;
         this.entryAsHandle[e] = VK_NULL_HANDLE;
         this.entryAsDevAddr[e] = 0L;
         this.entryPageIdx[e] = -1;
@@ -1378,12 +1616,17 @@ public final class SectionBlasPool {
             return;
         }
         int expectedEpoch = this.epoch;
+        AsPage expectedPage = (pageIdx >= 0 && pageIdx < MAX_PAGES) ? this.pages[pageIdx] : null;
         MemoryManager.getInstance().addFrameOp(() -> {
             if (DeviceManager.vkDevice != null) {
                 vkDestroyAccelerationStructureKHR(DeviceManager.vkDevice, handle, null);
             }
-            if (this.epoch == expectedEpoch && pageIdx >= 0 && pageIdx < this.pageCount && this.pages[pageIdx] != null) {
-                this.pages[pageIdx].free(offset, size);
+            if (this.epoch == expectedEpoch
+                    && expectedPage != null
+                    && pageIdx >= 0
+                    && pageIdx < MAX_PAGES
+                    && this.pages[pageIdx] == expectedPage) {
+                expectedPage.free(offset, size);
             }
         });
     }
@@ -1425,28 +1668,70 @@ public final class SectionBlasPool {
     }
 
     private long allocAsSlice(long reqSize) {
+        int freeSlot = -1;
         for (int i = 0; i < this.pageCount; i++) {
-            long offset = this.pages[i].alloc(reqSize);
+            AsPage existing = this.pages[i];
+            if (existing == null) {
+                if (freeSlot < 0) {
+                    freeSlot = i;
+                }
+                continue;
+            }
+            long offset = existing.alloc(reqSize);
             if (offset >= 0L) {
                 return packPageAlloc(i, offset);
             }
         }
-        if (this.pageCount >= MAX_PAGES) {
-            return -1L;
+        if (freeSlot < 0) {
+            if (this.pageCount >= MAX_PAGES) {
+                return -1L;
+            }
+            freeSlot = this.pageCount++;
         }
         long pageSize = Math.max(PAGE_SIZE, RtBufferUtil.alignUp(reqSize, AS_ALIGNMENT));
         Buffer buf = RtBufferUtil.createRtBuffer(
-                "Hybrid RtBlasPage_" + this.pageCount,
+                "Hybrid RtBlasPage_" + freeSlot,
                 pageSize,
                 AS_STORAGE_USAGE,
                 MemoryTypes.GPU_MEM,
                 this.concurrentSharing
         );
         AsPage page = new AsPage(buf, pageSize);
-        int idx = this.pageCount++;
-        this.pages[idx] = page;
+        this.pages[freeSlot] = page;
         long offset = page.alloc(reqSize);
-        return offset >= 0L ? packPageAlloc(idx, offset) : -1L;
+        return offset >= 0L ? packPageAlloc(freeSlot, offset) : -1L;
+    }
+
+    /**
+     * F-05: Reclaims completely empty 32 MiB BLAS storage pages while retaining {@link #WARM_PAGES}
+     * empty pages as warm hysteresis. Because {@link AsPage#free} only runs after the AS handle has
+     * been destroyed via {@code vkDestroyAccelerationStructureKHR}, an empty page has zero live AS
+     * handles; its backing {@link Buffer} is still retired through {@link #deferBufferFree(Buffer)}
+     * so both async compute and graphics frame rings finish before VMA frees it.
+     */
+    private void reclaimEmptyPages() {
+        int emptyCount = 0;
+        for (int i = 0; i < this.pageCount; i++) {
+            AsPage page = this.pages[i];
+            if (page != null && page.isEmpty()) {
+                emptyCount++;
+            }
+        }
+        if (emptyCount <= WARM_PAGES) {
+            return;
+        }
+        int toReclaim = Math.min(emptyCount - WARM_PAGES, MAX_PAGE_RECLAIMS_PER_PASS);
+        for (int i = this.pageCount - 1; i >= 0 && toReclaim > 0; i--) {
+            AsPage page = this.pages[i];
+            if (page != null && page.isEmpty()) {
+                this.pages[i] = null;
+                deferBufferFree(page.buffer);
+                toReclaim--;
+            }
+        }
+        while (this.pageCount > 0 && this.pages[this.pageCount - 1] == null) {
+            this.pageCount--;
+        }
     }
 
     private static long packPageAlloc(int pageIdx, long offset) {
@@ -1461,10 +1746,11 @@ public final class SectionBlasPool {
         return packed & 0x0000FFFFFFFFFFFFL;
     }
 
-    private void growScratchBuffer(long newSize) {
+    private void growScratchBuffer(long newSize, long activeTimeline) {
         long aligned = RtBufferUtil.alignUp(newSize, Math.max(AS_ALIGNMENT, DeviceManager.rtCapabilities.minScratchOffsetAlignment()));
         if (this.scratchBuffer != null) {
-            this.scratchBuffer.scheduleFree();
+            long gate = Math.max(activeTimeline, this.lastSubmittedTimelineValue);
+            deferBufferFree(this.scratchBuffer, gate);
         }
         this.scratchBuffer = RtBufferUtil.createRtBuffer(
                 "Hybrid RtBlasScratch",
@@ -1556,12 +1842,215 @@ public final class SectionBlasPool {
             this.nextTimelineValue = 1L;
             this.lastSubmittedTimelineValue = 0L;
             this.completedTimelineValue = 0L;
+
+            Vulkan.checkResult(vkCreateSemaphore(DeviceManager.vkDevice, semInfo, null, pSem),
+                    "Failed to create async RT upload timeline semaphore");
+            this.uploadTimelineSemaphore = pSem.get(0);
+            if (UploadManager.INSTANCE != null) {
+                UploadManager.INSTANCE.setRtUploadTimeline(this.uploadTimelineSemaphore);
+            }
         }
     }
 
     private static int getMaxRadiusSq() {
         int r = HybridConfig.RT_RADIUS_CHUNKS + 1;
         return r * r;
+    }
+
+    private static int getEvictRadiusSq() {
+        int r = HybridConfig.RT_RADIUS_CHUNKS + EVICT_MARGIN_CHUNKS;
+        return r * r;
+    }
+
+    private static int getRestoreRadiusSq() {
+        int r = HybridConfig.RT_RADIUS_CHUNKS + RESTORE_MARGIN_CHUNKS;
+        return r * r;
+    }
+
+    private static int unpackKeyArea(long key) {
+        return (int) (key >>> 20);
+    }
+
+    private static int unpackKeyInArea(long key) {
+        return (int) ((key >>> 4) & 0xFFFFL);
+    }
+
+    private static int unpackKeyLayer(long key) {
+        return (int) (key & 0xFL);
+    }
+
+    private boolean isSectionBeyondEvictRadius(int secX, int secZ) {
+        if (!this.lastCamSecValid) {
+            return false;
+        }
+        int dx = secX - this.lastCamSecX;
+        int dz = secZ - this.lastCamSecZ;
+        return dx * dx + dz * dz > getEvictRadiusSq();
+    }
+
+    /**
+     * F-10: Evicts active BLAS + meta entries beyond {@code RT_RADIUS_CHUNKS + 3} into the dormant
+     * table (freeing BLAS VRAM and {@link SectionVertexMetaBuffer} slots so {@link #MAX_ENTRIES} never
+     * saturates at RD=32) and restores dormant sections re-entering {@code RT_RADIUS_CHUNKS + 2}.
+     */
+    private void updateResidency() {
+        if (!this.lastCamSecValid) {
+            return;
+        }
+        int rtRadius = HybridConfig.RT_RADIUS_CHUNKS;
+        boolean camMoved = !this.residencyValid
+                || this.lastCamSecX != this.residencyCamSecX
+                || this.lastCamSecZ != this.residencyCamSecZ
+                || rtRadius != this.lastResidencyRadius;
+        boolean retryRestore = !camMoved
+                && this.dormantCount > 0
+                && this.freeEntryTop > 0
+                && (this.frameCounter - this.lastResidencyFrame) >= RESIDENCY_RETRY_FRAMES;
+        if (!camMoved && !retryRestore) {
+            return;
+        }
+        this.residencyValid = true;
+        this.residencyCamSecX = this.lastCamSecX;
+        this.residencyCamSecZ = this.lastCamSecZ;
+        this.lastResidencyRadius = rtRadius;
+        this.lastResidencyFrame = this.frameCounter;
+
+        int evictRadSq = getEvictRadiusSq();
+        for (int i = this.activeEntryCount - 1; i >= 0; i--) {
+            int e = this.activeEntries[i];
+            int dx = this.entrySecX[e] - this.lastCamSecX;
+            int dz = this.entrySecZ[e] - this.lastCamSecZ;
+            if (dx * dx + dz * dz > evictRadSq) {
+                long key = this.entryKey[e];
+                long vAddr = this.pendingVertDevAddr[e];
+                int vCount = this.pendingVertCount[e];
+                if (vAddr != 0L && vCount >= 4) {
+                    storeDormant(
+                            key,
+                            this.entrySecX[e],
+                            this.entrySecY[e],
+                            this.entrySecZ[e],
+                            vAddr,
+                            this.pendingVertBufSize[e],
+                            this.pendingFirstVert[e],
+                            vCount,
+                            this.entryMetaFlags[e] & 0xFF
+                    );
+                }
+                this.keyToEntry.remove(key);
+                int freedSlot = this.entrySlot[e];
+                deactivateEntry(e);
+                if (this.slotHost != null && freedSlot >= 0) {
+                    this.slotHost.releaseSlot(freedSlot);
+                }
+            }
+        }
+
+        if (this.dormantCount == 0 || this.freeEntryTop == 0) {
+            return;
+        }
+        int restoreRadSq = getRestoreRadiusSq();
+        for (int d = this.dormantCount - 1; d >= 0 && this.freeEntryTop > 0; d--) {
+            int dx = this.dormantSecX[d] - this.lastCamSecX;
+            int dz = this.dormantSecZ[d] - this.lastCamSecZ;
+            if (dx * dx + dz * dz <= restoreRadSq) {
+                long key = this.dormantKey[d];
+                int secX = this.dormantSecX[d];
+                int secY = this.dormantSecY[d];
+                int secZ = this.dormantSecZ[d];
+                long vAddr = this.dormantVertDevAddr[d];
+                long vBufSize = this.dormantVertBufSize[d];
+                int firstVert = this.dormantFirstVert[d];
+                int vCount = this.dormantVertCount[d];
+                int flags = this.dormantFlags[d] & 0xFF;
+                removeDormantAt(d);
+                if (vAddr == 0L || vCount < 4) {
+                    continue;
+                }
+                int areaIndex = unpackKeyArea(key);
+                int inAreaIndex = unpackKeyInArea(key);
+                int layer = unpackKeyLayer(key);
+                int e = activateEntry(key, areaIndex, inAreaIndex, layer);
+                assignSlotAndQueue(e, secX, secY, secZ, vAddr, vBufSize, firstVert, vCount, flags);
+            }
+        }
+    }
+
+    private void storeDormant(long key, int secX, int secY, int secZ, long vertDevAddr, long vertBufSize,
+                              int firstVert, int vertCount, int flags) {
+        int d = this.keyToDormant.get(key);
+        if (d < 0) {
+            if (this.dormantCount == this.dormantKey.length) {
+                if (!growDormantArrays()) {
+                    if (!this.loggedDormantFull) {
+                        Initializer.LOGGER.warn("[SectionBlasPool] Dormant section table reached cap ({})", DORMANT_MAX_CAPACITY);
+                        this.loggedDormantFull = true;
+                    }
+                    return;
+                }
+            }
+            d = this.dormantCount++;
+            this.keyToDormant.put(key, d);
+            this.dormantKey[d] = key;
+        }
+        this.dormantSecX[d] = secX;
+        this.dormantSecY[d] = secY;
+        this.dormantSecZ[d] = secZ;
+        this.dormantVertDevAddr[d] = vertDevAddr;
+        this.dormantVertBufSize[d] = vertBufSize;
+        this.dormantFirstVert[d] = firstVert;
+        this.dormantVertCount[d] = vertCount;
+        this.dormantFlags[d] = (byte) flags;
+    }
+
+    private boolean growDormantArrays() {
+        int cur = this.dormantKey.length;
+        if (cur >= DORMANT_MAX_CAPACITY) {
+            return false;
+        }
+        int next = Math.min(DORMANT_MAX_CAPACITY, cur << 1);
+        this.dormantKey = Arrays.copyOf(this.dormantKey, next);
+        this.dormantVertDevAddr = Arrays.copyOf(this.dormantVertDevAddr, next);
+        this.dormantVertBufSize = Arrays.copyOf(this.dormantVertBufSize, next);
+        this.dormantSecX = Arrays.copyOf(this.dormantSecX, next);
+        this.dormantSecY = Arrays.copyOf(this.dormantSecY, next);
+        this.dormantSecZ = Arrays.copyOf(this.dormantSecZ, next);
+        this.dormantFirstVert = Arrays.copyOf(this.dormantFirstVert, next);
+        this.dormantVertCount = Arrays.copyOf(this.dormantVertCount, next);
+        this.dormantFlags = Arrays.copyOf(this.dormantFlags, next);
+        return true;
+    }
+
+    private void removeDormant(long key) {
+        int d = this.keyToDormant.get(key);
+        if (d >= 0) {
+            removeDormantAt(d);
+        }
+    }
+
+    private void removeDormantAt(int d) {
+        long removedKey = this.dormantKey[d];
+        this.keyToDormant.remove(removedKey);
+        int last = --this.dormantCount;
+        if (d < last) {
+            long movedKey = this.dormantKey[last];
+            this.dormantKey[d] = movedKey;
+            this.dormantVertDevAddr[d] = this.dormantVertDevAddr[last];
+            this.dormantVertBufSize[d] = this.dormantVertBufSize[last];
+            this.dormantSecX[d] = this.dormantSecX[last];
+            this.dormantSecY[d] = this.dormantSecY[last];
+            this.dormantSecZ[d] = this.dormantSecZ[last];
+            this.dormantFirstVert[d] = this.dormantFirstVert[last];
+            this.dormantVertCount[d] = this.dormantVertCount[last];
+            this.dormantFlags[d] = this.dormantFlags[last];
+            this.keyToDormant.put(movedKey, d);
+        }
+    }
+
+    private void clearDormant() {
+        this.keyToDormant.clear();
+        this.dormantCount = 0;
+        this.loggedDormantFull = false;
     }
 
     private boolean isEntryInLastCamRadius(int e) {
@@ -1627,12 +2116,26 @@ public final class SectionBlasPool {
             vkDestroySemaphore(DeviceManager.vkDevice, this.timelineSemaphore, null);
             this.timelineSemaphore = VK_NULL_HANDLE;
         }
+        if (this.uploadTimelineSemaphore != VK_NULL_HANDLE) {
+            if (UploadManager.INSTANCE != null
+                    && UploadManager.INSTANCE.getRtUploadTimeline() == this.uploadTimelineSemaphore) {
+                UploadManager.INSTANCE.setRtUploadTimeline(VK_NULL_HANDLE);
+            }
+            var transferQueue = DeviceManager.getTransferQueue();
+            if (transferQueue != null && transferQueue.vkQueue() != null) {
+                transferQueue.waitIdle();
+            }
+            vkDestroySemaphore(DeviceManager.vkDevice, this.uploadTimelineSemaphore, null);
+            this.uploadTimelineSemaphore = VK_NULL_HANDLE;
+        }
         this.lastSubmittedTimelineValue = 0L;
     }
 
     private void resetEntryArrays() {
         Arrays.fill(this.entryActive, false);
         Arrays.fill(this.entryQueuedDirty, false);
+        Arrays.fill(this.entryDirtyPos, -1);
+        Arrays.fill(this.entryInPromoteList, false);
         Arrays.fill(this.entryAsHandle, VK_NULL_HANDLE);
         Arrays.fill(this.entryAsDevAddr, 0L);
         Arrays.fill(this.entryPageIdx, -1);

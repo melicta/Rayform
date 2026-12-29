@@ -12,7 +12,7 @@ import org.lwjgl.system.MemoryUtil;
 import java.nio.ByteBuffer;
 
 public abstract class VTextureSelector {
-    public static final int SIZE = 16;
+    public static final int SIZE = 24;
 
     private static final VulkanImage[] boundTextures = new VulkanImage[SIZE];
 
@@ -49,7 +49,7 @@ public abstract class VTextureSelector {
     }
 
     public static void bindImage(int i, VulkanImage texture, int level) {
-        if (i < 0 || i > 7) {
+        if (i < 0 || i >= SIZE) {
             Initializer.LOGGER.error(String.format("On Texture binding: index %d out of range [0, %d]", i, SIZE - 1));
             return;
         }
@@ -135,6 +135,7 @@ public abstract class VTextureSelector {
         if (activeTexture < 0 || activeTexture >= SIZE) {
             Initializer.LOGGER.error(
                     String.format("On Texture binding: index %d out of range [0, %d]", activeTexture, SIZE - 1));
+            return;
         }
 
         VTextureSelector.activeTexture = activeTexture;

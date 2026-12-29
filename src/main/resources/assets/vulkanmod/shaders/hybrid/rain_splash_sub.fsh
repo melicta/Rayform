@@ -95,15 +95,16 @@ void main() {
     vec3 col;
     vec3 localGlass = vec3(0.95, 0.98, 1.0);
 
+    const vec3 WATER_SIGMA_T = vec3(0.42, 0.09, 0.035);
     if (!isUnderwater) {
-        // Viewed from ABOVE water: Snell transmission + downward/return Beer-Lambert water tint.
+        // Viewed from ABOVE water: Snell transmission + unified Beer-Lambert water absorption.
         float cosSurf = clamp(-viewDir.y, 0.0, 1.0);
         float omc = 1.0 - cosSurf;
         float omc2 = omc * omc;
-        float fresnelSurf = 0.02 + 0.98 * (omc2 * omc2 * omc);
+        float fresnelSurf = 0.02037 + (1.0 - 0.02037) * (omc2 * omc2 * omc);
         float surfTrans = (1.0 - fresnelSurf) * smoothstep(0.06, 0.28, cosSurf);
         float optPath = vDepthBelow / max(cosSurf, 0.25) + vDepthBelow;
-        vec3 waterTint = pow(vec3(0.24, 0.66, 0.94), vec3(optPath * 1.45));
+        vec3 waterTint = exp(-WATER_SIGMA_T * optPath);
 
         alpha = clamp(shape * vCoverage * depthVis * fadeFactor * surfTrans * mix(0.18, 0.26, vIsBubble), 0.0, 0.26);
         col = vAmbLocal * (0.48 + 0.78 * vIsBubble) * mix(localGlass, localGlass * waterTint, 0.35)
@@ -111,7 +112,7 @@ void main() {
     } else {
         // Viewed from UNDERWATER: backlit silver-cyan TIR sheen toward Snell's window.
         float distFade = 1.0 - smoothstep(9.0, 16.0, viewDist);
-        vec3 uwTint = pow(vec3(0.10, 0.56, 0.94), vec3(viewDist * 0.045));
+        vec3 uwTint = exp(-WATER_SIGMA_T * viewDist);
         float snellCos = clamp(dot(viewDir, sunDir), 0.0, 1.0);
         float snell2 = snellCos * snellCos;
         float snell4 = snell2 * snell2;

@@ -1,12 +1,10 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
 
-layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#include "hybrid/light_common.glsl"
 
-struct EmissiveLight {
-    vec4 posAndRadius;
-    vec4 colorAndPower;
-};
+layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout (binding = 0, std430) readonly buffer LightGridParams {
     ivec4 gridOriginCellAndCount;
@@ -26,7 +24,9 @@ const uint CELL_INTS = 16u;
 const uint MAX_CELL_LIGHTS = 15u;
 
 shared vec4 sPosRadius[64];
+shared vec4 sNormalArea[64];
 shared float sEffectivePower[64];
+shared uint sFlags[64];
 shared uint sLightId[64];
 shared uint sHitCount;
 
@@ -51,6 +51,7 @@ void main() {
     vec3 wgMax = wgMin + vec3(8.0);
     vec3 cellMin = vec3(relCell * 2);
     vec3 cellMax = cellMin + vec3(2.0);
+    vec3 cellCenter = cellMin + vec3(1.0);
 
     uint bestIdx[15];
     float bestScore[15];
@@ -68,12 +69,26 @@ void main() {
         int idx = base + localIdx;
         bool inRange = false;
         vec4 pr = vec4(0.0);
+        vec4 na = vec4(0.0);
+        uint flags = 0u;
         if (idx < lightCount) {
             pr = lights[idx].posAndRadius;
             vec3 closestWg = clamp(pr.xyz, wgMin, wgMax);
             vec3 diffWg = pr.xyz - closestWg;
             float r = pr.w;
             inRange = dot(diffWg, diffWg) <= r * r;
+            if (inRange) {
+                na = lights[idx].normalAndArea;
+                flags = lights[idx].tangentExtFlags.w & 0xFFFFu;
+                // Workgroup-level backface cull for PLANAR_ONE_SIDED patches when the entire 8x8x8 AABB
+                // sits strictly behind the emitting plane.
+                if ((flags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u && dot(na.xyz, na.xyz) > 0.25) {
+                    vec3 wgMaxCorner = mix(wgMin, wgMax, greaterThanEqual(na.xyz, vec3(0.0)));
+                    if (dot(wgMaxCorner - pr.xyz, na.xyz) <= 0.001) {
+                        inRange = false;
+                    }
+                }
+            }
         }
 
         uvec4 b = subgroupBallot(inRange);
@@ -91,7 +106,9 @@ void main() {
                 vec4 cp = lights[idx].colorAndPower;
                 float lum = dot(cp.rgb, vec3(0.2126, 0.7152, 0.0722));
                 sPosRadius[slot] = pr;
+                sNormalArea[slot] = na;
                 sEffectivePower[slot] = cp.w * clamp(lum * 2.5, 0.15, 1.5);
+                sFlags[slot] = flags;
                 sLightId[slot] = uint(idx);
             }
         }
@@ -105,9 +122,29 @@ void main() {
             float dist2 = dot(diff, diff);
             float r = pr.w;
             if (dist2 <= r * r) {
+                vec4 na = sNormalArea[j];
+                uint pFlags = sFlags[j];
+                float dirFactor = 1.0;
+                if ((pFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u && dot(na.xyz, na.xyz) > 0.25) {
+                    // Backface-cull when the entire 2x2x2 cell sits strictly behind the patch plane.
+                    vec3 maxCorner = mix(cellMin, cellMax, greaterThanEqual(na.xyz, vec3(0.0)));
+                    if (dot(maxCorner - pr.xyz, na.xyz) <= 0.001) {
+                        continue;
+                    }
+                    vec3 bestPt = mix(cellCenter, maxCorner, 0.5);
+                    vec3 toBest = bestPt - pr.xyz;
+                    float dBest = length(toBest);
+                    dirFactor = (dBest > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, pFlags, toBest / dBest), 0.05) : 1.0;
+                } else if ((pFlags & EMISSIVE_FLAG_DOUBLE_SIDED) != 0u && dot(na.xyz, na.xyz) > 0.25) {
+                    vec3 toCenter = cellCenter - pr.xyz;
+                    float dCenter = length(toCenter);
+                    dirFactor = (dCenter > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, pFlags, toCenter / dCenter), 0.10) : 1.0;
+                }
+
                 float rRatio2 = dist2 / max(r * r, 1.0);
                 float w = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
-                float score = (sEffectivePower[j] / (dist2 + 0.65)) * (w * w);
+                float denom = dist2 + max(na.w * 0.31831, 0.25);
+                float score = (sEffectivePower[j] * dirFactor / denom) * (w * w);
                 if (count < MAX_CELL_LIGHTS) {
                     bestIdx[count] = sLightId[j];
                     bestScore[count] = score;

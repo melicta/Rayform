@@ -507,18 +507,10 @@ public class BlockFogManager {
         for (int i = 0; i < images.length; i++) {
             VulkanImage image = images[i];
             int oldLayout = image.getCurrentLayout();
-            long srcStage;
-            long srcAccess;
-            if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-                srcStage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
-                srcAccess = 0L;
-            } else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL) {
-                srcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-                srcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-            } else {
-                srcStage = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
-                srcAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-            }
+            // PA-03: canonical source scope (SHADER_READ_ONLY includes VERTEX_SHADER for
+            // rain_streak.vsh's blockFogVolume reads) -> no WAR against the reset clear.
+            long srcStage = VulkanImage.srcStageForLayout(oldLayout);
+            long srcAccess = VulkanImage.srcAccessForLayout(oldLayout);
             org.lwjgl.vulkan.VkImageMemoryBarrier2 barrier = barriers.get(i);
             barrier.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR);
             barrier.srcStageMask(srcStage);

@@ -130,7 +130,7 @@ void main() {
                         float candSky = unpackSkyLight(candNm.a);
                         vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
                         vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
-                        vec3 candAlbLin = pow(max(texelFetch(gAlbedo, candPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                        vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                         vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                         float poolBias = 0.0;
                         float roofBlock = 0.0;

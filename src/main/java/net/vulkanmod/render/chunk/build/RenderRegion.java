@@ -1,5 +1,6 @@
 package net.vulkanmod.render.chunk.build;
 
+import net.fabricmc.fabric.api.blockview.v2.FabricBlockView;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -25,7 +26,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.function.Function;
 
-public class RenderRegion implements BlockAndTintGetter {
+public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
     public static final int WIDTH = 3;
     public static final int SIZE = WIDTH * WIDTH * WIDTH;
 
@@ -49,11 +50,18 @@ public class RenderRegion implements BlockAndTintGetter {
     private TintCache tintCache;
 
     private final Map<BlockPos, BlockEntity> blockEntityMap;
+    private final Map<BlockPos, Object> blockEntityRenderData;
 
     private final Function<BlockPos, BlockState> blockStateGetter;
 
     RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[][] lightData,
                  BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap) {
+        this(level, x, y, z, blockData, lightData, biomeData, blockEntityMap, Map.of());
+    }
+
+    RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[][] lightData,
+                 BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap,
+                 Map<BlockPos, Object> blockEntityRenderData) {
         this.level = level;
 
         this.minSecX = x - 1;
@@ -69,7 +77,8 @@ public class RenderRegion implements BlockAndTintGetter {
         this.blockDataContainers = blockData;
         this.lightData = lightData;
         this.biomeData = biomeData;
-        this.blockEntityMap = blockEntityMap;
+        this.blockEntityMap = blockEntityMap != null ? blockEntityMap : Map.of();
+        this.blockEntityRenderData = blockEntityRenderData != null ? blockEntityRenderData : Map.of();
 
         this.blockData = new BlockState[BLOCK_COUNT];
 
@@ -186,6 +195,12 @@ public class RenderRegion implements BlockAndTintGetter {
     @Nullable
     public BlockEntity getBlockEntity(@NotNull BlockPos blockPos) {
         return this.blockEntityMap.get(blockPos);
+    }
+
+    @Override
+    @Nullable
+    public Object getBlockEntityRenderData(BlockPos pos) {
+        return this.blockEntityRenderData.get(pos);
     }
 
     public int getBlockTint(BlockPos blockPos, ColorResolver colorResolver) {

@@ -32,6 +32,5 @@ void main() {
     low *= (1.0 / 16.0);
 
     vec3 high = texelFetch(inHighMip, px, 0).rgb;
-    vec3 blended = sanitizeRgb(low * 0.65 + high * 0.35, 65000.0);
-    imageStore(outUp, px, vec4(blended, 1.0));
+    imageStore(outUp, px, vec4(sanitizeRgb(low * 0.65 + high * 0.35, B10G11R11_MAX_SAFE), 1.0));
 }

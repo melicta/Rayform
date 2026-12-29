@@ -3,9 +3,18 @@ package net.vulkanmod.vulkan.hybrid.rt;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.tags.TagKey;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.StainedGlassBlock;
+import net.minecraft.world.level.block.StainedGlassPaneBlock;
+import net.minecraft.world.level.block.state.BlockState;
 import net.vulkanmod.render.chunk.build.UploadBuffer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
@@ -31,6 +40,46 @@ public final class ColoredGlassBlasBuffer {
     public static final int QUAD_BYTES = RtBufferUtil.TERRAIN_VERTEX_STRIDE * 4;
     private static final int INITIAL_SCRATCH_BYTES = 64 * 1024;
     private static final int INITIAL_FREE_BLOCKS = 256;
+
+    private static final TagKey<Block> C_GLASS_BLOCKS =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_blocks"));
+    private static final TagKey<Block> C_GLASS_PANES =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_panes"));
+
+    /**
+     * Returns {@code true} if {@code state} is a vanilla or modded colored/translucent glass,
+     * slime, or honey block eligible for colored-glass RT BLAS extraction.
+     */
+    public static boolean isColoredGlassBlock(BlockState state) {
+        if (state == null) {
+            return false;
+        }
+        Block block = state.getBlock();
+        if (block instanceof StainedGlassBlock
+                || block instanceof StainedGlassPaneBlock
+                || block == Blocks.TINTED_GLASS
+                || block == Blocks.SLIME_BLOCK
+                || block == Blocks.HONEY_BLOCK) {
+            return true;
+        }
+        if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) {
+            return false;
+        }
+        return state.is(C_GLASS_BLOCKS) || state.is(C_GLASS_PANES);
+    }
+
+    /**
+     * Returns {@code true} for translucent-layer vertex material IDs that should enter the
+     * colored-glass RT BLAS: explicit {@code MAT_STAINED_GLASS}, {@code MAT_SLIME},
+     * {@code MAT_HONEY}, and generic modded translucent blocks ({@code MAT_SOLID}) while
+     * excluding water ({@code MAT_WATER}), ice ({@code MAT_TRANSLUCENT_GEL}), and emissive portals.
+     */
+    public static boolean isColoredTranslucentMaterial(int matId) {
+        return matId == HybridConfig.MAT_STAINED_GLASS
+                || matId == HybridConfig.MAT_SLIME
+                || matId == HybridConfig.MAT_HONEY
+                || matId == HybridConfig.MAT_SOLID;
+    }
 
     private static final int BUFFER_USAGE =
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
@@ -179,7 +228,7 @@ public final class ColoredGlassBlasBuffer {
         this.entries.clear();
         this.epoch++;
         if (this.gpuBuffer != null) {
-            this.gpuBuffer.scheduleFree();
+            retireBuffer(this.gpuBuffer);
             this.gpuBuffer = null;
         }
         this.capacityBytes = 0;
@@ -193,7 +242,7 @@ public final class ColoredGlassBlasBuffer {
         this.freeCount = 0;
         this.capacityBytes = 0;
         if (this.gpuBuffer != null) {
-            this.gpuBuffer.scheduleFree();
+            retireBuffer(this.gpuBuffer);
             this.gpuBuffer = null;
         }
         if (this.scratch != null) {
@@ -219,9 +268,7 @@ public final class ColoredGlassBlasBuffer {
                 long qPtr = srcBase + (long) q * QUAD_BYTES;
                 int packedAttr = MemoryUtil.memGetInt(qPtr + 16L);
                 int matId = (packedAttr >>> 24) & 0xF;
-                if (matId != HybridConfig.MAT_STAINED_GLASS
-                        && matId != HybridConfig.MAT_SLIME
-                        && matId != HybridConfig.MAT_HONEY) {
+                if (!isColoredTranslucentMaterial(matId)) {
                     continue;
                 }
                 ensureScratchCapacity(outBytes + QUAD_BYTES);
@@ -264,7 +311,8 @@ public final class ColoredGlassBlasBuffer {
 
         if (oldBuffer != null && oldCapacity > 0) {
             UploadManager.INSTANCE.copyBuffer(oldBuffer, 0, newBuffer, 0, oldCapacity);
-            oldBuffer.scheduleFree();
+            // PA-02: route old buffer retirement through the async-compute BLAS timeline.
+            retireBuffer(oldBuffer);
         }
 
         this.gpuBuffer = newBuffer;
@@ -276,6 +324,19 @@ public final class ColoredGlassBlasBuffer {
         for (Long2ObjectMap.Entry<Entry> e : this.entries.long2ObjectEntrySet()) {
             Entry prev = e.getValue();
             e.setValue(new Entry(newBufId, newDevAddr, prev.byteOffset, prev.vertexCount));
+        }
+    }
+
+    private static void retireBuffer(Buffer buffer) {
+        if (buffer == null) {
+            return;
+        }
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        if (rt != null && rt.isActive()) {
+            rt.deferBufferFree(buffer);
+        } else {
+            buffer.scheduleFree();
         }
     }
 

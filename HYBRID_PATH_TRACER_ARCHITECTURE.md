@@ -2,15 +2,15 @@
 
 > **Purpose of this document:** an exhaustive architecture and low-level reference for the hybrid path tracer built on a `VulkanMod` fork (Minecraft `1.21.11`, branch `hybrid-path-tracer`). It is written so that an agent with zero prior context can immediately understand every pass, buffer format, bit packing, workaround for Mojang/Vulkan/NGX limitations, pitfalls, and verification commands.
 >
-> **Current status (pre-release):** Implemented on Minecraft `1.21.11` with `Options -> Path Tracing` UI backed by `Config`/`vulkanmod_settings.json` (enabled by default, live ON/OFF runtime toggle via `Renderer.scheduleHybridToggle`), cross-platform pure-FOSS FSR 3.1.4 core upscaler (`libvulkanmod_upscaler.so` / `vulkanmod_upscaler.dll`) with optional external DLSS dynamic plugin (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`, auto-discovered from `config/vulkanmod/dlss/`), 2-cascade amortized `D16_UNORM` CSM (`4096²` near + `2048²` far), optional Vulkan RT acceleration (`rt/*`: BLAS/TLAS with 0-lag post-GBUFFER articulated entity OBBs, `SHaRC` radiance cache, half-res `Hi-Z SSR`/`RT` specular reflections), physically-based entity rendering (`ModelPartMotionTracker`, `EntityPartProxyCollector`, `DynamicEntityLightManager`, `ForwardEntityPassManager`, `MAT_ENTITY_METAL`, native-res HDR 1st-person hand pass), Hillaire 2020 physical sky/atmosphere/lunar/aerial-perspective LUTs (`atmosphere/AtmosphereManager`, `atmosphere/CelestialState`), 3-axis weather + unified `512²` `cloud_prep.comp` coverage/Beer Shadow Map (`atmosphere/WeatherSimulationManager`, `VolumetricManager`), overlapped compute Windows A/B, single-pass dual-source translucent blending (`VTextureSelector` slots `0..14` / `16`) + `R8_UNORM` FSR reactive mask, post-upscale GPU-driven rain/splashes/ripples (`RainParticleManager`), `PostProcessManager` (5-pass Bloom from `upscaledHdr` + `exposure_adapt` + `tonemap_present.fsh`), `2×2×2` partial octant voxel mask (`vtype = 8`), canonical GLSL parameter headers (`shaders/include/hybrid/`), disk-backed `PIPELINE_CACHE`, and Overworld/Nether/End dimension support. For a concise agent guardrail checklist and development rules, see [AGENTS.md](AGENTS.md).
+> **Current status (pre-release):** Implemented on Minecraft `1.21.11` with `Options -> Path Tracing` UI backed by `Config`/`vulkanmod_settings.json` (enabled by default, live ON/OFF runtime toggle via `Renderer.scheduleHybridToggle`), cross-platform pure-FOSS FSR 3.1.4 core upscaler (`libvulkanmod_upscaler.so` / `vulkanmod_upscaler.dll`) with optional external DLSS dynamic plugin (`libvulkanmod_dlss_plugin.so` / `vulkanmod_dlss_plugin.dll`, auto-discovered from `config/vulkanmod/dlss/`), 2-cascade amortized `D16_UNORM` CSM (`2048²` hybrid default / `4096²` RT-OFF near + `2048²` far), Vulkan RT acceleration via `VK_KHR_ray_query` (`rt/*`: BLAS/TLAS with 0-lag post-GBUFFER articulated entity OBBs, `SHaRC` radiance cache, half-res `Hi-Z SSR`/`RT` specular reflections with `specularMoments` `R32G32_SFLOAT` + `specularFiltered`), physically-based entity rendering (`HybridEntityShaderPatcher`, `HybridPipelineClassifier`, `EntityVisualTraits`, `ModelPartMotionTracker`, `EntityPartProxyCollector`, `DynamicEntityLightManager`, `RayformDynamicLightProvider`, `ForwardEntityPassManager`, `MAT_ENTITY_METAL`, native-res HDR 1st-person hand pass), LabPBR 1.3 (`LabPbrAtlasLoader`) + `SpriteEmissiveAnalyzer`, Hillaire 2020 physical sky/atmosphere/irradiance/lunar/aerial-perspective LUTs (`atmosphere/AtmosphereManager`, `atmosphere/CelestialState`), 3-axis weather + unified `512²` `cloud_prep.comp` coverage/Beer Shadow Map (`atmosphere/WeatherSimulationManager`, `VolumetricManager`), overlapped compute Windows A/B, single-pass dual-source translucent blending (`VTextureSelector` slots `0..15` / `24`, with premultiplied alpha fallback when `!dualSrcBlendSupported`) + `R8_UNORM` FSR reactive mask, post-upscale GPU-driven rain/splashes/ripples (`RainParticleManager` + `PrecipitationHeightmapCache`), `PostProcessManager` (5-pass Bloom from `upscaledHdr` + physical EV100 `exposure_adapt` + `tonemap_present.fsh`), `HybridUniformBank` lifecycle-managed off-heap uniforms, `2×2×2` partial octant voxel mask (`vtype = 8`), canonical GLSL parameter headers (`shaders/include/hybrid/`), disk-backed `PIPELINE_CACHE`, and Overworld/Nether/End dimension support. For a concise agent guardrail checklist and development rules, see [AGENTS.md](AGENTS.md).
 
 ---
 
 ## 1. Overview, repository layout and invariants
 
 ### Targets and hardware profile
-- **Target:** `70+ FPS` at `3440×1440` on an NVIDIA RTX 2070 Super (without using `VK_KHR_ray_tracing_pipeline` / RT cores).
-- **Render pipeline:** rasterized G-Buffer at reduced resolution (`RENDER_SCALE = 0.5`, i.e. `1720×720` for `3440×1440`) + 2-cascade `D16_UNORM` CSM (`4096²` near + `2048²` amortized far + conditional `1024²` colored) + optional Vulkan RT BLAS/TLAS (`RtAccelerationManager`, with 0-lag post-GBUFFER articulated entity OBBs via `EntityPartProxyCollector`) + `128³` toroidal voxel grid (including `2×2×2` octant masks `vtype = 8` and water-tagged `vtype = 3`) + `LightGrid` (`15` lights/cell) + `DynamicEntityLightManager` (`DynamicLightsBuf` + `EntityCapsulesBuf`) + Pre-Window A 1a/1b (`atmo_skyview`, unified `cloud_prep`, `atmo_env_oct`) + overlapped compute **Windows A/B** (`ReSTIR DI`, `3D IRC`, `128×64×64` `Froxel` inject/raymarch, `BlockFogManager`, `SHaRC`, split `cloud_raymarch` / `cloud_temporal_resolve`, `atmo_aerial_lut`, `Hi-Z` / `spec_tile_classify`) + half-res `Diffuse GI DDA` + `SVGF` (steps `{1, 2, 5}`) + half-res `rt_specular_half` / `specular_denoise` + fused `volumetric_composite.comp` (`hdrColor` + reactive alpha + `depthR32f` + sky/cloud `gMotion`) + single-pass dual-source blended Forward-Lit `Translucent` pass + `ForwardEntityPassManager` (deferred blended/emissive entities, glint, overlays, sign text, translucent particles onto `hdrColor` + `gDepth` via `targetSignature == 3`) + `R8_UNORM` reactive mask + single temporal upscale (`UpscalerManager`: pure-FOSS `FSR 3.1.4` core by default, optional separate `dlopen` `DLSS 3` plugin, or `upscale_fallback.comp`) + post-upscale GPU `RainParticleManager` (`rain_sim.comp` + indirect streak/splash draws onto `upscaledHdr`) + native-res HDR 1st-person hand pass (`upscaledHdr + handDepth`, `targetSignature == 3`) + `PostProcessManager` (5-pass `Bloom` from `upscaledHdr` + `exposure_adapt.comp` + `tonemap_present.fsh`) + native HUD at `3440×1440`.
+- **Target:** `70+ FPS` at `3440×1440` on an NVIDIA RTX 2070 Super using hardware RT cores via `VK_KHR_ray_query` (`RT_MODE = HYBRID` by default, with automatic Voxel DDA fallback when `RT_MODE = OFF` or on non-RT GPUs).
+- **Render pipeline:** rasterized G-Buffer at reduced resolution (`RENDER_SCALE = 0.5`, i.e. `1720×720` for `3440×1440`) + 2-cascade `D16_UNORM` CSM (`2048²` hybrid default / `4096²` RT-OFF near + `2048²` amortized far + conditional `1024²` colored) + Vulkan `VK_KHR_ray_query` BLAS/TLAS (`RtAccelerationManager`, with 0-lag post-GBUFFER articulated entity OBBs via `EntityPartProxyCollector`) + `128³` toroidal voxel grid (including `2×2×2` octant masks `vtype = 8` and water-tagged `vtype = 3`) + `LightGrid` (`15` lights/cell, `64 B` `EmissiveLightPatch` entries) + `DynamicEntityLightManager` (`DynamicLightsBuf` + `EntityCapsulesBuf`) + Pre-Window A 1a/1b (`atmo_skyview`, `atmo_irradiance`, unified `cloud_prep`, `atmo_env_oct`) + overlapped compute **Windows A/B** (`ReSTIR DI`, `3D IRC`, `128×64×64` `Froxel` inject/raymarch, `BlockFogManager`, `SHaRC`, split `cloud_raymarch` / `cloud_temporal_resolve`, `atmo_aerial_lut`, `Hi-Z` / `spec_tile_classify`) + half-res `Diffuse GI DDA` + `SVGF` (steps `{1, 2, 5}`) + half-res `rt_specular_half` / `specular_denoise` + fused `volumetric_composite.comp` (`hdrColor` + reactive alpha + `depthR32f` + sky/cloud `gMotion`) + single-pass dual-source blended Forward-Lit `Translucent` pass (with premultiplied alpha fallback) + `ForwardEntityPassManager` (deferred blended/emissive entities, glint, overlays, sign text, translucent particles onto `hdrColor` + `gDepth` via `targetSignature == 3`) + `R8_UNORM` reactive mask + single temporal upscale (`UpscalerManager`: pure-FOSS `FSR 3.1.4` core by default, optional separate `dlopen` `DLSS 3` plugin, or `upscale_fallback.comp`) + post-upscale GPU `RainParticleManager` (`PrecipitationHeightmapCache` + `rain_sim.comp` + indirect streak/splash draws onto `upscaledHdr`) + native-res HDR 1st-person hand pass (`upscaledHdr + handDepth`, `targetSignature == 3`) + `PostProcessManager` (5-pass `Bloom` from `upscaledHdr` + `exposure_adapt.comp` + `tonemap_present.fsh`) + native HUD at `3440×1440`.
 
 ### Git branches and directory boundaries
 - **Working repository:** this `VulkanMod` fork.
@@ -24,7 +24,7 @@
 - **Toolchain:** Fabric Loom `1.14-SNAPSHOT`, Minecraft `1.21.11`, Mojang official mappings, Fabric Loader `0.18.4`, Fabric API `0.140.0+1.21.11`, Java `21` (`options.release = 21`), LWJGL `3.3.3` (`vulkan`, `vma`, `shaderc`, `spvc`), JOML `1.10.4`, Gradle `9.2.1`.
 - **Required JDK for Gradle:** JDK 21 or newer.
 - **Propagating `-Dvulkanmod.*` flags (`build.gradle`):** every Gradle system property starting with `vulkanmod.` is automatically forwarded to all `JavaExec` tasks (including `./gradlew runClient`).
-- **Shader & header layout:** **`61`** hybrid shaders under `src/main/resources/assets/vulkanmod/shaders/hybrid/` (`39` `.comp`, `11` `.vsh`, `11` `.fsh`) + **`18`** shared headers under `src/main/resources/assets/vulkanmod/shaders/include/hybrid/` (`atmosphere.glsl`, `atmosphere_physical.glsl`, `clouds_common.glsl`, `common.glsl`, `constants.glsl`, `entity_lighting.glsl`, `light_common.glsl`, `params.glsl`, `rain_common.glsl`, `rain_ripples.glsl`, `rt_common.glsl`, `rt_hit_fetch.glsl`, `sharc_common.glsl`, `specular_common.glsl`, `terrain_vertex.glsl`, `translucent_water_optics.glsl`, `translucent_water_waves.glsl`, `voxel_geom.glsl`).
+- **Shader & header layout:** **`62`** hybrid shaders under `src/main/resources/assets/vulkanmod/shaders/hybrid/` (`40` `.comp` incl. `atmo_irradiance.comp`, `11` `.vsh`, `11` `.fsh`) + **`18`** shared headers under `src/main/resources/assets/vulkanmod/shaders/include/hybrid/` (`atmosphere.glsl`, `atmosphere_physical.glsl`, `clouds_common.glsl`, `common.glsl`, `constants.glsl`, `entity_lighting.glsl`, `light_common.glsl`, `params.glsl`, `rain_common.glsl`, `rain_ripples.glsl`, `rt_common.glsl`, `rt_hit_fetch.glsl`, `sharc_common.glsl`, `specular_common.glsl`, `terrain_vertex.glsl`, `translucent_water_optics.glsl`, `translucent_water_waves.glsl`, `voxel_geom.glsl`).
 
 ### Complete list of CLI flags (`HybridConfig`, `Vulkan`)
 | Flag | Default | Purpose |
@@ -32,7 +32,7 @@
 | `-Dvulkanmod.hybrid=<bool>` | `true` | Enables the hybrid renderer (`Config.hybridEnabled = true`, live-toggleable via `Options -> Path Tracing`) |
 | `-Dvulkanmod.validation=true` | `false` | Enables Vulkan Validation Layers (`Vulkan.ENABLE_VALIDATION_LAYERS`) |
 | `-Dvulkanmod.hybrid.scale=<f>` | `0.5` | Render scale `[0.25, 1.0]` (`0.5` = `1720×720` at `3440×1440`) |
-| `-Dvulkanmod.hybrid.shadowResolution=<n>` | `4096` | Near shadow map resolution clamped to `[1024, 8192]` |
+| `-Dvulkanmod.hybrid.shadowResolution=<n>` | `2048` (RT) / `4096` (RT-OFF) | Near shadow map resolution clamped to `[1024, 8192]` (`Config.hybridShadowResolution = 0` selects RT-dependent auto default) |
 | `-Dvulkanmod.hybrid.upscaler=<m>` | `fsr3` | `fsr3`, `dlss` (`dlss3`), `none` (`off`/`bilinear`) |
 | `-Dvulkanmod.hybrid.dlssPreset=<p>` | `auto` | `auto`, `c`, `e`, `f`, `j`, `k` |
 | `-Dvulkanmod.hybrid.dlssLibDir=<path>` | `""` (auto) | Extra search path for `libnvidia-ngx-dlss.so*` / `nvngx_dlss.dll` (falls back to `vulkanmod_settings.json`, `VULKANMOD_DLSS_LIB_DIR`, plugin parent dir, and `config/vulkanmod/dlss/`) |
@@ -43,28 +43,35 @@
 | `-Dvulkanmod.hybrid.jitter=<bool>` | `upscaler != none` | Halton(2,3) subpixel projection jitter |
 | `-Dvulkanmod.hybrid.blockFog=<bool>` | `true` | World-anchored near-field block-light volumetric field (`BlockFogManager`); `false` skips both block-fog passes and contributes zero |
 | `-Dvulkanmod.hybrid.blockFogCalibration=<f>` | `40.0` | Global calibration scalar for block-fog in-scatter radiance (`[0, 1024]`) |
-| `-Dvulkanmod.hybrid.cloudQuality=<q>` | `balanced` | `HybridConfig.CloudQuality`: `performance` (`1/4`, `40` steps), `balanced` (`1/2` checker, `56` steps), `high` (`1/1` checker, `64` steps) |
-| `-Dvulkanmod.hybrid.dynamicWeather=<bool>` | `true` | Enables 2D dynamic weather ROM evolution (`weather_sim.comp`) |
+| `-Dvulkanmod.hybrid.cloudQuality=<q>` | `balanced` | `HybridConfig.CloudQuality`: `performance` (`1/2`, `2×2` checker, `24` steps, no congestus), `balanced` (`1/1`, `2×2` checker, `32` steps, congestus), `high` (`1/1`, `2×2` checker, `48` steps, congestus) |
+| `-Dvulkanmod.hybrid.skyPalette=<p>` | `natural` | Sky palette preset: `natural` or `classic` (`legacy`/`old`) |
+| `-Dvulkanmod.hybrid.dynamicWeather=<bool>` | `true` | Enables 3-axis CPU dynamic weather evolution (`WeatherSimulationManager` + unified `cloud_prep.comp`) |
 | `-Dvulkanmod.hybrid.cloudCoverageBias=<f>` | `0.0` | Cloud coverage bias (`[-0.5, 0.5]`) |
-| `-Dvulkanmod.hybrid.sunAngularScale=<f>` | `1.8` | Solar angular radius multiplier (`[1.0, 3.0]`) |
-| `-Dvulkanmod.hybrid.cloudShadows=<bool>` | `true` | Enables amortized `512²` Beer Shadow Map (`cloud_shadow_bsm.comp`) |
-| `-Dvulkanmod.hybrid.atmoAsync=<bool>` | `false` | Optional async-compute flag for atmosphere work |
+| `-Dvulkanmod.hybrid.sunAngularScale=<f>` | `1.8` | Solar angular radius multiplier (`[1.0, 3.0]`) when `physicalCelestialScale=false` |
+| `-Dvulkanmod.hybrid.cloudShadows=<bool>` | `true` | Enables `512²` Beer Shadow Map in unified `cloud_prep.comp` |
+| `-Dvulkanmod.hybrid.volumetricRaysIntensity=<f>` | `1.5` | Volumetric god-rays intensity scalar (`[0.0, 3.0]`) |
+| `-Dvulkanmod.hybrid.scenicTonemap=<bool>` | `false` | Opt-in artistic scenic tonemap grade (`false` = pure physical `agxTonemap`) |
+| `-Dvulkanmod.hybrid.physicalCelestialScale=<bool>` | `true` | Physical celestial discs (Sun `0.2665°` / Moon `0.259°` angular radius); `false` = legacy enlarged discs |
+| `-Dvulkanmod.hybrid.atmoAsync=<bool>` | `false` | `@Deprecated` reserved no-op flag retained for config compatibility |
 | `-Dvulkanmod.hybrid.testMoonPhase=<n>` | `-1` | Overrides lunar phase `[0..7]` (`-1` = auto from `Math.floorDiv(dayTime, 24000L) & 7L`) |
 | `-Dvulkanmod.hybrid.testCloudCoverage=<f>` | `-1.0` | Overrides mean cloud coverage `[0, 1]` |
 | `-Dvulkanmod.hybrid.testCloudType=<f>` | `-1.0` | Overrides cloud type `[0, 1]` |
+| `-Dvulkanmod.hybrid.testCloudBanks=<f>` | `-1.0` | Overrides mid-altitude cloud banks `[0, 1]` |
 | `-Dvulkanmod.hybrid.testWindSpeed=<f>` | `-1.0` | Overrides wind speed m/s `[0, 50]` |
 | `-Dvulkanmod.hybrid.testRain=<f>` / `testThunder=<f>` | `-1.0` | Overrides MC rain / thunder intensity `[0, 1]` |
 | `-Dvulkanmod.hybrid.gpuRain=<bool>` / `rainSplashes=<bool>` / `rainDensity=<f>` | `true`/`true`/`1.0` | GPU-driven rain streaks, splashes, and density (`[0.25, 1.5]`) |
-| `-Dvulkanmod.hybrid.rtMode=<m>` | `hybrid` | `off`, `hybrid`, `full` (Vulkan RT shadows/GI/reflections when HW-supported) |
+| `-Dvulkanmod.hybrid.rtMode=<m>` | `hybrid` | `off`, `hybrid`, `full` (Vulkan `VK_KHR_ray_query` RT shadows/GI/reflections when HW-supported) |
 | `-Dvulkanmod.hybrid.rtRadius=<n>` | `12` | TLAS/BLAS chunk radius `[6, 20]` |
 | `-Dvulkanmod.hybrid.farShadowsInRt=<bool>` | `false` | Keeps the amortized `2048²` Far CSM shadow map active beyond the RT radius (up to 32 chunks / `512 m`) in `HYBRID`/`FULL` RT modes |
 | `-Dvulkanmod.hybrid.rtPositionFetch=<bool>` / `rtOmm=<m>` / `rtAsyncBuild=<bool>` | `true`/`auto`/`false` | RT position fetch, opacity micromaps, async BLAS builds |
 | `-Dvulkanmod.hybrid.rtSpecular=<bool>` / `rtSharc=<bool>` / `rtRainPuddles=<bool>` | `true`/`true`/`true` | Half-res SSR/RT specular, SHaRC radiance cache, 4-zone rain puddles |
 | `-Dvulkanmod.hybrid.profileAtmoDetail=true` | `false` | Enables opt-in `CLOUD_MARCH` and `CLOUD_RESOLVE` timestamps inside `DIRECT_LIGHT` |
+| `-Dvulkanmod.hybrid.profileOverlapDetail=true` | `false` | Enables opt-in `WINDOW_A` / `WINDOW_B` detailed overlap timestamps |
 | `-Dvulkanmod.hybrid.debugView=<v>` | `lit` | `lit(0)`, `quad(1)`, `albedo(2)`, `normal(3)`, `motion(4)`, `emissive(5)`, `shadow(6)`, `voxel(7)`, `gi(8)`, `sun(9)` |
 | `-Dvulkanmod.hybrid.testWindowSize=WxH` | unset | Forces a borderless window of the requested size (e.g. `3440x1440`) |
 | `-Dvulkanmod.hybrid.benchScene=<s>` | `""` | Auto-builds a test scene (`HybridBenchmarkHelper`) + disables VSync + raises the FPS cap |
 | `-Dvulkanmod.hybrid.benchLogFrames=true` | `false` | Verbose per-frame logging and FPS / `1% low` statistics |
+| `-Dvulkanmod.hybrid.autoLoadWorld=<name>` | `""` | Automatically loads the named singleplayer world at startup |
 | `-Dvulkanmod.hybrid.testPitch=<f>` / `testYaw=<f>` | `NaN` | Overrides camera angles on top of the scene |
 | `-Dvulkanmod.hybrid.testDayTime=<long>` | `-1` | Hard-pins time of day (overrides the scene's `lockedDayTime`) |
 | `-Dvulkanmod.hybrid.autoScreenshot=<path>` | `""` | Screenshot path (plus `autoScreenshotFrames`, default `180`) |
@@ -124,12 +131,14 @@ Environment variable: `ENABLE_VULKAN_RENDERDOC_CAPTURE=1` enables debug markers 
 
 ### Modular helper classes (`net.vulkanmod.vulkan.hybrid`)
 - **`EnvironmentState`:** owns `DIM_OVERWORLD/NETHER/END`, `FOG_NONE/WATER/LAVA/POWDER_SNOW/BLINDNESS/DARKNESS`, `getDimensionMode(Level)`, `getFogMode(Minecraft)`, `getNightVisionScale(Minecraft)`, and `readEnvFogColor(int, float[])`.
-- **`FrameLightingContext`:** reusable zero-allocation per-frame context carrying dimensions, camera/jitter deltas, matrices, biome temp/humidity, `CelestialState` reference, and environment state across passes.
+- **`FrameLightingContext`:** reusable zero-allocation per-frame context populated in two explicit phases (`populatePreShadow` before `ShadowMap.render()`, `populateShadowOutputs` immediately after `ShadowMap.render()`, and `populatePostGbuffer` before compute Windows A/B) so all 50+ fields (frame identity, dimensions, camera/jitter, matrices, voxel/lightGrid origins, sun/moon/far-cascade/colored-shadow, biome, eyeSkyLight, wetness, environment) are valid across every pass.
+- **`HybridUniformBank`:** centralized lifecycle-managed owner of all 37 off-heap `MappedBuffer`s backing hybrid graphics uniforms (`registerUniforms()`, `ensureAllocated()`, `free()`).
 - **`atmosphere/CelestialState`:** single source of truth for Sun/Moon ephemeris, continuous lunar phase illumination (`(int) (Math.floorDiv(dayTime, 24000L) & 7L)` because MC `1.21.11` removed `Level.getMoonPhase()`), 12-step Hillaire analytic sea-level transmittance, smooth `smoothDayTime` PLL, and clamped shadow-light direction.
-- **`atmosphere/AtmosphereManager` (`PARAMS_BYTES = 512`):** owns `lunarMap2D` (`256²` `R8G8B8A8_UNORM`), dirty-rebuilt `transmittanceLUT` (`256×64` `RGBA16F`) and `multiScatLUT` (`32²` `RGBA16F`), per-frame `skyViewLUT` (`192×108` `RGBA16F`), `skyCloudEnvLUT` (`64×32` `RGBA16F` octahedral sky/cloud env), and `aerialPerspectiveLUT` (`32³` `RGBA16F` frustum volume).
+- **`atmosphere/AtmosphereManager` (`PARAMS_BYTES = 512`):** owns `lunarMap2D` (`256²` `R8G8B8A8_UNORM`), dirty-rebuilt `transmittanceLUT` (`256×64` `RGBA16F`), `multiScatSpecLo/Hi/2ndMom` (`32²` `RGBA16F`), `skyIrradianceLUT` (`64×16` `RGBA16F`), per-frame `skyViewLUT` (`192×108` `RGBA16F`), `skyCloudEnvLUT` (`64×64` `RGBA16F` octahedral sky/cloud env), and `aerialPerspectiveLUT` (`32×32×64` `RGBA16F` frustum volume).
 - **`atmosphere/WeatherSimulationManager` (`PARAMS_BYTES = 256`):** owns procedural cloud noise LUTs (`worleyBubbly3D` `64³` `R8_UNORM`, `worleySwirley3D` `64³` `R8_UNORM`, `cloudNoise2D` `512²` `RGBA8_UNORM` + blue noise `.b`), unified per-frame `cloud_prep.comp` (`512²` `cloudCoverageMap` `R16F` + `512²` `beerShadowMap` `RGBA8_UNORM`), 3-axis weather evolution, and zero-alloc CPU wind/storm/4-slot lightning flash pool.
-- **`rt/*`:** Vulkan RT subsystem (`RtCapabilities`, `RtAccelerationManager` with split pre-GBUFFER `updateBlas` & post-GBUFFER 0-lag `buildTlas`, `SectionBlasPool`, `SectionVertexMetaBuffer` [`MAX_SLOTS = 16384`, `INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFF`], `ColoredGlassBlasBuffer`, `TlasBuilder` [`MAX_ENTITY_PROXIES = 512`, `ALLOW_DATA_ACCESS_KHR`, `MASK_COLORED_GLASS` for translucent entities], `RtSpecularManager` [`PARAMS_BYTES = 384`], `SharcRadianceCache` [`PARAMS_BYTES = 256`]).
-- **`RainParticleManager` (`PARAMS_BYTES = 608`) & `RainPhysicsModel`:** GPU-driven rain simulation (`rain_sim.comp`: `32,768` rain drops + `4,096` ring-buffered splashes + `144 KB` world-space ripple grid + `128×128` precipitation heightmap) and vertexless indirect draws (`rain_streak`, `rain_splash_drop`, `rain_splash_jet`, `rain_splash_sub`) onto native-res `upscaledHdr`.
+- **`rt/*`:** Vulkan RT subsystem (`RtCapabilities`, `RtAccelerationManager` with split pre-GBUFFER `updateBlas` & post-GBUFFER 0-lag `buildTlas`, `SectionBlasPool`, `SectionVertexMetaBuffer` [`MAX_SLOTS = 16384`, `INVALID_TERRAIN_CUSTOM_INDEX = 0x007FFFFF`], `ColoredGlassBlasBuffer`, `TlasBuilder` [`MAX_ENTITY_PROXIES = 512`, `ALLOW_DATA_ACCESS_KHR`, `MASK_COLORED_GLASS` for translucent entities], `RtSpecularManager` [`PARAMS_BYTES = 384`, `specularMoments` `R32G32_SFLOAT` + `specularFiltered`], `SharcRadianceCache` [`PARAMS_BYTES = 256`]).
+- **`RainParticleManager` (`PARAMS_BYTES = 608`), `PrecipitationHeightmapCache` & `RainPhysicsModel`:** GPU-driven rain simulation (`rain_sim.comp`: `32,768` rain drops + `4,096` ring-buffered splashes + `144 KB` world-space ripple grid + `128×128` toroidal precipitation heightmap cache extracted into `PrecipitationHeightmapCache`) and vertexless indirect draws (`rain_streak`, `rain_splash_drop`, `rain_splash_jet`, `rain_splash_sub`) onto native-res `upscaledHdr`.
+- **`HybridEntityShaderPatcher`, `HybridPipelineClassifier`, `EntityVisualTraits`, `LabPbrAtlasLoader`, `SpriteEmissiveAnalyzer`, `api/RayformDynamicLightProvider`:** modularized entity shader patching & pipeline classification (extracted from `VkGpuDevice`), unified mob self-lit/metallic/translucent trait rules, LabPBR 1.3 (`_s`/`_n`) resource-pack atlas loader, sprite emissive analyzer, and public Fabric mod dynamic-light provider SPI.
 - **`MovingEntityTracker`:** rigid-body fallback tracker for up to **`MAX_TRACKED_ENTITIES = 32`** moving entities within `48 m` (using `xOld/yOld/zOld`, tick-freeze-aware `partialTick`, yaw delta, distance sort, and `Squid` tentacle padding).
 - **`ModelPartMotionTracker`:** zero-alloc per-limb articulated motion tracker storing up to **`192`** affine `currToPrev` matrices in `HybridEntityCam` (`11200 B < 12 KiB`), packed into byte 3 of `Normal` (`SLOT_FIRST_FRAME = 253`, `SLOT_STATIC_BLOCK_ENTITY = 254`), with nearest-128 eviction, multi-layer overlay reuse, `Squid` tentacle matching, and per-slot `HybridPartSelfLit` / `HybridPartMetal` bitsets.
 - **`EntityPartProxyCollector`:** captures up to **`512`** oriented bounding boxes (`384` live `ModelPart.Cube` + articulated 1st-person player with neck-pivoted head + offscreen/mid-range yaw-rotated OBBs across Overworld/Nether/End) into the post-GBUFFER 0-lag TLAS (and `48 B` oriented CSM `shadow_proxy.vsh` fallback when RT is off), packing 24-bit `customIndex` (`RT_ENTITY_INDEX_BIT | RGB666 | emit4 | glossy1`) and tagging translucent Slimes with `MASK_COLORED_GLASS`.
@@ -151,9 +160,9 @@ Files: `CustomVertexFormat.java`, `VertexBuilder.java`, `TerrainBufferBuilder.ja
 | `6..7` | `Position.a` | `INT16` | Packed light; smooth 8-bit sky light `skyLightNorm = clamp(float((uint(Position.a) >> 8) & 0xFFu) * (1.0 / 240.0), 0.0, 1.0)` (`_hybridSkyLight` is intentionally unused in the primary fragment shader) |
 | `8..11` | `UV0` | `2 × UINT16` | `u * 32768`, `v * 32768` |
 | `12..15` | `PackedColor` | `UINT32` | RGBA8888 (biome tint / quad color) |
-| `16..19` | `PackedAttr` | `UINT32` | `0..23`: normal `Snorm8×3`; `24..27`: `materialId (1..14)`; `28..31`: `lightEmission (0..15)` |
+| `16..19` | `PackedAttr` | `UINT32` | `0..23`: normal `Snorm8×3`; `24..27`: `materialId (1..15)`; `28..31`: `lightEmission (0..15)` (or `SPEC_SUBTYPE_*` when `materialId == 15`) |
 
-**Material identifiers (`HybridConfig.MAT_*`, 14 IDs):**
+**Material identifiers (`HybridConfig.MAT_*`, 4-bit slots `1..15`, slot `0` = particles):**
 - `1` = `MAT_SOLID` (regular opaque and partial blocks)
 - `2` = `MAT_LEAVES` (`BlockTags.LEAVES`)
 - `3` = `MAT_WATER` (`FluidTags.WATER`)
@@ -161,13 +170,14 @@ Files: `CustomVertexFormat.java`, `VertexBuilder.java`, `TerrainBufferBuilder.ja
 - `5` = `MAT_FOLIAGE` (non-occluding flowers, saplings, crops, grass, vines)
 - `6` = `MAT_STAINED_GLASS` (`StainedGlassBlock`, `StainedGlassPaneBlock`, `TINTED_GLASS`)
 - `7` = `MAT_TRANSLUCENT_GEL` (`ICE`, `FROSTED_ICE`, translucent gel)
-- `8` = `MAT_ENTITY` (organic world entities tagged by `VkGpuDevice.buildMrtFragmentShader`)
-- `9` = `MAT_SLIME` (`SLIME_BLOCK` in terrain) / **`MAT_ENTITY_METAL`** (metallic armor, Iron Golem, Minecart, metallic entities in opaque G-Buffer — metallic diffuse attenuation + glossy specular)
-- `10` = `MAT_HONEY` (`HONEY_BLOCK`)
-- `11` = `MAT_EMISSIVE_WARM`
-- `12` = `MAT_EMISSIVE_WARM_FOLIAGE`
-- `13` = `MAT_EMISSIVE_CYAN`
-- `14` = `MAT_EMISSIVE_PURPLE`
+- `8` = `MAT_ENTITY` (organic world entities tagged by `HybridEntityShaderPatcher`)
+- `9` = `MAT_SLIME` (`SLIME_BLOCK` in translucent terrain) / **`MAT_ENTITY_METAL`** (metallic armor, Iron Golem, Minecart, metallic entities in opaque G-Buffer — metallic diffuse attenuation + glossy specular)
+- `10` = `MAT_HONEY` (`HONEY_BLOCK`, translucent pass only)
+- `11` = `MAT_EMISSIVE_WARM` (opaque vertex pre-remap) / **`MAT_GBUF_POLISHED`** (resolved polished surface in opaque G-Buffer from `MAT_SPECULAR` + `SPEC_SUBTYPE_POLISHED = 1`)
+- `12` = `MAT_EMISSIVE_WARM_FOLIAGE` (remapped to `MAT_FOLIAGE`)
+- `13` = `MAT_EMISSIVE_CYAN` (opaque vertex pre-remap)
+- `14` = `MAT_EMISSIVE_PURPLE` (opaque vertex pre-remap)
+- `15` = `MAT_SPECULAR` (opaque vertex pre-remap with `SPEC_SUBTYPE_POLISHED = 1` / `SPEC_SUBTYPE_METAL = 2`) / **`MAT_GBUF_METAL`** (resolved metallic surface in opaque G-Buffer)
 
 ### `MrtGbuffer` layout (render-res, `VK_KHR_dynamic_rendering`)
 - `gAlbedo` (`R8G8B8A8_UNORM`): `.rgb` = sRGB albedo × `vertexColor`, `.a` = alpha × `fadeFactor`.
@@ -215,7 +225,7 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
    - Dispatch `voxel_upload_section.comp` → `VkMemoryBarrier2` → `voxel_supermask.comp` → `SHADER_READ_ONLY`.
    - When the signature changes — dispatch `light_grid_build.comp` `(16, 8, 16)` → `VkMemoryBarrier2`.
 3. **Pass 3 — 2-Cascade `ShadowMap` (`D16_UNORM`, `shadowSampler` = `CLAMP_TO_EDGE`/`NEAREST`, `atlasCutoutSampler` = `REPEAT`):**
-   - **Near cascade:** `4096×4096` (default, `-Dvulkanmod.hybrid.shadowResolution` `[1024, 8192]`), `SHADOW_DISTANCE = 64.0`, asymmetric depth range **`SHADOW_Z_NEAR = -192.0` .. `SHADOW_Z_FAR = 112.0` (range `304`)**.
+   - **Near cascade:** `2048×2048` hybrid RT default (`4096×4096` when `RT_MODE == OFF`, `-Dvulkanmod.hybrid.shadowResolution` `[1024, 8192]`), `SHADOW_DISTANCE = 64.0`, asymmetric depth range **`SHADOW_Z_NEAR = -192.0` .. `SHADOW_Z_FAR = 112.0` (range `304`)**.
    - **Far cascade:** `2048×2048`, `FAR_DISTANCE = 256.0` (`FAR_Z_NEAR = -320.0`, `FAR_Z_FAR = 280.0`), amortized every 4th frame (`(farFrameCounter & 3) == 0` or `farCamOffset.lengthSquared() > 64.0f`). Optionally kept active in RT modes via `-Dvulkanmod.hybrid.farShadowsInRt=true` (`FAR_DISTANCE_EXTENDED = 512.0` with dynamic Z bounds) for seamless RT → Far CSM handoff beyond `RT_RADIUS_CHUNKS`.
    - **64-block snapped hysteresis anchor** (updated when `> 128 m` away), constant `up = (0, 0, 1)`, `D16_UNORM` light-space Z-snapping (`m32`), optional `depthClamp` on depth-only shadow passes, and `smoothDayTime` driven by `System.nanoTime()`.
    - `SOLID` renders with depth-only **`shadow_terrain_solid.vsh`** and **`VRenderSystem.disableCull()`** (cave ceilings and interior walls cast shadows); `CUTOUT` uses backface culling (`shadow_terrain.fsh`). Entities and BlockEntities cast shadows via instanced **`shadow_proxy.vsh`**.
@@ -228,7 +238,7 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
    - **Pre-Window A 1a (`ATMO_LUTS`):** `atmo_skyview.comp` (plus dirty-rebuilt `atmo_transmittance.comp` / `atmo_multiscat.comp` on turbidity/ground-albedo change).
    - **Pre-Window A 1b (`ATMO_LUTS`):** unified `cloud_prep.comp` (`512²` `cloudCoverageMap` `R16F` + `512²` `beerShadowMap` `RGBA8_UNORM` with physically-scaled sun/moon-aligned elliptical cloud-space penumbra & dual-lobe multi-scattering transmittance in `.a`, tighter cumulus rays in `.r`, and blue-noise dither), and `atmo_env_oct.comp` (leaves `skyCloudEnvLUT` in `GENERAL` so it piggybacks onto Window A's pre-barrier with `readInFragment = true` at zero extra barrier cost).
    - **Window A** (`vkCmdResetEvent2KHR(winAEvent)` before Window A's 1 batched `VulkanImage.batchTransitionCompute` pre-barrier with merged `AS_BUILD → COMPUTE | FRAGMENT` memory barrier, zero barriers between dispatches): `restir_di_temporal.comp`, `froxel_inject.comp` (using `geomSunVis` before BSM, `shadowMapFar` inside 256m in `HYBRID`, and tile-culled entity capsules), `block_fog_volume_update.comp` (when active; hoisted solid check + 4×4×4 empty-brick jump), `sharc_update.comp` (when RT+SHaRC active; skips `isEntityMat` screen probes), `cloud_raymarch.comp` (optional `CLOUD_MARCH` timing; simplified shadow/sky marches + 5-octave folded tail + coarse-to-fine empty-space stepping), `atmo_aerial_lut.comp` (Overworld only), and `hiz_build_p1.comp` + `spec_tile_classify.comp` (when specular active). Immediately after `vkCmdSetEvent2KHR(winAEvent, winABDepInfo)`, `irc_update.comp` is dispatched with `ircVolume` in `GENERAL` so it overlaps both Window A's tail and all of Window B.
-   - **Window B** (`vkCmdWaitEvents2KHR(winAEvent, winABDepInfo)` split-barrier): `direct_lighting.comp` (row-interleaved 5×5 tent gather, fused glass+entity sun ray, single-traversal held torches, zero-light ReSTIR guard, 2-barrier tile cull, fast linear-Z contact shadow pre-check), `froxel_raymarch.comp`, `block_fog_march.comp` (when active; solid early-break + tile dynamic-light cull), `cloud_temporal_resolve.comp` (optional `CLOUD_RESOLVE` timing; terrain-tile SMEM skip + stationary `!isCurrSample` fast path + const weight LUT), `sharc_resolve.comp` (when RT+SHaRC active), and `hiz_build_p2.comp` (when specular active), followed by a single post-Window B batched barrier with `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, `outCloudMeta`, and `skyCloudEnvLUT`.
+   - **Window B** (`vkCmdWaitEvents2KHR(winAEvent, winABDepInfo)` split-barrier): `direct_lighting.comp` (row-interleaved 5×5 tent gather, fused glass+entity sun ray, single-traversal held torches, zero-light ReSTIR guard, 2-barrier tile cull, fast linear-Z contact shadow pre-check), `froxel_raymarch.comp`, `block_fog_march.comp` (when active; solid early-break + tile dynamic-light cull), `cloud_temporal_resolve.comp` (optional `CLOUD_RESOLVE` timing; terrain-tile SMEM skip + stationary `!isCurrSample` fast path + const weight LUT), `sharc_resolve.comp` (when RT+SHaRC active), and `hiz_build_p2.comp` (when specular active), followed by a single post-Window B batched barrier with `readInFragment = true` for `ircVolume`, `froxelAccum`, `aerialPerspectiveLUT`, `outCloud`, and `outCloudMeta` (`skyCloudEnvLUT` is transitioned in Window A's pre-barrier with `readInFragment = true`).
    - `restir_di_temporal.comp` (`DirectLightParams = 512 B`, including `mat4 cloudShadowVP` @ `368`, `vec4 cloudShadowBounds` @ `432`, and `mat4 currJitteredVP` @ `448`): per `LightGrid` cell, temporal reuse `prevM <= 16.0`, using `prevUV = uv - motion + vec2(currJx - prevJx, currJy - prevJy) / vec2(size)`. Stores `resState[0/1/Tmp]` (**`R16G16B16A16_UINT`**, fixed-point `Q8.8` anchored to `lightGridOriginBlock - 64`, reprojected via `prevLightGridOriginDelta`), `resStats` (`R32G32_UINT`), and `distHistory` (`R32_SFLOAT`).
    - `direct_lighting.comp`: 2 spatial ReSTIR neighbours, 1 Voxel DDA / RT ray (`96` steps) with `vec3 transmittance` (`startVoxel` skipped), dynamic entity lights from `DynamicLightsBuf` (up to `2` shadow rays; `PLAYER_HELD | ENTITY_EMITTER` skip `RT_MASK_ENTITY` self-shadowing), **`5×5` tent PCF** (via 9 tiled `2×2` `textureGather` calls) for the near cascade + hardware `RT_MASK_ENTITY` sun shadows when RT is active, **`3×3` far PCF** (`sampleShadowFar3x3`), 5-tap screen-space contact shadows on terrain (`!isEntityMat`), and Beer Shadow Map transmittance attenuation. Outputs `blockIrradiance` + `sunIrradiance` (`B10G11R11_UFLOAT_PACK32`, metallic diffuse attenuation for `MAT_ENTITY_METAL = 9u`).
 6. **Pass 6 — `GiManager` (`GiParams = 352 B`):**
@@ -239,7 +249,7 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
 7. **Pass 7 — `SvgfDenoiserManager` (`PARAMS_BYTES = 128`, render-res) + `RtSpecularManager` (`PARAMS_BYTES = 384`, half-res):**
    - `svgf_temporal.comp`: bilateral GI upsample + sum with `directIrradiance` (demodulated SVGF), `5×5 stride-2` variance clamp using **`R32G32_SFLOAT` moments**.
    - `svgf_atrous.comp`: `3` iterations **`{1, 2, 5}`** through **1 unified compute pipeline** with 16 B push constant `ivec4(w, h, stepSize, 0)`, bindings `0..3`, and `shared f16vec4 sNormMat[100]`.
-   - `rt_specular_half.comp` → `specular_denoise.comp` (when active): Hi-Z SSR with hardware-RT or voxel DDA fallback + temporal variance denoising (`specularRawHalf`, `specularHistory[0/1]`, `specularMoments[0/1]`).
+   - `rt_specular_half.comp` → `specular_denoise.comp` (when active): Hi-Z SSR with hardware-RT or voxel DDA fallback + temporal variance denoising + post-temporal spatial filter (`specularRawHalf`, `specularHistory[0/1]`, `specularMoments[0/1]` `R32G32_SFLOAT`, `specularFiltered` `RGBA16F`).
 8. **Pass 8 — `VolumetricManager` (`PARAMS_BYTES = 544`) + `AtmosphereManager` (`512 B`) + `WeatherSimulationManager` (`256 B`) + `BlockFogManager`:**
    - **Volumetric clouds (split Window A/B):** `cloud_raymarch.comp` writes `cloudRawCurr` (`RGBA16F`) and `cloudAuxCurr` (`RG16F`); `cloud_temporal_resolve.comp` writes `cloudHistory[0/1]` (`RGBA16F`) and `cloudMeta[0/1]` (`RGBA16F`). Targets scale dynamically with `HybridConfig.CloudQuality` (`PERFORMANCE`: `1/2` `2×2` checker, `24` steps; `BALANCED`: `1/1` `2×2` checker, `32` steps; `HIGH`: `1/1` `2×2` checker, `48` steps).
    - `froxel_inject.comp` + `froxel_raymarch.comp`: **`128×64×64`** froxel grid (`FROXEL_NEAR = 0.5`, `FROXEL_FAR = 320.0`), quadratic depth, sun shadow + far cascade + BSM + voxel/RT fallback + dynamic entity light scattering, ambient sky haze via `skyCloudEnvLUT`, underwater density `0.020`.
@@ -249,7 +259,7 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
      - `-Dvulkanmod.hybrid.blockFog=false` skips both passes and contributes zero.
    - `volumetric_composite.comp`: combines opaque `hdrColor` (Overworld `ambientIrr = 0.005`, isolated Nether/End floors via `dimMode`, analytical `EntityCapsulesBuf` ambient occlusion), applies Hillaire `skyViewLUT` / `lunarMap2D` / clouds / gated `aerialPerspectiveLUT` / `skyCloudEnvLUT` sheen, froxel fog + depth-aware `2×2` upsampled block fog, **writes `depthR32f` directly**, **writes unjittered sky/cloud `gMotion`**, and writes **FSR3 reactive alpha** (`0.0` for opaque terrain and tracked entities `matId 8u/9u`) to `hdrColor.a`.
 9. **Pass 9 — `TranslucentPassManager` + `ForwardEntityPassManager` (`renderWidth × renderHeight`, onto `hdrColor`):**
-   - `TranslucentPassManager` snapshots `hdrColor → hdrOpaqueBg` and renders `TerrainRenderType.TRANSLUCENT` in a **single pass using dual-source blending** (`VK_BLEND_FACTOR_ONE`, `VK_BLEND_FACTOR_SRC1_COLOR`, writing HDR rgb + reactive alpha in `outHdrAdd.a`) with `depthTest = LEQUAL`, `depthWrite = false`, binding `VTextureSelector` slots `0..14` (ceiling `16`, slot `7` = `skyViewLUT`).
+   - `TranslucentPassManager` snapshots `hdrColor → hdrOpaqueBg` and renders `TerrainRenderType.TRANSLUCENT` in a **single pass using dual-source blending** (`VK_BLEND_FACTOR_ONE`, `VK_BLEND_FACTOR_SRC1_COLOR`, writing HDR rgb + reactive alpha in `outHdrAdd.a`; falls back to premultiplied alpha `HYBRID_DUAL_SRC_BLEND = 0` when `!dualSrcBlendSupported`) with `depthTest = LEQUAL`, `depthWrite = false`, binding `VTextureSelector` slots `0..15` (ceiling `24`, slot `7` = `skyViewLUT`, slot `15` = `CloudMeta`).
    - `ForwardEntityPassManager` replays deferred blended/emissive world entities (Slime outer gel, mob eyes, enchantment glint, banners, sign text, XP orbs, translucent particles) onto `hdrColor + gDepth` via `targetSignature == 3`.
 10. **Pass 10 — `UpscalerManager.upscale` (`1720×720 → 3440×1440`):**
     - `extract_reactive.comp` (with 16 B `jitterDelta` push constant): outputs `R8_UNORM` reactive mask (`0.0` on tracked `matId 8u/9u` interiors, `0.35` on disoccluded entity silhouettes, `0.85` on disoccluded terrain wakes) for both FSR 3 and DLSS.
@@ -261,8 +271,8 @@ Files: `LightGridManager.java`, `light_grid_build.comp`.
     - **Native-Res 1st-Person Hand Pass:** renders `renderItemInHand` in linear HDR onto `upscaledHdr + handDepth` (`targetSignature == 3`) before bloom/tonemap so held tools, torches, and enchanted weapons are sharp at native display resolution with HDR bloom.
 12. **Pass 11 — `PostProcessManager` (`PARAMS_BYTES = 48`):**
     - **5-pass Bloom** (`bloomMip0..2` downsample from `upscaledHdr` + `bloomUp1..0` tent upsample on `B10G11R11_UFLOAT_PACK32`) via **2 unified pipelines** (`bloom_downsample.comp`, `bloom_upsample.comp`).
-    - `exposure_adapt.comp`: FPS-independent EMA into GPU-owned `exposureStateBuffer` (reset only via `pendingExposureReset`, never CPU-written in flight). Overworld `maxExp = mix(1.30, 2.35, isDay)`, Nether `1.65`, End `1.80`.
-    - **`tonemap_present.fsh`** (fullscreen fragment shader directly to the Swapchain, replacing the deleted `tonemap.comp` / `ldrDisplay`): `hdr + bloom * 0.11` → `clamp(exp, 0.75, 2.35) * 1.15` → **AgX** → handles SRGB swapchains via `swapchainFlags.x`.
+    - `exposure_adapt.comp`: FPS-independent EMA into GPU-owned `exposureStateBuffer` (reset only via `pendingExposureReset`, never CPU-written in flight), using physical EV100 middle-gray metering (`clamp(0.18 / max(sceneLum, 0.015), 0.15, maxExp)`: Overworld `maxExp = 2.35`, Nether `1.65`, End `1.80`). `swapchainFlags.w` packs `stormByte | (eyeSkyByte << 8) | (scenicTonemap << 16)`.
+    - **`tonemap_present.fsh`** (fullscreen fragment shader directly to the Swapchain, replacing the deleted `tonemap.comp` / `ldrDisplay`): `hdr + bloom` → adapted exposure → pure physical **AgX** (or opt-in `SCENIC_TONEMAP`) → handles SRGB swapchains via `swapchainFlags.x`. All `B10G11R11_UFLOAT_PACK32` compute writers clamp `<= 64512` (`B10G11R11_MAX_SAFE = 64000.0`).
 13. **Pass 12 — native HUD / Debug:** drawn directly over the Swapchain at `3440×1440`.
 
 ---
@@ -375,7 +385,7 @@ On Windows, copy both `vulkanmod_dlss_plugin.dll` and `nvngx_dlss.dll` (from `DL
 
 Canonical parameter block sizes (`shaders/include/hybrid/params.glsl` ↔ Java `PARAMS_BYTES`):
 - `DirectLightManager.PARAMS_BYTES = 512` (`mat4 cloudShadowVP` @ `368`, `vec4 cloudShadowBounds` @ `432`, `mat4 currJitteredVP` @ `448`)
-- `GiManager.PARAMS_BYTES = 352`
+- `GiManager.PARAMS_BYTES = 352` (`GiManager.PREFILTER_PARAMS_BYTES = 32` via `HYBRID_GI_PREFILTER_PARAMS_FIELDS`)
 - `VolumetricManager.PARAMS_BYTES = 544`
 - `SvgfDenoiserManager.PARAMS_BYTES = 128`
 - `PostProcessManager.PARAMS_BYTES = 48` / `UpscalerManager.PARAMS_BYTES = 48`
@@ -388,7 +398,7 @@ Canonical parameter block sizes (`shaders/include/hybrid/params.glsl` ↔ Java `
 All commands are run from the repository root (`VulkanMod`):
 
 ```bash
-# 1. Validate all 61 hybrid GLSL shaders (39 .comp, 11 .vsh, 11 .fsh; + 18 headers in include/hybrid/; 0 errors, no stray .spv)
+# 1. Validate all 62 hybrid GLSL shaders (40 .comp, 11 .vsh, 11 .fsh; + 18 headers in include/hybrid/; 0 errors, no stray .spv)
 for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
   case "$f" in
     *.comp) stage=comp ;;
@@ -400,11 +410,12 @@ for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.{comp,vsh,fsh}; do
     -o /dev/null "$f" || exit 1
 done
 
-# 2. Build the mod & run all 15 JUnit 5 test classes
+# 2. Build the mod & run all 16+ JUnit 5 test classes
 #    (CelestialStateTest, DynamicEntityLightManagerTest, EntityPartProxyCollectorTest,
 #     FrameMetricsRingTest, GpuPassProfilerMathTest, HybridConfigTest, ModelPartMotionTrackerTest,
-#     ParamWriterTest, PerfHudConfigTest, Phase4EntityPbrTest, RainPhysicsTest, RtTransformMathTest,
-#     ShaderContractTest, VoxelSectionDataTest, WeatherPhysicsTest)
+#     ParamWriterTest, PerfHudConfigTest, Phase4EntityPbrTest, RainPhysicsTest,
+#     RenderRegionBuilderTest, RtTransformMathTest, ShaderContractTest, VoxelSectionDataTest,
+#     WeatherPhysicsTest)
 ./gradlew --console=plain build
 
 # 3. Run with Vulkan Validation Layers (e.g. showcase or cave_far scene)

@@ -1,5 +1,9 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.texture.AbstractTexture;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
@@ -76,6 +80,8 @@ public class DirectLightManager {
     private StorageBufferDescriptor dDynLightsDesc;
     private ImageDescriptor dTransmittanceDesc;
     private AccelerationStructureDescriptor dTlasDesc;
+    private StorageBufferDescriptor dSectionMetaDesc;
+    private ImageDescriptor dBlockAtlasDesc;
     private boolean directPipelineRtEnabled = false;
     private final Matrix4f identityMat = new Matrix4f().identity();
 
@@ -206,10 +212,16 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dTransmittanceDesc);
         if (useRt) {
             this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.dSectionMetaDesc = new StorageBufferDescriptor(20, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.dBlockAtlasDesc = new ImageDescriptor(21, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
             builder.addAccelerationStructure(this.dTlasDesc);
+            builder.addStorageBuffer(this.dSectionMetaDesc);
+            builder.addImageDescriptor(this.dBlockAtlasDesc);
             builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
         } else {
             this.dTlasDesc = null;
+            this.dSectionMetaDesc = null;
+            this.dBlockAtlasDesc = null;
             builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
         }
         this.directPipeline = builder.build();
@@ -406,6 +418,22 @@ public class DirectLightManager {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
             this.dTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+        }
+        if (this.dSectionMetaDesc != null) {
+            StorageBuffer metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
+            this.dSectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
+        }
+        if (this.dBlockAtlasDesc != null) {
+            VulkanImage atlasImg = null;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.getTextureManager() != null) {
+                AbstractTexture atlasTex = mc.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+                if (atlasTex != null && atlasTex.getTextureView() != null
+                        && atlasTex.getTextureView().texture() instanceof VkGpuTexture gpuTex) {
+                    atlasImg = gpuTex.getVulkanImage();
+                }
+            }
+            this.dBlockAtlasDesc.setImage(atlasImg != null ? atlasImg : SharedDummyResources.getWhite2D());
         }
 
         this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);

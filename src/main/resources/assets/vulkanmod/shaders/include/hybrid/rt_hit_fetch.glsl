@@ -1,6 +1,8 @@
 #ifndef HYBRID_RT_HIT_FETCH_GLSL
 #define HYBRID_RT_HIT_FETCH_GLSL
 
+#include "hybrid/common.glsl"
+
 // NOTE: Shaders including this header with HYBRID_USE_RT=1 MUST:
 //   1. Enable GL_EXT_ray_query, GL_EXT_buffer_reference, GL_EXT_buffer_reference_uvec2
 //      (and GL_EXT_ray_tracing_position_fetch when HYBRID_RT_POSITION_FETCH == 1).
@@ -55,7 +57,7 @@ void rtUnpackEntityPart(uint customIndex, out vec3 albedoLin, out float emitStre
         float((customIndex >> 6u) & 0x3Fu),
         float((customIndex >> 12u) & 0x3Fu)
     ) * (1.0 / 63.0);
-    albedoLin = srgb * srgb;
+    albedoLin = srgbToLinear(srgb);
     emitStrength = float((customIndex >> 18u) & 0xFu) * (3.0 / 15.0);
     glossy = ((customIndex >> 22u) & 1u) != 0u;
 }
@@ -105,7 +107,7 @@ bool rtTraceDetailedOpaque(
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq, tlas,
-        gl_RayFlagsOpaqueEXT,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
         mask, originTlas, tMin, dir, tMax
     );
     while (rayQueryProceedEXT(rq)) {}
@@ -184,14 +186,16 @@ vec2 rtInterpolateVertexUv(RtSectionVertexMeta meta, uint primIndex, vec2 bary) 
     return uv0 * b0 + uv1 * b1 + uv2 * b2;
 }
 
-// Detailed alpha-tested closest-hit query with candidate cutout alpha test and normal extraction.
-bool rtTraceDetailedAlphaTested(
+// Distance-gated detailed alpha-tested closest-hit query: alpha-tests LAYER_CUTOUT candidates
+// only when candidate hitT < alphaMaxDist, auto-confirming beyond alphaMaxDist for Turing speed.
+bool rtTraceDetailedAlphaTestedNear(
     vec3 originTlas,
     vec3 dir,
     float tMin,
     float tMax,
     uint mask,
     sampler2D blockAtlas,
+    float alphaMaxDist,
     out RtHitInfo hit
 ) {
     hit.hitT = tMax;
@@ -208,11 +212,15 @@ bool rtTraceDetailedAlphaTested(
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq, tlas,
-        gl_RayFlagsNoneEXT,
+        gl_RayFlagsCullBackFacingTrianglesEXT,
         mask, originTlas, tMin, dir, tMax
     );
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            if (rayQueryGetIntersectionTEXT(rq, false) >= alphaMaxDist) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
             uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             if (!rtIsValidTerrainCustomIndex(cIdx)
                     || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
@@ -285,6 +293,19 @@ bool rtTraceDetailedAlphaTested(
     return true;
 }
 
+// Detailed alpha-tested closest-hit query with candidate cutout alpha test and normal extraction.
+bool rtTraceDetailedAlphaTested(
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint mask,
+    sampler2D blockAtlas,
+    out RtHitInfo hit
+) {
+    return rtTraceDetailedAlphaTestedNear(originTlas, dir, tMin, tMax, mask, blockAtlas, tMax + 1.0, hit);
+}
+
 // Fetch linear albedo, emission level [0..1], and material ID from COMPRESSED_TERRAIN_HYBRID (20 B/vert) via BDA.
 bool rtSampleDistantSurface(
     RtHitInfo hit,
@@ -316,7 +337,7 @@ bool rtSampleDistantSurface(
     outEmitNorm = (outMatId == 15u) ? 0.0 : float((packedAttr >> 28u) & 0xFu) * (1.0 / 15.0);
 
     vec3 texCol = textureLod(blockAtlas, uv, mipLod).rgb;
-    outAlbedoLinear = pow(max(texCol * vtxCol, vec3(0.0)), vec3(2.2));
+    outAlbedoLinear = srgbToLinear(texCol * vtxCol);
     return true;
 }
 

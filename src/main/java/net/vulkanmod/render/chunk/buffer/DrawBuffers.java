@@ -231,10 +231,12 @@ public class DrawBuffers {
     private AreaBuffer getAreaBufferOrAlloc(TerrainRenderType renderType) {
         this.allocated = true;
 
+        // F-05: shrink initial AreaBuffer capacities for sparse RD=32 areas; AreaBuffer.reallocate()
+        // grows smoothly by +50% (capped at 16 MiB) for dense areas.
         int initialSize = switch (renderType) {
-            case SOLID -> 100000;
-            case CUTOUT -> 250000;
-            case TRANSLUCENT, TRIPWIRE -> 60000;
+            case SOLID -> 32768;
+            case CUTOUT -> 32768;
+            case TRANSLUCENT, TRIPWIRE -> 16384;
         };
 
         return this.vertexBuffers.computeIfAbsent(

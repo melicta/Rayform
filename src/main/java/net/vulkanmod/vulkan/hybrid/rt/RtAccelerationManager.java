@@ -8,11 +8,13 @@ import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.hybrid.EntityPartProxyCollector;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
 /**
  * Facade coordinating terrain BLAS management, colored-glass vertex extraction,
@@ -30,6 +32,26 @@ public final class RtAccelerationManager {
     private final int[] freeMetaSlots = new int[SectionVertexMetaBuffer.MAX_SLOTS];
     private int freeMetaSlotTop = SectionVertexMetaBuffer.MAX_SLOTS;
     private final boolean[] slotInUse = new boolean[SectionVertexMetaBuffer.MAX_SLOTS];
+    private final IntConsumer releaseSlotConsumer = this::releaseMetaSlot;
+    private final SectionBlasPool.SlotHost slotHost = new SectionBlasPool.SlotHost() {
+        @Override
+        public int acquireSlot() {
+            return acquireNewMetaSlot();
+        }
+
+        @Override
+        public void releaseSlot(int slot) {
+            releaseMetaSlot(slot);
+        }
+
+        @Override
+        public void writeSlot(int slot, int areaIndex, int layer, long vertDevAddr, int firstVert, int flags,
+                              int secX, int secY, int secZ) {
+            sectionVertexMetaBuffer.updateSlotWithArea(
+                    slot, areaIndex, layer, vertDevAddr, firstVert, flags, secX, secY, secZ
+            );
+        }
+    };
 
     private boolean active = false;
     private boolean sharcRuntimeActive = false;
@@ -48,6 +70,7 @@ public final class RtAccelerationManager {
         resetMetaSlots();
         this.coloredGlassBuffer.init(HybridConfig.useRtAsyncBuild());
         this.sectionVertexMetaBuffer.init(framesNum);
+        this.blasPool.setSlotHost(this.slotHost);
         this.blasPool.init(framesNum);
         this.tlasBuilder.init(framesNum);
         this.active = true;
@@ -139,7 +162,6 @@ public final class RtAccelerationManager {
                 }
                 if (entry != null && entry.vertexCount() >= 4) {
                     int firstVert = entry.byteOffset() / RtBufferUtil.TERRAIN_VERTEX_STRIDE;
-                    int slot = acquireOrReuseSlot(areaIndex, inAreaIndex, SectionBlasPool.LAYER_COLORED_GLASS);
                     this.blasPool.enqueueBuild(
                             areaIndex,
                             inAreaIndex,
@@ -147,18 +169,12 @@ public final class RtAccelerationManager {
                             secY,
                             secZ,
                             SectionBlasPool.LAYER_COLORED_GLASS,
-                            slot,
                             entry.deviceAddress(),
                             this.coloredGlassBuffer.getCurrentBufferSize(),
                             firstVert,
-                            entry.vertexCount()
+                            entry.vertexCount(),
+                            0x4
                     );
-                    if (slot >= 0) {
-                        this.sectionVertexMetaBuffer.updateSlotWithArea(
-                                slot, areaIndex, SectionBlasPool.LAYER_COLORED_GLASS,
-                                entry.deviceAddress(), firstVert, 0x4, secX, secY, secZ
-                        );
-                    }
                     return;
                 }
             }
@@ -177,7 +193,7 @@ public final class RtAccelerationManager {
             releaseMetaSlot(freedSlot);
             return;
         }
-        int slot = acquireOrReuseSlot(areaIndex, inAreaIndex, layer);
+        int flags = (layer & 0x3) | (hasColoredGlass ? 0x4 : 0);
         this.blasPool.enqueueBuild(
                 areaIndex,
                 inAreaIndex,
@@ -185,17 +201,26 @@ public final class RtAccelerationManager {
                 secY,
                 secZ,
                 layer,
-                slot,
                 vertDevAddr,
                 vertBufSize,
                 vertexOffset,
-                vertexCount
+                vertexCount,
+                flags
         );
-        if (slot >= 0) {
-            int flags = (layer & 0x3) | (hasColoredGlass ? 0x4 : 0);
-            this.sectionVertexMetaBuffer.updateSlotWithArea(
-                    slot, areaIndex, layer, vertDevAddr, vertexOffset, flags, secX, secY, secZ
-            );
+    }
+
+    /**
+     * Retires a vertex buffer that async-compute BLAS builds may still be reading, deferring
+     * {@link Buffer#scheduleFree()} until the compute timeline has moved past in-flight batches.
+     */
+    public void deferBufferFree(Buffer buffer) {
+        if (buffer == null) {
+            return;
+        }
+        if (this.active) {
+            this.blasPool.deferBufferFree(buffer);
+        } else {
+            buffer.scheduleFree();
         }
     }
 
@@ -236,7 +261,7 @@ public final class RtAccelerationManager {
             return;
         }
         this.coloredGlassBuffer.removeArea(areaIndex);
-        this.blasPool.removeAreaEntries(areaIndex, this::releaseMetaSlot);
+        this.blasPool.removeAreaEntries(areaIndex, this.releaseSlotConsumer);
     }
 
     /**
@@ -414,11 +439,7 @@ public final class RtAccelerationManager {
         return this.active ? (SectionVertexMetaBuffer.MAX_SLOTS - this.freeMetaSlotTop) : 0;
     }
 
-    private int acquireOrReuseSlot(int areaIndex, int inAreaIndex, int layer) {
-        int existing = this.blasPool.getSlotForKey(areaIndex, inAreaIndex, layer);
-        if (existing >= 0) {
-            return existing;
-        }
+    private int acquireNewMetaSlot() {
         if (this.freeMetaSlotTop == 0) {
             return -1;
         }

@@ -4,11 +4,14 @@ import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.EmptyBlockGetter;
-import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.AbstractCandleBlock;
 import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BeaconBeamBlock;
@@ -98,6 +101,20 @@ public final class VoxelBlockClassifier {
 
     private static final FogProfile LAVA_FOG = new FogProfile(1.00f, 18.0f);
     private static final FogProfile CANDLE_FOG = new FogProfile(0.15f, 8.0f);
+    private static final int CANDLE_FLAME_RGB24 = 0xFFC85C;
+
+    // Fabric conventional tags for universal modded glass classification (F-08, zero API dependency).
+    private static final TagKey<Block> TAG_C_GLASS_BLOCKS =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_blocks"));
+    private static final TagKey<Block> TAG_C_GLASS_PANES =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_panes"));
+    private static final TagKey<Block> TAG_C_GLASS_BLOCKS_COLORLESS =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_blocks/colorless"));
+    private static final TagKey<Block> TAG_C_GLASS_PANES_COLORLESS =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_panes/colorless"));
+    private static final TagKey<Block> TAG_C_DYED =
+            TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "dyed"));
+
     private static final IdentityHashMap<Block, FogProfile> FOG_PROFILES = new IdentityHashMap<>();
     private static final IdentityHashMap<Block, Integer> EMISSIVE_COLOR_OVERRIDES = new IdentityHashMap<>();
     private static final ConcurrentHashMap<BlockState, Integer> STATIC_COLOR_CACHE = new ConcurrentHashMap<>(512);
@@ -168,19 +185,6 @@ public final class VoxelBlockClassifier {
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.NETHER_PORTAL, 0xB828FF);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.END_PORTAL, 0x283880);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.END_GATEWAY, 0x402080);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CANDLE, 0xFFD068);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.WHITE_CANDLE, 0xFFE8B8);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.ORANGE_CANDLE, 0xFF9838);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.MAGENTA_CANDLE, 0xF058E8);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.LIGHT_BLUE_CANDLE, 0x60C8FF);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.YELLOW_CANDLE, 0xFFE048);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.LIME_CANDLE, 0x80F040);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.PINK_CANDLE, 0xFF88B8);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.CYAN_CANDLE, 0x40D8E0);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.PURPLE_CANDLE, 0xB050FF);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.BLUE_CANDLE, 0x4878FF);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.GREEN_CANDLE, 0x58C048);
-        EMISSIVE_COLOR_OVERRIDES.put(Blocks.RED_CANDLE, 0xFF4438);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.FURNACE, 0xFF8828);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.BLAST_FURNACE, 0xFF9830);
         EMISSIVE_COLOR_OVERRIDES.put(Blocks.SMOKER, 0xFF7A24);
@@ -216,11 +220,12 @@ public final class VoxelBlockClassifier {
     private VoxelBlockClassifier() {
     }
 
-    public static void clearCache() {
-        // STATE_CACHE and STATIC_COLOR_CACHE depend strictly on immutable Block.BLOCK_STATE_REGISTRY
-        // entries (biome tints are resolved dynamically per-position via RenderRegion), never on
-        // ClientLevel. Retaining them across allChanged() / dimension switches avoids unnecessary
-        // rebuilds and synchronized lock contention across chunk worker threads.
+    public static synchronized void clearCache() {
+        // F-21: Actually invalidate STATE_CACHE & STATIC_COLOR_CACHE on resource reload / world change
+        // so dynamically updated block properties or tags refresh cleanly across worker threads.
+        cacheEpoch++;
+        STATE_CACHE = null;
+        STATIC_COLOR_CACHE.clear();
     }
 
     public static int classifyAndPack(BlockState state, FluidState fluidState, RenderRegion region, BlockPos pos) {
@@ -359,7 +364,7 @@ public final class VoxelBlockClassifier {
             type = HybridConfig.VOXEL_TYPE_EMISSIVE;
             int specialSub = resolveSpecialEmissiveSubBits(state);
             out[3] = specialSub;
-            out[4] = resolveFogParams(state, isLava);
+            boolean isPartialEmissive = false;
             if (!isLava) {
                 if (hasDynamicBlockShape) {
                     return RESULT_DYNAMIC;
@@ -382,6 +387,7 @@ public final class VoxelBlockClassifier {
                     int computedAabb = packAabbFromBox(box);
                     if (computedAabb != VoxelSectionData.FULL_AABB) {
                         type = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
+                        isPartialEmissive = true;
                         out[2] = computedAabb;
                         if (specialSub == 0) {
                             out[3] = computeEmissiveSubBits(box);
@@ -389,6 +395,7 @@ public final class VoxelBlockClassifier {
                     }
                 }
             }
+            out[4] = resolveFogParams(state, isLava, emission, isPartialEmissive ? 0.35f : 1.0f);
         } else {
             if (state.getRenderShape() == RenderShape.INVISIBLE && !hasFluid) {
                 if (state.is(Blocks.BARRIER) || state.is(Blocks.STRUCTURE_VOID)) {
@@ -422,9 +429,7 @@ public final class VoxelBlockClassifier {
                 type = HybridConfig.VOXEL_TYPE_SOLID;
             } else if (state.is(BlockTags.LEAVES)) {
                 type = HybridConfig.VOXEL_TYPE_LEAVES;
-            } else if (state.getBlock() instanceof StainedGlassBlock
-                    || state.getBlock() instanceof StainedGlassPaneBlock
-                    || state.is(Blocks.TINTED_GLASS)) {
+            } else if (isColoredGlassBlock(state)) {
                 type = HybridConfig.VOXEL_TYPE_COLORED_GLASS;
             } else if (isSeeThroughTransparent(state)) {
                 type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
@@ -465,6 +470,14 @@ public final class VoxelBlockClassifier {
                         }
                         classifyPartialShape(shape, out, 2);
                         type = out[0];
+                    } else if (shape == Shapes.block()
+                            && !state.canOcclude()
+                            && state.getLightBlock() == 0
+                            && state.propagatesSkylightDown()
+                            && ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.CUTOUT) {
+                        // F-08: Generic modded clear glass / grate / cage full-cube cutout blocks
+                        // that propagate skylight and do not block light should not cast solid 1m shadows.
+                        type = HybridConfig.VOXEL_TYPE_TRANSPARENT;
                     }
                 }
             }
@@ -555,6 +568,11 @@ public final class VoxelBlockClassifier {
         }
 
         if (type == HybridConfig.VOXEL_TYPE_EMISSIVE || type == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE) {
+            if (state.getBlock() instanceof AbstractCandleBlock) {
+                // F-17: Candle flames emit warm flame light regardless of wax dye color.
+                out[5] = CANDLE_FLAME_RGB24;
+                return TINT_NONE;
+            }
             Integer override = EMISSIVE_COLOR_OVERRIDES.get(state.getBlock());
             if (override != null) {
                 out[5] = override;
@@ -751,6 +769,10 @@ public final class VoxelBlockClassifier {
             }
             return (subX << 16) | (subY << 20) | (subZ << 24) | (1 << 28);
         }
+        if (block instanceof AbstractCandleBlock) {
+            // F-17: Candle flame sits above the 6/16 (0.375) wax body at y ~= 0.44 (subY = 7 -> 0.46875).
+            return (7 << 16) | (7 << 20) | (7 << 24) | (1 << 28);
+        }
         if (block instanceof SculkSensorBlock) {
             // Place light at tendril height above the half-slab (y ~= 0.72)
             return (7 << 16) | (11 << 20) | (7 << 24) | (1 << 28);
@@ -763,9 +785,10 @@ public final class VoxelBlockClassifier {
     }
 
     private static int computeEmissiveSubBits(AABB box) {
-        double fx = clampRange((box.minX + box.maxX) * 0.5, 0.18, 0.82);
-        double fy = clampRange(box.minY + (box.maxY - box.minY) * 0.68, 0.18, 0.82);
-        double fz = clampRange((box.minZ + box.maxZ) * 0.5, 0.18, 0.82);
+        // Allow full [0.03125, 0.96875] nibble range (0..15) so thin wall/floor/ceiling panels sit at their true face.
+        double fx = clampRange((box.minX + box.maxX) * 0.5, 0.03125, 0.96875);
+        double fy = clampRange(box.minY + (box.maxY - box.minY) * 0.68, 0.03125, 0.96875);
+        double fz = clampRange((box.minZ + box.maxZ) * 0.5, 0.03125, 0.96875);
         int subX = clampNibble((int) Math.floor(fx * 16.0));
         int subY = clampNibble((int) Math.floor(fy * 16.0));
         int subZ = clampNibble((int) Math.floor(fz * 16.0));
@@ -798,7 +821,7 @@ public final class VoxelBlockClassifier {
         return VoxelSectionData.packVoxel(type, emission, rgb24);
     }
 
-    private static int resolveFogParams(BlockState state, boolean isLava) {
+    private static int resolveFogParams(BlockState state, boolean isLava, int emission, float areaSqM) {
         if (isLava) {
             return VoxelSectionData.packFogParams(LAVA_FOG.strength(), LAVA_FOG.radius());
         }
@@ -807,7 +830,42 @@ public final class VoxelBlockClassifier {
         if (profile == null && block instanceof AbstractCandleBlock) {
             profile = CANDLE_FOG;
         }
-        return profile != null ? VoxelSectionData.packFogParams(profile.strength(), profile.radius()) : 0;
+        if (profile != null) {
+            return VoxelSectionData.packFogParams(profile.strength(), profile.radius());
+        }
+        if (state.is(Blocks.SCULK) || state.is(Blocks.SCULK_VEIN)) {
+            return 0;
+        }
+        return computeFluxDerivedFogParams(emission, areaSqM);
+    }
+
+    /**
+     * Computes flux-derived volumetric block-fog parameters ({@code strength}, {@code radius}) for
+     * emissive blocks/patches lacking an explicit vanilla {@link #FOG_PROFILES} override so modded
+     * lights automatically cast physically scaled atmospheric haze.
+     */
+    public static int computeFluxDerivedFogParams(int emission, float emittingAreaSqM) {
+        if (emission <= 1) {
+            return 0;
+        }
+        float normEm = Math.clamp(emission / 15.0f, 0.0f, 1.0f);
+        float areaScale = Math.clamp((float) Math.sqrt(Math.max(emittingAreaSqM, 0.04f)), 0.25f, 1.35f);
+        float strength = Math.clamp(normEm * normEm * 0.45f * areaScale, 0.04f, 0.85f);
+        float radius = Math.clamp(5.0f + normEm * 9.0f * Math.min(areaScale, 1.10f), 5.0f, 16.0f);
+        return VoxelSectionData.packFogParams(strength, radius);
+    }
+
+    /**
+     * Resolves calibrated fog parameters for a geometry-extracted emissive patch on {@code state},
+     * preferring explicit vanilla {@link #FOG_PROFILES} when present and otherwise deriving from
+     * emission level and emitting patch area.
+     */
+    public static int resolvePatchFogParams(BlockState state, int emission, float emittingAreaSqM) {
+        if (state == null || emission <= 0) {
+            return 0;
+        }
+        boolean isLava = state.is(Blocks.LAVA) || state.getFluidState().is(FluidTags.LAVA);
+        return resolveFogParams(state, isLava, emission, emittingAreaSqM);
     }
 
     /**
@@ -821,15 +879,19 @@ public final class VoxelBlockClassifier {
         if (block == null || outRgbFog == null || outRgbFog.length < 2) {
             return;
         }
-        Integer override = EMISSIVE_COLOR_OVERRIDES.get(block);
         int rgb24;
-        if (override != null) {
-            rgb24 = override;
-        } else if (defaultState != null) {
-            int col = defaultState.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
-            rgb24 = (col != 0) ? col : 0xFFCC77;
+        if (block instanceof AbstractCandleBlock) {
+            rgb24 = CANDLE_FLAME_RGB24;
         } else {
-            rgb24 = 0xFFCC77;
+            Integer override = EMISSIVE_COLOR_OVERRIDES.get(block);
+            if (override != null) {
+                rgb24 = override;
+            } else if (defaultState != null) {
+                int col = defaultState.getMapColor(EmptyBlockGetter.INSTANCE, BlockPos.ZERO).col & 0x00FFFFFF;
+                rgb24 = (col != 0) ? col : 0xFFCC77;
+            } else {
+                rgb24 = 0xFFCC77;
+            }
         }
         outRgbFog[0] = rgb24;
 
@@ -845,13 +907,32 @@ public final class VoxelBlockClassifier {
             outRgbFog[1] = VoxelSectionData.packFogParams(profile.strength(), profile.radius());
         } else {
             int em = defaultState != null ? defaultState.getLightEmission() : 0;
-            outRgbFog[1] = (em >= 10) ? VoxelSectionData.packFogParams(0.15f, 9.0f) : 0;
+            outRgbFog[1] = computeFluxDerivedFogParams(em, 0.35f);
         }
+    }
+
+    private static boolean isColoredGlassBlock(BlockState state) {
+        if (state.getBlock() instanceof StainedGlassBlock
+                || state.getBlock() instanceof StainedGlassPaneBlock
+                || state.is(Blocks.TINTED_GLASS)) {
+            return true;
+        }
+        // F-08: Generic Fabric conventional tags for modded stained/tinted glass
+        if ((state.is(TAG_C_GLASS_BLOCKS) || state.is(TAG_C_GLASS_PANES))
+                && !state.is(TAG_C_GLASS_BLOCKS_COLORLESS)
+                && !state.is(TAG_C_GLASS_PANES_COLORLESS)) {
+            return state.is(TAG_C_DYED)
+                    || ItemBlockRenderTypes.getChunkRenderType(state) == ChunkSectionLayer.TRANSLUCENT;
+        }
+        return false;
     }
 
     private static boolean isSeeThroughTransparent(BlockState state) {
         if (state.getLightBlock() != 0 || state.canOcclude()) {
             return false;
+        }
+        if (state.is(TAG_C_GLASS_BLOCKS) || state.is(TAG_C_GLASS_PANES)) {
+            return true;
         }
         return state.is(Blocks.GLASS)
                 || state.is(Blocks.GLASS_PANE)

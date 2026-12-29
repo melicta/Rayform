@@ -48,6 +48,10 @@ jobs:
         run: chmod +x ./gradlew
       - name: test and build
         run: ./gradlew test build
+      - name: validate all hybrid shader macro variants and OpSRem/OpSMod gate
+        run: |
+          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --scan-all
+          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --scan-all --optimize
       - name: capture build artifacts
         if: ${{ matrix.java == '21' }} # Only upload artifacts built from latest java
         uses: actions/upload-artifact@v4

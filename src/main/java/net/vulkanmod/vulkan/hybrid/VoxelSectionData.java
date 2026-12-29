@@ -3,8 +3,9 @@ package net.vulkanmod.vulkan.hybrid;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Immutable CPU-side 16x16x16 voxel payload and emissive block list produced on worker
- * threads during {@code BuildTask.compile} and attached to {@code RenderSection}.
+ * Immutable CPU-side 16x16x16 voxel payload, legacy emissive block list, and geometry-aware
+ * oriented {@code EmissivePatch} arrays produced on worker threads during {@code BuildTask.compile}
+ * and attached to {@code RenderSection}.
  */
 public final class VoxelSectionData {
 
@@ -12,10 +13,42 @@ public final class VoxelSectionData {
     public static final AtomicLong VOXEL_CHANGE_GEN = new AtomicLong();
     private static final AtomicLong EMISSIVE_CHANGE_GEN = new AtomicLong(1L);
     private static final int[] EMPTY_EMISSIVES = new int[0];
+    private static final float[] EMPTY_PATCH_FLOATS = new float[0];
+    private static final int[] EMPTY_PATCH_INTS = new int[0];
 
     public static final int VOXELS_PER_SECTION = 16 * 16 * 16;
     public static final int FULL_AABB = 0x00FFF000;
     public static final int VOXEL_TYPE_PARTIAL_OCTANT = HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT;
+
+    // 6-bit cardinal emissive face mask packed into low bits of uVoxelOccupancy for VOXEL_TYPE_EMISSIVE (4)
+    // (bits 0..5 = faceMask6, bit 6 = valid flag distinguishing from FULL_AABB, bits 7..23 = sub-info).
+    public static final int FACE_MASK_POS_X = 1 << 0; // +X (East)
+    public static final int FACE_MASK_NEG_X = 1 << 1; // -X (West)
+    public static final int FACE_MASK_POS_Y = 1 << 2; // +Y (Up)
+    public static final int FACE_MASK_NEG_Y = 1 << 3; // -Y (Down)
+    public static final int FACE_MASK_POS_Z = 1 << 4; // +Z (South)
+    public static final int FACE_MASK_NEG_Z = 1 << 5; // -Z (North)
+    public static final int FACE_MASK_ALL = 0x3F;
+    public static final int EMISSIVE_FACE_MASK_VALID_BIT = 1 << 6;
+
+    // Geometry-aware EmissivePatch flags (matches GPU EmissiveLightPatch bitfield)
+    public static final int PATCH_FLAG_PLANAR_ONE_SIDED = 1;
+    public static final int PATCH_FLAG_DOUBLE_SIDED = 2;
+    public static final int PATCH_FLAG_OMNI_SMALL = 4;
+
+    /**
+     * Stride in {@link #patchFloats} per {@code EmissivePatch}:
+     * {@code [0..2]=localPosXYZ (section-local 0..16), [3..5]=normalXYZ (0 for omni),
+     * [6..8]=tangentXYZ, [9]=hx, [10]=hy, [11]=flux, [12]=fogStrength, [13]=fogRadius}.
+     */
+    public static final int PATCH_FLOAT_STRIDE = 14;
+
+    /**
+     * Stride in {@link #patchInts} per {@code EmissivePatch}:
+     * {@code [0]=rgb24 (sRGB 0xRRGGBB),
+     * [1]=(blockLocalIdx & 0xFFF) | ((emission & 0xF) << 12) | ((flags & 0xFF) << 16)}.
+     */
+    public static final int PATCH_INT_STRIDE = 2;
 
     /** Shared zero-allocation singleton for empty air sections (revision = 1L, distinct from 0L/-1L). */
     public static final VoxelSectionData EMPTY = new VoxelSectionData(null, null, null, 0, false, false);
@@ -27,18 +60,37 @@ public final class VoxelSectionData {
     public final int[] voxelData;
 
     /**
-     * Optional 24-bit sub-voxel AABB bounds {@code (minX | minY<<4 | minZ<<8 | maxXm1<<12 | maxYm1<<16 | maxZm1<<20)}
-     * for sections containing partial blocks, or {@code null} when every block is full/air.
+     * Optional 24-bit auxiliary payload per voxel:
+     * <ul>
+     *   <li>{@code vtype 5, 6}: 24-bit sub-voxel AABB bounds {@code (minX | minY<<4 | minZ<<8 | maxXm1<<12 | maxYm1<<16 | maxZm1<<20)}</li>
+     *   <li>{@code vtype 8}: 8-bit 2x2x2 octant occupancy mask</li>
+     *   <li>{@code vtype 3}: bit 0 = water flag ({@code FULL_AABB | 1})</li>
+     *   <li>{@code vtype 4} ({@code VOXEL_TYPE_EMISSIVE}): {@link #packEmissiveVoxelAux(int, int)} encoding
+     *       6-bit {@code emissiveFaceMask} in bits {@code 0..5}, valid bit in bit {@code 6}, and sub-info in bits {@code 7..23}</li>
+     * </ul>
+     * {@code null} when every block in the section uses default full-cube/air metadata.
      */
     public final int[] aabbData;
 
     /**
-     * Compact emissive block triples (3 ints per emissive block):
+     * Legacy-compatible compact emissive triples (3 ints per emissive entry):
      * {@code [3*i+0] = lx | (ly << 4) | (lz << 8) | (emission << 12) | (subX << 16) | (subY << 20) | (subZ << 24) | (hasSub << 28)},
      * {@code [3*i+1] = rgb24},
      * {@code [3*i+2] = fogParams (low 8 bits quantized strength 0..1.5, next 8 bits radius in half-blocks)}.
      */
     public final int[] packedEmissives;
+
+    /**
+     * Zero-GC compact float payload for geometry-aware oriented {@code EmissivePatch}es
+     * ({@value #PATCH_FLOAT_STRIDE} floats per patch).
+     */
+    public final float[] patchFloats;
+
+    /**
+     * Zero-GC compact int payload for geometry-aware oriented {@code EmissivePatch}es
+     * ({@value #PATCH_INT_STRIDE} ints per patch).
+     */
+    public final int[] patchInts;
 
     public final boolean nonEmpty;
     public final boolean hasColoredGlass;
@@ -60,6 +112,20 @@ public final class VoxelSectionData {
             boolean nonEmpty,
             boolean hasColoredGlass
     ) {
+        this(voxelData, aabbData, packedEmissives, emissiveIntCount, null, null, 0, nonEmpty, hasColoredGlass);
+    }
+
+    public VoxelSectionData(
+            int[] voxelData,
+            int[] aabbData,
+            int[] packedEmissives,
+            int emissiveIntCount,
+            float[] patchFloats,
+            int[] patchInts,
+            int patchCount,
+            boolean nonEmpty,
+            boolean hasColoredGlass
+    ) {
         this.voxelData = voxelData;
         this.aabbData = aabbData;
         if (emissiveIntCount > 0 && packedEmissives != null) {
@@ -72,6 +138,28 @@ public final class VoxelSectionData {
         } else {
             this.packedEmissives = EMPTY_EMISSIVES;
         }
+
+        int floatCount = patchCount * PATCH_FLOAT_STRIDE;
+        int intCount = patchCount * PATCH_INT_STRIDE;
+        if (patchCount > 0 && patchFloats != null && patchInts != null
+                && patchFloats.length >= floatCount && patchInts.length >= intCount) {
+            if (patchFloats.length == floatCount) {
+                this.patchFloats = patchFloats;
+            } else {
+                this.patchFloats = new float[floatCount];
+                System.arraycopy(patchFloats, 0, this.patchFloats, 0, floatCount);
+            }
+            if (patchInts.length == intCount) {
+                this.patchInts = patchInts;
+            } else {
+                this.patchInts = new int[intCount];
+                System.arraycopy(patchInts, 0, this.patchInts, 0, intCount);
+            }
+        } else {
+            this.patchFloats = EMPTY_PATCH_FLOATS;
+            this.patchInts = EMPTY_PATCH_INTS;
+        }
+
         this.nonEmpty = nonEmpty;
         this.hasColoredGlass = hasColoredGlass;
         this.revision = REVISION_GEN.getAndIncrement();
@@ -84,7 +172,8 @@ public final class VoxelSectionData {
 
     public static void notifySectionChanged(VoxelSectionData prev, VoxelSectionData next) {
         VOXEL_CHANGE_GEN.incrementAndGet();
-        if ((prev != null && prev.emissiveCount() > 0) || (next != null && next.emissiveCount() > 0)) {
+        if ((prev != null && (prev.emissiveCount() > 0 || prev.patchCount() > 0))
+                || (next != null && (next.emissiveCount() > 0 || next.patchCount() > 0))) {
             EMISSIVE_CHANGE_GEN.incrementAndGet();
         }
     }
@@ -101,8 +190,116 @@ public final class VoxelSectionData {
         return EMISSIVE_CHANGE_GEN.get();
     }
 
+    /** Legacy emissive triple count (kept backward-compatible for LightGridManager). */
     public int emissiveCount() {
         return this.packedEmissives.length / 3;
+    }
+
+    /** Geometry-aware oriented {@code EmissivePatch} count in this section. */
+    public int patchCount() {
+        return this.patchInts.length / PATCH_INT_STRIDE;
+    }
+
+    public boolean hasPatches() {
+        return this.patchInts.length >= PATCH_INT_STRIDE;
+    }
+
+    public float patchLocalPosX(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE];
+    }
+
+    public float patchLocalPosY(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 1];
+    }
+
+    public float patchLocalPosZ(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 2];
+    }
+
+    public float patchNormalX(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 3];
+    }
+
+    public float patchNormalY(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 4];
+    }
+
+    public float patchNormalZ(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 5];
+    }
+
+    public float patchTangentX(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 6];
+    }
+
+    public float patchTangentY(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 7];
+    }
+
+    public float patchTangentZ(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 8];
+    }
+
+    public float patchHalfExtentX(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 9];
+    }
+
+    public float patchHalfExtentY(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 10];
+    }
+
+    public float patchArea(int index) {
+        int base = index * PATCH_FLOAT_STRIDE;
+        return 4.0f * this.patchFloats[base + 9] * this.patchFloats[base + 10];
+    }
+
+    public float patchFlux(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 11];
+    }
+
+    public float patchFogStrength(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 12];
+    }
+
+    public float patchFogRadius(int index) {
+        return this.patchFloats[index * PATCH_FLOAT_STRIDE + 13];
+    }
+
+    public int patchRgb24(int index) {
+        return this.patchInts[index * PATCH_INT_STRIDE] & 0x00FFFFFF;
+    }
+
+    public int patchBlockLocalIdx(int index) {
+        return this.patchInts[index * PATCH_INT_STRIDE + 1] & 0xFFF;
+    }
+
+    public int patchEmission(int index) {
+        return (this.patchInts[index * PATCH_INT_STRIDE + 1] >>> 12) & 0xF;
+    }
+
+    public int patchFlags(int index) {
+        return (this.patchInts[index * PATCH_INT_STRIDE + 1] >>> 16) & 0xFF;
+    }
+
+    public static int packPatchMeta(int blockLocalIdx, int emission, int flags) {
+        return (blockLocalIdx & 0xFFF)
+                | ((emission & 0xF) << 12)
+                | ((flags & 0xFF) << 16);
+    }
+
+    /**
+     * Packs the 6-bit cardinal emissive face mask ({@code bits 0..5}) and 17-bit sub-info
+     * ({@code bits 7..23}) with {@link #EMISSIVE_FACE_MASK_VALID_BIT} (bit 6) set for
+     * {@code VOXEL_TYPE_EMISSIVE (4)} entries in {@link #aabbData} / {@code uVoxelOccupancy}.
+     */
+    public static int packEmissiveVoxelAux(int faceMask6, int subInfo17) {
+        return (faceMask6 & FACE_MASK_ALL)
+                | EMISSIVE_FACE_MASK_VALID_BIT
+                | ((subInfo17 & 0x1FFFF) << 7);
+    }
+
+    public static int unpackEmissiveFaceMask(int aux24) {
+        return (aux24 & EMISSIVE_FACE_MASK_VALID_BIT) != 0 ? (aux24 & FACE_MASK_ALL) : FACE_MASK_ALL;
     }
 
     public static int packVoxel(int type, int emission, int rgb24) {

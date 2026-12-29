@@ -8,6 +8,7 @@ layout (binding = 19) uniform accelerationStructureEXT tlas;
 #include "hybrid/rt_common.glsl"
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/voxel_geom.glsl"
@@ -20,11 +21,6 @@ layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout (push_constant) uniform SimPush {
     ivec4 mode; // x=0: rain drops (+ ripple record + spawn splashes), x=1: update & dual-compact splashes
 } simPush;
-
-struct EmissiveLight {
-    vec4 posAndRadius;
-    vec4 colorAndPower;
-};
 
 struct DrawCmd {
     uint vertexCount;
@@ -381,7 +377,7 @@ bool classifyHitSurface(
         }
     }
     float rainWetness = float((uint(params.flagsAndFrame.w) >> 8u) & 255u) / 255.0;
-    vec3 c = hasVoxelTc ? texelFetch(uVoxelAlbedoEmit, voxelTc, 0).rgb : vec3(0.3);
+    vec3 c = hasVoxelTc ? srgbToLinear(texelFetch(uVoxelAlbedoEmit, voxelTc, 0).rgb) : vec3(0.3);
     float minC = min(c.r, min(c.g, c.b));
     float maxC = max(c.r, max(c.g, c.b));
     if (hasVoxelTc && minC > 0.58 && (maxC - minC) < 0.14) {
@@ -503,10 +499,15 @@ vec3 evalSplashLightGrid(vec3 posCamRel) {
         float dist2 = dot(toL, toL);
         float radius = l.posAndRadius.w;
         if (dist2 > radius * radius) continue;
-        float rRatio = sqrt(max(dist2, 0.04)) / max(radius, 1.0);
+        float dist = sqrt(max(dist2, 0.04));
+        vec3 L = toL / dist;
+        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, getEmissiveLightFlags(l), -L);
+        if (dirW <= 0.001) continue;
+        float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float win = clamp(1.0 - r4, 0.0, 1.0);
-        accum += l.colorAndPower.rgb * (l.colorAndPower.w * win * win / (dist2 + 0.85));
+        float denom = dist2 + max(l.normalAndArea.w * 0.31831, 0.04) + 0.60;
+        accum += l.colorAndPower.rgb * (l.colorAndPower.w * win * win * dirW / denom);
     }
     vec3 raw = accum * ((count > checks) ? (float(count) / float(checks)) : 1.0) * 0.24;
     return rainSoftKnee(raw, 0.22);

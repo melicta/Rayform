@@ -40,12 +40,13 @@ void evalStaggeredSunMoonRad(
 ) {
     float moonPhase = clamp(params.moonSunLightDirAndInt.w, 0.0, 1.0);
     float sunFade = smoothstep(switchElev, switchElev + 0.025, sunElev);
-    float moonFade = (1.0 - smoothstep(switchElev - 0.135, switchElev, sunElev)) * smoothstep(-0.02, 0.06, moonDir.y);
+    float moonFade = (1.0 - smoothstep(switchElev - 0.045, switchElev, sunElev)) * smoothstep(-0.04, 0.03, moonDir.y);
 
     vec3 sunTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(sunDir.y, -0.025));
     vec3 moonTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(moonDir.y, 0.0));
-    outSunRad = sanitizeRgb(params.sunRadianceAndTurb.rgb * sunTrans * sunFade * upperDeckTrans * 0.36, 32.0);
-    outMoonRad = sanitizeRgb(params.moonRadianceAndEarth.rgb * moonTrans * (0.04 + 0.96 * moonPhase) * moonFade * upperDeckTrans * 0.95, 32.0);
+    // Unified 1.0x physical radiance scaling matching cloud_raymarch.comp.
+    outSunRad = sanitizeRgb(params.sunRadianceAndTurb.rgb * sunTrans * sunFade * upperDeckTrans, 32.0);
+    outMoonRad = sanitizeRgb(params.moonRadianceAndEarth.rgb * moonTrans * (0.04 + 0.96 * moonPhase) * moonFade * upperDeckTrans, 32.0);
     outSunFade = sunFade;
     outMoonFade = moonFade;
 }
@@ -123,7 +124,10 @@ void main() {
             32.0
         );
         float ambDeckAtten = mix(1.0, 0.55, clamp(l1Cover * (0.45 + 0.55 * rain) + 0.25 * thunder, 0.0, 1.0));
-        vec3 skyAmbColor = eSkyCloud * (2.0 * ambDeckAtten);
+        // Physical upper-mesosphere OI airglow + starlight hemispheric ambient (~8e-4)
+        // so thick night cloud bases never drop to zero.
+        const vec3 NIGHT_AIRGLOW_AMB = vec3(0.00075, 0.00090, 0.00095);
+        vec3 skyAmbColor = (eSkyCloud * 2.0 + NIGHT_AIRGLOW_AMB) * ambDeckAtten;
         float groundAlb = clamp(dot(params.groundAlbedoAndPlanetH.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.05, 0.85);
 
         float cuBaseR = weather.layerRadiiM.x;
@@ -165,7 +169,6 @@ void main() {
                 float scatCoeff = max(weather.l0OpticsAndShadow.y, 0.0);
                 float l0Shadow = clamp(weather.l0OpticsAndShadow.z, 0.0, 1.0);
                 float stratusBlend = clamp(weather.l0CoverageAndBlend.z, 0.0, 1.0);
-                float tauSkyScale = mix(1.45, 2.55, stratusBlend);
 
                 float l0T = 1.0;
                 float l0ScatSun = 0.0;
@@ -216,7 +219,7 @@ void main() {
                             1.0
                         );
                         float dL0Blend = mix(dL0M, dL0S, sunShareL0);
-                        float tauSky = (dens * 0.5 + dL0Blend * 0.5) * (1.0 - h) * cuEffThick * 0.35 * tauSkyScale;
+                        float tauSky = (dens * 0.5 + dL0Blend * 0.5) * (1.0 - h) * cuEffThick;
                         vec2 sSun = evalCloudScattering8Oct(
                             dens, dL0S * 90.0 + dL1S * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
@@ -239,7 +242,7 @@ void main() {
                             evalCumulusDensitySimple(posCloud + sunDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
                             1.0
                         );
-                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick * 0.35 * tauSkyScale;
+                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
                         vec2 sSun = evalCloudScattering8Oct(
                             dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
@@ -256,7 +259,7 @@ void main() {
                             evalCumulusDensitySimple(posCloud + moonDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
                             1.0
                         );
-                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick * 0.35 * tauSkyScale;
+                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
                         vec2 sMoon = evalCloudScattering8Oct(
                             dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
@@ -265,7 +268,7 @@ void main() {
                         l0ScatMoon += sMoon.x * l0T;
                         l0ScatAmb += sMoon.y * l0T;
                     } else {
-                        float tauSky = dens * (1.0 - h) * cuEffThick * 0.35 * tauSkyScale;
+                        float tauSky = dens * (1.0 - h) * cuEffThick;
                         vec2 sAmb = evalCloudScattering8Oct(
                             dens, 1e4, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, 0.0, 0.0,
@@ -316,10 +319,6 @@ void main() {
                     (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans,
                     sunRadL1, moonRadL1, sunFadeL1, moonFadeL1
                 );
-                float highCovBoost = 1.0 + 0.4 * cloudLinearStep(0.5, 0.6, weather.l1Params.x)
-                                   * cloudDampen(clamp(sunElev * 2.0, 0.0, 1.0)) * (1.0 - rain);
-                sunRadL1 *= highCovBoost;
-                moonRadL1 *= highCovBoost;
 
                 bool useSunL1 = (sunFadeL1 > 1e-4);
                 bool useMoonL1 = (moonFadeL1 > 1e-4);
@@ -468,5 +467,19 @@ void main() {
         env = env * cloudT + cloudScatter;
     }
 
-    imageStore(outSkyCloudEnv, gid, vec4(sanitizeRgb(env, 32.0), 1.0));
+    // Soft-compress extreme >4.5 luminance solar Mie aureole / cloud silver-lining spikes
+    // before storing skyCloudEnvLUT: direct sun is already explicitly evaluated in
+    // direct_lighting.comp and rt_specular_half.comp, so capping the forward-scatter peak
+    // prevents 1-spp diffuse GI fireflies while preserving hue and hemisphere energy.
+    env = sanitizeRgb(env, 32.0);
+    float envLum = dot(env, vec3(0.2126, 0.7152, 0.0722));
+    const float ENV_SOFT_KNEE = 4.5;
+    const float ENV_SOFT_CEIL = 6.5;
+    if (envLum > ENV_SOFT_KNEE) {
+        float excess = envLum - ENV_SOFT_KNEE;
+        float span = ENV_SOFT_CEIL - ENV_SOFT_KNEE;
+        float compressedLum = ENV_SOFT_KNEE + span * (excess / (excess + span));
+        env *= (compressedLum / envLum);
+    }
+    imageStore(outSkyCloudEnv, gid, vec4(sanitizeRgb(env, 8.0), 1.0));
 }

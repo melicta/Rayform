@@ -40,6 +40,11 @@
     ivec4 originSecDelta; \
     vec4 tlasCamOffset;
 
+// GiManager.PREFILTER_PARAMS_BYTES = 32
+#define HYBRID_GI_PREFILTER_PARAMS_FIELDS \
+    ivec4 renderAndGiSize; \
+    ivec4 flags;
+
 // VolumetricManager.PARAMS_BYTES = 544
 // fogParams: x = FROXEL_FAR, y = volumetricRaysIntensity [0..3], z = coldBiomeWeight [0..1], w = isUnderwater
 #define HYBRID_VOLUMETRIC_PARAMS_FIELDS \

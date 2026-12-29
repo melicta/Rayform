@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/params.glsl"
@@ -39,7 +40,7 @@ layout (set = 0, binding = 13) uniform sampler2D skyIrradianceLUT;
 const float MIN_CLOUD_TRANSMITTANCE = 0.06;
 const float MAX_SCENE_DIST_KM = 80.0;
 const float PLANET_ALBEDO = 0.40;
-const float NOCTILUCENT_ALT_M = 80000.0;
+const float NOCTILUCENT_ALT_M = 82000.0;
 
 shared vec3 sSunDir;
 shared vec3 sMoonDir;
@@ -105,18 +106,62 @@ vec3 evalStaggeredLightRad(
 ) {
     float moonPhase = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
     // Align twilight switch cleanly around switchElev (-0.025) so both direct radiances
-    // reach zero at the direction handoff (zero 1-frame snap, zero BSM sun/moon mismatch).
+    // reach zero at the direction handoff (zero 1-frame snap, zero BSM sun/moon mismatch),
+    // with a tight twilight moon ramp to avoid a dark valley in [-0.08, -0.025].
     float sunFade = smoothstep(switchElev, switchElev + 0.025, sunElev);
-    float moonTwilightW = 1.0 - smoothstep(switchElev - 0.135, switchElev, sunElev);
-    float moonFade = moonTwilightW * smoothstep(-0.02, 0.06, moonDir.y);
+    float moonTwilightW = 1.0 - smoothstep(switchElev - 0.045, switchElev, sunElev);
+    float moonFade = moonTwilightW * smoothstep(-0.04, 0.03, moonDir.y);
 
     vec3 sunTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(sunDir.y, -0.025));
     vec3 moonTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(moonDir.y, 0.0));
-    vec3 sunLayerRad = atmo.sunRadianceAndTurb.rgb * sunTrans * sunFade * upperDeckTrans * 0.36;
-    vec3 moonLayerRad = atmo.moonRadianceAndEarth.rgb * moonTrans * (0.04 + 0.96 * moonPhase) * moonFade * upperDeckTrans * 0.95;
+    // Unified 1.0x physical radiance scaling for both Sun and Moon (energy-conserving multi-scatter).
+    vec3 sunLayerRad = atmo.sunRadianceAndTurb.rgb * sunTrans * sunFade * upperDeckTrans;
+    vec3 moonLayerRad = atmo.moonRadianceAndEarth.rgb * moonTrans * (0.04 + 0.96 * moonPhase) * moonFade * upperDeckTrans;
 
     outLightDir = (sunElev >= switchElev) ? sunDir : moonDir;
     return sanitizeRgb(sunLayerRad + moonLayerRad, 32.0);
+}
+
+// Upward sky optical depth spanning the full remaining cumulus height (cuTop - r) in 3 quadratic steps.
+float evalCumulusSkyOpticalDepth(
+    vec3 roM,
+    float dither,
+    float cuBaseR,
+    float cuThick,
+    float cuEffThick,
+    vec2 camCloudXZ,
+    float midBankAmt,
+    vec2 windL0Dir
+) {
+    float r0 = length(roM);
+    float rTop = cuBaseR + cuEffThick;
+    float remH = max(rTop - r0, 0.0);
+    if (remH <= 1.0) {
+        return 0.0;
+    }
+    vec3 upDir = roM / max(r0, 1.0);
+    float tau = 0.0;
+    const int SKY_STEPS = 3;
+    const float INV_SKY_STEPS = 1.0 / float(SKY_STEPS);
+    for (int i = 0; i < SKY_STEPS; ++i) {
+        float u0 = float(i) * INV_SKY_STEPS;
+        float u1 = float(i + 1) * INV_SKY_STEPS;
+        float h0 = (u0 * u0) * remH;
+        float h1 = (u1 * u1) * remH;
+        float segLen = h1 - h0;
+        vec3 sp = roM + upDir * mix(h0, h1, dither);
+        float d = (i == 0)
+            ? evalCumulusDensityCoarse(
+                sp, camCloudXZ, weather.advectL0AndL1XZ.xy,
+                weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
+                cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, midBankAmt, windL0Dir
+            )
+            : evalCumulusDensitySimple(
+                sp, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt, windL0Dir
+            );
+        tau += d * segLen;
+    }
+    return tau;
 }
 
 float evalCumulusOpticalDepth(
@@ -310,35 +355,51 @@ vec2 evalCirrusScattering4Oct(
     float sunElev,
     float cirrusAmt
 ) {
-    vec2 scattering = vec2(0.0);
+    float omega0 = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
+    float oneMinusT = 1.0 - clamp(viewTrans, 0.0, 1.0);
+    if (omega0 <= 1e-5 || oneMinusT <= 1e-6) {
+        return vec2(0.0);
+    }
+
     float mu = clamp(cosTheta, -1.0, 1.0);
     float phase = evalCloudPhaseSingle(mu);
     vec3 phaseG = vec3(0.6, 0.9, 0.3);
 
-    float powder = clamp(8.0 * (1.0 - exp(-40.0 * max(density, 0.0))), 0.0, 2.0);
+    // Strictly energy-conserving powder suppression in [0.0, 1.0].
+    float powder = clamp(1.0 - exp(-20.0 * max(density, 0.0)), 0.0, 1.0);
     float fwd = clamp(mu * 0.5 + 0.5, 0.0, 1.0);
     powder = mix(powder, 1.0, fwd * sqrt(fwd));
 
-    float scatterAmt = max(scatCoeff, 0.0);
     float extinctAmt = max(extCoeff, 0.0) * (1.0 + 0.5 * max(
         smoothstep(0.0, 0.15, abs(sunElev)) - smoothstep(0.5, 0.7, cirrusAmt), 0.0));
     const float isoPhase = 1.0 / (4.0 * ATMO_PI);
     float tL = max(tauLight, 0.0);
+    float tauSkyCi = 0.33 * ciThick * extinctAmt * max(density, 0.0);
 
-    for (int i = 0; i < 4; ++i) {
-        scattering.x += scatterAmt * exp(-extinctAmt * tL) * phase * powder;
-        scattering.y += scatterAmt * exp(-0.33 * ciThick * extinctAmt * density) * isoPhase;
-        if (i < 3) {
-            scatterAmt *= 0.5;
-            extinctAmt *= 0.25;
-            phaseG *= 0.5;
-            powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
-            phase = evalCloudPhaseMulti(mu, phaseG);
-        }
+    // Octave 0: exact single scattering (converges to 1.0x as tau -> 0).
+    float eL0 = exp(-extinctAmt * tL);
+    float eS0 = exp(-tauSkyCi);
+    vec2 scattering = vec2(eL0 * phase, eS0 * isoPhase);
+
+    // Octaves 1..3: normalized weights (sum == 1.0) gated by (1 - exp(-tau)) * omega0.
+    float msGateL = 1.0 - eL0;
+    float msGateS = 1.0 - eS0;
+    const float invGeom1to3 = 1.0 / (0.5 + 0.25 + 0.125);
+    float wOct = 0.5 * invGeom1to3 * omega0;
+    float extOct = extinctAmt * 0.25;
+    float tauSkyOct = tauSkyCi * 0.25;
+    for (int i = 1; i < 4; ++i) {
+        phaseG *= 0.5;
+        phase = evalCloudPhaseMulti(mu, phaseG);
+        scattering.x += (wOct * powder) * (exp(-extOct * tL) * msGateL) * phase;
+        scattering.y += wOct * (exp(-tauSkyOct) * msGateS) * isoPhase;
+        wOct *= 0.5;
+        extOct *= 0.25;
+        tauSkyOct *= 0.25;
+        powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
     }
 
-    float scatIntegral = (1.0 - clamp(viewTrans, 0.0, 1.0)) / max(extCoeff, 1e-5);
-    return scattering * scatIntegral;
+    return scattering * (omega0 * oneMinusT);
 }
 
 void main() {
@@ -400,7 +461,10 @@ void main() {
                 32.0
             );
             float ambDeckAtten = mix(1.0, 0.55, clamp(l1Cover * (0.45 + 0.55 * rain) + 0.25 * thunder, 0.0, 1.0));
-            sSkyAmbColor = eSkyCloud * (2.0 * ambDeckAtten);
+            // Physical upper-mesosphere OI night airglow + starlight hemispheric ambient (~8e-4)
+            // so thick night cloud bases never drop to zero.
+            const vec3 NIGHT_AIRGLOW_AMB = vec3(0.00075, 0.00090, 0.00095);
+            sSkyAmbColor = (eSkyCloud * 2.0 + NIGHT_AIRGLOW_AMB) * ambDeckAtten;
 
             if (hasL0) {
                 sLightRadL0 = evalStaggeredLightRad(
@@ -414,9 +478,6 @@ void main() {
                     sunElev, -0.025, sunDir0, moonDir0,
                     (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans, sLightDirL1
                 );
-                float highCovBoost = 1.0 + 0.4 * cloudLinearStep(0.5, 0.6, weather.l1Params.x)
-                                   * cloudDampen(clamp(sunElev * 2.0, 0.0, 1.0)) * (1.0 - rain);
-                sLightRadL1 *= highCovBoost;
             }
             if (hasCongestus) {
                 sLightRadCong = evalStaggeredLightRad(
@@ -523,8 +584,8 @@ void main() {
     }
 
     float renderDistBlocks = (vol.blockFogParams.z > 16.0) ? vol.blockFogParams.z : 256.0;
-    float borderFogEnd = max(renderDistBlocks - 8.0, 32.0);
-    float borderCloudStartXZ = borderFogEnd * 0.58;
+    float borderFogEnd = max(renderDistBlocks - 16.0, 48.0);
+    float borderCloudStartXZ = borderFogEnd * 0.50;
 
     bool hasGeomLimit = false;
     float maxSceneDistM = MAX_SCENE_DIST_KM * 1000.0;
@@ -646,13 +707,13 @@ void main() {
                 float l0Shadow = clamp(weather.l0OpticsAndShadow.z, 0.0, 1.0);
                 float stratusBlend = clamp(weather.l0CoverageAndBlend.z, 0.0, 1.0);
 
-                vec2 scat = vec2(0.0);
-                float trans = 1.0;
+                f16vec2 scat = f16vec2(0.0hf);
+                float16_t trans = float16_t(1.0);
                 float distSum = 0.0;
                 float distWeight = 0.0;
 
                 for (int seg = 0; seg < segCount; ++seg) {
-                    if (trans < MIN_CLOUD_TRANSMITTANCE) {
+                    if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                         break;
                     }
                     float segStart = (seg == 0) ? tN0 : tN1;
@@ -669,7 +730,7 @@ void main() {
                     int i = 0;
                     bool coarseMode = true;
                     while (i < segSteps) {
-                        if (trans < MIN_CLOUD_TRANSMITTANCE) {
+                        if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                             break;
                         }
                         vec3 rayPos = rayOrigin + rayStep * float(i);
@@ -716,28 +777,17 @@ void main() {
                         float stepT = exp(-density * extCoeff * stepLen);
                         vec2 lh = stepLightJitter(lightDither, stepIdx + seg * 32);
                         float tauLight = evalCumulusOpticalDepth(rayPos, lightDir, lh.x, 6, 2, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
-                        float tauSkyScale = mix(1.85, 3.10, stratusBlend);
-                        float tauSky = evalCumulusOpticalDepth(rayPos, vec3(0.0, 1.0, 0.0), lh.y, 2, 0, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir) * tauSkyScale;
+                        float tauSky = evalCumulusSkyOpticalDepth(rayPos, lh.y, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
                         float altFrac = clamp((length(rayPos) - cuBaseR) / cuThick, 0.0, 1.0);
                         float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * cuThick;
 
-                        vec2 stepScat = evalCloudScattering8OctPrecomp(
+                        f16vec2 stepScat = f16vec2(evalCloudScattering8OctPrecomp(
                             density, tauLight, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosTheta, bouncedLight,
                             l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhase
-                        );
-                        float optL = extCoeff * tauLight;
-                        float albedo = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
-                        float directW = 1.0 - 0.70 * l0Shadow;
-                        float lorentz = (0.10 * albedo * albedo * directW * (1.0 - 0.65 * stratusBlend) / (4.0 * ATMO_PI))
-                                      * smoothstep(0.4, 2.5, optL) / (0.28 * optL + 1.0)
-                                      * (1.0 - stepT);
-                        float underBase = mix(0.50, 1.0, pow(max(altFrac, 0.06), 0.55));
-                        float underDirect = mix(1.0, underBase, smoothstep(0.6, 2.5, optL));
-                        float underAmb = mix(underBase, 1.0, 0.45 * rain);
-                        scat.x += (stepScat.x * underDirect + lorentz) * trans;
-                        scat.y += (stepScat.y * underAmb) * trans;
-                        trans *= stepT;
+                        ));
+                        scat += stepScat * trans;
+                        trans *= float16_t(stepT);
                         float trueDistM = segStart + (float(stepIdx) + dither) * stepLen;
                         distSum += trueDistM * density;
                         distWeight += density;
@@ -745,8 +795,9 @@ void main() {
                 }
 
                 if (distWeight > 1e-6) {
-                    float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, trans);
-                    vec3 cloudScat = scat.x * lightRad + scat.y * skyAmbColor;
+                    float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, float(trans));
+                    vec2 scatF32 = vec2(scat);
+                    vec3 cloudScat = scatF32.x * lightRad + scatF32.y * skyAmbColor;
                     float appDist = distSum / distWeight;
                     vec3 hitPos = roCloudM + rayDir * appDist;
                     cloudScat = evalCloudAerialPerspective(
@@ -756,7 +807,7 @@ void main() {
 
                     CloudLayerResult l0Res;
                     l0Res.scattering = sanitizeRgb(cloudScat, 32.0);
-                    l0Res.ambientScatter = sanitizeFloatMax(scat.y, 16.0);
+                    l0Res.ambientScatter = sanitizeFloatMax(scatF32.y, 16.0);
                     l0Res.transmittance = cloudT;
                     l0Res.apparentDistM = appDist;
                     result = blendCloudLayers(result, l0Res);
@@ -795,13 +846,13 @@ void main() {
                     float extCoeff = mix(0.08, 0.16, dayFactor) * (2.0 - sb) * mix(1.0, 1.55, rain);
                     float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
 
-                    vec2 scat = vec2(0.0);
-                    float trans = 1.0;
+                    f16vec2 scat = f16vec2(0.0hf);
+                    float16_t trans = float16_t(1.0);
                     float distSum = 0.0;
                     float distWeight = 0.0;
 
                     for (int i = 0; i < primarySteps; ++i) {
-                        if (trans < MIN_CLOUD_TRANSMITTANCE) {
+                        if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                             break;
                         }
                         vec3 rayPos = rayOrigin + rayStep * float(i);
@@ -829,19 +880,20 @@ void main() {
                         float altFrac = clamp((length(rayPos) - acBaseR) / acThick, 0.0, 1.0);
                         float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * acThick;
 
-                        scat += evalCloudScattering8OctPrecomp(
+                        scat += f16vec2(evalCloudScattering8OctPrecomp(
                             density, tauLight, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosTheta, bouncedLight,
                             0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhase
-                        ) * trans;
-                        trans *= stepT;
+                        )) * trans;
+                        trans *= float16_t(stepT);
                         distSum += distSample * density;
                         distWeight += density;
                     }
 
                     if (distWeight > 1e-6) {
-                        float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, trans);
-                        vec3 cloudScat = scat.x * lightRad + scat.y * skyAmbColor;
+                        float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, float(trans));
+                        vec2 scatF32 = vec2(scat);
+                        vec3 cloudScat = scatF32.x * lightRad + scatF32.y * skyAmbColor;
                         float appDist = (distSum / distWeight) + length(rayOrigin - roCloudM);
                         vec3 hitPos = roCloudM + rayDir * appDist;
                         cloudScat = evalCloudAerialPerspective(
@@ -851,7 +903,7 @@ void main() {
 
                         CloudLayerResult l1Res;
                         l1Res.scattering = sanitizeRgb(cloudScat, 32.0);
-                        l1Res.ambientScatter = sanitizeFloatMax(scat.y, 16.0);
+                        l1Res.ambientScatter = sanitizeFloatMax(scatF32.y, 16.0);
                         l1Res.transmittance = cloudT;
                         l1Res.apparentDistM = appDist;
                         result = blendCloudLayers(result, l1Res);
@@ -894,14 +946,14 @@ void main() {
                 const float extCoeff = 0.016;
                 float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
 
-                vec2 scat = vec2(0.0);
-                float trans = 1.0;
+                f16vec2 scat = f16vec2(0.0hf);
+                float16_t trans = float16_t(1.0);
                 float distSum = 0.0;
                 float distWeight = 0.0;
                 bool hitYet = false;
 
                 for (int i = 0; i < primarySteps; ++i) {
-                    if (trans < MIN_CLOUD_TRANSMITTANCE) {
+                    if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                         break;
                     }
                     vec3 rayPos = rayOrigin + rayStep * float(i);
@@ -926,18 +978,18 @@ void main() {
                             float tauSkyMid = evalCongestusOpticalDepth(rayPosMid, vec3(0.0, 1.0, 0.0), lhMid.y, 2, 0, congBaseR, congThick, congBlend, camCloudXZ) * 0.45;
                             float altFracMid = clamp((length(rayPosMid) - congBaseR) / congThick, 0.0, 1.0);
                             float tauGroundMid = mix(densityMid, 1.0, clamp(altFracMid * 2.0 - 1.0, 0.0, 1.0)) * altFracMid * congThick * 0.45;
-                            scat += evalCloudScattering8OctPrecomp(
+                            scat += f16vec2(evalCloudScattering8OctPrecomp(
                                 densityMid, tauLightMid, tauSkyMid, tauGroundMid,
                                 extCoeff, scatCoeff, stepTMid, cosTheta, bouncedLight,
                                 0.0, 1.0, 0.50, 0.40, 0.55, basePhase
-                            ) * trans;
-                            trans *= stepTMid;
+                            )) * trans;
+                            trans *= float16_t(stepTMid);
                             distSum += ((float(i) - 0.5) * stepLen) * (densityMid * 0.5);
                             distWeight += densityMid * 0.5;
                         }
                     }
                     hitYet = true;
-                    if (trans < MIN_CLOUD_TRANSMITTANCE) {
+                    if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                         break;
                     }
 
@@ -948,19 +1000,20 @@ void main() {
                     float altFrac = clamp((length(rayPos) - congBaseR) / congThick, 0.0, 1.0);
                     float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * congThick * 0.45;
 
-                    scat += evalCloudScattering8OctPrecomp(
+                    scat += f16vec2(evalCloudScattering8OctPrecomp(
                         density, tauLight, tauSky, tauGround,
                         extCoeff, scatCoeff, stepT, cosTheta, bouncedLight,
                         0.0, 1.0, 0.50, 0.40, 0.55, basePhase
-                    ) * trans;
-                    trans *= stepT;
+                    )) * trans;
+                    trans *= float16_t(stepT);
                     distSum += (float(i) * stepLen) * density;
                     distWeight += density;
                 }
 
                 if (distWeight > 1e-6) {
-                    float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, trans);
-                    vec3 cloudScat = scat.x * lightRad + scat.y * skyAmbColor;
+                    float cloudT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, float(trans));
+                    vec2 scatF32 = vec2(scat);
+                    vec3 cloudScat = scatF32.x * lightRad + scatF32.y * skyAmbColor;
                     float appDist = (distSum / distWeight) + length(rayOrigin - roCloudM);
                     vec3 hitPos = roCloudM + rayDir * appDist;
                     cloudScat = evalCloudAerialPerspective(
@@ -976,7 +1029,7 @@ void main() {
 
                     CloudLayerResult cRes;
                     cRes.scattering = sanitizeRgb(cloudScat, 32.0);
-                    cRes.ambientScatter = sanitizeFloatMax(scat.y, 16.0);
+                    cRes.ambientScatter = sanitizeFloatMax(scatF32.y, 16.0);
                     cRes.transmittance = cloudT;
                     cRes.apparentDistM = appDist;
                     result = blendCloudLayers(result, cRes);
@@ -998,39 +1051,41 @@ void main() {
                     weather.highCloudAmounts.x, weather.highCloudAmounts.y,
                     dayFactor, cloudNoise2D
                 );
-                if (density > 1e-4) {
-                    vec3 lightDir = sLightDirL2;
-                    vec3 lightRad = sLightRadL2;
-                    float cosTheta = dot(rayDir, lightDir);
+                if (density > 1e-7) {
                     const float extCoeff = 0.015;
-                    float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
-                    float tauLight = evalCirrusOpticalDepth(spherePos, lightDir, dither, ciR, ciThick, camCloudXZ);
                     float viewTau = 0.5 * density * extCoeff * ciThick / max(abs(rayDir.y), 0.01);
-                    float viewTrans = exp(-viewTau);
+                    if (viewTau > 1e-6) {
+                        vec3 lightDir = sLightDirL2;
+                        vec3 lightRad = sLightRadL2;
+                        float cosTheta = dot(rayDir, lightDir);
+                        float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
+                        float tauLight = evalCirrusOpticalDepth(spherePos, lightDir, dither, ciR, ciThick, camCloudXZ);
+                        float viewTrans = exp(-viewTau);
 
-                    vec2 scat = evalCirrusScattering4Oct(
-                        density, viewTrans, tauLight, cosTheta,
-                        extCoeff, scatCoeff, ciThick, sunElev, weather.highCloudAmounts.x
-                    );
-                    vec3 cloudScat = scat.x * lightRad + scat.y * skyAmbColor * 1.41;
-                    cloudScat = evalCloudAerialPerspective(
-                        cloudScat, viewTrans, roCloudM, spherePos, rayDir,
-                        clearSky, atmo.sunRadianceAndTurb.w, rain
-                    );
+                        vec2 scat = evalCirrusScattering4Oct(
+                            density, viewTrans, tauLight, cosTheta,
+                            extCoeff, scatCoeff, ciThick, sunElev, weather.highCloudAmounts.x
+                        );
+                        vec3 cloudScat = scat.x * lightRad + scat.y * skyAmbColor;
+                        cloudScat = evalCloudAerialPerspective(
+                            cloudScat, viewTrans, roCloudM, spherePos, rayDir,
+                            clearSky, atmo.sunRadianceAndTurb.w, rain
+                        );
 
-                    CloudLayerResult l2Res;
-                    l2Res.scattering = sanitizeRgb(cloudScat, 32.0);
-                    l2Res.ambientScatter = sanitizeFloatMax(scat.y, 16.0);
-                    l2Res.transmittance = viewTrans;
-                    l2Res.apparentDistM = distSphere;
-                    result = blendCloudLayers(result, l2Res);
+                        CloudLayerResult l2Res;
+                        l2Res.scattering = sanitizeRgb(cloudScat, 32.0);
+                        l2Res.ambientScatter = sanitizeFloatMax(scat.y, 16.0);
+                        l2Res.transmittance = viewTrans;
+                        l2Res.apparentDistM = distSphere;
+                        result = blendCloudLayers(result, l2Res);
+                    }
                 }
             }
         }
     }
 
-    // ---------- Layer 3: Noctilucent (Mesospheric 80 km, twilight) ----------
-    if (nlcAmt > 1e-3 && sunElev > -0.22 && sunElev < 0.02 && !hasGeomLimit && result.transmittance > 1e-4) {
+    // ---------- Layer 3: Noctilucent (Mesospheric 82 km, physically Earth-shadowed twilight) ----------
+    if (nlcAmt > 1e-3 && sunElev > -0.28 && sunElev < 0.02 && !hasGeomLimit && result.transmittance > 1e-4) {
         float nlcR = CLOUD_PLANET_RADIUS_M + NOCTILUCENT_ALT_M;
         if (!(planetHit && rCamM < nlcR)) {
             float t0, t1;
@@ -1038,26 +1093,37 @@ void main() {
                 float distSphere = (rCamM < nlcR) ? t1 : t0;
                 if (distSphere > 0.0) {
                     vec3 spherePos = roCloudM + rayDir * distSphere;
-                    float vis = smoothstep(-0.22, -0.10, sunElev) * (1.0 - smoothstep(-0.04, 0.015, sunElev));
-                    float density = evalNoctilucentDensity(
-                        spherePos.xz, camCloudXZ, weather.advectL2AndCongestusXZ.xy, nlcAmt, cloudNoise2D
-                    );
-                    if (density > 1e-4 && vis > 1e-4) {
-                        const vec3 nlcCol = 0.35 * vec3(1.5, 2.0, 9.0);
-                        float trans = exp(-0.001 * density);
-                        float phase = phaseHG(dot(rayDir, sunDir), 0.80);
-                        vec3 scat = vis * nlcCol * density * phase;
-                        scat = evalCloudAerialPerspective(
-                            scat, trans, roCloudM, spherePos, rayDir,
-                            clearSky, atmo.sunRadianceAndTurb.w, rain
+                    vec3 posKm = spherePos * 0.001;
+                    float earthShadowHit = atmoRaySphereNearest(posKm, sunDir, ATMO_BOTTOM_RADIUS_KM);
+                    if (earthShadowHit < 0.0) {
+                        float density = evalNoctilucentDensity(
+                            spherePos.xz, camCloudXZ, weather.advectL2AndCongestusXZ.xy, nlcAmt, cloudNoise2D
                         );
+                        if (density > 1e-4) {
+                            float pRKm = length(posKm);
+                            float rRatioNlc = min(ATMO_BOTTOM_RADIUS_KM / max(pRKm, ATMO_BOTTOM_RADIUS_KM), 1.0);
+                            float muHorizNlc = -sqrt(max(1.0 - rRatioNlc * rRatioNlc, 0.0));
+                            float muSunNlc = dot(posKm / max(pRKm, 1.0), sunDir);
+                            float earthPenumbra = smoothstep(muHorizNlc - 0.004, muHorizNlc + 0.008, muSunNlc);
+                            vec3 sunTransNlc = atmoSampleTransmittance(transmittanceLUT, pRKm, max(muSunNlc, muHorizNlc + 0.002));
+                            float tauNlc = 0.001 * density;
+                            float trans = exp(-tauNlc);
+                            const float omega0Nlc = 0.95;
+                            float phase = phaseHG(dot(rayDir, sunDir), 0.72);
+                            vec3 scat = atmo.sunRadianceAndTurb.rgb * sunTransNlc
+                                      * (earthPenumbra * omega0Nlc * (1.0 - trans) * phase);
+                            scat = evalCloudAerialPerspective(
+                                scat, trans, roCloudM, spherePos, rayDir,
+                                clearSky, atmo.sunRadianceAndTurb.w, rain
+                            );
 
-                        CloudLayerResult l3Res;
-                        l3Res.scattering = sanitizeRgb(scat, 16.0);
-                        l3Res.ambientScatter = 0.0;
-                        l3Res.transmittance = trans;
-                        l3Res.apparentDistM = distSphere;
-                        result = blendCloudLayers(result, l3Res);
+                            CloudLayerResult l3Res;
+                            l3Res.scattering = sanitizeRgb(scat, 16.0);
+                            l3Res.ambientScatter = 0.0;
+                            l3Res.transmittance = trans;
+                            l3Res.apparentDistM = distSphere;
+                            result = blendCloudLayers(result, l3Res);
+                        }
                     }
                 }
             }
@@ -1094,6 +1160,8 @@ void main() {
                 float span = tEndWorld - tStartWorld;
                 vec3 shaftTransRgb = vec3(1.0);
                 vec3 inScatRgb = vec3(0.0);
+                float shaftDepthSum = 0.0;
+                float shaftDepthWeight = 0.0;
                 for (int i = 0; i < crepSteps; ++i) {
                     float u0 = float(i) / float(crepSteps);
                     float u1 = float(i + 1) / float(crepSteps);
@@ -1128,18 +1196,31 @@ void main() {
                         vec3 stepTransRgb = exp(-sigmaRgb * dt);
                         vec3 integRgb = (vec3(1.0) - stepTransRgb) / max(sigmaRgb, vec3(1e-6));
                         vec3 stepInScat = (sigmaRgb * omega0) * (directRad * beamVis) * integRgb;
-                        inScatRgb += shaftTransRgb * stepInScat;
+                        vec3 contrib = shaftTransRgb * stepInScat;
+                        inScatRgb += contrib;
+                        float stepW = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+                        shaftDepthSum += tSample * stepW;
+                        shaftDepthWeight += stepW;
                         shaftTransRgb *= stepTransRgb;
                     }
                 }
-                inScatRgb *= crepBelowCu * crepHorizFade;
-                shaftTransRgb = mix(vec3(1.0), shaftTransRgb, crepBelowCu * crepHorizFade);
-                float crepLum = dot(inScatRgb, vec3(0.2126, 0.7152, 0.0722));
-                if (crepLum > 1e-5) {
-                    float softLum = (crepLum * 1.15) / (1.15 + crepLum);
-                    inScatRgb = sanitizeRgb(inScatRgb * (softLum / crepLum), 4.0);
-                }
+                float crepWeight = crepBelowCu * crepHorizFade;
+                inScatRgb = sanitizeRgb(inScatRgb * crepWeight, 32.0);
+                shaftTransRgb = mix(vec3(1.0), shaftTransRgb, crepWeight);
+                float shaftMeanTrans = clamp(dot(shaftTransRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
                 result.scattering = result.scattering * shaftTransRgb + inScatRgb;
+                result.transmittance *= shaftMeanTrans;
+                if (shaftDepthWeight > 1e-5) {
+                    float shaftDistCloudM = clamp(shaftDepthSum / shaftDepthWeight, 250.0, 1400.0) * CLOUD_SCALE;
+                    float crepLum = dot(inScatRgb, vec3(0.2126, 0.7152, 0.0722));
+                    float totalLum = dot(result.scattering, vec3(0.2126, 0.7152, 0.0722));
+                    float shaftBlend = (result.apparentDistM >= 9e5)
+                        ? 1.0
+                        : clamp(crepLum / max(totalLum, 1e-5), 0.0, 1.0);
+                    result.apparentDistM = (result.apparentDistM >= 9e5)
+                        ? shaftDistCloudM
+                        : mix(result.apparentDistM, shaftDistCloudM, shaftBlend);
+                }
             }
         }
     }

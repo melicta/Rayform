@@ -155,9 +155,10 @@ float phaseKleinNishina(float cosTheta, float e) {
 
 float evalCloudPhaseSingle(float cosTheta) {
     float mu = clamp(cosTheta, -1.0, 1.0);
-    float fwdA = phaseKleinNishina(mu, 2600.0);
-    float fwdB = phaseHG(mu, 0.8);
-    return 0.78 * max(fwdA, fwdB) + 0.22 * phaseHG(mu, -0.35);
+    // Exact unit-integral convex combination (0.48 + 0.30 + 0.22 == 1.00).
+    return 0.48 * phaseKleinNishina(mu, 2600.0)
+         + 0.30 * phaseHG(mu, 0.80)
+         + 0.22 * phaseHG(mu, -0.35);
 }
 
 float evalCloudPhaseMulti(float cosTheta, vec3 g) {
@@ -167,16 +168,17 @@ float evalCloudPhaseMulti(float cosTheta, vec3 g) {
          + 0.25 * phaseHG(mu, -g.z);
 }
 
-// Strictly convergent Nubis-style powder factor: clamps to [0.0, 1.48]
-// so 0.55 * powder <= 0.814 < 1.0 across the 8-octave geometric series.
+// Strictly energy-conserving Nubis-style powder suppression factor in [0.0, 1.0].
 float evalCloudPowder(float dEff, float cosTheta) {
     float d = max(dEff, 0.0);
-    float dPow = (d > 0.0) ? pow(d, 0.85) : 0.0;
-    float powder = clamp(ATMO_PI * dPow / (d + 0.12), 0.0, 1.48);
+    float powder = clamp(1.0 - exp(-2.0 * d), 0.0, 1.0);
     float f = clamp(cosTheta * 0.5 + 0.5, 0.0, 1.0);
     return mix(powder, 1.0, 0.72 * f * f);
 }
 
+// Energy-conserving 8-octave multi-scattering cascade:
+// - Optically thin limit (tau -> 0): converges strictly to 1.0x single-scattering.
+// - Optically thick limit (tau -> inf): normalized octave partition ensures albedo <= omega0 <= 1.0.
 vec2 evalCloudScattering8OctPrecomp(
     float density,
     float tauLight,
@@ -194,76 +196,83 @@ vec2 evalCloudScattering8OctPrecomp(
     float octScale,
     float basePhase
 ) {
-    vec2 scattering = vec2(0.0);
-
-    float scatterAmount = max(scatCoeff, 0.0);
-    float ambScatterAmount = scatterAmount;
-    float negExtLog2 = -1.44269504 * max(extCoeff, 0.0);
-    float scatIntegral = (1.0 - clamp(stepT, 0.0, 1.0)) / max(extCoeff, 1e-5);
-
-    float dEff = density + density * max(stratusBlend, 0.0);
-    float powder = evalCloudPowder(dEff, cosTheta);
-    float ambPowder = evalCloudPowder(dEff, 0.0);
-    float mu = clamp(cosTheta, -1.0, 1.0);
-
     float omega0 = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
-    float scatNorm = cloudLift(omega0, 0.33);
-    float baseOctScale = clamp(octScale, 0.0, 0.55);
-    float scatFalloff = baseOctScale * mix(scatNorm, 1.0, mu * 0.5 + 0.5);
-    float ambFalloff = baseOctScale * mix(scatNorm, 1.0, 0.5);
+    float oneMinusT = 1.0 - clamp(stepT, 0.0, 1.0);
+    if (omega0 <= 1e-5 || oneMinusT <= 1e-6) {
+        return vec2(0.0);
+    }
+
+    float negExtLog2 = -1.44269504 * max(extCoeff, 0.0);
+    float dEff = density + density * max(stratusBlend, 0.0);
+    float mu = clamp(cosTheta, -1.0, 1.0);
+    float powder = evalCloudPowder(dEff, mu);
+    float ambPowder = evalCloudPowder(dEff, 0.0);
 
     const float isoPhase = 1.0 / (4.0 * ATMO_PI);
-    float phase = basePhase;
     vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
-    vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
     float shadowMix = clamp(l0Shadow, 0.0, 1.0);
     float directWeight = 1.0 - 0.70 * shadowMix;
     float groundWeight = isoPhase * bouncedLight;
     float skyShadowWeight = isoPhase * shadowMix * 0.35;
 
-    for (int i = 0; i < 5; ++i) {
-        vec3 eLKG = exp2(negExtLog2 * tLKG);
+    // Octave 0: exact single-scattering (converges to 1.0x as tau -> 0).
+    vec3 eLKG0 = exp2(negExtLog2 * tLKG);
+    vec2 scattering = vec2(
+        eLKG0.x * basePhase * directWeight + eLKG0.z * groundWeight + eLKG0.y * skyShadowWeight,
+        eLKG0.y
+    );
 
-        scattering.x += scatterAmount * (eLKG.x * phase * directWeight
-                                       + eLKG.z * groundWeight
-                                       + eLKG.y * skyShadowWeight);
-        // Isotropic sky-dome ambient uses direction-independent ambScatterAmount so switching
-        // sunDir -> moonDir at twilight produces 0% ambient brightness jump.
-        scattering.y += ambScatterAmount * eLKG.y;
+    // Multi-scattering pool gated by (1 - exp(-tau)) so higher octaves vanish cleanly as tau -> 0
+    // and normalized so the sum of octave weights across k = 1..7 is strictly <= omega0 <= 1.0.
+    vec3 msGateLKG = vec3(1.0) - eLKG0;
+    float r = clamp(octScale, 0.0, 0.55) * omega0;
+    if (r > 1e-4) {
+        float r2 = r * r;
+        float r4 = r2 * r2;
+        float r7 = r4 * r2 * r;
+        float invGeom1to7 = (1.0 - r) / max(r * (1.0 - r7), 1e-6);
 
-        scatterAmount *= scatFalloff * powder;
-        ambScatterAmount *= ambFalloff * ambPowder;
-        negExtLog2 *= extDecay;
-        powder = mix(powder, sqrt(max(powder, 0.0)), 0.5);
-        ambPowder = mix(ambPowder, sqrt(max(ambPowder, 0.0)), 0.5);
-        if (i < 4) {
-            phaseG *= anisoDecay;
-            phase = evalCloudPhaseMulti(mu, phaseG);
+        float wOct = r * invGeom1to7;
+        float msNegExtLog2 = negExtLog2 * extDecay;
+        vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
+        float phase = evalCloudPhaseMulti(mu, phaseG);
+        float pDir = powder;
+        float pAmb = ambPowder;
+
+        for (int i = 1; i < 5; ++i) {
+            vec3 eLKG = exp2(msNegExtLog2 * tLKG) * msGateLKG;
+            float dirW = wOct * omega0 * pDir;
+            float ambW = wOct * omega0 * pAmb;
+            scattering.x += dirW * (eLKG.x * phase * directWeight
+                                  + eLKG.z * groundWeight
+                                  + eLKG.y * skyShadowWeight);
+            scattering.y += ambW * eLKG.y;
+
+            wOct *= r;
+            msNegExtLog2 *= extDecay;
+            pDir = mix(pDir, sqrt(max(pDir, 0.0)), 0.5);
+            pAmb = mix(pAmb, sqrt(max(pAmb, 0.0)), 0.5);
+            if (i < 4) {
+                phaseG *= anisoDecay;
+                phase = evalCloudPhaseMulti(mu, phaseG);
+            }
         }
+
+        // Closed-form tail folding octaves 5..7 (exact geometric complement of octaves 1..4).
+        float tailGeom = 1.0 + r + r2;
+        float rExt = r * extDecay;
+        float tailExtScale = (1.0 + rExt + rExt * rExt) / max(tailGeom, 1e-6);
+        vec3 eTail = exp2((msNegExtLog2 * tailExtScale) * tLKG) * msGateLKG;
+        float tailWeight = wOct * tailGeom * omega0;
+        float tailPhase = mix(isoPhase, phase, anisoDecay * 0.85);
+        scattering.x += (tailWeight * pDir) * (eTail.x * tailPhase * directWeight
+                                             + eTail.z * groundWeight
+                                             + eTail.y * skyShadowWeight);
+        scattering.y += (tailWeight * pAmb) * eTail.y;
     }
 
-    // Closed-form geometric tail folding octaves 5..7 (a^5 + a^6 + a^7) with
-    // weighted-average optical-depth attenuation and isotropic-relaxed tail phase.
-    float r5 = scatFalloff * powder;
-    float tailGeom = 1.0 + r5 + r5 * r5;
-    float rExt = r5 * extDecay;
-    float tailExtScale = (1.0 + rExt + rExt * rExt) / max(tailGeom, 1e-6);
-    vec3 eTail = exp2((negExtLog2 * tailExtScale) * tLKG);
-    float tailAmount = scatterAmount * tailGeom;
-    float tailPhase = mix(isoPhase, phase, anisoDecay * 0.85);
-    scattering.x += tailAmount * (eTail.x * tailPhase * directWeight
-                                + eTail.z * groundWeight
-                                + eTail.y * skyShadowWeight);
-
-    float ambR5 = ambFalloff * ambPowder;
-    float ambTailGeom = 1.0 + ambR5 + ambR5 * ambR5;
-    float ambRExt = ambR5 * extDecay;
-    float ambTailExtScale = (1.0 + ambRExt + ambRExt * ambRExt) / max(ambTailGeom, 1e-6);
-    float eTailAmb = exp2((negExtLog2 * ambTailExtScale) * tLKG.y);
-    scattering.y += (ambScatterAmount * ambTailGeom) * eTailAmb;
-
     scattering.y *= isoPhase;
-    return scattering * scatIntegral;
+    return scattering * (omega0 * oneMinusT);
 }
 
 vec2 evalCloudScattering8Oct(
@@ -922,22 +931,6 @@ float applyCumulusCarveAndLift(
     density = cloudLift(density, liftAmt);
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
     return sanitizeFloatMax(density, 1.0);
-}
-
-// Pure zero-fetch cumulus density evaluator using constant worley = 0.5 (Photon PROGRAM_PREPARE mode).
-float evalCumulusDensityFromCov(
-    float rawCov,
-    float altFrac,
-    vec4 l0CoverageAndBlend,
-    vec4 l0DetailAndSharp
-) {
-    float sb = clamp(l0CoverageAndBlend.z, 0.0, 1.0);
-    float a = clamp(altFrac, 0.0, 1.0);
-    float density = evalCumulusAltShaping(rawCov, a, sb);
-    if (density <= 1e-4) {
-        return 0.0;
-    }
-    return applyCumulusCarveAndLift(density, a, sb, 0.5, 0.5, 1.0, l0DetailAndSharp);
 }
 
 // Optical-depth coarse cumulus density: keeps low-freq worleyBubbly3D (w0), skips worleySwirley3D (w1).

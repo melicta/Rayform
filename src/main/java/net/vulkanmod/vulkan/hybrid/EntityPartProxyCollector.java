@@ -7,37 +7,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.TickRateManager;
-import net.minecraft.world.entity.AreaEffectCloud;
-import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.animal.allay.Allay;
-import net.minecraft.world.entity.animal.chicken.Chicken;
-import net.minecraft.world.entity.animal.cow.AbstractCow;
-import net.minecraft.world.entity.animal.cow.MushroomCow;
-import net.minecraft.world.entity.animal.golem.IronGolem;
-import net.minecraft.world.entity.animal.pig.Pig;
 import net.minecraft.world.entity.animal.sheep.Sheep;
-import net.minecraft.world.entity.animal.squid.GlowSquid;
-import net.minecraft.world.entity.animal.squid.Squid;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
-import net.minecraft.world.entity.decoration.ArmorStand;
-import net.minecraft.world.entity.item.ItemEntity;
-import net.minecraft.world.entity.monster.Blaze;
-import net.minecraft.world.entity.monster.Creeper;
-import net.minecraft.world.entity.monster.EnderMan;
-import net.minecraft.world.entity.monster.MagmaCube;
-import net.minecraft.world.entity.monster.Slime;
-import net.minecraft.world.entity.monster.Vex;
-import net.minecraft.world.entity.monster.skeleton.AbstractSkeleton;
-import net.minecraft.world.entity.monster.spider.Spider;
-import net.minecraft.world.entity.monster.zombie.Zombie;
-import net.minecraft.world.entity.npc.villager.AbstractVillager;
-import net.minecraft.world.entity.player.Player;
-import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
-import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
-import net.minecraft.world.item.DyeColor;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -77,7 +49,7 @@ public final class EntityPartProxyCollector {
     public static final int MAX_CAPTURED_PARTS = 384;
     public static final int ENTITY_INDEX_BIT = 0x00800000;
 
-    public static final int DEFAULT_ENTITY_RGB = 0x9E8B7A;
+    public static final int DEFAULT_ENTITY_RGB = EntityVisualTraits.DEFAULT_ENTITY_RGB;
     public static final int DEFAULT_BLOCK_ENTITY_RGB = 0x9B7653;
 
     private static final int MAX_NEARBY_ENTITIES = 128;
@@ -86,9 +58,6 @@ public final class EntityPartProxyCollector {
     private static final double ENTITY_MATCH_PAD_XZ = 0.55;
     private static final double ENTITY_MATCH_PAD_Y_MIN = 0.35;
     private static final double ENTITY_MATCH_PAD_Y_MAX = 0.55;
-    private static final double SQUID_MATCH_PAD_XZ = 1.65;
-    private static final double SQUID_MATCH_PAD_Y_MIN = 1.45;
-    private static final double SQUID_MATCH_PAD_Y_MAX = 1.45;
     private static final float FALLBACK_XZ_INSET = 0.045f;
     private static final float MIN_PART_MAX_DIM = 0.04f;
     private static final float FLAT_THIN_THRESHOLD = 0.02f;
@@ -445,14 +414,8 @@ public final class EntityPartProxyCollector {
         double farthestDistSq = -1.0;
 
         for (Entity entity : level.entitiesForRendering()) {
-            if (entity == null
-                    || entity.isRemoved()
-                    || entity.isSpectator()
-                    || entity.isInvisible()
-                    || entity instanceof ExperienceOrb
-                    || entity instanceof AreaEffectCloud
-                    || entity instanceof Display
-                    || (firstPerson && entity == cameraEntity)) {
+            if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)
+                    || entity.isInvisible()) {
                 continue;
             }
             float entPt = (deltaTracker != null && tickRateManager != null)
@@ -493,89 +456,15 @@ public final class EntityPartProxyCollector {
             float bodyYawRad = (float) Math.toRadians(computeEntityYawDeg(entity, entPt));
             boolean skipFallback = false;
 
-            int baseRgb = DEFAULT_ENTITY_RGB;
-            int emit4 = 0;
-            boolean glossy = false;
-            boolean translucent = false;
-            boolean isSheep = false;
+            int baseRgb = EntityVisualTraits.resolveProxyBaseRgb24(entity);
+            int emit4 = EntityVisualTraits.resolveProxyEmit4(entity);
+            boolean glossy = EntityVisualTraits.isGlossyProxy(entity);
+            boolean translucent = EntityVisualTraits.isTranslucentGel(entity);
+            boolean isSheep = entity instanceof Sheep;
 
-            if (entity instanceof Blaze) {
-                baseRgb = 0xF2A922;
-                emit4 = 12;
-            } else if (entity instanceof MagmaCube) {
-                baseRgb = 0xB83C12;
-                emit4 = 10;
-            } else if (entity instanceof Slime) {
-                // Translucent emerald gel (MagmaCube extends Slime and is excluded above)
-                baseRgb = 0x76BE68;
-                translucent = true;
-            } else if (entity instanceof GlowSquid glowSquid) {
-                baseRgb = 0x38D6C4;
-                emit4 = Math.round(9.0f * DynamicEntityLightManager.evalGlowSquidGlowFactor(glowSquid.getDarkTicksRemaining()));
-            } else if (entity instanceof Allay) {
-                baseRgb = 0x68D8FF;
-                emit4 = 8;
-            } else if (entity instanceof Vex) {
-                baseRgb = 0x8FAEC4;
-                emit4 = 6;
-            } else if (entity instanceof EndCrystal) {
-                baseRgb = 0xE890FF;
-                emit4 = 14;
-                glossy = true;
-            } else if (entity instanceof IronGolem) {
-                baseRgb = 0xC8C4BC;
-                glossy = true;
-            } else if (entity instanceof AbstractMinecart) {
-                baseRgb = 0x6E7278;
-                glossy = true;
-            } else if (entity instanceof AbstractBoat) {
-                baseRgb = 0x9C784C;
-            } else if (entity instanceof Sheep sheep) {
-                isSheep = true;
-                if (sheep.isSheared()) {
-                    baseRgb = 0xD4B094;
-                } else {
-                    DyeColor dc = sheep.getColor();
-                    baseRgb = (dc != null) ? (dc.getTextureDiffuseColor() & 0x00FFFFFF) : 0xE8E8E8;
-                }
-            } else if (entity instanceof Creeper) {
-                baseRgb = 0x4DA844;
-            } else if (entity instanceof Zombie) {
-                baseRgb = 0x527A4E;
-            } else if (entity instanceof AbstractSkeleton) {
-                baseRgb = 0xC8C8C4;
-            } else if (entity instanceof Spider) {
-                baseRgb = 0x3A3236;
-            } else if (entity instanceof EnderMan) {
-                baseRgb = 0x1C1824;
-            } else if (entity instanceof Pig) {
-                baseRgb = 0xE49B9B;
-            } else if (entity instanceof MushroomCow) {
-                baseRgb = 0x9C2824;
-            } else if (entity instanceof AbstractCow) {
-                baseRgb = 0x6B4B36;
-            } else if (entity instanceof Chicken) {
-                baseRgb = 0xEAE6DC;
-            } else if (entity instanceof AbstractVillager) {
-                baseRgb = 0x966B4E;
-            } else if (entity instanceof Player) {
-                baseRgb = 0x5A88A8;
-            } else if (entity instanceof ArmorStand) {
-                baseRgb = 0xB08E5C;
-            } else if (entity instanceof ItemEntity) {
-                baseRgb = 0xB8A890;
-                glossy = true;
-            }
-
-            if (entity.displayFireAnimation()) {
-                emit4 = Math.max(emit4, 10);
-                baseRgb = 0xF58A28;
-            }
-
-            boolean isSquid = entity instanceof Squid;
-            float matchPadXZ = (float) (isSquid ? SQUID_MATCH_PAD_XZ : ENTITY_MATCH_PAD_XZ);
-            float matchPadYMin = (float) (isSquid ? SQUID_MATCH_PAD_Y_MIN : ENTITY_MATCH_PAD_Y_MIN);
-            float matchPadYMax = (float) (isSquid ? SQUID_MATCH_PAD_Y_MAX : ENTITY_MATCH_PAD_Y_MAX);
+            float matchPadXZ = (float) EntityVisualTraits.getMatchPadXZ(entity, ENTITY_MATCH_PAD_XZ);
+            float matchPadYMin = (float) EntityVisualTraits.getMatchPadYMin(entity, ENTITY_MATCH_PAD_Y_MIN);
+            float matchPadYMax = (float) EntityVisualTraits.getMatchPadYMax(entity, ENTITY_MATCH_PAD_Y_MAX);
             this.nearbyEntities[slot].set(
                     entity.getId(), distSq,
                     bbMinX, bbMinY, bbMinZ,
@@ -637,6 +526,7 @@ public final class EntityPartProxyCollector {
                 this.currMats, matOff)) {
             return;
         }
+        ensurePositiveDeterminant(this.currMats, matOff);
 
         float r00 = this.currMats[matOff], r01 = this.currMats[matOff + 1], r02 = this.currMats[matOff + 2], r03 = this.currMats[matOff + 3];
         float r10 = this.currMats[matOff + 4], r11 = this.currMats[matOff + 5], r12 = this.currMats[matOff + 6], r13 = this.currMats[matOff + 7];
@@ -941,16 +831,20 @@ public final class EntityPartProxyCollector {
 
         // Exact Minecraft PlayerModel proportions (scale 0.9375, 1 px = 0.05859375 m):
         // legs 4x12x4, torso 8x12x4, arms 4x12x4, head 8x8x8 (0.469^3 m).
+        // Add 0.07m ground clearance to leg bottom so upward GI rays from grass beneath the
+        // player's unseen 1st-person feet never originate inside the leg OBBs.
+        final float legGroundClearance = 0.07f;
         float swing = (float) Math.sin(this.fpWalkPos * 0.6662f) * 0.72f * this.fpWalkSpeed;
         float legH = this.fpCrouching ? 0.62f : 0.703f;
+        float legBoxH = legH - legGroundClearance;
         float torsoH = this.fpCrouching ? 0.62f : 0.703f;
         float armH = this.fpCrouching ? 0.62f : 0.703f;
 
-        // Left & right legs pivoted at hips (y = legH), swung around local Right axis R.
+        // Left & right legs pivoted at hips (y = by + legH), swung around local Right axis R.
         emitSwungLimb(bx + rx * 0.117f, by + legH, bz + rz * 0.117f,
-                rx, rz, fx, fz, 0.234f, legH, 0.234f, swing, legIdx);
+                rx, rz, fx, fz, 0.234f, legBoxH, 0.234f, swing, legIdx);
         emitSwungLimb(bx - rx * 0.117f, by + legH, bz - rz * 0.117f,
-                rx, rz, fx, fz, 0.234f, legH, 0.234f, -swing, legIdx);
+                rx, rz, fx, fz, 0.234f, legBoxH, 0.234f, -swing, legIdx);
 
         // Torso
         emitYawRotatedBox(bx, by + legH, bz, 0.469f, torsoH, 0.234f, yaw, torsoIdx);
@@ -1140,9 +1034,33 @@ public final class EntityPartProxyCollector {
         this.currMats[off + 9] = r21;
         this.currMats[off + 10] = r22;
         this.currMats[off + 11] = r23;
+        ensurePositiveDeterminant(this.currMats, off);
         this.currCustomIndices[idx] = customIdx;
         this.currTranslucent[idx] = translucent;
         this.currCount = idx + 1;
+    }
+
+    /**
+     * Ensures the 3x3 linear part of a row-major 3x4 unit-cube OBB matrix has positive determinant
+     * so outward unit-cube triangle winding stays outward-facing under RT backface culling.
+     * When {@code det < 0}, negates the X-axis column and shifts translation by {@code +xCol},
+     * preserving the exact 3D box image of {@code [0,1]^3}.
+     */
+    private static void ensurePositiveDeterminant(float[] mats, int off) {
+        float r00 = mats[off],     r01 = mats[off + 1], r02 = mats[off + 2];
+        float r10 = mats[off + 4], r11 = mats[off + 5], r12 = mats[off + 6];
+        float r20 = mats[off + 8], r21 = mats[off + 9], r22 = mats[off + 10];
+        float det = r00 * (r11 * r22 - r12 * r21)
+                - r01 * (r10 * r22 - r12 * r20)
+                + r02 * (r10 * r21 - r11 * r20);
+        if (det < 0.0f) {
+            mats[off + 3] += r00;
+            mats[off + 7] += r10;
+            mats[off + 11] += r20;
+            mats[off] = -r00;
+            mats[off + 4] = -r10;
+            mats[off + 8] = -r20;
+        }
     }
 
     private void appendFallbackBlockEntities(ClientLevel level) {

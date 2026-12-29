@@ -185,20 +185,27 @@ public class AreaBuffer {
         this.size = newSize;
         Buffer dst = this.allocateBuffer();
 
-        UploadManager.INSTANCE.copyBuffer(this.buffer, dst);
+        Buffer oldBuffer = this.buffer;
+        UploadManager.INSTANCE.copyBuffer(oldBuffer, dst);
 
         // TODO: moving only used segments causes corruption
 //        moveUsedSegments(dst);
 
-        this.buffer.scheduleFree();
         this.buffer = dst;
 
-        if (this.rtOwnerAreaIndex >= 0 && this.rtOwnerRenderType != null && this.usage == Usage.VERTEX.usage) {
+        RtAccelerationManager rt = null;
+        if (this.usage == Usage.VERTEX.usage) {
             HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
-            RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
-            if (rt != null && rt.isActive()) {
+            rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+        }
+        if (rt != null && rt.isActive()) {
+            if (this.rtOwnerAreaIndex >= 0 && this.rtOwnerRenderType != null) {
                 rt.onAreaBufferReallocated(this.rtOwnerAreaIndex, this.rtOwnerRenderType, dst.getId(), dst.getDeviceAddress(), dst.getBufferSize());
             }
+            // PA-02: defer retirement behind the async-compute BLAS timeline before scheduling graphics free.
+            rt.deferBufferFree(oldBuffer);
+        } else {
+            oldBuffer.scheduleFree();
         }
 
         if (last.isFree()) {
@@ -342,6 +349,14 @@ public class AreaBuffer {
     }
 
     public void freeBuffer() {
+        if (this.usage == Usage.VERTEX.usage) {
+            HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+            RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+            if (rt != null && rt.isActive()) {
+                rt.deferBufferFree(this.buffer);
+                return;
+            }
+        }
         this.buffer.scheduleFree();
     }
 

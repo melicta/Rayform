@@ -70,8 +70,8 @@ vec3 evalWaveNormalAndRoughness(
         return normalize(Nw + rawN * (flatWeight / (ndotvGeo + 0.001)));
     }
 
-    float hiFade = smoothstep(22.0, 6.0, effDist);
-    float midFade = smoothstep(46.0, 16.0, effDist);
+    float hiFade = 1.0 - smoothstep(6.0, 22.0, effDist);
+    float midFade = 1.0 - smoothstep(16.0, 46.0, effDist);
 
     // Horizontal water (top, floating bottom, or underwater underside):
     // 4 anisotropic sheared octaves (4 near <22m, 3 mid 22..46m, 2 far >46m) with rounded ridge

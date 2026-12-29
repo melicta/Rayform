@@ -8,6 +8,7 @@ layout (binding = 11) uniform accelerationStructureEXT tlas;
 #include "hybrid/rt_common.glsl"
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
 #include "hybrid/atmosphere.glsl"
 #include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/rain_common.glsl"
@@ -15,11 +16,6 @@ layout (binding = 11) uniform accelerationStructureEXT tlas;
 #include "hybrid/entity_lighting.glsl"
 
 const float HDR_CLAMP_MAX = 24.0;
-
-struct EmissiveLight {
-    vec4 posAndRadius;
-    vec4 colorAndPower;
-};
 
 layout (binding = 0, std430) readonly buffer RainParamsBuf {
     HYBRID_RAIN_PARAMS_FIELDS
@@ -110,14 +106,16 @@ vec3 marchFrontBlockFogLod(
     int n = max(taps, 1);
     float dt = tEnd / float(n);
     float inv4Pi = 0.0795774715;
+    float omega0 = clamp(calib * (1.0 / 40.0), 0.0, 0.95);
     vec3 accum = vec3(0.0);
     float transmittance = 1.0;
     for (int i = 0; i < n; i++) {
         vec3 p = rayOrigin + rayDir * ((float(i) + 0.5) * dt);
         float worldY = camWorldY + p.y;
-        float density = 0.00065 + 0.0014 * exp(-max(worldY - 62.0, 0.0) * 0.045);
+        float density = clamp(0.00010 + 0.00090 * params.camForwardAndRain.w, 0.00008, 0.015)
+                      * exp2(-max(worldY - 66.0, 0.0) / 36.0);
         vec3 field = sampleBlockFogFieldLod(bfAnchor, p);
-        accum += transmittance * field * (density * dt * inv4Pi * calib);
+        accum += transmittance * field * (density * dt * inv4Pi * omega0);
         transmittance *= exp(-density * dt);
     }
     return accum;
@@ -277,6 +275,8 @@ void evalRainLightGrid(
         if (dist2 > radius * radius) continue;
         float dist = sqrt(max(dist2, 0.04));
         vec3 L = toL / dist;
+        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, getEmissiveLightFlags(l), -L);
+        if (dirW <= 0.001) continue;
         float rRatio = dist / max(radius, 1.0);
         float r4 = rRatio * rRatio * rRatio * rRatio;
         float win = clamp(1.0 - r4, 0.0, 1.0);
@@ -286,13 +286,13 @@ void evalRainLightGrid(
         // Full 3-lobe spherical water-drop phase per light (dirCamToDrop = camera -> drop, L = drop -> light).
         float cosVL = dot(dirCamToDrop, L);
         float p1Fwd = min(12.56637 * phaseHG(cosVL, 0.58), 4.0);
-        float dxD = (cosVL + 0.743) / 0.40;
+        float dxD = (cosVL + 0.749) / 0.025;
         float p2Descartes = exp(-(dxD * dxD)) * 1.25;
         float negCos = max(-cosVL, 0.0);
         float p0Fresnel = 0.35 + 0.40 * (negCos * negCos);
 
-        float dirW = rainEvalDirEmitterWeight(l.posAndRadius.xyz, -L);
-        float atten = l.colorAndPower.w * vis * win * win * dirW / (dist2 + 0.85);
+        float denom = dist2 + max(l.normalAndArea.w * 0.31831, 0.04) + 0.60;
+        float atten = l.colorAndPower.w * vis * win * win * dirW / denom;
         vec3 col = l.colorAndPower.rgb;
         bodyRaw += col * (atten * (0.55 + 0.30 * p1Fwd + 0.25 * p2Descartes));
         glintRaw += col * (atten * (0.45 + 0.65 * p1Fwd + 0.90 * p2Descartes + 0.65 * p0Fresnel));
@@ -337,7 +337,7 @@ void evalRainDynamicLights(
         }
         float cosVL = dot(dirCamToDrop, L);
         float p1Fwd = min(12.56637 * phaseHG(cosVL, 0.58), 4.0);
-        float dxD = (cosVL + 0.743) / 0.40;
+        float dxD = (cosVL + 0.749) / 0.025;
         float p2Descartes = exp(-(dxD * dxD)) * 1.25;
         float negCos = max(-cosVL, 0.0);
         float p0Fresnel = 0.35 + 0.40 * (negCos * negCos);
@@ -444,7 +444,8 @@ void main() {
         bool camUnderwater = rainIsCameraUnderwater(params.flagsAndFrame);
         float snellVis = 1.0;
         if (camUnderwater) {
-            snellVis = smoothstep(0.60, 0.78, dirCamToDrop.y);
+            // Aligned with WATER_IOR = 1.333 Snell critical angle (cosThetaC = 0.6612).
+            snellVis = smoothstep(0.62, 0.70, dirCamToDrop.y);
             if (snellVis <= 0.005) {
                 vDropOptics = vec4(0.0, 0.0, 0.0, 0.0);
                 return;
@@ -459,8 +460,8 @@ void main() {
         float innerShellFade = isFar ? smoothstep(13.0, 18.0, viewDist) : (isMid ? smoothstep(5.0, 8.2, viewDist) : 1.0);
         float distFade = nearFade * farFade * innerShellFade;
 
-        float rawCov = clamp(physHalfWidth / halfWidth, 0.48, 1.0);
-        float coverage = mix(rawCov, sqrt(rawCov), 0.50);
+        // Exact energy-conserving geometric pixel coverage (no 0.48/0.586 artificial inflation floor).
+        float coverage = min(physHalfWidth / max(halfWidth, 1e-6), 1.0);
 
         // Center screen UV (reused for both perpScreenUv orientation and FroxelAccum lookup).
         vec4 ctrClip = params.currUnjitteredVP * vec4(centerPos, 1.0);
@@ -521,8 +522,8 @@ void main() {
 
         // p=1 forward Mie transmission lobe
         float p1Fwd = min(12.56637 * phaseHG(cosFwd, 0.60), 4.2);
-        // p=2 138° primary rainbow / Descartes caustic with subtle RGB chromatic dispersion
-        vec3 dRain = (vec3(cosFwd) + vec3(0.736, 0.743, 0.750)) / 0.36;
+        // p=2 physical ~2-deg primary Descartes rainbow around 42 deg with R/G/B dispersion
+        vec3 dRain = (vec3(cosFwd) + vec3(0.7396, 0.7490, 0.7593)) / 0.023;
         vec3 p2Descartes = exp(-(dRain * dRain)) * 1.35;
         // p=0 all-angle spherical Fresnel external reflection
         float backAmt = max(-cosFwd, 0.0);
@@ -556,7 +557,8 @@ void main() {
         }
 
         vec3 waterTint = mix(vec3(0.76, 0.86, 0.98), vec3(0.90, 0.95, 1.0), seedNorm);
-        float overcastDirect = 1.0 - rainStrength * mix(0.28, 0.62, storm) * mix(1.0, 0.40, dayFactor);
+        // Single overcast cloud attenuation (CPU double-dimming removed in RainParticleManager.java).
+        float overcastDirect = mix(1.0, 0.45, clamp(rainStrength * 0.50 + storm * 0.50, 0.0, 1.0));
         float skyGlintSuppress = 1.0 / (1.0 + localLum * 2.5);
 
         float skyAmbWeight = mix(0.34, 0.24, dayFactor);
@@ -564,10 +566,11 @@ void main() {
         vec3 baseSkyBodyNoShadow = (skyAmb * (skyAmbWeight * mix(0.42, 1.0, skyGlintSuppress)) + ircCol * 0.38 + mildBodySun) * waterTint;
         float refractShadowScale = mix(0.42, 0.25, sunVis);
 
-        vec3 causticSun = sunCol * (sunVis * overcastDirect * (p0Fresnel * 1.15 + p2Descartes * 1.55 + vec3(p1Fwd * 0.62)) * perpSpec * motionGlint);
-        vec3 skyGlintTint = skyAmb * skyGlintSuppress * waterTint;
-        vec3 glintConst = causticSun * waterTint + skyGlintTint * 0.90 + localGlint * 1.25;
-        vec3 glintNodeTerm = skyGlintTint * 1.35 + localGlint * 1.10;
+        // Reflected droplet radiance budget (energy-conserving Fresnel blend F*L_refl + (1-F)*L_refr in FS).
+        vec3 causticSun = sunCol * (sunVis * overcastDirect * (p0Fresnel * 0.85 + p2Descartes * 1.20 + vec3(p1Fwd * 0.45)) * perpSpec * motionGlint);
+        vec3 skyReflEnv = (skyAmb + ircCol * 0.35) * waterTint;
+        vec3 glintConst = causticSun * waterTint + skyReflEnv * 0.65 + localGlint * 0.80;
+        vec3 glintNodeTerm = skyReflEnv * 0.35 + localGlint * 0.45;
 
         // Per-drop opacity scale (everything independent of vUv / depthVis / skyBoost).
         float diamOpacity = mix(0.58, 0.96, diamNorm);

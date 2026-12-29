@@ -1,20 +1,9 @@
 package net.vulkanmod.vulkan.hybrid;
 
-import net.minecraft.client.CloudStatus;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.core.BlockPos;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
-import net.minecraft.world.level.biome.Biome;
-import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
-import net.minecraft.world.level.levelgen.Heightmap;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
-import net.vulkanmod.render.chunk.RenderSection;
-import net.vulkanmod.render.chunk.SectionGrid;
-import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
@@ -52,8 +41,6 @@ import org.lwjgl.vulkan.VkRenderingInfo;
 import org.lwjgl.vulkan.VkViewport;
 
 import java.nio.ByteBuffer;
-import java.nio.IntBuffer;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -93,38 +80,9 @@ public final class RainParticleManager {
     private static final int RIPPLE_GRID_BYTES = 4096 * 4 + 8192 * 16; // 147,456 B (144 KB)
     private static final float DRY_DECAY_SEC = 0.75f;
 
-    private static final int HM_SIZE = 128;               // 8 x 8 chunks
-    private static final int HM_CHUNKS = HM_SIZE / 16;    // 8
-    private static final int HM_BYTES = HM_SIZE * HM_SIZE * 4;
-    private static final int MAX_HM_CHUNKS_PER_FRAME = 8;
-
-    // Precomputed center-out traversal order for the 8x8 heightmap window (closest chunks rebuild first).
-    private static final int[] HM_SPIRAL_ORDER = new int[HM_CHUNKS * HM_CHUNKS];
-    static {
-        int[] dists = new int[HM_CHUNKS * HM_CHUNKS];
-        int idx = 0;
-        for (int cz = 0; cz < HM_CHUNKS; cz++) {
-            int dz = cz * 2 - (HM_CHUNKS - 1);
-            for (int cx = 0; cx < HM_CHUNKS; cx++) {
-                int dx = cx * 2 - (HM_CHUNKS - 1);
-                HM_SPIRAL_ORDER[idx] = (cz << 3) | cx;
-                dists[idx] = dx * dx + dz * dz;
-                idx++;
-            }
-        }
-        for (int i = 1; i < HM_SPIRAL_ORDER.length; i++) {
-            int keyOrder = HM_SPIRAL_ORDER[i];
-            int keyDist = dists[i];
-            int j = i - 1;
-            while (j >= 0 && dists[j] > keyDist) {
-                HM_SPIRAL_ORDER[j + 1] = HM_SPIRAL_ORDER[j];
-                dists[j + 1] = dists[j];
-                j--;
-            }
-            HM_SPIRAL_ORDER[j + 1] = keyOrder;
-            dists[j + 1] = keyDist;
-        }
-    }
+    private static final int HM_SIZE = PrecipitationHeightmapCache.HM_SIZE;
+    private static final int HM_CHUNKS = PrecipitationHeightmapCache.HM_CHUNKS;
+    private static final int HM_BYTES = PrecipitationHeightmapCache.HM_BYTES;
 
     private int renderWidth = 1;
     private int renderHeight = 1;
@@ -144,20 +102,7 @@ public final class RainParticleManager {
     private StorageBuffer indirectArgsBuf;
     private StorageBuffer rippleGridBuf;
     private StorageBuffer[] hmBuffers;
-    private boolean[] hmFrameDirty = new boolean[0];
-    private final int[] hmCpuCells = new int[HM_SIZE * HM_SIZE];
-    private final int[] hmChunkCache = new int[HM_CHUNKS * HM_CHUNKS * 256];
-    private final boolean[] chunkQuartRain = new boolean[16];
-    private final long[] cachedChunkKeys = new long[HM_CHUNKS * HM_CHUNKS];
-    private final long[] cachedChunkRevs = new long[HM_CHUNKS * HM_CHUNKS];
-    private ByteBuffer hmStagingBuf;
-    private IntBuffer hmStagingIntBuf;
-    private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
-    private int hmOriginChunkX = Integer.MIN_VALUE;
-    private int hmOriginChunkZ = Integer.MIN_VALUE;
-    private long lastVoxelChangeGen = -1L;
-    private boolean hmForceRebuild = true;
-    private boolean hmHasPendingChunks = false;
+    private final PrecipitationHeightmapCache heightmapCache = new PrecipitationHeightmapCache();
 
     private ByteBuffer indirectResetBuf;
     private final VulkanImage[] savedTextures = new VulkanImage[9];
@@ -287,8 +232,7 @@ public final class RainParticleManager {
                 MemoryTypes.GPU_MEM
         );
 
-        this.hmStagingBuf = MemoryUtil.memAlloc(HM_BYTES);
-        this.hmStagingIntBuf = this.hmStagingBuf.asIntBuffer();
+        this.heightmapCache.init(this.framesNum);
         createHeightmapBuffers(this.framesNum);
         createPipelines();
         resetState();
@@ -321,12 +265,10 @@ public final class RainParticleManager {
     private void createHeightmapBuffers(int count) {
         freeHeightmapBuffers();
         this.hmBuffers = new StorageBuffer[count];
-        this.hmFrameDirty = new boolean[count];
         for (int i = 0; i < count; i++) {
             this.hmBuffers[i] = new StorageBuffer("RainPrecipHm_" + i, HM_BYTES, MemoryTypes.HOST_MEM);
-            this.hmFrameDirty[i] = true;
         }
-        this.hmForceRebuild = true;
+        this.heightmapCache.recreateForFrames(count);
     }
 
     private void freeHeightmapBuffers() {
@@ -338,7 +280,6 @@ public final class RainParticleManager {
             }
             this.hmBuffers = null;
         }
-        this.hmFrameDirty = new boolean[0];
     }
 
     private void createPipelines() {
@@ -557,14 +498,7 @@ public final class RainParticleManager {
         this.rippleNeedsClear = true;
         this.hasSmoothWindAngle = false;
         this.externalWeatherWindActive = false;
-        this.hmOriginChunkX = Integer.MIN_VALUE;
-        this.hmOriginChunkZ = Integer.MIN_VALUE;
-        this.lastVoxelChangeGen = -1L;
-        this.hmForceRebuild = true;
-        this.hmHasPendingChunks = false;
-        Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
-        Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
-        Arrays.fill(this.hmFrameDirty, true);
+        this.heightmapCache.reset();
     }
 
     private void clearRippleGridIfNeeded(VkCommandBuffer cmd) {
@@ -767,7 +701,7 @@ public final class RainParticleManager {
         // 1. Update CPU precipitation heightmap cache (zero alloc, dirty chunks only).
         int originChunkX = Math.floorDiv(Mth.floor(ctx.camX), 16) - (HM_CHUNKS / 2);
         int originChunkZ = Math.floorDiv(Mth.floor(ctx.camZ), 16) - (HM_CHUNKS / 2);
-        updateHeightmap(level, frameIndex, originChunkX, originChunkZ);
+        this.heightmapCache.update(level, frameIndex, originChunkX, originChunkZ, this.hmBuffers[frameIndex]);
 
         // 2. Pack camera-relative physics & lighting parameters.
         float targetWindAngle = RainPhysicsModel.windAngleRad(ctx.timeSec, storm);
@@ -833,15 +767,8 @@ public final class RainParticleManager {
             return;
         }
 
+        // Pass un-dimmed sun intensity; overcast transmittance is applied once in rain_streak.vsh.
         float rainSunIntensity = ctx.sunIntensity;
-        Minecraft mcRain = Minecraft.getInstance();
-        boolean rainCloudsEnabled = (ctx.dimMode == EnvironmentState.DIM_OVERWORLD)
-                && (mcRain == null || mcRain.options == null
-                        || mcRain.options.getCloudsType() != CloudStatus.OFF);
-        if (rainCloudsEnabled && HybridConfig.CLOUD_SHADOWS_ENABLED) {
-            float weatherAttenT = Mth.clamp(rain * 0.5f + thunder * 0.5f, 0.0f, 1.0f);
-            rainSunIntensity *= Mth.lerp(weatherAttenT, 1.0f, 0.45f);
-        }
 
         this.paramWriter.reset(paramsBuf)
                 .putMat4(ctx.currJitteredVP)
@@ -1379,164 +1306,6 @@ public final class RainParticleManager {
                 .size(size);
     }
 
-    /**
-     * Synchronizes dirty chunks in the 8x8 camera-centered chunk window into a 128x128 packed int SSBO.
-     * Each entry stores signed surface top Y in low 16 bits and flags (bit0=allowsRain, bit1=isWater) in high 16 bits.
-     * Uses toroidal chunk slot caching + per-column section revision checks so stepping across a chunk boundary
-     * rebuilds only the 8 newly entered chunks and distant chunk compiles trigger 0 chunk rebuilds.
-     */
-    private void updateHeightmap(ClientLevel level, int frameIndex, int originChunkX, int originChunkZ) {
-        long voxelGen = VoxelSectionData.getVoxelChangeGeneration();
-        boolean originChanged = (originChunkX != this.hmOriginChunkX || originChunkZ != this.hmOriginChunkZ);
-        boolean worldChanged = (voxelGen != this.lastVoxelChangeGen);
-
-        if (this.hmForceRebuild || this.hmHasPendingChunks || originChanged || worldChanged) {
-            boolean anyChunkUpdated = false;
-            boolean hasRemainingDirty = false;
-            boolean forceCopy = this.hmForceRebuild;
-            int rebuiltChunks = 0;
-            int minY = level.getMinY();
-            int seaLevel = level.getSeaLevel();
-            WorldRenderer wr = WorldRenderer.getInstance();
-            SectionGrid sectionGrid = (wr != null) ? wr.getSectionGrid() : null;
-            int gridHeight = (sectionGrid != null) ? sectionGrid.getGridHeight() : 0;
-            boolean canCheckColRev = (sectionGrid != null && gridHeight > 0);
-
-            if (this.hmForceRebuild) {
-                if (this.hmOriginChunkX == Integer.MIN_VALUE) {
-                    int fallbackPacked = (1 << 16) | ((minY - 1) & 0xFFFF);
-                    Arrays.fill(this.hmChunkCache, fallbackPacked);
-                }
-                Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
-                Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
-                this.hmForceRebuild = false;
-            } else if (worldChanged && !canCheckColRev) {
-                Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
-                Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
-            }
-
-            for (int idx = 0; idx < HM_SPIRAL_ORDER.length; idx++) {
-                int packedOff = HM_SPIRAL_ORDER[idx];
-                int cxOff = packedOff & 7;
-                int czOff = (packedOff >> 3) & 7;
-                int cx = originChunkX + cxOff;
-                int cz = originChunkZ + czOff;
-                int slotZ = cz & (HM_CHUNKS - 1);
-                int slot = (slotZ << 3) | (cx & (HM_CHUNKS - 1));
-                long key = (((long) cx) << 32) | (cz & 0xFFFFFFFFL);
-
-                long colRev = 0L;
-                if (canCheckColRev) {
-                    colRev = 1469598103934665603L;
-                    int chunkBlockX = cx << 4;
-                    int chunkBlockZ = cz << 4;
-                    for (int sy = 0; sy < gridHeight; sy++) {
-                        RenderSection sec = sectionGrid.getSectionAtSectionPos(cx, sy, cz);
-                        if (sec != null && sec.xOffset == chunkBlockX && sec.zOffset == chunkBlockZ) {
-                            VoxelSectionData vox = sec.getVoxelSectionData();
-                            if (vox != null) {
-                                colRev = (colRev ^ vox.revision) * 1099511628211L;
-                            }
-                        }
-                    }
-                }
-
-                if (this.cachedChunkKeys[slot] == key
-                        && (!canCheckColRev || this.cachedChunkRevs[slot] == colRev)) {
-                    continue;
-                }
-
-                if (rebuiltChunks >= MAX_HM_CHUNKS_PER_FRAME) {
-                    hasRemainingDirty = true;
-                    break;
-                }
-
-                int cacheBase = slot << 8;
-                if (!(level.getChunk(cx, cz, ChunkStatus.FULL, false) instanceof LevelChunk chunk)) {
-                    if (this.cachedChunkKeys[slot] != Long.MIN_VALUE) {
-                        this.cachedChunkKeys[slot] = Long.MIN_VALUE;
-                        this.cachedChunkRevs[slot] = Long.MIN_VALUE;
-                        // Unknown chunk: default open sky so distant rain isn't abruptly boxed out.
-                        int fallbackPacked = (1 << 16) | ((minY - 1) & 0xFFFF);
-                        Arrays.fill(this.hmChunkCache, cacheBase, cacheBase + 256, fallbackPacked);
-                        anyChunkUpdated = true;
-                    }
-                    continue;
-                }
-
-                // Sample biome precipitation at 4x4 quart grid (16 queries/chunk).
-                int chunkWorldX = cx * 16;
-                int chunkWorldZ = cz * 16;
-                for (int qz = 0; qz < 4; qz++) {
-                    int wz = chunkWorldZ + qz * 4 + 2;
-                    for (int qx = 0; qx < 4; qx++) {
-                        int wx = chunkWorldX + qx * 4 + 2;
-                        int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, qx * 4 + 2, qz * 4 + 2) + 1;
-                        this.scratchPos.set(wx, Math.max(minY, topY), wz);
-                        Biome.Precipitation prec = level.getBiome(this.scratchPos).value()
-                                .getPrecipitationAt(this.scratchPos, seaLevel);
-                        this.chunkQuartRain[qz * 4 + qx] = (prec == Biome.Precipitation.RAIN);
-                    }
-                }
-
-                for (int lz = 0; lz < 16; lz++) {
-                    int row = cacheBase + (lz << 4);
-                    int qz = lz >> 2;
-                    for (int lx = 0; lx < 16; lx++) {
-                        int qx = lx >> 2;
-                        int topBlockY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
-                        int surfaceTopY = topBlockY + 1;
-                        int flags = this.chunkQuartRain[qz * 4 + qx] ? 1 : 0;
-                        if (flags != 0 && topBlockY >= minY) {
-                            this.scratchPos.set(chunkWorldX + lx, topBlockY, chunkWorldZ + lz);
-                            if (chunk.getFluidState(this.scratchPos).is(FluidTags.WATER)) {
-                                flags |= 2;
-                            }
-                        }
-                        this.hmChunkCache[row + lx] = (flags << 16) | (surfaceTopY & 0xFFFF);
-                    }
-                }
-                this.cachedChunkKeys[slot] = key;
-                this.cachedChunkRevs[slot] = colRev;
-                anyChunkUpdated = true;
-                rebuiltChunks++;
-            }
-
-            if (anyChunkUpdated || originChanged || forceCopy) {
-                for (int czOff = 0; czOff < HM_CHUNKS; czOff++) {
-                    int slotZ = (originChunkZ + czOff) & (HM_CHUNKS - 1);
-                    int baseZ = czOff << 4;
-                    for (int cxOff = 0; cxOff < HM_CHUNKS; cxOff++) {
-                        int slot = (slotZ << 3) | ((originChunkX + cxOff) & (HM_CHUNKS - 1));
-                        int cacheBase = slot << 8;
-                        int baseX = cxOff << 4;
-                        for (int lz = 0; lz < 16; lz++) {
-                            System.arraycopy(
-                                    this.hmChunkCache, cacheBase + (lz << 4),
-                                    this.hmCpuCells, (baseZ + lz) * HM_SIZE + baseX, 16);
-                        }
-                    }
-                }
-                if (this.hmStagingIntBuf != null) {
-                    this.hmStagingIntBuf.put(0, this.hmCpuCells, 0, this.hmCpuCells.length);
-                }
-                Arrays.fill(this.hmFrameDirty, true);
-            }
-            this.hmOriginChunkX = originChunkX;
-            this.hmOriginChunkZ = originChunkZ;
-            this.lastVoxelChangeGen = voxelGen;
-            this.hmHasPendingChunks = hasRemainingDirty;
-        }
-
-        if (this.hmFrameDirty[frameIndex]) {
-            StorageBuffer hmBuf = this.hmBuffers[frameIndex];
-            if (hmBuf != null && hmBuf.getDataPtr() != 0L && this.hmStagingBuf != null) {
-                MemoryUtil.memCopy(MemoryUtil.memAddress(this.hmStagingBuf), hmBuf.getDataPtr(), HM_BYTES);
-            }
-            this.hmFrameDirty[frameIndex] = false;
-        }
-    }
-
     public void cleanUp() {
         this.simPipeline = HybridResourceUtil.cleanUpPipeline(this.simPipeline);
         this.streakPipeline = HybridResourceUtil.cleanUpPipeline(this.streakPipeline);
@@ -1580,11 +1349,7 @@ public final class RainParticleManager {
             this.rippleGridBuf = null;
         }
         freeHeightmapBuffers();
-        if (this.hmStagingBuf != null) {
-            MemoryUtil.memFree(this.hmStagingBuf);
-            this.hmStagingBuf = null;
-            this.hmStagingIntBuf = null;
-        }
+        this.heightmapCache.cleanUp();
         if (this.indirectResetBuf != null) {
             MemoryUtil.memFree(this.indirectResetBuf);
             this.indirectResetBuf = null;

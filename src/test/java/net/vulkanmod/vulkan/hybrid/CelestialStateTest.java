@@ -315,4 +315,35 @@ class CelestialStateTest {
                 "Wet Angstrom exponent (alpha=0.15) must be more spectrally neutral than dry (alpha=1.15): dry R/B="
                         + dryRedToBlue + " wet R/B=" + wetRedToBlue);
     }
+
+    @Test
+    void physicalCelestialScaleTogglesPhysicalVsLegacyDiscRadii() {
+        CelestialState state = new CelestialState();
+        boolean prev = HybridConfig.PHYSICAL_CELESTIAL_SCALE;
+        try {
+            HybridConfig.PHYSICAL_CELESTIAL_SCALE = true;
+            state.updateMath(6000.0, 0, 0.0f, 0.0f, 1.8f);
+            float physSun = state.getSunAngularRadiusRad();
+            float physMoon = state.getMoonAngularRadiusRad();
+            assertEquals((float) Math.toRadians(0.2666), physSun, 1e-5f,
+                    "Physical Sun angular radius should be ~0.2666 deg");
+            assertEquals((float) Math.toRadians(0.2590), physMoon, 1e-5f,
+                    "Physical Moon angular radius should be ~0.2590 deg");
+            float eclipseRatio = physMoon / physSun;
+            assertTrue(eclipseRatio > 0.95f && eclipseRatio < 1.03f,
+                    "Physical Moon/Sun angular ratio must stay within ~3% eclipse match, got " + eclipseRatio);
+
+            HybridConfig.PHYSICAL_CELESTIAL_SCALE = false;
+            state.updateMath(6000.0, 0, 0.0f, 0.0f, 1.8f);
+            float legacySun = state.getSunAngularRadiusRad();
+            float legacyMoon = state.getMoonAngularRadiusRad();
+            assertEquals((float) (Math.toRadians(0.2665) * 1.8 * 1.95), legacySun, 1e-5f,
+                    "Legacy Sun angular radius should preserve enlarged disc at scale=1.8");
+            assertEquals((float) (Math.toRadians(0.26) * 4.5), legacyMoon, 1e-5f,
+                    "Legacy Moon angular radius should preserve enlarged disc at scale=1.8");
+            assertTrue(legacySun > physSun * 3.0f && legacyMoon > physMoon * 4.0f);
+        } finally {
+            HybridConfig.PHYSICAL_CELESTIAL_SCALE = prev;
+        }
+    }
 }

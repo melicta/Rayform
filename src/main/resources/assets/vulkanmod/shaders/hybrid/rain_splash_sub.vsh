@@ -122,8 +122,7 @@ void main() {
         float pixelWorldSize = (2.0 * viewDist * tanHalfFovY) / displayH;
         float physRad = mix(0.0045, 0.0095, dNorm) * (1.0 - 0.35 * smoothstep(0.48, 1.0, u));
         float halfWidth = max(physRad, pixelWorldSize * 0.90);
-        float rawCov = clamp(physRad / halfWidth, 0.42, 1.0);
-        float coverage = mix(rawCov, sqrt(rawCov), 0.35);
+        float coverage = min(physRad / max(halfWidth, 1e-6), 1.0);
 
         vec2 corner = QUAD_CORNERS[cornerIdx]; // x in [-1, 1], y in [0, 1] (0=top, 1=tip)
         vec3 vertPos = mix(pTop, pTip, corner.y) + side * (corner.x * halfWidth);
@@ -225,8 +224,7 @@ void main() {
 
     float pixelWorldSize = (2.0 * viewDist * tanHalfFovY) / displayH;
     float halfW = max(rPhys, pixelWorldSize * 0.95);
-    float rawCov = clamp(rPhys / halfW, 0.35, 1.0);
-    float coverage = mix(rawCov, sqrt(rawCov), 0.35);
+    float coverage = min(rPhys / max(halfW, 1e-6), 1.0);
 
     vec2 corner = QUAD_CORNERS[cornerIdx];
     vec2 bUv = vec2(corner.x, corner.y * 2.0 - 1.0); // [-1, 1] x [-1, 1]

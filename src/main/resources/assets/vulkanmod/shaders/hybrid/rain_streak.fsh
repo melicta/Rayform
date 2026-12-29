@@ -28,7 +28,7 @@ layout (location = 0) out vec4 outColor;
 
 void main() {
     float alphaScale = vDropOptics.x;
-    if (alphaScale <= 0.001) {
+    if (alphaScale <= 0.0001) {
         discard;
     }
 
@@ -88,11 +88,11 @@ void main() {
     float skyBoost = isSkyBg ? 1.15 : 1.0;
     float alphaBody = shapeCore * depthVis * skyBoost * alphaScale;
     alphaBody = clamp(alphaBody, 0.0, isFar ? 0.22 : (isMid ? 0.32 : 0.44));
-    if (alphaBody <= 0.001) {
+    if (alphaBody <= 0.0002) {
         discard;
     }
 
-    // 4. Per-pixel asymmetric specular filament, refractive shadow, and close-range background lens refraction.
+    // 4. Per-pixel asymmetric specular filament, refractive shadow, and depth-validated background refraction.
     float effectiveSide = vDropOptics.y;
     float specOffset = vUv.x - effectiveSide * 0.28;
     float specFilament = exp(-specOffset * specOffset * (isFar ? 7.5 : 16.0));
@@ -100,31 +100,46 @@ void main() {
     float refractShadow = exp(-refractOffset * refractOffset * 9.0) * 0.42;
 
     float refrW = vRefrParams.z;
+    float refrValid = 0.0;
     vec3 refrBg = vec3(0.0);
     if (refrW > 0.01) {
         float refrShift = vRefrParams.w;
         vec2 refrUv = clamp(screenUv + vRefrParams.xy * (vUv.x * refrShift) + vec2(0.0, -refrShift * 0.45), vec2(0.002), vec2(0.998));
-        refrBg = min(sanitizeRgb(texture(HdrSceneBg, refrUv).rgb, 8.0), vec3(4.5));
+        float refrSceneZ = 1e6;
+        float refrDepthVis = rainSampleDepthGatherVisibility(
+            GDepth, refrUv, vec2(params.renderAndPoolSize.xy), params.displaySizeAndJitter.zw,
+            fragViewZ, nearP, 0.25, refrSceneZ
+        );
+        float depthDeltaOk = (isSkyBg && refrSceneZ >= 1e5)
+            ? 1.0
+            : (1.0 - smoothstep(0.6, 2.5, abs(refrSceneZ - sceneZ) / max(min(sceneZ, refrSceneZ), 1.0)));
+        refrValid = refrW * step(0.5, refrDepthVis) * depthDeltaOk;
+        if (refrValid > 0.01) {
+            refrBg = min(sanitizeRgb(texture(HdrSceneBg, refrUv).rgb, 8.0), vec3(4.5));
+        }
     }
 
-    vec3 baseSkyBody = vBaseSkyBody.rgb * (1.0 - refractShadow * vDropOptics.z);
-    vec3 L_body = mix(baseSkyBody, refrBg * 0.72, refrW * 0.55) + vLocalBody.rgb;
+    // Strictly energy-conserving water droplet Fresnel shading: F * L_refl + (1 - F) * L_refr (IOR = 1.333).
+    float cosThetaI = sqrt(max(1.0 - min(ux * ux, 1.0), 0.0));
+    float omc = 1.0 - cosThetaI;
+    float omc2 = omc * omc;
+    float fresnel = clamp(0.02037 + (1.0 - 0.02037) * (omc2 * omc2 * omc), 0.0, 1.0);
 
-    // Hue-preserving 0.08 HDR knee (matching AgX shoulder).
+    vec3 baseSkyBody = vBaseSkyBody.rgb * (1.0 - refractShadow * vDropOptics.z);
+    vec3 L_refr = mix(baseSkyBody, refrBg, refrValid * 0.70) + vLocalBody.rgb;
     vec3 glintRad = rainSoftKnee(vGlintConst.rgb + vGlintNode.rgb * glintNode, 0.08);
-    float specMask = clamp(0.32 + 0.95 * specFilament, 0.0, 1.25);
-    vec3 L_glint = glintRad * (alphaBody * (0.14 + 0.72 * glintNode + 0.45 * leadBead) * specMask);
+    float specMask = clamp(0.35 + 0.65 * specFilament * (0.55 + 0.45 * leadBead), 0.0, 1.0);
+    vec3 L_refl = glintRad * specMask;
+    vec3 L_drop = mix(L_refr, L_refl, fresnel);
 
     if (vDropOptics.w >= 0.0) {
         vec3 uwTint = vec3(0.45, 0.78, 0.95) * vDropOptics.w;
-        L_body *= uwTint;
-        L_glint *= uwTint;
+        L_drop *= uwTint;
     }
 
     // 5. Apply precomputed FroxelAccum attenuation + front BlockFog haze.
     float fogTrans = vBaseSkyBody.a;
-    L_body = L_body * fogTrans + vFogAdd.rgb;
-    L_glint = L_glint * fogTrans;
+    L_drop = L_drop * fogTrans + vFogAdd.rgb;
 
-    outColor = vec4(sanitizeRgb(L_body * alphaBody + L_glint, HDR_CLAMP_MAX), clamp(alphaBody, 0.0, 0.55));
+    outColor = vec4(sanitizeRgb(L_drop * alphaBody, HDR_CLAMP_MAX), clamp(alphaBody, 0.0, 0.55));
 }

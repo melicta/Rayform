@@ -58,6 +58,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 public class VkCommandEncoder implements CommandEncoder {
@@ -81,7 +82,6 @@ public class VkCommandEncoder implements CommandEncoder {
     private RenderPipeline lastPipeline;
     private int lastHybridBiasMode;
     private final IdentityHashMap<RenderPipeline, Boolean> hybridOpaqueEntityCache = new IdentityHashMap<>();
-    private final IdentityHashMap<RenderPipeline, Boolean> hybridEntityPixelArtCache = new IdentityHashMap<>();
     private final IdentityHashMap<RenderPipeline, Boolean> hybridForwardOverlayCache = new IdentityHashMap<>();
     private final IdentityHashMap<RenderPipeline, Boolean> hybridGlintCache = new IdentityHashMap<>();
     private boolean inRenderPass;
@@ -343,6 +343,8 @@ public class VkCommandEncoder implements CommandEncoder {
                         VkBufferMemoryBarrier.Buffer bufferMemoryBarriers = VkBufferMemoryBarrier.calloc(1, stack);
                         VkBufferMemoryBarrier bufferMemoryBarrier = bufferMemoryBarriers.get(0);
                         bufferMemoryBarrier.sType$Default();
+                        bufferMemoryBarrier.srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
+                        bufferMemoryBarrier.dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED);
                         bufferMemoryBarrier.buffer(vkGpuBuffer.buffer.getId());
                         bufferMemoryBarrier.srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
                         bufferMemoryBarrier.dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -412,37 +414,123 @@ public class VkCommandEncoder implements CommandEncoder {
         }
     }
 
-    public void copyToBuffer(GpuBufferSlice gpuBufferSlice, GpuBufferSlice gpuBufferSlice2) {
+    @Override
+    public void copyToBuffer(GpuBufferSlice source, GpuBufferSlice target) {
         if (this.inRenderPass) {
             throw new IllegalStateException("Close the existing render pass before performing additional commands");
-        } else {
-            VkGpuBuffer vkGpuBuffer = (VkGpuBuffer) gpuBufferSlice.buffer();
-            if (vkGpuBuffer.closed) {
-                throw new IllegalStateException("Source buffer already closed");
-            } else if ((vkGpuBuffer.usage() & 8) == 0) {
-                throw new IllegalStateException("Source buffer needs USAGE_COPY_DST to be a destination for a copy");
-            } else {
-                VkGpuBuffer vkGpuBuffer2 = (VkGpuBuffer) gpuBufferSlice2.buffer();
-                if (vkGpuBuffer2.closed) {
-                    throw new IllegalStateException("Target buffer already closed");
-                } else if ((vkGpuBuffer2.usage() & 8) == 0) {
-                    throw new IllegalStateException("Target buffer needs USAGE_COPY_DST to be a destination for a copy");
-                } else if (gpuBufferSlice.length() != gpuBufferSlice2.length()) {
-                    long var6 = gpuBufferSlice.length();
-                    throw new IllegalArgumentException("Cannot copy from slice of size " + var6 + " to slice of size " + gpuBufferSlice2.length() + ", they must be equal");
-                } else if (gpuBufferSlice.offset() + gpuBufferSlice.length() > vkGpuBuffer.size()) {
-                    long var5 = gpuBufferSlice.length();
-                    throw new IllegalArgumentException("Cannot copy more data than the source buffer holds (attempting to copy " + var5 + " bytes at offset " + gpuBufferSlice.offset() + " from " + vkGpuBuffer.size() + " size buffer)");
-                } else if (gpuBufferSlice2.offset() + gpuBufferSlice2.length() > vkGpuBuffer2.size()) {
-                    long var10002 = gpuBufferSlice2.length();
-                    throw new IllegalArgumentException("Cannot copy more data than the target buffer can hold (attempting to copy " + var10002 + " bytes at offset " + gpuBufferSlice2.offset() + " to " + vkGpuBuffer2.size() + " size buffer)");
-                } else {
-//                    this.device.directStateAccess().copyBufferSubData(vkGpuBuffer.handle, vkGpuBuffer2.handle, gpuBufferSlice.offset(), gpuBufferSlice2.offset(), gpuBufferSlice.length());
-//                    vkGpuBuffer.buffer.copyBuffer(byteBuffer, byteBuffer.remaining(), gpuBufferSlice.offset());
+        }
+        VkGpuBuffer srcBuf = (VkGpuBuffer) source.buffer();
+        if (srcBuf.closed) {
+            throw new IllegalStateException("Source buffer already closed");
+        }
+        if ((srcBuf.usage() & GpuBuffer.USAGE_COPY_SRC) == 0) {
+            throw new IllegalStateException("Source buffer needs USAGE_COPY_SRC to be a source for a copy");
+        }
+        VkGpuBuffer dstBuf = (VkGpuBuffer) target.buffer();
+        if (dstBuf.closed) {
+            throw new IllegalStateException("Target buffer already closed");
+        }
+        if ((dstBuf.usage() & GpuBuffer.USAGE_COPY_DST) == 0) {
+            throw new IllegalStateException("Target buffer needs USAGE_COPY_DST to be a destination for a copy");
+        }
+        long length = source.length();
+        if (length != target.length()) {
+            throw new IllegalArgumentException(
+                    "Cannot copy from slice of size " + length + " to slice of size " + target.length() + ", they must be equal"
+            );
+        }
+        if (source.offset() + length > srcBuf.size()) {
+            throw new IllegalArgumentException(
+                    "Cannot copy more data than the source buffer holds (attempting to copy "
+                            + length + " bytes at offset " + source.offset() + " from " + srcBuf.size() + " size buffer)"
+            );
+        }
+        if (target.offset() + length > dstBuf.size()) {
+            throw new IllegalArgumentException(
+                    "Cannot copy more data than the target buffer can hold (attempting to copy "
+                            + length + " bytes at offset " + target.offset() + " to " + dstBuf.size() + " size buffer)"
+            );
+        }
+        if (length <= 0L) {
+            return;
+        }
 
-                    // TODO
-                    throw new UnsupportedOperationException();
+        long srcOffset = source.offset();
+        long dstOffset = target.offset();
+
+        if (dstBuf.hasCpuShadow()) {
+            if (srcBuf.hasCpuShadow()) {
+                MemoryUtil.memCopy(srcBuf.getCpuShadowPtr() + srcOffset, dstBuf.getCpuShadowPtr() + dstOffset, length);
+                return;
+            }
+            long srcMapped = srcBuf.getBuffer().getDataPtr();
+            if (srcMapped != 0L) {
+                MemoryUtil.memCopy(srcMapped + srcOffset, dstBuf.getCpuShadowPtr() + dstOffset, length);
+                return;
+            }
+        } else if (srcBuf.hasCpuShadow()) {
+            ByteBuffer shadowView = MemoryUtil.memByteBuffer(srcBuf.getCpuShadowPtr() + srcOffset, (int) length);
+            this.writeToBuffer(target, shadowView);
+            return;
+        }
+
+        long srcId = srcBuf.buffer.getId();
+        long dstId = dstBuf.buffer.getId();
+        boolean hostReadback = (dstBuf.usage() & GpuBuffer.USAGE_MAP_READ) != 0;
+
+        if (Renderer.isRecording() && !hostReadback) {
+            var commandBuffer = Renderer.getInstance().getTransferCb();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                if (!commandBuffer.isRecording()) {
+                    commandBuffer.begin(stack);
                 }
+
+                VkBufferMemoryBarrier.Buffer barriers = VkBufferMemoryBarrier.calloc(2, stack);
+                barriers.get(0)
+                        .sType$Default()
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(srcId)
+                        .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                        .dstAccessMask(VK_ACCESS_TRANSFER_READ_BIT)
+                        .offset(srcOffset)
+                        .size(length);
+                barriers.get(1)
+                        .sType$Default()
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(dstId)
+                        .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                        .dstAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT)
+                        .offset(dstOffset)
+                        .size(length);
+
+                vkCmdPipelineBarrier(
+                        commandBuffer.handle,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        0, null, barriers, null
+                );
+
+                VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack);
+                copyRegion.srcOffset(srcOffset);
+                copyRegion.dstOffset(dstOffset);
+                copyRegion.size(length);
+                vkCmdCopyBuffer(commandBuffer.handle, srcId, dstId, copyRegion);
+            }
+        } else {
+            var transferQueue = DeviceManager.getTransferQueue();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                CommandPool.CommandBuffer commandBuffer = transferQueue.beginCommands();
+                VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack);
+                copyRegion.srcOffset(srcOffset);
+                copyRegion.dstOffset(dstOffset);
+                copyRegion.size(length);
+                vkCmdCopyBuffer(commandBuffer.getHandle(), srcId, dstId, copyRegion);
+
+                long fence = transferQueue.submitCommands(commandBuffer);
+                int waitRes = vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+                Vulkan.checkFenceResult(waitRes, "VkCommandEncoder.copyToBuffer.vkWaitForFences");
+                commandBuffer.reset();
             }
         }
     }
@@ -611,7 +699,8 @@ public class VkCommandEncoder implements CommandEncoder {
                     }
 
                     long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-                    vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+                    int waitRes = vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+                    Vulkan.checkFenceResult(waitRes, "VkCommandEncoder.copyTextureToBuffer.vkWaitForFences");
                 }
 
                 MemoryManager.getInstance().addFrameOp(runnable);
@@ -622,50 +711,207 @@ public class VkCommandEncoder implements CommandEncoder {
     }
 
     @Override
-    public void copyTextureToTexture(GpuTexture gpuTexture, GpuTexture gpuTexture2, int mipLevel, int j, int k, int l, int m, int n, int o) {
+    public void copyTextureToTexture(GpuTexture source, GpuTexture dest, int mipLevel, int dstX, int dstY, int srcX, int srcY, int width, int height) {
         if (this.inRenderPass) {
             throw new IllegalStateException("Close the existing render pass before performing additional commands");
-        } else if (mipLevel >= 0 && mipLevel < gpuTexture.getMipLevels() && mipLevel < gpuTexture2.getMipLevels()) {
-            if (j + n > gpuTexture2.getWidth(mipLevel) || k + o > gpuTexture2.getHeight(mipLevel)) {
-                throw new IllegalArgumentException(
-                        "Dest texture ("
-                        + gpuTexture2.getWidth(mipLevel)
-                        + "x"
-                        + gpuTexture2.getHeight(mipLevel)
-                        + ") is not large enough to write a rectangle of "
-                        + n
-                        + "x"
-                        + o
-                        + " at "
-                        + j
-                        + "x"
-                        + k
-                );
-            } else if (l + n > gpuTexture.getWidth(mipLevel) || m + o > gpuTexture.getHeight(mipLevel)) {
-                throw new IllegalArgumentException(
-                        "Source texture ("
-                        + gpuTexture.getWidth(mipLevel)
-                        + "x"
-                        + gpuTexture.getHeight(mipLevel)
-                        + ") is not large enough to read a rectangle of "
-                        + n
-                        + "x"
-                        + o
-                        + " at "
-                        + l
-                        + "x"
-                        + m
-                );
-            } else if (gpuTexture.isClosed()) {
-                throw new IllegalStateException("Source texture is closed");
-            } else if (gpuTexture2.isClosed()) {
-                throw new IllegalStateException("Destination texture is closed");
-            } else {
-                // TODO implement
+        }
+        if (mipLevel < 0 || mipLevel >= source.getMipLevels() || mipLevel >= dest.getMipLevels()) {
+            throw new IllegalArgumentException(
+                    "Invalid mipLevel " + mipLevel + ", must be >= 0 and < " + source.getMipLevels() + " and < " + dest.getMipLevels()
+            );
+        }
+        if (dstX < 0 || dstY < 0 || srcX < 0 || srcY < 0 || width < 0 || height < 0) {
+            throw new IllegalArgumentException(
+                    "Copy region coordinates and dimensions must be non-negative (src=" + srcX + "," + srcY
+                            + " dst=" + dstX + "," + dstY + " size=" + width + "x" + height + ")"
+            );
+        }
+        if (dstX + width > dest.getWidth(mipLevel) || dstY + height > dest.getHeight(mipLevel)) {
+            throw new IllegalArgumentException(
+                    "Dest texture ("
+                            + dest.getWidth(mipLevel)
+                            + "x"
+                            + dest.getHeight(mipLevel)
+                            + ") is not large enough to write a rectangle of "
+                            + width
+                            + "x"
+                            + height
+                            + " at "
+                            + dstX
+                            + "x"
+                            + dstY
+            );
+        }
+        if (srcX + width > source.getWidth(mipLevel) || srcY + height > source.getHeight(mipLevel)) {
+            throw new IllegalArgumentException(
+                    "Source texture ("
+                            + source.getWidth(mipLevel)
+                            + "x"
+                            + source.getHeight(mipLevel)
+                            + ") is not large enough to read a rectangle of "
+                            + width
+                            + "x"
+                            + height
+                            + " at "
+                            + srcX
+                            + "x"
+                            + srcY
+            );
+        }
+        if (source.isClosed()) {
+            throw new IllegalStateException("Source texture is closed");
+        }
+        if (dest.isClosed()) {
+            throw new IllegalStateException("Destination texture is closed");
+        }
+        if (width == 0 || height == 0) {
+            return;
+        }
+
+        VulkanImage srcImg = ((VkGpuTexture) source).getVulkanImage();
+        VulkanImage dstImg = ((VkGpuTexture) dest).getVulkanImage();
+        if (srcImg == null || dstImg == null) {
+            return;
+        }
+
+        if (Renderer.isRecording()) {
+            VkCommandBuffer cmd = Renderer.getCommandBuffer();
+            Renderer.getInstance().endRenderPass(cmd);
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                recordCopyImageSync2(stack, cmd, srcImg, dstImg, mipLevel, dstX, dstY, srcX, srcY, width, height);
             }
         } else {
-            throw new IllegalArgumentException("Invalid mipLevel " + mipLevel + ", must be >= 0 and < " + gpuTexture.getMipLevels() + " and < " + gpuTexture2.getMipLevels());
+            GraphicsQueue graphicsQueue = DeviceManager.getGraphicsQueue();
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                CommandPool.CommandBuffer commandBuffer = graphicsQueue.beginCommands();
+                recordCopyImageSync2(stack, commandBuffer.getHandle(), srcImg, dstImg, mipLevel, dstX, dstY, srcX, srcY, width, height);
+                long fence = graphicsQueue.submitCommands(commandBuffer);
+                int waitRes = vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+                Vulkan.checkFenceResult(waitRes, "VkCommandEncoder.copyTextureToTexture.vkWaitForFences");
+                commandBuffer.reset();
+            }
         }
+    }
+
+    private static void recordCopyImageSync2(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage srcImg, VulkanImage dstImg,
+            int mipLevel, int dstX, int dstY, int srcX, int srcY, int width, int height
+    ) {
+        boolean sameImage = (srcImg == dstImg || srcImg.getId() == dstImg.getId());
+        int srcPrevLayout = srcImg.getCurrentLayout();
+        int dstPrevLayout = dstImg.getCurrentLayout();
+
+        int srcCopyLayout = sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        int dstCopyLayout = sameImage ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+
+        VkImageMemoryBarrier2.Buffer preBarriers = VkImageMemoryBarrier2.calloc(sameImage ? 1 : 2, stack);
+        int preCount = 0;
+        if (sameImage) {
+            preCount = VulkanImage.appendTransition(
+                    preBarriers, preCount, srcImg,
+                    VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+            );
+        } else {
+            preCount = VulkanImage.appendTransition(
+                    preBarriers, preCount, srcImg,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+            );
+            preCount = VulkanImage.appendTransition(
+                    preBarriers, preCount, dstImg,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+            );
+        }
+        VulkanImage.flushImageBarriers(stack, cmd, preBarriers, preCount);
+
+        VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+        region.srcSubresource()
+                .aspectMask(srcImg.aspect)
+                .mipLevel(mipLevel)
+                .baseArrayLayer(0)
+                .layerCount(1);
+        region.srcOffset().set(srcX, srcY, 0);
+        region.dstSubresource()
+                .aspectMask(dstImg.aspect)
+                .mipLevel(mipLevel)
+                .baseArrayLayer(0)
+                .layerCount(1);
+        region.dstOffset().set(dstX, dstY, 0);
+        region.extent().set(width, height, 1);
+
+        vkCmdCopyImage(cmd, srcImg.getId(), srcCopyLayout, dstImg.getId(), dstCopyLayout, region);
+
+        int srcRestoreLayout = restoreLayoutAfterCopy(srcPrevLayout, srcImg.aspect);
+        int dstRestoreLayout = restoreLayoutAfterCopy(dstPrevLayout, dstImg.aspect);
+
+        VkImageMemoryBarrier2.Buffer postBarriers = VkImageMemoryBarrier2.calloc(sameImage ? 1 : 2, stack);
+        int postCount = 0;
+        if (sameImage) {
+            postCount = VulkanImage.appendTransition(
+                    postBarriers, postCount, srcImg,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                    dstRestoreLayout, dstStageForRestoredLayout(dstRestoreLayout), dstAccessForRestoredLayout(dstRestoreLayout)
+            );
+        } else {
+            postCount = VulkanImage.appendTransition(
+                    postBarriers, postCount, srcImg,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    srcRestoreLayout, dstStageForRestoredLayout(srcRestoreLayout), dstAccessForRestoredLayout(srcRestoreLayout)
+            );
+            postCount = VulkanImage.appendTransition(
+                    postBarriers, postCount, dstImg,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                    dstRestoreLayout, dstStageForRestoredLayout(dstRestoreLayout), dstAccessForRestoredLayout(dstRestoreLayout)
+            );
+        }
+        VulkanImage.flushImageBarriers(stack, cmd, postBarriers, postCount);
+    }
+
+    private static int restoreLayoutAfterCopy(int prevLayout, int aspect) {
+        if (prevLayout != VK_IMAGE_LAYOUT_UNDEFINED
+                && prevLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                && prevLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            return prevLayout;
+        }
+        return (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0
+                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    private static long dstStageForRestoredLayout(int layout) {
+        return switch (layout) {
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK12.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ->
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                            | VulkanImage.SHADER_READ_STAGES;
+            case VK_IMAGE_LAYOUT_GENERAL ->
+                    VulkanImage.SHADER_READ_STAGES;
+            default -> VulkanImage.SHADER_READ_STAGES;
+        };
+    }
+
+    private static long dstAccessForRestoredLayout(int layout) {
+        return switch (layout) {
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ->
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ->
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR;
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK12.VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ->
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR;
+            case VK_IMAGE_LAYOUT_GENERAL ->
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+            default -> VK_ACCESS_2_SHADER_READ_BIT_KHR;
+        };
     }
 
     @Override
@@ -931,7 +1177,7 @@ public class VkCommandEncoder implements CommandEncoder {
         Renderer renderer = Renderer.getInstance();
         boolean useEntityLinearFilter = renderer != null
                 && (renderer.isHybridWorldPassActive() || renderer.isHybridHandPassActive())
-                && isHybridEntityPixelArt(renderPipeline);
+                && VkGpuDevice.isHybridEntityPixelArtPipeline(renderPipeline);
 
         for (ImageDescriptor imageDescriptor : pipeline.getImageDescriptors()) {
             String uniformName = imageDescriptor.name;
@@ -994,6 +1240,17 @@ public class VkCommandEncoder implements CommandEncoder {
         return true;
     }
 
+    /**
+     * Evicts cached per-{@link RenderPipeline} hybrid classification maps (e.g. on shader /
+     * resource-pack reload) so stale {@link RenderPipeline} instances are never retained.
+     */
+    public void clearHybridPipelineCaches() {
+        this.hybridOpaqueEntityCache.clear();
+        this.hybridForwardOverlayCache.clear();
+        this.hybridGlintCache.clear();
+        invalidateCachedPipelineState();
+    }
+
     private boolean isHybridOpaqueEntity(RenderPipeline renderPipeline) {
         Boolean cached = this.hybridOpaqueEntityCache.get(renderPipeline);
         if (cached != null) {
@@ -1001,16 +1258,6 @@ public class VkCommandEncoder implements CommandEncoder {
         }
         boolean result = VkGpuDevice.isHybridOpaqueEntityPipeline(renderPipeline);
         this.hybridOpaqueEntityCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
-        return result;
-    }
-
-    private boolean isHybridEntityPixelArt(RenderPipeline renderPipeline) {
-        Boolean cached = this.hybridEntityPixelArtCache.get(renderPipeline);
-        if (cached != null) {
-            return cached;
-        }
-        boolean result = VkGpuDevice.isHybridEntityPixelArtPipeline(renderPipeline);
-        this.hybridEntityPixelArtCache.put(renderPipeline, result ? Boolean.TRUE : Boolean.FALSE);
         return result;
     }
 

@@ -203,8 +203,7 @@ void main() {
     float pixelWorldSize = (2.0 * viewDist * tanHalfFovY) / displayH;
     float minHalfWidth = pixelWorldSize * 0.85;
     float halfWidth = max(physRadius, minHalfWidth);
-    float rawCov = clamp(physRadius / halfWidth, 0.45, 1.0);
-    float coverage = mix(rawCov, sqrt(rawCov), 0.50);
+    float coverage = min(physRadius / max(halfWidth, 1e-6), 1.0);
 
     float halfLen = max(tailLen * 0.5, halfWidth * 1.15);
     vec3 quadCenter = p - dir * (halfLen * 0.35);

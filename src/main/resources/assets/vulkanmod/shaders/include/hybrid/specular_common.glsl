@@ -127,35 +127,28 @@ WetSurfaceState evalWetSurfaceState(
 
     float albLuma = dot(albedoLin, vec3(0.2126, 0.7152, 0.0722));
     float microCrevice = (clamp(albLuma, 0.0, 0.85) - 0.30) * 0.040;
-    float greenExcess = clamp((albedoLin.g - max(albedoLin.r, albedoLin.b)) / max(albedoLin.g, 0.04), 0.0, 1.0);
-    float grassFactor = smoothstep(0.08, 0.28, greenExcess) * smoothstep(0.015, 0.045, albedoLin.g);
-    float maxC = max(albedoLin.r, max(albedoLin.g, albedoLin.b));
-    float minC = min(albedoLin.r, min(albedoLin.g, albedoLin.b));
-    float snowSuppress = smoothstep(0.66, 0.78, albLuma) * (1.0 - smoothstep(0.04, 0.10, maxC - minC));
 
     if (matId == SPEC_MAT_METAL) {
         ws.porosity = 0.06;
     } else if (matId == SPEC_MAT_POLISHED) {
         ws.porosity = 0.25;
     } else {
-        ws.porosity = mix(0.88, 0.60, snowSuppress);
+        ws.porosity = 0.85;
     }
 
     float basin = evalRainPuddleMask(worldXZ);
     float localWater = basin - microCrevice + clamp(voxelPoolBias, 0.0, 0.09);
 
-    ws.dampFilm = (1.0 - 0.90 * snowSuppress) * rainWetness
+    ws.dampFilm = rainWetness
             * smoothstep(0.58, 0.88, skyLight)
             * smoothstep(0.35, 0.90, N.y)
             * smoothstep(0.20, 0.52, localWater);
 
     if ((matId == 1u || matId == SPEC_MAT_POLISHED) && N.y > 0.92 && skyLight > 0.72) {
-        float thresh = 0.51 + 0.055 * grassFactor;
-        float puddleMatScale = mix(1.0, 0.78, grassFactor) * (1.0 - 0.88 * snowSuppress);
+        float thresh = 0.52;
         float puddleEnv = rainWetness
                 * smoothstep(0.76, 0.95, skyLight)
-                * smoothstep(0.92, 0.98, N.y)
-                * puddleMatScale;
+                * smoothstep(0.92, 0.98, N.y);
         ws.puddle = smoothstep(thresh, thresh + 0.045, localWater) * puddleEnv;
         ws.puddleDepth = smoothstep(thresh, thresh + 0.22, localWater) * ws.puddle;
         float dShore = (localWater - (thresh - 0.010)) / 0.026;
@@ -189,22 +182,6 @@ WetSurfaceState evalWetSurfaceState(
     return evalWetSurfaceState(
         matId, albedoLin, N, skyLight, rainWetness, worldXZ, dimMode,
         voxelPoolBias, voxelRoofBlock, true);
-}
-
-void evalRainWetness(
-    uint matId,
-    vec3 albedoLin,
-    vec3 N,
-    float skyLight,
-    float rainWetness,
-    vec2 worldXZ,
-    int dimMode,
-    out float outDampFilm,
-    out float outPuddle
-) {
-    WetSurfaceState ws = evalWetSurfaceState(matId, albedoLin, N, skyLight, rainWetness, worldXZ, dimMode, 0.0, 0.0);
-    outDampFilm = ws.dampFilm;
-    outPuddle = ws.puddle;
 }
 
 void evalVoxelPuddleCues(
@@ -376,29 +353,6 @@ vec3 evalRainRippleNormal(vec2 worldXZ, float timeSec, float rainWetness, float 
     return evalRainRippleNormal(worldXZ, timeSec, rainWetness, puddle, puddle, worldDist);
 }
 
-vec3 evalPuddleSurfaceNormal(
-    vec3 baseN,
-    WetSurfaceState ws,
-    vec2 worldXZ,
-    float timeSec,
-    float rainWetness,
-    float worldDist
-) {
-    vec3 n = evalWetMicroBumpNormal(worldXZ, vec3(0.5), baseN, ws.dampFilm, ws.puddle, worldDist);
-    if (ws.meniscus > 0.04) {
-        vec3 m = n + vec3(-ws.edgeGrad.x, 0.0, -ws.edgeGrad.y) * (0.075 * ws.meniscus);
-        float mLen = length(m);
-        n = (mLen > 1e-5 && !isnan(mLen) && !isinf(mLen)) ? (m / mLen) : n;
-    }
-    if (ws.puddle > 0.02) {
-        vec3 rippleN = evalRainRippleNormal(worldXZ, timeSec, rainWetness, ws.puddle, ws.puddleDepth, worldDist);
-        vec3 blended = mix(n, rippleN, smoothstep(0.02, 0.25, ws.puddle));
-        float bLen = length(blended);
-        n = (bLen > 1e-5 && !isnan(bLen) && !isinf(bLen)) ? (blended / bLen) : rippleN;
-    }
-    return n;
-}
-
 bool evalSpecularMaterialWet(
     uint matId,
     vec3 albedoLin,
@@ -450,54 +404,32 @@ bool evalSpecularMaterialWet(
     return false;
 }
 
-bool evalSpecularMaterial(
-    uint matId,
-    vec3 albedoLin,
-    vec3 N,
-    float skyLight,
-    float rainWetness,
-    vec2 worldXZ,
-    int dimMode,
-    out float outRoughness,
-    out vec3 outF0,
-    out float outMetallic,
-    out float outSpecWeight
-) {
-    WetSurfaceState ws = evalWetSurfaceState(matId, albedoLin, N, skyLight, rainWetness, worldXZ, dimMode, 0.0, 0.0);
-    return evalSpecularMaterialWet(matId, albedoLin, ws, outRoughness, outF0, outMetallic, outSpecWeight);
+// Karis (2014) / Lazarov (2013) analytical split-sum GGX directional albedo (scale, bias).
+vec2 evalGgxEnvBrdfApprox(float roughness, float NdotV) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4( 1.0,  0.0425,  1.04, -0.04);
+    vec4 r = clamp(roughness, 0.02, 1.0) * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * clamp(NdotV, 0.0, 1.0))) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+    return clamp(ab, vec2(0.0), vec2(1.0));
 }
 
-float evalWetGgxSunGlint(vec3 N, vec3 V, vec3 L, float roughness) {
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotV = max(dot(N, V), 1e-4);
-    if (NdotL <= 0.0) {
-        return 0.0;
-    }
-    vec3 hRaw = V + L;
-    float hLen = length(hRaw);
-    if (hLen <= 1e-5 || isnan(hLen) || isinf(hLen)) {
-        return 0.0;
-    }
-    vec3 H = hRaw / hLen;
-    float NdotH = max(dot(N, H), 0.0);
-    float VdotH = max(dot(V, H), 0.0);
+// Turquin (2019) analytical multi-scattering energy compensation factor for GGX microfacets.
+vec3 evalGgxMultiScatterComp(vec3 F0, float roughness, float NdotV) {
+    vec2 dfg = evalGgxEnvBrdfApprox(roughness, NdotV);
+    float ess = clamp(dfg.x + dfg.y, 0.15, 1.0);
+    return vec3(1.0) + F0 * ((1.0 / ess) - 1.0);
+}
 
-    float r = clamp(roughness, 0.04, 1.0);
-    float a = r * r;
-    float a2 = a * a;
-    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float D = a2 / max(3.14159265 * denom * denom, 1e-5);
-
-    float k = ((r + 1.0) * (r + 1.0)) * 0.125;
-    float denomV = NdotV * (1.0 - k) + k;
-    float denomL = NdotL * (1.0 - k) + k;
-    float visTimesNdotL = NdotL / max(4.0 * denomV * denomL, 1e-5);
-
-    float c = clamp(1.0 - VdotH, 0.0, 1.0);
-    float c2 = c * c;
-    float F = 0.02 + 0.98 * (c2 * c2 * c);
-    float val = D * visTimesNdotL * F;
-    return (isnan(val) || isinf(val)) ? 0.0 : clamp(val, 0.0, 8.0);
+// Computes exact Fresnel * Turquin multi-scattering multiplier for a VNDF-weighted (G2/G1)
+// reflection sample, and outputs the total directional specular reflectance for energy-conserving kD.
+vec3 evalGgxVndfCompositeWeight(float NdotV, vec3 F0, float roughness, out vec3 outTotalRefl) {
+    vec2 dfg = evalGgxEnvBrdfApprox(roughness, NdotV);
+    float ess = clamp(dfg.x + dfg.y, 0.15, 1.0);
+    vec3 fSingle = F0 * dfg.x + vec3(dfg.y);
+    vec3 msComp = vec3(1.0) + F0 * ((1.0 / ess) - 1.0);
+    outTotalRefl = clamp(fSingle * msComp, vec3(0.0), vec3(1.0));
+    return (fSingle / ess) * msComp;
 }
 
 vec3 evalFresnelSchlick(float cosTheta, vec3 F0) {
@@ -512,6 +444,45 @@ vec3 evalFresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
     return F0 + (max(vec3(1.0 - roughness), F0) - F0) * (c2 * c2 * c);
 }
 
+// Unified height-correlated Smith GGX direct specular BRDF * NdotL with single F(VdotH)
+// and analytical Turquin multi-scattering compensation.
+// Multiply the returned value by perpendicular incident irradiance E (where E = PI * (E/PI)).
+vec3 evalGgxDirectSpecular(vec3 N, vec3 V, vec3 L, float roughness, vec3 F0) {
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    if (NdotL <= 0.0) {
+        return vec3(0.0);
+    }
+    vec3 hRaw = V + L;
+    float hLen2 = dot(hRaw, hRaw);
+    if (hLen2 <= 1e-8 || isnan(hLen2) || isinf(hLen2)) {
+        return vec3(0.0);
+    }
+    vec3 H = hRaw * inversesqrt(hLen2);
+    float NdotH = max(dot(N, H), 0.0);
+    float VdotH = max(dot(V, H), 0.0);
+
+    float r = clamp(roughness, 0.03, 1.0);
+    float a = r * r;
+    float a2 = a * a;
+    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-6);
+
+    // Height-correlated Smith GGX visibility: G2(V, L) / (4 * NdotV * NdotL)
+    float lambdaV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float lambdaL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    float vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
+
+    vec3 F = evalFresnelSchlick(VdotH, F0);
+    vec3 msComp = evalGgxMultiScatterComp(F0, r, NdotV);
+    vec3 res = F * msComp * (D * vis * NdotL);
+    return sanitizeRgb(res, 24.0);
+}
+
+float evalWetGgxSunGlint(vec3 N, vec3 V, vec3 L, float roughness) {
+    return evalGgxDirectSpecular(N, V, L, roughness, vec3(0.02037)).r;
+}
+
 void buildSpecularOnb(vec3 n, out vec3 t, out vec3 b) {
     float s = n.z >= 0.0 ? 1.0 : -1.0;
     float a = -1.0 / (s + n.z);
@@ -520,29 +491,52 @@ void buildSpecularOnb(vec3 n, out vec3 t, out vec3 b) {
     b = vec3(bx, s + n.y * n.y * a, -n.y);
 }
 
-vec3 sampleGgxReflection(vec3 N, vec3 V, float roughness, vec2 xi) {
+// Dupuy & Benyoub (2023) spherical-cap GGX VNDF importance sampling.
+// Returns reflected ray R and exact height-correlated Smith weight G2(V, R) / G1(V).
+// Zero Dirac mirror-clamp bias: rare below-horizon rays return outWeight = 0.0.
+vec3 sampleGgxVndf(vec3 N, vec3 V, float roughness, vec2 xi, out float outWeight) {
     float r = clamp(roughness, 0.02, 1.0);
-    float a = max(r * r, 1e-4);
-    float a2 = a * a;
-    float u1 = clamp(xi.x, 0.0, 0.99999);
-    float u2 = xi.y;
-
-    float cosTheta = sqrt(max((1.0 - u1) / max(1.0 + (a2 - 1.0) * u1, 1e-6), 0.0));
-    float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-    float phi = 6.2831853 * u2;
+    float alpha = max(r * r, 4e-4);
 
     vec3 t, b;
     buildSpecularOnb(N, t, b);
-    vec3 H = t * (sinTheta * cos(phi)) + b * (sinTheta * sin(phi)) + N * cosTheta;
+    vec3 Ve = vec3(dot(V, t), dot(V, b), max(dot(V, N), 1e-4));
+    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+
+    float phi = 6.2831853 * xi.x;
+    float z = fma(1.0 - clamp(xi.y, 0.0, 0.99999), 1.0 + Vh.z, -Vh.z);
+    float sinTheta = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    vec3 c = vec3(sinTheta * cos(phi), sinTheta * sin(phi), z);
+    vec3 hStd = c + Vh;
+
+    vec3 hLocal = normalize(vec3(alpha * hStd.x, alpha * hStd.y, max(hStd.z, 1e-5)));
+    vec3 H = t * hLocal.x + b * hLocal.y + N * hLocal.z;
     float hLen = length(H);
     H = (hLen > 1e-5) ? (H / hLen) : N;
 
     vec3 R = reflect(-V, H);
-    if (dot(R, N) <= 0.02) {
-        R = reflect(-V, N);
-    }
     float rLen = length(R);
-    return (rLen > 1e-5) ? (R / rLen) : N;
+    R = (rLen > 1e-5) ? (R / rLen) : reflect(-V, N);
+
+    float NdotR = dot(N, R);
+    if (NdotR <= 1e-4) {
+        outWeight = 0.0;
+        return R;
+    }
+
+    float NdotV = max(dot(N, V), 1e-4);
+    float a2 = alpha * alpha;
+    float tan2V = max(1.0 - NdotV * NdotV, 0.0) / max(NdotV * NdotV, 1e-6);
+    float tan2R = max(1.0 - NdotR * NdotR, 0.0) / max(NdotR * NdotR, 1e-6);
+    float lambdaV = 0.5 * (sqrt(1.0 + a2 * tan2V) - 1.0);
+    float lambdaR = 0.5 * (sqrt(1.0 + a2 * tan2R) - 1.0);
+    outWeight = clamp((1.0 + lambdaV) / max(1.0 + lambdaV + lambdaR, 1e-5), 0.0, 1.0);
+    return R;
+}
+
+vec3 sampleGgxReflection(vec3 N, vec3 V, float roughness, vec2 xi) {
+    float w;
+    return sampleGgxVndf(N, V, roughness, xi, w);
 }
 
 #endif

@@ -6,14 +6,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.TickRateManager;
-import net.minecraft.world.entity.AreaEffectCloud;
-import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.ExperienceOrb;
-import net.minecraft.world.entity.animal.golem.IronGolem;
-import net.minecraft.world.entity.animal.squid.Squid;
-import net.minecraft.world.entity.decoration.ArmorStand;
-import net.minecraft.world.entity.vehicle.minecart.AbstractMinecart;
 import net.minecraft.world.phys.AABB;
 import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.joml.Matrix4f;
@@ -44,11 +37,10 @@ public final class ModelPartMotionTracker {
     private static final double ENTITY_PAD_XZ = 0.75;
     private static final double ENTITY_PAD_Y_MIN = 0.40;
     private static final double ENTITY_PAD_Y_MAX = 0.75;
-    // Squid/GlowSquid tentacles (18/16 = 1.125m long, offset -1.2m from pivot) sweep up to ~1.76m
-    // outside their 0.8^3 AABB across all body pitch orientations (upright, horizontal, flopping).
-    static final double SQUID_ENTITY_PAD_XZ = 1.65;
-    static final double SQUID_ENTITY_PAD_Y_MIN = 1.45;
-    static final double SQUID_ENTITY_PAD_Y_MAX = 1.45;
+    // Squid/GlowSquid tentacle padding sourced from EntityVisualTraits (kept package-private for JUnit tests).
+    static final double SQUID_ENTITY_PAD_XZ = EntityVisualTraits.SQUID_MATCH_PAD_XZ;
+    static final double SQUID_ENTITY_PAD_Y_MIN = EntityVisualTraits.SQUID_MATCH_PAD_Y_MIN;
+    static final double SQUID_ENTITY_PAD_Y_MAX = EntityVisualTraits.SQUID_MATCH_PAD_Y_MAX;
     private static final double ANCHOR_SNAP = 256.0;
     private static final double ANCHOR_RECENTER_DIST = 128.0;
     private static final double CAM_TELEPORT_SQ = 64.0 * 64.0;
@@ -152,9 +144,7 @@ public final class ModelPartMotionTracker {
     }
 
     public static boolean isMetallicEntity(Entity entity) {
-        return entity instanceof IronGolem
-                || entity instanceof AbstractMinecart
-                || entity instanceof ArmorStand;
+        return EntityVisualTraits.isMetallic(entity);
     }
 
     public void reset() {
@@ -280,13 +270,7 @@ public final class ModelPartMotionTracker {
         int farthestIdx = 0;
         double farthestDistSq = -1.0;
         for (Entity entity : level.entitiesForRendering()) {
-            if (entity == null
-                    || entity.isRemoved()
-                    || entity.isSpectator()
-                    || entity instanceof ExperienceOrb
-                    || entity instanceof AreaEffectCloud
-                    || entity instanceof Display
-                    || (firstPerson && entity == cameraEntity)) {
+            if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)) {
                 continue;
             }
             float entPartialTick = (deltaTracker != null && tickRateManager != null)
@@ -317,10 +301,9 @@ public final class ModelPartMotionTracker {
             double bxOff = ex - entity.getX();
             double byOff = ey - entity.getY();
             double bzOff = ez - entity.getZ();
-            boolean isSquid = entity instanceof Squid;
-            double padXZ = isSquid ? SQUID_ENTITY_PAD_XZ : ENTITY_PAD_XZ;
-            double padYMin = isSquid ? SQUID_ENTITY_PAD_Y_MIN : ENTITY_PAD_Y_MIN;
-            double padYMax = isSquid ? SQUID_ENTITY_PAD_Y_MAX : ENTITY_PAD_Y_MAX;
+            double padXZ = EntityVisualTraits.getMatchPadXZ(entity, ENTITY_PAD_XZ);
+            double padYMin = EntityVisualTraits.getMatchPadYMin(entity, ENTITY_PAD_Y_MIN);
+            double padYMax = EntityVisualTraits.getMatchPadYMax(entity, ENTITY_PAD_Y_MAX);
             float minX = (float) (bb.minX + bxOff - camX - padXZ);
             float minY = (float) (bb.minY + byOff - camY - padYMin);
             float minZ = (float) (bb.minZ + bzOff - camZ - padXZ);
@@ -337,8 +320,8 @@ public final class ModelPartMotionTracker {
                     minX, minY, minZ,
                     maxX, maxY, maxZ,
                     cx, cy, cz,
-                    MovingEntityTracker.isSelfLitEntity(entity),
-                    isMetallicEntity(entity)
+                    EntityVisualTraits.isSelfLit(entity),
+                    EntityVisualTraits.isMetallic(entity)
             );
 
             if (count == MAX_NEARBY_ENTITIES) {

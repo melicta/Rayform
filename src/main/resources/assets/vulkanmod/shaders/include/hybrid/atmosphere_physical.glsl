@@ -36,8 +36,9 @@ const float ATMO_OZONE_HALF_WIDTH_KM = 15.0;
 // AgX HDR range alongside the diffraction solar corona and Bloom knee.
 const float ATMO_SUN_DISC_PEAK_SCALE = 5.5;
 
-// World-to-atmosphere aerial perspective distance scale (Hillaire 2020 §5.4).
-const float ATMO_AERIAL_DIST_SCALE = 44.0;
+// Horizontal world-to-atmosphere aerial perspective scale (matches CLOUD_SCALE = 10.0;
+// gated by elevation in atmo_aerial_lut.comp so steep vertical/cave rays remain 1.0x).
+const float ATMO_AERIAL_DIST_SCALE = 10.0;
 
 // Exact column sums of ATMO_SPEC_TO_RGB_LO + ATMO_SPEC_TO_RGB_HI for unit-transmittance normalization.
 const vec3 ATMO_SPEC_UNIT_RGB = vec3(1.198553, 0.950321, 0.907187);
@@ -211,10 +212,6 @@ float atmoRaySphereNearest(vec3 ro, vec3 rd, float rad) {
     return (t1 >= 0.0) ? t1 : -1.0;
 }
 
-float atmoRayleighPhase(float cosTheta) {
-    return (3.0 / (16.0 * ATMO_PI)) * (1.0 + cosTheta * cosTheta);
-}
-
 // Depolarization-corrected molecular Rayleigh phase (rho_n = 0.0279, exact unit spherical integral).
 float atmoRayleighPhaseDepol(float cosTheta) {
     return (3.0 / (16.0 * ATMO_PI)) * (1.013758 + 0.958726 * cosTheta * cosTheta);
@@ -227,15 +224,6 @@ float atmoMiePhase(float cosTheta, float g) {
     float num = 3.0 * (1.0 - g2) * (1.0 + cosTheta * cosTheta);
     float den = 8.0 * ATMO_PI * (2.0 + g2) * denom * sqrt(denom);
     return num / max(den, 1e-6);
-}
-
-// Per-channel Cornette-Shanks phase for subtle chromatic Mie aureole.
-vec3 atmoMiePhaseRgb(float cosTheta, vec3 gRgb) {
-    return vec3(
-        atmoMiePhase(cosTheta, gRgb.r),
-        atmoMiePhase(cosTheta, gRgb.g),
-        atmoMiePhase(cosTheta, gRgb.b)
-    );
 }
 
 vec2 atmoUnitToSubUv(vec2 unitUv, vec2 res) {
@@ -295,12 +283,6 @@ vec2 atmoMultiScatUvFromRMu(float r, float muS) {
     float u = clamp(0.5 + 0.5 * muS, 0.0, 1.0);
     float v = clamp((r - ATMO_BOTTOM_RADIUS_KM) / ATMO_HEIGHT_KM, 0.0, 1.0);
     return vec2(u, v);
-}
-
-vec3 atmoSampleMultiScat(sampler2D msLUT, float r, float muS) {
-    vec2 unitUv = atmoMultiScatUvFromRMu(r, muS);
-    vec2 uv = atmoUnitToSubUv(unitUv, vec2(textureSize(msLUT, 0)));
-    return sanitizeRgb(textureLod(msLUT, uv, 0.0).rgb, 10.0);
 }
 
 void atmoSampleTransSpec8(
@@ -495,7 +477,7 @@ vec3 evalPhysicalSunDisc(
     float chord = length(d - s);
     float edgeChord = max(2.0 * sin(0.5 * max(sunAngularRad, 1e-4)), 1e-5);
     float rNorm = chord / edgeChord;
-    if (rNorm >= 2.8) {
+    if (rNorm >= 2.5) {
         return vec3(0.0);
     }
 
@@ -507,11 +489,13 @@ vec3 evalPhysicalSunDisc(
         discCol = limb * (edge * ATMO_SUN_DISC_PEAK_SCALE);
     }
 
-    // Tight warm diffraction solar corona around disc rim (rNorm in [1.0, 2.6]).
-    float corona = exp(-max(rNorm - 1.0, 0.0) * 4.2) * 0.30 * (1.0 - smoothstep(2.0, 2.6, rNorm)) * (1.0 - edge);
+    // Subtle physical solar diffraction/glare corona around disc rim (rNorm in [1.0, 2.4])
+    // so even the true 0.533 deg physical sun reads as luminous rather than a hard dot.
+    float corona = exp(-max(rNorm - 1.0, 0.0) * 3.8) * 0.34
+                 * (1.0 - smoothstep(1.85, 2.4, rNorm)) * (1.0 - edge);
 
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
-    vec3 sunOut = max(sunRadiance * (discCol + vec3(1.0, 0.94, 0.84) * corona) * trans * horizonClip, vec3(0.0));
+    vec3 sunOut = max(sunRadiance * (discCol + vec3(1.0, 0.95, 0.86) * corona) * trans * horizonClip, vec3(0.0));
     float sunLum = dot(sunOut, vec3(0.2126, 0.7152, 0.0722));
     if (sunLum > 48.0) {
         sunOut *= (48.0 / sunLum);
@@ -587,11 +571,10 @@ vec3 evalPhysicalMoonDisc(
     float geomMuI = dot(geomWorldN, lDir);
     float terminatorMask = smoothstep(-0.04, 0.06, geomMuI);
 
-    // Lommel-Seeliger BRDF + Hapke opposition surge (B0 = 0.85, hs = 0.06)
+    // Lommel-Seeliger BRDF + Hapke opposition surge (B0 = 0.85, hs = 0.06), no artificial limb glow
     float halfPhase = min(max(moonPhaseAngleRad, 0.0) * 0.5, 1.50);
     float opposition = 1.0 + 0.85 / (1.0 + tan(halfPhase) / 0.06);
     float ls = (muI / (muI + muV + 1e-4)) * opposition * terminatorMask;
-    float edgeGlow = mix(1.0, 1.0 + 1.8 * (r2 * r2 * r2), terminatorMask);
 
     // Earthshine on shadowed hemisphere so the dark side of a crescent stays faintly visible
     float earthPhase = ATMO_PI - clamp(moonPhaseAngleRad, 0.0, ATMO_PI);
@@ -600,7 +583,7 @@ vec3 evalPhysicalMoonDisc(
                     * (max(earthLam, 0.0) * 0.028 * max(earthshineIntensity, 0.0)
                     * (muV / (muV + 0.45)));
 
-    vec3 lit = (vec3(albedo * ls * edgeGlow) + earthshine) * cavity * (moonRadiance * 22.0);
+    vec3 lit = (vec3(albedo * ls) + earthshine) * cavity * (moonRadiance * 22.0);
     vec3 trans = atmoSampleTransmittance(transLUT, camR, max(d.y, 0.002));
     return sanitizeRgb(lit * trans * outMoonMask, 24.0);
 }
@@ -659,13 +642,13 @@ vec3 evalLightningSurfaceBounceSlot(vec3 n, vec4 slot) {
     vec3 toL = slot.xyz;
     float d = max(length(toL), 1.0);
     vec3 lDir = toL / d;
-    float wrap = clamp(dot(n, lDir) * 0.45 + 0.55, 0.0, 1.0);
-    float upBias = 0.55 + 0.45 * clamp(n.y, 0.0, 1.0);
+    float hemiSky = 0.5 + 0.5 * clamp(n.y, -1.0, 1.0);
+    float dirTerm = max(dot(n, lDir), 0.0);
     float atten = slot.w / (1.0 + d * 0.0016);
-    return vec3(0.68, 0.84, 1.0) * (atten * wrap * upBias * 0.38);
+    return vec3(0.68, 0.84, 1.0) * (atten * (0.55 * hemiSky + 0.45 * dirTerm) * 0.38);
 }
 
-// Smooth upward-biased ambient lightning bounce (no sharp dot(N, L)^6 rims on vertical normals).
+// Smooth upward-biased hemispheric sky-flash lightning bounce.
 vec3 evalLightningSurfaceBounce(vec3 N, vec4 l0, vec4 l1, vec4 l2, vec4 l3) {
     vec3 n = (length(N) > 1e-5) ? normalize(N) : vec3(0.0, 1.0, 0.0);
     vec3 bounce = evalLightningSurfaceBounceSlot(n, l0)
@@ -676,7 +659,7 @@ vec3 evalLightningSurfaceBounce(vec3 N, vec4 l0, vec4 l1, vec4 l2, vec4 l3) {
 }
 
 void accumLightningSurfaceSlot(
-    vec3 camRelPos, vec3 N, vec3 V, float specPow, float wetSpecMask, vec4 slot,
+    vec3 camRelPos, vec3 N, vec3 V, float alpha, float wetSpecMask, vec4 slot,
     inout vec3 diff, inout vec3 spec
 ) {
     if (slot.w <= 0.001) {
@@ -685,20 +668,35 @@ void accumLightningSurfaceSlot(
     vec3 toL = slot.xyz - camRelPos;
     float d = max(length(toL), 1.0);
     vec3 L = toL / d;
+    float ndotl = max(dot(N, L), 0.0);
+    if (ndotl <= 1e-5) {
+        return;
+    }
     float atten = slot.w / (1.0 + d * 0.0020);
-    float ndotl = clamp(dot(N, L) * 0.45 + 0.55, 0.0, 1.0);
     diff += vec3(0.66, 0.82, 1.0) * (atten * ndotl * 1.85);
     if (wetSpecMask > 0.01) {
+        float ndotv = max(dot(N, V), 1e-4);
         vec3 hRaw = L + V;
         float hLen = length(hRaw);
         if (hLen > 1e-5) {
-            float ndoth = max(dot(N, hRaw / hLen), 0.0);
-            spec += vec3(0.74, 0.88, 1.0) * (atten * pow(ndoth, specPow) * wetSpecMask * 2.2);
+            vec3 H = hRaw / hLen;
+            float ndoth = max(dot(N, H), 0.0);
+            float vdoth = clamp(dot(V, H), 0.0, 1.0);
+            float a2 = alpha * alpha;
+            float denomD = ndoth * ndoth * (a2 - 1.0) + 1.0;
+            float D = a2 / max(ATMO_PI * denomD * denomD, 1e-5);
+            float gVisL = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+            float gVisV = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+            float Vis = 0.5 / max(gVisL + gVisV, 1e-4);
+            float omv = 1.0 - vdoth;
+            float omv2 = omv * omv;
+            float F = 0.02037 + (1.0 - 0.02037) * (omv2 * omv2 * omv);
+            spec += vec3(0.74, 0.88, 1.0) * (atten * ndotl * D * Vis * F * wetSpecMask * 1.85);
         }
     }
 }
 
-// Instantaneous diffuse + wet-surface specular flash from the 4-slot lightning pool.
+// Instantaneous Lambertian diffuse + GGX wet-surface specular flash from the 4-slot lightning pool.
 vec3 evalLightningSurfaceDirect(
     vec3 camRelPos, vec3 N, vec3 V, float rough, float wetSpecMask,
     vec4 l0, vec4 l1, vec4 l2, vec4 l3,
@@ -706,11 +704,12 @@ vec3 evalLightningSurfaceDirect(
 ) {
     vec3 diff = vec3(0.0);
     vec3 spec = vec3(0.0);
-    float specPow = mix(24.0, 140.0, clamp(1.0 - rough, 0.0, 1.0));
-    accumLightningSurfaceSlot(camRelPos, N, V, specPow, wetSpecMask, l0, diff, spec);
-    accumLightningSurfaceSlot(camRelPos, N, V, specPow, wetSpecMask, l1, diff, spec);
-    accumLightningSurfaceSlot(camRelPos, N, V, specPow, wetSpecMask, l2, diff, spec);
-    accumLightningSurfaceSlot(camRelPos, N, V, specPow, wetSpecMask, l3, diff, spec);
+    float rSafe = clamp(rough, 0.05, 1.0);
+    float alpha = rSafe * rSafe;
+    accumLightningSurfaceSlot(camRelPos, N, V, alpha, wetSpecMask, l0, diff, spec);
+    accumLightningSurfaceSlot(camRelPos, N, V, alpha, wetSpecMask, l1, diff, spec);
+    accumLightningSurfaceSlot(camRelPos, N, V, alpha, wetSpecMask, l2, diff, spec);
+    accumLightningSurfaceSlot(camRelPos, N, V, alpha, wetSpecMask, l3, diff, spec);
     outSpec = sanitizeRgb(spec, 16.0);
     return sanitizeRgb(diff, 16.0);
 }
@@ -735,8 +734,10 @@ float evalOverworldBorderGate(float surfSkyLight, float eyeSkyLight, float surfW
     float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
     float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
     float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
-    float surfAboveCave = smoothstep(56.0, 68.0, surfWorldY) * smoothstep(0.0, 0.05, surfSkyLight);
-    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight) * surfAboveCave;
+    // Allow outdoor underwater ocean seabed/kelp (surfWorldY > 24 when eyeSkyLight > 0.85 && surfSkyLight > 0.0)
+    // while strictly preserving 0% cave leak for sealed caves (surfSkyLight == 0.0).
+    float surfAboveDeepCave = smoothstep(24.0, 36.0, surfWorldY) * smoothstep(0.0, 0.04, surfSkyLight);
+    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight) * surfAboveDeepCave;
     float caveOutBorder = smoothstep(0.85, 0.98, surfSkyLight);
     return max(max(sharedSky, outdoorEyeGate), caveOutBorder);
 }
@@ -754,21 +755,22 @@ float evalOverworldBorderFogTrans(
         return 1.0;
     }
     float distXZ = length(camRelPos.xz);
-    float safeFogEnd = max(fogEnd, 32.0);
+    float safeFogEnd = max(fogEnd, 48.0);
     float dNorm = clamp(distXZ / safeFogEnd, 0.0, 1.25);
     float rain = clamp(rainLevel, 0.0, 1.0);
     float ridgeLift = smoothstep(0.03, 0.16, rayDir.y);
-    float baseStart = mix(0.68, 0.58, rain);
-    float dStart = min(mix(baseStart, max(baseStart, 0.74), ridgeLift), max(0.58, 1.0 - 24.0 / safeFogEnd));
+    float baseStart = mix(0.60, 0.50, rain);
+    float dStart = min(mix(baseStart, max(baseStart, 0.68), ridgeLift), max(0.50, 1.0 - 24.0 / safeFogEnd));
     float u = clamp((dNorm - dStart) / max(0.995 - dStart, 1e-4), 0.0, 1.0);
     float u2 = u * u;
     const float EXP_TAIL = 0.027323722; // exp(-3.6)
     const float INV_SPAN = 1.028091281; // 1.0 / (1.0 - exp(-3.6))
-    float baseTrans = clamp((exp(-3.6 * u2 * sqrt(u)) - EXP_TAIL) * INV_SPAN, 0.0, 1.0);
+    float baseTrans = clamp((exp(-3.6 * u2) - EXP_TAIL) * INV_SPAN, 0.0, 1.0);
     return mix(1.0, baseTrans, skyBorderGate);
 }
 
-// Non-X-ray Overworld border fog color: samples exact normalized rayDir from skyViewLUT
+// Non-X-ray Overworld border fog color: smoothly floors downward ray elevation near the horizon
+// (+0.008..0.014) when sampling skyViewLUT so distant chunks dissolve into matching horizon haze,
 // and blends skyCloudEnvLUT strictly at the extreme unloaded rim (farFade < 0.15) or heavy uniform rain.
 vec3 evalOverworldBorderFogColorWithClouds(
     vec3 rayDir,
@@ -785,8 +787,15 @@ vec3 evalOverworldBorderFogColorWithClouds(
 ) {
     float rLen = length(rayDir);
     vec3 d = (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
+    const float BORDER_HORIZ_SOFT = 0.014;
+    float borderY = max(0.5 * (d.y + sqrt(d.y * d.y + BORDER_HORIZ_SOFT * BORDER_HORIZ_SOFT)), 0.008);
+    float dXZLen = length(d.xz);
+    float bHorizR = sqrt(max(1.0 - borderY * borderY, 0.0));
+    vec3 dBorder = (dXZLen > 1e-6)
+        ? normalize(vec3((d.x / dXZLen) * bHorizR, borderY, (d.z / dXZLen) * bHorizR))
+        : vec3(0.0, 1.0, 0.0);
     vec3 borderSky = sanitizeRgb(
-        textureLod(skyViewLUT, atmoSkyViewUvFromDir(d, sunDirXZ, camR), 0.0).rgb,
+        textureLod(skyViewLUT, atmoSkyViewUvFromDir(dBorder, sunDirXZ, camR), 0.0).rgb,
         64.0
     );
     if (cloudsEnabled && d.y > 0.0) {

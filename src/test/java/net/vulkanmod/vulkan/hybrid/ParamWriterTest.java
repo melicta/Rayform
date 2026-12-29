@@ -8,10 +8,12 @@ import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ParamWriterTest {
 
@@ -75,6 +77,16 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putVec4(0, 0, 0, 0)
                     .finish(GiManager.PARAMS_BYTES);
+
+            // GiManager.PREFILTER_PARAMS_BYTES = 32
+            int giPrefilterBytes = readStaticInt(GiManager.class, "PREFILTER_PARAMS_BYTES");
+            assertEquals(32, giPrefilterBytes);
+            writer.reset(ptr)
+                    .putIVec4(1720, 720, 860, 360)
+                    .putIVec4(1, 0, 0, 0)
+                    .finish(giPrefilterBytes);
+            assertThrows(IllegalStateException.class, () -> writer.finish(giPrefilterBytes + 4));
+            assertThrows(IllegalStateException.class, () -> writer.finish(giPrefilterBytes - 4));
 
             // VolumetricManager.PARAMS_BYTES = 544
             assertEquals(544, VolumetricManager.PARAMS_BYTES);
@@ -289,6 +301,64 @@ class ParamWriterTest {
             assertThrows(IllegalArgumentException.class, () -> writer.reset(0L));
         } finally {
             MemoryUtil.memFree(buf);
+        }
+    }
+
+    @Test
+    void postProcessSwapchainFlagsScenicBitPreservesStormAndEyeSkyBytes() {
+        ByteBuffer buf = MemoryUtil.memAlloc(PostProcessManager.PARAMS_BYTES);
+        try {
+            long ptr = MemoryUtil.memAddress(buf);
+            ParamWriter writer = new ParamWriter();
+
+            float[] stormCases = {0.0f, 0.25f, 0.5f, 1.0f, -0.5f, 2.0f, Float.NaN};
+            float[] eyeSkyCases = {0.0f, 0.5f, 0.75f, 1.0f, -1.0f, 3.0f, Float.NaN};
+
+            for (float storm : stormCases) {
+                for (float eyeSky : eyeSkyCases) {
+                    int expectedStormByte = Math.round(Math.max(0.0f, Math.min(1.0f, Float.isFinite(storm) ? storm : 0.0f)) * 255.0f) & 0xFF;
+                    int expectedEyeSkyByte = Math.round(Math.clamp(Float.isFinite(eyeSky) ? eyeSky : 1.0f, 0.0f, 1.0f) * 255.0f) & 0xFF;
+
+                    int packedOff = expectedStormByte | (expectedEyeSkyByte << 8);
+                    int packedOn = packedOff | (1 << 16);
+
+                    writer.reset(ptr)
+                            .putIVec4(3440, 1440, 1720, 720)
+                            .putVec4(0.5f, 0.0f, 0.85f, 0.04f)
+                            .putIVec4(1, 1, 0, packedOff)
+                            .finish(PostProcessManager.PARAMS_BYTES);
+                    int rawOff = MemoryUtil.memGetInt(ptr + 44L);
+                    assertEquals(expectedStormByte, rawOff & 0xFF, "stormByte must stay intact in bits 0..7");
+                    assertEquals(expectedEyeSkyByte, (rawOff >>> 8) & 0xFF, "eyeSkyByte must stay intact in bits 8..15");
+                    assertEquals(0, (rawOff >>> 16) & 1, "bit 16 must be 0 when SCENIC_TONEMAP is disabled");
+                    assertEquals(0, rawOff & 0xFFFE0000, "upper unused bits 17..31 must be zero");
+
+                    writer.reset(ptr)
+                            .putIVec4(3440, 1440, 1720, 720)
+                            .putVec4(0.5f, 0.0f, 0.85f, 0.04f)
+                            .putIVec4(1, 1, 0, packedOn)
+                            .finish(PostProcessManager.PARAMS_BYTES);
+                    int rawOn = MemoryUtil.memGetInt(ptr + 44L);
+                    assertEquals(expectedStormByte, rawOn & 0xFF, "SCENIC_TONEMAP bit 16 must not clobber stormByte (bits 0..7)");
+                    assertEquals(expectedEyeSkyByte, (rawOn >>> 8) & 0xFF, "SCENIC_TONEMAP bit 16 must not clobber eyeSkyByte (bits 8..15)");
+                    assertEquals(1, (rawOn >>> 16) & 1, "bit 16 must be 1 when SCENIC_TONEMAP is enabled");
+                    assertEquals(rawOff & 0xFFFF, rawOn & 0xFFFF, "bits 0..15 must be identical regardless of SCENIC_TONEMAP");
+                    assertEquals(0, rawOn & 0xFFFE0000, "upper unused bits 17..31 must remain zero");
+                    assertTrue(((rawOn >> 16) & 1) != 0, "GLSL signed shift ((swapchainFlags.w >> 16) & 1) != 0 must match");
+                }
+            }
+        } finally {
+            MemoryUtil.memFree(buf);
+        }
+    }
+
+    private static int readStaticInt(Class<?> owner, String fieldName) {
+        try {
+            Field field = owner.getDeclaredField(fieldName);
+            field.setAccessible(true);
+            return field.getInt(null);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Failed to read int constant " + owner.getSimpleName() + "." + fieldName, e);
         }
     }
 }

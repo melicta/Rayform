@@ -1,4 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
 
 layout (early_fragment_tests) in;
 
@@ -117,9 +120,8 @@ void main() {
         float mask = evalEmissionMask(materialId, texSample.rgb);
         effEmission = emissionStrength * mask;
         if (effEmission > 0.001) {
-            vec3 texLin = pow(max(texSample.rgb, vec3(0.0)), vec3(2.2));
-            float texLuma = dot(texLin, vec3(0.2126, 0.7152, 0.0722));
-            emissiveColor = texLin * (effEmission * (0.85 + 1.15 * texLuma) * 1.90);
+            vec3 texLin = srgbToLinear(texSample.rgb);
+            emissiveColor = texLin * (effEmission * 1.90);
         }
     }
 

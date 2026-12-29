@@ -5,6 +5,7 @@ import net.vulkanmod.Initializer;
 import net.vulkanmod.vulkan.device.Device;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.SwapChain;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StagingBuffer;
@@ -83,6 +84,104 @@ public class Vulkan {
 
     public static boolean use24BitsDepthFormat = true;
     public static boolean surfaceCapabilities2Supported = false;
+    private static volatile boolean deviceLost = false;
+
+    /**
+     * Typed exception raised when Vulkan reports {@code VK_ERROR_DEVICE_LOST} (GPU TDR / hang / reset),
+     * after logging diagnostic context via {@link #handleDeviceLost(String, int)}.
+     */
+    public static final class VulkanDeviceLostException extends RuntimeException {
+        private final int vkResult;
+
+        public VulkanDeviceLostException(String message, int vkResult) {
+            super(message);
+            this.vkResult = vkResult;
+        }
+
+        public int getVkResult() {
+            return this.vkResult;
+        }
+    }
+
+    public static boolean isDeviceLost() {
+        return deviceLost;
+    }
+
+    /**
+     * Latches device-lost state, logs the last completed {@link GpuPassProfiler} pass, active
+     * {@link HybridConfig} settings, and last submitted frame serial, and throws
+     * {@link VulkanDeviceLostException} so callers never proceed into buffer frees or submits
+     * against a lost device.
+     */
+    public static void handleDeviceLost(String op, int vkResult) {
+        deviceLost = true;
+        long frameSerial = -1L;
+        long completedFrames = -1L;
+        String lastPass = "unknown";
+        String hybridState = "unknown";
+        try {
+            Renderer renderer = Renderer.getInstance();
+            if (renderer != null) {
+                frameSerial = renderer.getLastSubmittedFrameSerial();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+            if (profiler != null) {
+                completedFrames = profiler.getCompletedFrames();
+                GpuPassProfiler.Pass[] passes = GpuPassProfiler.Pass.values();
+                GpuPassProfiler.Pass latest = null;
+                for (int i = passes.length - 1; i >= 0; i--) {
+                    GpuPassProfiler.Pass pass = passes[i];
+                    if (pass != GpuPassProfiler.Pass.FRAME_TOTAL && profiler.isPassFresh(pass)) {
+                        latest = pass;
+                        break;
+                    }
+                }
+                if (latest == null && profiler.isPassFresh(GpuPassProfiler.Pass.FRAME_TOTAL)) {
+                    latest = GpuPassProfiler.Pass.FRAME_TOTAL;
+                }
+                if (latest != null) {
+                    lastPass = String.format(java.util.Locale.ROOT, "%s (%.2f ms)",
+                            latest.name(), profiler.getLastSampleMs(latest));
+                }
+                String summary = profiler.getSummary();
+                if (summary != null && !summary.isBlank()) {
+                    lastPass = lastPass + " | " + summary;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            hybridState = String.format(java.util.Locale.ROOT,
+                    "enabled=%s, rt=%s, upscaler=%s, scale=%.2f, clouds=%s, shadowRes=%d",
+                    HybridConfig.ENABLED,
+                    HybridConfig.RT_MODE,
+                    HybridConfig.UPSCALER_MODE,
+                    HybridConfig.RENDER_SCALE,
+                    HybridConfig.CLOUD_QUALITY,
+                    HybridConfig.SHADOW_RESOLUTION);
+        } catch (Throwable ignored) {
+        }
+
+        String msg = String.format(java.util.Locale.ROOT,
+                "Vulkan device lost during %s (%s): frameSerial=%d, completedFrames=%d, lastPass=[%s], hybrid=[%s]",
+                op, VkResult.decode(vkResult), frameSerial, completedFrames, lastPass, hybridState);
+        Initializer.LOGGER.error("[Vulkan] {}", msg);
+        throw new VulkanDeviceLostException(msg, vkResult);
+    }
+
+    /** Checks a {@code vkWaitForFences} return code, routing {@code VK_ERROR_DEVICE_LOST} to {@link #handleDeviceLost}. */
+    public static void checkFenceResult(int result, String op) {
+        if (result == VK_SUCCESS) {
+            return;
+        }
+        if (result == VK_ERROR_DEVICE_LOST) {
+            handleDeviceLost(op, result);
+        }
+        throw new RuntimeException(String.format("%s failed: %s", op, VkResult.decode(result)));
+    }
     private static int DEFAULT_DEPTH_FORMAT = 0;
 
     public static void initVulkan(long window) {
@@ -121,7 +220,13 @@ public class Vulkan {
     }
 
     public static void waitIdle() {
-        vkDeviceWaitIdle(DeviceManager.vkDevice);
+        if (DeviceManager.vkDevice == null) {
+            return;
+        }
+        int res = vkDeviceWaitIdle(DeviceManager.vkDevice);
+        if (res == VK_ERROR_DEVICE_LOST) {
+            handleDeviceLost("vkDeviceWaitIdle", res);
+        }
     }
 
     public static void cleanUp() {
@@ -203,9 +308,13 @@ public class Vulkan {
     }
 
     public static void checkResult(int result, String errorMessage) {
-        if (result != VK_SUCCESS) {
-            throw new RuntimeException(String.format("%s: %s", errorMessage, VkResult.decode(result)));
+        if (result == VK_SUCCESS) {
+            return;
         }
+        if (result == VK_ERROR_DEVICE_LOST) {
+            handleDeviceLost(errorMessage, result);
+        }
+        throw new RuntimeException(String.format("%s: %s", errorMessage, VkResult.decode(result)));
     }
 
     public static void setVsync(boolean b) {

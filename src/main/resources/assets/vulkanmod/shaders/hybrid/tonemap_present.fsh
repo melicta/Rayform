@@ -20,21 +20,22 @@ layout (location = 0) out vec4 fragColor;
 void main() {
     vec3 hdr = sanitizeRgb(texture(InUpscaledHdr, inUV).rgb, 60000.0);
 
-    vec3 bloom = texture(InBloom, inUV).rgb;
-    bloom = vec3(
-        max(sanitizeFloat(bloom.r), 0.0),
-        max(sanitizeFloat(bloom.g), 0.0),
-        max(sanitizeFloat(bloom.b), 0.0)
-    );
-    float storm = float(params.swapchainFlags.w & 255) * (1.0 / 255.0);
-    hdr += bloom * mix(0.13, 0.21, storm);
+    vec3 bloom = sanitizeRgb(texture(InBloom, inUV).rgb, B10G11R11_MAX_SAFE);
+    // POST-01: energy-conserving linear optical PSF convolution (no additive glow or storm boost)
+    hdr = mix(hdr, bloom, 0.04);
 
+    // POST-02: apply unified auto-exposure directly (safety guard [0.15, 2.35] only)
     float rawExposure = exposureIn.state.x;
     float exposure = (exposureIn.state.z > 0.5 && !isnan(rawExposure) && !isinf(rawExposure))
-            ? clamp(rawExposure, 0.75, 2.35)
+            ? clamp(rawExposure, 0.15, 2.35)
             : params.exposureParams.z;
-    hdr *= exposure * 1.15;
-    vec3 srgb = agxTonemapScenic(hdr, params.swapchainFlags.z == 0, params.swapchainFlags.y != 0);
+    hdr *= exposure;
+
+    // POST-03: pure physical agxTonemap by default; opt-in scenic grading via swapchainFlags.w bit 16
+    bool useScenic = ((params.swapchainFlags.w >> 16) & 1) != 0;
+    vec3 srgb = useScenic
+            ? agxTonemapScenic(hdr, params.swapchainFlags.z == 0, params.swapchainFlags.y != 0)
+            : agxTonemap(hdr);
     float ign0 = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
     float ign1 = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
     srgb = clamp(srgb + (ign0 - ign1) * (1.0 / 255.0), 0.0, 1.0);

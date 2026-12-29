@@ -10,14 +10,11 @@ import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
-import net.minecraft.world.phys.Vec3;
-import net.vulkanmod.Initializer;
 import net.vulkanmod.render.chunk.RenderSection;
-import net.vulkanmod.render.chunk.WorldRenderer;
-import net.vulkanmod.render.chunk.build.renderer.BlockRenderer;
-import net.vulkanmod.render.chunk.build.renderer.FluidRenderer;
 import net.vulkanmod.render.chunk.build.RenderRegion;
 import net.vulkanmod.render.chunk.build.UploadBuffer;
+import net.vulkanmod.render.chunk.build.renderer.BlockRenderer;
+import net.vulkanmod.render.chunk.build.renderer.FluidRenderer;
 import net.vulkanmod.render.chunk.build.thread.BuilderResources;
 import net.vulkanmod.render.chunk.build.thread.ThreadBuilderPack;
 import net.vulkanmod.render.chunk.cull.QuadFacing;
@@ -118,6 +115,9 @@ public class BuildTask extends ChunkTask {
         final int[] voxelExtra = collectVoxels ? new int[3] : null;
         int[] emissiveBuf = null;
         int emissiveIntCount = 0;
+        float[] patchFloatBuf = null;
+        int[] patchIntBuf = null;
+        int patchCount = 0;
         boolean voxelNonEmpty = false;
         boolean voxelHasColoredGlass = false;
 
@@ -143,32 +143,115 @@ public class BuildTask extends ChunkTask {
                         fluidRenderer.renderLiquid(blockState, fluidState, blockPos);
                     }
 
+                    boolean renderedModel = false;
+                    if (blockState.getRenderShape() == RenderShape.MODEL) {
+                        pos.set(blockPos.getX() & 15, blockPos.getY() & 15, blockPos.getZ() & 15);
+                        blockRenderer.renderBlock(blockState, blockPos, pos);
+                        renderedModel = true;
+                    }
+
                     if (collectVoxels) {
                         int packedVoxel = VoxelBlockClassifier.classifyAndPack(blockState, fluidState, this.region, blockPos, voxelExtra);
-                        if (packedVoxel != 0) {
+                        int collectedEmQuads = renderedModel ? blockRenderer.getCollectedEmissiveQuadCount() : 0;
+                        boolean isSculkExcluded = blockState.is(Blocks.SCULK) || blockState.is(Blocks.SCULK_VEIN);
+
+                        if (packedVoxel != 0 || collectedEmQuads > 0) {
                             int vIdx = (y << 8) | (z << 4) | x;
                             if (voxelData == null) {
                                 voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
                             }
-                            voxelData[vIdx] = packedVoxel;
-                            if (voxelExtra[0] != VoxelSectionData.FULL_AABB) {
-                                if (aabbData == null) {
-                                    aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
-                                    java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
-                                }
-                                aabbData[vIdx] = voxelExtra[0];
-                            }
-                            voxelNonEmpty = true;
+
                             int vtype = packedVoxel >>> 28;
-                            if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS
-                                    || blockState.is(Blocks.SLIME_BLOCK)
-                                    || blockState.is(Blocks.HONEY_BLOCK)) {
-                                voxelHasColoredGlass = true;
-                            } else if ((vtype == HybridConfig.VOXEL_TYPE_EMISSIVE
+                            int emission = (packedVoxel >>> 24) & 0xF;
+                            int rgb24 = packedVoxel & 0x00FFFFFF;
+                            int aux24 = (packedVoxel != 0) ? voxelExtra[0] : VoxelSectionData.FULL_AABB;
+
+                            boolean isClassifiedEmissive = (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE
                                     || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE
-                                    || ((packedVoxel >>> 24) & 0xF) > 0)
-                                    && !blockState.is(Blocks.SCULK)
-                                    && !blockState.is(Blocks.SCULK_VEIN)) {
+                                    || emission > 0);
+
+                            // Geometry-aware emissive patch extraction from baked quads (F-01/F-02/F-03/F-07)
+                            int builtPatches = 0;
+                            if (collectedEmQuads > 0 && !isSculkExcluded) {
+                                builtPatches = blockRenderer.buildEmissivePatches(
+                                        blockState, x, y, z, emission, rgb24);
+                            }
+
+                            if (builtPatches > 0) {
+                                int patchMaxEm = blockRenderer.getLastBuiltMaxEmission();
+                                int patchDomRgb = blockRenderer.getLastBuiltDominantRgb24();
+                                int faceMask6 = blockRenderer.getLastBuiltFaceMask6();
+
+                                // Promote blocks emitting via FRAPI quad.emissive() / BakedQuad.lightEmission() / LabPBR
+                                if (packedVoxel == 0) {
+                                    vtype = blockState.isSolidRender()
+                                            ? HybridConfig.VOXEL_TYPE_EMISSIVE
+                                            : HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
+                                    emission = patchMaxEm;
+                                    rgb24 = patchDomRgb;
+                                    packedVoxel = VoxelSectionData.packVoxel(vtype, emission, rgb24);
+                                } else {
+                                    if (patchMaxEm > emission) {
+                                        emission = patchMaxEm;
+                                    }
+                                    if (vtype == HybridConfig.VOXEL_TYPE_SOLID) {
+                                        vtype = HybridConfig.VOXEL_TYPE_EMISSIVE;
+                                    } else if (vtype == HybridConfig.VOXEL_TYPE_PARTIAL || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT) {
+                                        vtype = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
+                                    }
+                                    if (patchDomRgb != 0) {
+                                        rgb24 = patchDomRgb;
+                                    }
+                                    packedVoxel = VoxelSectionData.packVoxel(vtype, emission, rgb24);
+                                }
+
+                                // Pack 6-bit emissiveFaceMask into unused low 24 bits of uVoxelOccupancy for VOXEL_TYPE_EMISSIVE (4)
+                                if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                                    aux24 = VoxelSectionData.packEmissiveVoxelAux(faceMask6, 0);
+                                }
+
+                                float[] srcF = blockRenderer.getLastBuiltPatchFloats();
+                                int[] srcI = blockRenderer.getLastBuiltPatchInts();
+                                int[] order = blockRenderer.getLastBuiltPatchOrder();
+                                for (int pi = 0; pi < builtPatches; pi++) {
+                                    int srcSlot = order[pi];
+                                    int sfOff = srcSlot * VoxelSectionData.PATCH_FLOAT_STRIDE;
+                                    int siOff = srcSlot * VoxelSectionData.PATCH_INT_STRIDE;
+
+                                    if (patchFloatBuf == null) {
+                                        patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
+                                        patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
+                                    } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                        patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
+                                        patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                    }
+                                    System.arraycopy(srcF, sfOff, patchFloatBuf, patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE, VoxelSectionData.PATCH_FLOAT_STRIDE);
+                                    System.arraycopy(srcI, siOff, patchIntBuf, patchCount * VoxelSectionData.PATCH_INT_STRIDE, VoxelSectionData.PATCH_INT_STRIDE);
+                                    patchCount++;
+
+                                    // Also append backward-compatible triple to emissiveBuf for LightGridManager
+                                    if (emissiveBuf == null) {
+                                        emissiveBuf = new int[48];
+                                    } else if (emissiveIntCount + 3 > emissiveBuf.length) {
+                                        emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                                    }
+                                    float bxLoc = Math.clamp(srcF[sfOff] - x, 0.0f, 0.9999f);
+                                    float byLoc = Math.clamp(srcF[sfOff + 1] - y, 0.0f, 0.9999f);
+                                    float bzLoc = Math.clamp(srcF[sfOff + 2] - z, 0.0f, 0.9999f);
+                                    int subX = Math.min(15, Math.max(0, (int) Math.floor(bxLoc * 16.0f)));
+                                    int subY = Math.min(15, Math.max(0, (int) Math.floor(byLoc * 16.0f)));
+                                    int subZ = Math.min(15, Math.max(0, (int) Math.floor(bzLoc * 16.0f)));
+                                    int subBits = (subX << 16) | (subY << 20) | (subZ << 24) | (1 << 28);
+                                    int pEm = (srcI[siOff + 1] >>> 12) & 0xF;
+                                    int pRgb = srcI[siOff] & 0x00FFFFFF;
+                                    int pFog = VoxelSectionData.packFogParams(srcF[sfOff + 12], srcF[sfOff + 13]);
+                                    emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, pEm, subBits);
+                                    emissiveBuf[emissiveIntCount++] = pRgb;
+                                    emissiveBuf[emissiveIntCount++] = pFog;
+                                }
+                            } else if (isClassifiedEmissive && !isSculkExcluded) {
+                                // Non-model emissive (lava, Blocks.LIGHT, END_PORTAL, BER-only glowing block without baked quads)
+                                boolean modelProducedQuads = renderedModel && blockRenderer.emittedAnyQuadForBlock();
                                 boolean occludedEmitter = false;
                                 if (blockState.getBlock() instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) {
                                     var facing = blockState.getValue(net.minecraft.world.level.block.AbstractFurnaceBlock.FACING);
@@ -184,24 +267,78 @@ public class BuildTask extends ChunkTask {
                                             && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz + 1))
                                             && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz - 1));
                                 }
-                                if (!occludedEmitter) {
+
+                                // If a model DID emit quads on unculled faces yet 0 quads survived emissive filtering
+                                // (e.g., furnace front covered by stone while dark back faces air), suppress light cleanly.
+                                if (!occludedEmitter && !modelProducedQuads) {
                                     if (emissiveBuf == null) {
                                         emissiveBuf = new int[48];
                                     } else if (emissiveIntCount + 3 > emissiveBuf.length) {
                                         emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
                                     }
-                                    int emission = (packedVoxel >>> 24) & 0xF;
                                     emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
-                                    emissiveBuf[emissiveIntCount++] = packedVoxel & 0x00FFFFFF;
+                                    emissiveBuf[emissiveIntCount++] = rgb24;
                                     emissiveBuf[emissiveIntCount++] = voxelExtra[2];
+
+                                    // Also synthesize a fallback OMNI_SMALL patch for fluid / BER / Blocks.LIGHT emitters
+                                    if (patchFloatBuf == null) {
+                                        patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
+                                        patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
+                                    } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                        patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
+                                        patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                    }
+                                    int sub = voxelExtra[1];
+                                    boolean hasSub = (sub & (1 << 28)) != 0;
+                                    float offX = hasSub ? (((sub >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                    float offY = hasSub ? (((sub >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                    float offZ = hasSub ? (((sub >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                    float halfExt = blockState.is(Blocks.LAVA) ? 0.50f : 0.30f;
+                                    float area = 4.0f * halfExt * halfExt;
+                                    int pfOff = patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE;
+                                    patchFloatBuf[pfOff] = x + offX;
+                                    patchFloatBuf[pfOff + 1] = y + offY;
+                                    patchFloatBuf[pfOff + 2] = z + offZ;
+                                    patchFloatBuf[pfOff + 3] = 0.0f;
+                                    patchFloatBuf[pfOff + 4] = 0.0f;
+                                    patchFloatBuf[pfOff + 5] = 0.0f;
+                                    patchFloatBuf[pfOff + 6] = 1.0f;
+                                    patchFloatBuf[pfOff + 7] = 0.0f;
+                                    patchFloatBuf[pfOff + 8] = 0.0f;
+                                    patchFloatBuf[pfOff + 9] = halfExt;
+                                    patchFloatBuf[pfOff + 10] = halfExt;
+                                    patchFloatBuf[pfOff + 11] = (float) Math.PI * area * emission;
+                                    patchFloatBuf[pfOff + 12] = VoxelSectionData.unpackFogStrength(voxelExtra[2]);
+                                    patchFloatBuf[pfOff + 13] = VoxelSectionData.unpackFogRadius(voxelExtra[2]);
+                                    int piOff = patchCount * VoxelSectionData.PATCH_INT_STRIDE;
+                                    patchIntBuf[piOff] = rgb24;
+                                    patchIntBuf[piOff + 1] = VoxelSectionData.packPatchMeta(vIdx, emission, VoxelSectionData.PATCH_FLAG_OMNI_SMALL);
+                                    patchCount++;
+
+                                    if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                                        aux24 = VoxelSectionData.packEmissiveVoxelAux(VoxelSectionData.FACE_MASK_ALL, 0);
+                                    }
+                                } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                                    // Occluded / non-emitting back-face block: mark 0 emitting faces in uVoxelOccupancy
+                                    aux24 = VoxelSectionData.packEmissiveVoxelAux(0, 0);
                                 }
                             }
-                        }
-                    }
 
-                    if (blockState.getRenderShape() == RenderShape.MODEL) {
-                        pos.set(blockPos.getX() & 15, blockPos.getY() & 15, blockPos.getZ() & 15);
-                        blockRenderer.renderBlock(blockState, blockPos, pos);
+                            voxelData[vIdx] = packedVoxel;
+                            if (aux24 != VoxelSectionData.FULL_AABB) {
+                                if (aabbData == null) {
+                                    aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                                    java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                                }
+                                aabbData[vIdx] = aux24;
+                            }
+                            voxelNonEmpty = true;
+                            if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS
+                                    || blockState.is(Blocks.SLIME_BLOCK)
+                                    || blockState.is(Blocks.HONEY_BLOCK)) {
+                                voxelHasColoredGlass = true;
+                            }
+                        }
                     }
                 }
             }
@@ -209,7 +346,11 @@ public class BuildTask extends ChunkTask {
 
         if (collectVoxels) {
             compileResult.voxelSectionData = voxelNonEmpty
-                    ? new VoxelSectionData(voxelData, aabbData, emissiveBuf, emissiveIntCount, true, voxelHasColoredGlass)
+                    ? new VoxelSectionData(
+                            voxelData, aabbData,
+                            emissiveBuf, emissiveIntCount,
+                            patchFloatBuf, patchIntBuf, patchCount,
+                            true, voxelHasColoredGlass)
                     : VoxelSectionData.EMPTY;
         }
 

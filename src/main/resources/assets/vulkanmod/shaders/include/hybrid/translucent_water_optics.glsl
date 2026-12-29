@@ -4,6 +4,11 @@
 #include "hybrid/common.glsl"
 #include "hybrid/atmosphere.glsl"
 
+// Jerlov II / coastal optical water constants (589 nm IOR = 1.333, F0 = 0.02037).
+const float WATER_IOR = 1.333;
+const float WATER_F0 = 0.02037;
+const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
+
 float curveSkyLight(float s) {
     return pow(smoothstep(0.02, 0.90, clamp(s, 0.0, 1.0)), 1.5);
 }
@@ -27,7 +32,7 @@ vec3 sanitizeMul(vec3 m) {
     );
 }
 
-// Compact GGX sun/point-light sparkle BRDF for water surface glints (F0 = 0.02 matching water Fresnel).
+// Height-correlated Smith GGX sparkle BRDF * NdotL for water surface glints (pure dielectric WATER_F0).
 float evalWaterSunGGX(vec3 N, vec3 V, vec3 L, float roughness) {
     float ndotl = max(dot(N, L), 0.0);
     if (ndotl <= 0.0) {
@@ -42,24 +47,22 @@ float evalWaterSunGGX(vec3 N, vec3 V, vec3 L, float roughness) {
     float ndotv = max(dot(N, V), 0.001);
     float ndoth = max(dot(N, H), 0.0);
     float vdoth = max(dot(V, H), 0.0);
-    float a = roughness * roughness;
+    float r = clamp(roughness, 0.03, 1.0);
+    float a = r * r;
     float a2 = a * a;
     float denom = ndoth * ndoth * (a2 - 1.0) + 1.0;
     float D = a2 / max(3.14159265 * denom * denom, 1e-6);
-    float k = a * 0.5;
-    float G = (ndotl / (ndotl * (1.0 - k) + k)) * (ndotv / (ndotv * (1.0 - k) + k));
-    float F = 0.02 + 0.98 * fresnelPow5(vdoth);
-    return min((D * G * F) / max(4.0 * ndotv, 1e-4), 18.0);
+    float lambdaV = ndotl * sqrt(ndotv * ndotv * (1.0 - a2) + a2);
+    float lambdaL = ndotv * sqrt(ndotl * ndotl * (1.0 - a2) + a2);
+    float vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
+    float F = WATER_F0 + (1.0 - WATER_F0) * fresnelPow5(vdoth);
+    return min(D * vis * F * ndotl, 24.0);
 }
 
+// Pure dielectric Schlick Fresnel for air-water interface (WATER_F0 = 0.02037, [0.0, 1.0], no contrast warp).
 float evalWaterFresnel(vec3 Nw, vec3 V, vec3 refrCol, vec3 refl) {
-    float ndotv = max(dot(Nw, V), 0.001);
-    float fresnel = 0.02 + 0.98 * fresnelPow5(ndotv);
-    float rLen = length(refrCol);
-    float lLen = length(refl);
-    float diff = (rLen + lLen > 1e-4) ? ((rLen - lLen) / (rLen + lLen)) : 0.0;
-    diff = sign(diff) * sqrt(abs(diff));
-    return clamp(fresnel + 0.55 * diff * (1.0 - fresnel) * fresnel, 0.02, 0.95);
+    float ndotv = clamp(dot(Nw, V), 0.0, 1.0);
+    return clamp(WATER_F0 + (1.0 - WATER_F0) * fresnelPow5(ndotv), 0.0, 1.0);
 }
 
 void initWaterDda(vec3 p, vec3 dir, out ivec3 voxel, out ivec3 stepDir, out vec3 tMax, out vec3 tDelta) {
@@ -87,94 +90,9 @@ void initWaterDda(vec3 p, vec3 dir, out ivec3 voxel, out ivec3 stepDir, out vec3
     );
 }
 
-vec3 sampleTranslucentSkyReflection(
-    vec3 R, vec3 sunDir, vec3 sunColor, float rawElev,
-    int dimMode, vec3 envFogLin, float skyLight, float sunVis
-) {
-    if (dimMode == 1) {
-        return getDimBackdrop(1, envFogLin) * mix(1.05, 0.55, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
-    }
-    if (dimMode == 2) {
-        return getDimBackdrop(2, envFogLin) * 0.85;
-    }
-    float skyGate = evalSkyGate(skyLight);
-    if (skyGate <= 0.001) {
-        return vec3(0.0);
-    }
-    vec3 sky = evalOverworldSkyColor(R, sunDir, sunColor, rawElev, 0.0);
-    float sunCos = max(dot(R, sunDir), 0.0);
-    float sc2 = sunCos * sunCos;
-    float sc4 = sc2 * sc2;
-    float sc8 = sc4 * sc4;
-    float sc16 = sc8 * sc8;
-    float sc32 = sc16 * sc16;
-    float sc64 = sc32 * sc32;
-    float sc128 = sc64 * sc64;
-    float sunGlint = (sc128 * sc128) * 6.0 + sc32 * 0.15;
-    return (sky + sunColor * (sunGlint * sunVis * step(-0.02, rawElev))) * skyGate;
-}
-
-// Analytical cloud reflection matching cloud_raymarch.comp / clouds_common.glsl wind & noise scale 1:1.
-vec3 evalWaterSkyAndClouds(
-    sampler3D cloudNoiseTex, vec3 R, vec3 sunDir, vec3 sunColor, float rawElev,
-    int dimMode, vec3 envFogLin, vec3 worldPos, float timeSec, float skyGate,
-    bool brightSnell, out float cloudTrans
-) {
-    cloudTrans = 1.0;
-    if (dimMode == 1) {
-        return getDimBackdrop(1, envFogLin) * mix(1.05, 0.55, clamp(R.y * 0.5 + 0.5, 0.0, 1.0));
-    }
-    if (dimMode == 2) {
-        return getDimBackdrop(2, envFogLin) * 0.85;
-    }
-    if (skyGate <= 0.001) {
-        return vec3(0.0);
-    }
-    float dayFactor = clamp((rawElev + 0.08) * 2.5, 0.0, 1.0);
-    vec3 sky = evalOverworldSkyColor(R, sunDir, sunColor, rawElev, 0.0);
-    if (R.y > 0.02) {
-        float sunAlign = max(dot(R, sunDir), 0.0);
-        vec3 wind = vec3(timeSec * (1024.0 / 600.0), 0.0, timeSec * (1024.0 / 600.0));
-        vec3 cloudLit = brightSnell
-                ? mix(vec3(0.04, 0.06, 0.14), vec3(1.45, 1.42, 1.38), dayFactor)
-                : mix(vec3(0.04, 0.06, 0.14), vec3(1.10, 1.08, 1.05), dayFactor);
-        vec3 cloudDark = mix(vec3(0.015, 0.02, 0.05), vec3(0.28, 0.36, 0.48), dayFactor);
-        float cAlpha = 0.0;
-        vec3 cColor = vec3(0.0);
-        int sliceCount = brightSnell ? 4 : 2;
-        const float SNELL_Y[4] = float[](158.0, 174.0, 190.0, 206.0);
-        const float REFL_Y[2] = float[](165.0, 192.0);
-        for (int i = 0; i < sliceCount; ++i) {
-            float sliceY = brightSnell ? SNELL_Y[i] : REFL_Y[i];
-            float t = (sliceY - worldPos.y) / R.y;
-            if (t > 0.0 && t < 1600.0) {
-                vec3 wp = worldPos + R * t;
-                float h = clamp((sliceY - 150.0) / 65.0, 0.0, 1.0);
-                float hProf = smoothstep(0.0, 0.22, h) * smoothstep(1.0, 0.42, h);
-                vec4 oct = texture(cloudNoiseTex, (wp + wind) * vec3(0.0009765625, 0.00275, 0.0009765625));
-                float n = oct.r * 0.58 + oct.g * 0.28 + oct.b * 0.14;
-                float d = clamp((n - 0.49) * (1.0 / 0.51), 0.0, 1.0) * hProf;
-                d = clamp(d - (1.0 - oct.a) * 0.16, 0.0, 1.0);
-                float a = clamp(d * (brightSnell ? 1.15 : 1.45), 0.0, 1.0)
-                        * smoothstep(0.02, 0.16, R.y) * smoothstep(1600.0, 450.0, t);
-                vec3 lit = mix(cloudDark, cloudLit, clamp(0.42 + 0.58 * h + 0.22 * pow(sunAlign, 4.0), 0.0, 1.0));
-                cColor += (1.0 - cAlpha) * lit * a;
-                cAlpha += (1.0 - cAlpha) * a;
-            }
-        }
-        cloudTrans = clamp(1.0 - cAlpha, 0.0, 1.0);
-        sky = sky * cloudTrans + cColor;
-    }
-    return sky * skyGate;
-}
-
 // Analytical wave-Hessian Jacobian caustics with depth-focused chromatic dispersion.
 vec3 evalFastWaterCausticsRgb(vec2 xz, float depthM, float timeSec) {
     return evalWaveHessianCausticsRgb(xz, depthM, timeSec);
-}
-
-float evalFastWaterCaustics(vec2 p, float t) {
-    return dot(evalWaveHessianCausticsRgb(p, 2.0, t), vec3(0.2126, 0.7152, 0.0722));
 }
 
 // Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
@@ -184,8 +102,10 @@ vec4 traceWaterSSR(
     vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0
 ) {
     // Immediate early-out when reflection points backward toward camera or steeply into zenith sky.
-    float origLen = length(originCamRel);
-    vec3 toCam = (origLen > 1e-4) ? (-originCamRel / origLen) : vec3(0.0, 0.0, 1.0);
+    vec3 eyeCamRel = extractEyeCamRel(invCurrMVP);
+    vec3 toEyeVec = eyeCamRel - originCamRel;
+    float origLen = length(toEyeVec);
+    vec3 toCam = (origLen > 1e-4) ? (toEyeVec / origLen) : vec3(0.0, 0.0, 1.0);
     if (dot(R, toCam) > 0.35 || R.y > 0.88) {
         return vec4(0.0);
     }
@@ -235,7 +155,7 @@ vec4 traceWaterSSR(
     float jitter = ignHash(fragCoord);
     float sPrev = 0.0;
     float tPrev = 0.0;
-    int refineBudget = 1;
+    int refineBudget = 4;
 
     for (int i = 0; i < STEPS; ++i) {
         float u = (float(i) + 0.35 + 0.65 * jitter) / float(STEPS);
@@ -250,11 +170,10 @@ vec4 traceWaterSSR(
         float sceneD = textureLod(gDepthTex, suv, 0.0).r;
         if (sceneD < 0.999999 && rayZ >= sceneD) {
             float stepWorld = max(tCurr - tPrev, 0.25);
-            float rayDistC = length(originCamRel + R * tCurr);
-            float sceneDistC = length(reconstructCamRelPos(invCurrMVP, suv, sceneD));
+            float rayDistC = length((originCamRel + R * tCurr) - eyeCamRel);
+            float sceneDistC = length(reconstructCamRelPos(invCurrMVP, suv, sceneD) - eyeCamRel);
             float coarseTol = max(1.2, min(tCurr * 0.28 + stepWorld * 1.1, 14.0));
             if ((rayDistC - sceneDistC) <= coarseTol && refineBudget > 0) {
-                refineBudget--;
                 float lo = sPrev;
                 float hi = sCurr;
                 vec2 hitUV = suv;
@@ -275,18 +194,27 @@ vec4 traceWaterSSR(
                 if (dot(hitUV - uv0, hitUV - uv0) >= 2.5e-7) {
                     float invWHit = mix(invW0, invW1, hi);
                     float tHit = (hi * tFar * invW1) / max(invWHit, 1e-6);
-                    float rayDist = length(originCamRel + R * tHit);
-                    float sceneDist = length(reconstructCamRelPos(invCurrMVP, hitUV, hitD));
-                    float thicknessTol = max(0.35, min(tHit * 0.14 + stepWorld * 0.25, 3.5));
-                    if (rayDist >= sceneDist - 0.18 && (rayDist - sceneDist) < thicknessTol) {
+                    float rayDist = length((originCamRel + R * tHit) - eyeCamRel);
+                    float sceneDist = length(reconstructCamRelPos(invCurrMVP, hitUV, hitD) - eyeCamRel);
+                    float thicknessTol = max(0.45, min(tHit * 0.14 + stepWorld * 0.25, 3.5));
+                    float deltaD = rayDist - sceneDist;
+                    if (rayDist >= sceneDist - 0.18 && deltaD < thicknessTol) {
                         float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
-                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge));
+                        float thickFade = 1.0 - smoothstep(thicknessTol * 0.65, thicknessTol, deltaD);
+                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFade);
                     }
                     // Fallback: if sPrev was behind a foreground occluder, check if coarse endpoint sCurr itself is a tight hit
-                    float fineTolC = max(0.35, min(tCurr * 0.14 + stepWorld * 0.25, 3.5));
-                    if (dot(suv - uv0, suv - uv0) >= 2.5e-7 && rayDistC >= sceneDistC - 0.18 && (rayDistC - sceneDistC) < fineTolC) {
+                    float fineTolC = max(0.45, min(tCurr * 0.14 + stepWorld * 0.25, 3.5));
+                    float deltaDC = rayDistC - sceneDistC;
+                    if (dot(suv - uv0, suv - uv0) >= 2.5e-7 && rayDistC >= sceneDistC - 0.18 && deltaDC < fineTolC) {
                         float edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
-                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge));
+                        float thickFadeC = 1.0 - smoothstep(fineTolC * 0.65, fineTolC, deltaDC);
+                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFadeC);
+                    }
+                    // Only spend refineBudget when refinement failed on a non-foreground candidate;
+                    // foreground occluder rejections (ray passed behind a closer object) never exhaust budget.
+                    if (deltaD < thicknessTol) {
+                        refineBudget--;
                     }
                 }
             }

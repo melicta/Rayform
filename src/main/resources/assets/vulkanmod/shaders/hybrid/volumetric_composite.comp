@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
@@ -58,30 +59,32 @@ bool isVoxelWaterComposite(vec3 camRelPos, bool fallbackUnderwater) {
 // Verifies whether a 3D air sample inside the 128^3 voxel window has an unobstructed ceiling above it
 // (strictly 0.0 under any solid/partial cave roof; returns 1.0 outside the 128^3 voxel window).
 float evalVoxelAirSkyOpen(vec3 camRelPos) {
+    if (params.camWorldPosAndTime.y + camRelPos.y >= 320.0) {
+        return 1.0;
+    }
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
         return 1.0;
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
-    int vx = int(floor(p.x));
+    int tx = (int(floor(p.x)) + originMod.x) & 127;
     int vy0 = int(floor(p.y));
-    int vz = int(floor(p.z));
-    for (int dy = 1; dy <= 56; dy += (dy < 24 ? 1 : 2)) {
-        int vy = vy0 + dy;
-        if (vy >= 128) {
-            break;
-        }
-        ivec3 tc = (ivec3(vx, vy, vz) + originMod) & 127;
-        uint occ = texelFetch(voxelOccupancy, tc, 0).r;
-        if (occ != 0u) {
-            uint vtype = occ >> 28u;
-            if (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u) {
-                return 0.0;
-            }
+    int tz = (int(floor(p.z)) + originMod.z) & 127;
+    int maxDy = min(56, 127 - vy0);
+    // 1-block stride up to +16m catches thin 1-block roofs, then 2m (+18..+36m) and 4m (+40..+56m)
+    // for thick natural cavern rock (cuts worst-case 3D fetches from 40 -> 31 with 0% cave_leak).
+    for (int dy = 1; dy <= maxDy; dy += (dy < 16 ? 1 : (dy < 36 ? 2 : 4))) {
+        int ty = (vy0 + dy + originMod.y) & 127;
+        uint occ = texelFetch(voxelOccupancy, ivec3(tx, ty, tz), 0).r;
+        if (occ != 0u && ((0x132u & (1u << (occ >> 28u))) != 0u)) {
+            return 0.0;
         }
     }
     return 1.0;
 }
+
+// Shared Jerlov II / coastal water optical extinction (synced with translucent_water_optics.glsl & block_fog_march.comp).
+const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
 
 // Must match MARCH_RANGE in block_fog_march.comp: half-res alpha stores
 // min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
@@ -95,49 +98,53 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
     vec2 uv = (vec2(px) + 0.5) / vec2(params.renderAndGiSize.xy);
     vec2 hp = uv * giSize - 0.5;
     ivec2 base = ivec2(floor(hp));
-    vec2 f = hp - vec2(base);
+    f16vec2 f = f16vec2(hp - vec2(base));
     float refDist = min(worldDist, BLOCK_FOG_MARCH_RANGE);
 
-    vec3 weightedSum = vec3(0.0);
-    float wSum = 0.0;
-    vec3 scaledSum = vec3(0.0);
-    float scaledWeight = 0.0;
+    f16vec3 weightedSum = f16vec3(0.0hf);
+    float16_t wSum = 0.0hf;
+    f16vec3 scaledSum = f16vec3(0.0hf);
+    float16_t scaledWeight = 0.0hf;
     for (int dy = 0; dy < 2; ++dy) {
+        float16_t fy = (dy == 0) ? (1.0hf - f.y) : f.y;
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), ivec2(giSize) - 1);
             vec4 s = texelFetch(blockFogHalf, tap, 0);
-            float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+            f16vec3 sRgb = f16vec3(s.rgb);
+            float16_t bilinear = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
             // Sky pixels prefer taps that marched the full range; geometry pixels match distance
             // (both sides clamped to MARCH_RANGE so far-background vs foreground layers separate).
             if (isSky) {
-                float depthWeight = smoothstep(4.0, 16.0, s.a);
-                weightedSum += s.rgb * (bilinear * depthWeight);
-                wSum += bilinear * depthWeight;
-                scaledSum += s.rgb * bilinear;
+                float16_t depthWeight = float16_t(smoothstep(4.0, 16.0, s.a));
+                float16_t w = bilinear * depthWeight;
+                weightedSum += sRgb * w;
+                wSum += w;
+                scaledSum += sRgb * bilinear;
                 scaledWeight += bilinear;
             } else {
                 float depthDiff = abs(s.a - refDist);
-                float depthWeight = (s.a <= refDist + 0.55)
+                float16_t depthWeight = float16_t((s.a <= refDist + 0.55)
                         ? exp(-depthDiff * 1.15)
-                        : exp(-depthDiff * 2.2);
-                weightedSum += s.rgb * (bilinear * depthWeight);
-                wSum += bilinear * depthWeight;
+                        : exp(-depthDiff * 2.2));
+                float16_t w = bilinear * depthWeight;
+                weightedSum += sRgb * w;
+                wSum += w;
                 if (s.a <= refDist + 0.75) {
-                    float ratio = clamp(refDist / max(s.a, 0.20), 0.0, 1.0);
-                    scaledSum += (s.rgb * ratio) * bilinear;
+                    float16_t ratio = float16_t(clamp(refDist / max(s.a, 0.20), 0.0, 1.0));
+                    scaledSum += (sRgb * ratio) * bilinear;
                     scaledWeight += bilinear;
                 }
             }
         }
     }
-    vec3 scaled = (scaledWeight > 1e-4) ? (scaledSum / scaledWeight) : vec3(0.0);
+    f16vec3 scaled = (scaledWeight > 1e-4hf) ? (scaledSum / scaledWeight) : f16vec3(0.0hf);
     if (isSky) {
-        return (wSum > 1e-3) ? (weightedSum / wSum) : scaled;
+        return vec3((wSum > 1e-3hf) ? (weightedSum / wSum) : scaled);
     }
     // Blend cleanly to distance-scaled foreground estimate across thin cutout edges (e.g. grass blades).
-    float matchConf = smoothstep(0.05, 0.35, wSum);
-    vec3 matched = (wSum > 1e-4) ? (weightedSum / wSum) : vec3(0.0);
-    return mix(scaled, matched, matchConf);
+    float16_t matchConf = float16_t(smoothstep(0.05, 0.35, float(wSum)));
+    f16vec3 matched = (wSum > 1e-4hf) ? (weightedSum / wSum) : f16vec3(0.0hf);
+    return vec3(mix(scaled, matched, matchConf));
 }
 
 // Depth-aware bilinear upsample of resolved cloud buffer (cloudHalf) + metadata
@@ -175,11 +182,11 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
 
     vec2 hp = uv * cSize - 0.5;
     ivec2 base = ivec2(floor(hp));
-    vec2 f = hp - vec2(base);
+    f16vec2 f = f16vec2(hp - vec2(base));
 
     // First pass: fetch and cache the 2x2 footprint once, and find nearest foreground valid
     // cloud distance to prevent distant cirrus bleeding over cumulus edges.
-    vec4 sTap[4];
+    f16vec4 sTap[4];
     vec3 metaTap[4];
     bool validTap[4];
     float refHitKm = 1e6;
@@ -188,10 +195,10 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
             int idx = dy * 2 + dx;
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), cSizeI - 1);
             vec4 s = texelFetch(cloudHalf, tap, 0);
-            sTap[idx] = s;
             bool valid = (s.a >= 0.0 && !isnan(s.a) && !isinf(s.a));
             validTap[idx] = valid;
             if (valid) {
+                sTap[idx] = f16vec4(f16vec3(sanitizeRgb(s.rgb, 60000.0)), float16_t(clamp(s.a, 0.0, 1.0)));
                 ivec2 mTap = clamp(tap, ivec2(0), mSizeI - 1);
                 vec3 meta = texelFetch(cloudMeta, mTap, 0).rgb;
                 metaTap[idx] = meta;
@@ -199,48 +206,50 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
                     refHitKm = min(refHitKm, meta.r);
                 }
             } else {
+                sTap[idx] = f16vec4(0.0hf);
                 metaTap[idx] = vec3(0.0);
             }
         }
     }
 
-    vec4 accum = vec4(0.0);
+    f16vec4 accum = f16vec4(0.0hf);
     float hitAccum = 0.0;
-    float confAccum = 0.0;
-    float ambAccum = 0.0;
+    float16_t confAccum = 0.0hf;
+    float16_t ambAccum = 0.0hf;
     float hitWSum = 0.0;
-    float wSum = 0.0;
+    float16_t wSum = 0.0hf;
     for (int dy = 0; dy < 2; ++dy) {
+        float16_t fy = (dy == 0) ? (1.0hf - f.y) : f.y;
         for (int dx = 0; dx < 2; ++dx) {
             int idx = dy * 2 + dx;
             if (validTap[idx]) {
-                vec4 s = sTap[idx];
+                f16vec4 safeS = sTap[idx];
                 vec3 meta = metaTap[idx];
                 float hk = (isnan(meta.r) || isinf(meta.r)) ? 0.0 : max(meta.r, 0.0);
-                float hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0 : clamp(meta.g, 0.0, 1.0);
-                float amb = sanitizeFloatMax(meta.b, 16.0);
-                float wBilin = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
-                float wDepth = (refHitKm < 1e5 && hk > 0.0)
-                        ? (1.0 / (1.0 + max(hk - refHitKm, 0.0) * 0.5))
-                        : 1.0;
-                float w = wBilin * wDepth;
-                vec4 safeS = vec4(sanitizeRgb(s.rgb, 60000.0), clamp(s.a, 0.0, 1.0));
+                float16_t hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0hf : float16_t(clamp(meta.g, 0.0, 1.0));
+                float16_t amb = float16_t(sanitizeFloatMax(meta.b, 16.0));
+                float16_t wBilin = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
+                float16_t wDepth = (refHitKm < 1e5 && hk > 0.0)
+                        ? float16_t(1.0 / (1.0 + max(hk - refHitKm, 0.0) * 0.5))
+                        : 1.0hf;
+                float16_t w = wBilin * wDepth;
                 accum += safeS * w;
                 confAccum += hc * w;
                 ambAccum += amb * w;
-                if (hk > 0.0 && safeS.a < 0.995) {
-                    hitAccum += hk * w;
-                    hitWSum += w;
+                if (hk > 0.0 && safeS.a < 0.995hf) {
+                    hitAccum += hk * float(w);
+                    hitWSum += float(w);
                 }
                 wSum += w;
             }
         }
     }
-    if (wSum > 1e-4) {
-        vec4 res = accum / wSum;
+    if (wSum > 1e-4hf) {
+        float16_t invW = 1.0hf / wSum;
+        vec4 res = vec4(accum * invW);
         outHitKm = (hitWSum > 1e-4) ? (hitAccum / hitWSum) : 0.0;
-        outHistConf = clamp(confAccum / wSum, 0.0, 1.0);
-        outAmbientScatter = sanitizeFloatMax(ambAccum / wSum, 16.0);
+        outHistConf = clamp(float(confAccum * invW), 0.0, 1.0);
+        outAmbientScatter = sanitizeFloatMax(float(ambAccum * invW), 16.0);
         return res;
     }
     if (!allow3x3Fallback) {
@@ -249,12 +258,12 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
         outAmbientScatter = 0.0;
         return vec4(0.0, 0.0, 0.0, -1.0);
     }
-    vec4 fbAccum = vec4(0.0);
+    f16vec4 fbAccum = f16vec4(0.0hf);
     float fbHitAccum = 0.0;
-    float fbConfAccum = 0.0;
-    float fbAmbAccum = 0.0;
+    float16_t fbConfAccum = 0.0hf;
+    float16_t fbAmbAccum = 0.0hf;
     float fbHitWSum = 0.0;
-    float fbW = 0.0;
+    float16_t fbW = 0.0hf;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), cSizeI - 1);
@@ -263,26 +272,27 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
                 ivec2 mTap = clamp(tap, ivec2(0), mSizeI - 1);
                 vec3 meta = texelFetch(cloudMeta, mTap, 0).rgb;
                 float hk = (isnan(meta.r) || isinf(meta.r)) ? 0.0 : max(meta.r, 0.0);
-                float hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0 : clamp(meta.g, 0.0, 1.0);
-                float amb = sanitizeFloatMax(meta.b, 16.0);
-                float k = (dx == 0 && dy == 0) ? 2.0 : ((abs(dx) + abs(dy) == 1) ? 1.0 : 0.7);
-                vec4 safeS = vec4(sanitizeRgb(s.rgb, 60000.0), clamp(s.a, 0.0, 1.0));
+                float16_t hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0hf : float16_t(clamp(meta.g, 0.0, 1.0));
+                float16_t amb = float16_t(sanitizeFloatMax(meta.b, 16.0));
+                float16_t k = (dx == 0 && dy == 0) ? 2.0hf : ((abs(dx) + abs(dy) == 1) ? 1.0hf : 0.7hf);
+                f16vec4 safeS = f16vec4(f16vec3(sanitizeRgb(s.rgb, 60000.0)), float16_t(clamp(s.a, 0.0, 1.0)));
                 fbAccum += safeS * k;
                 fbConfAccum += hc * k;
                 fbAmbAccum += amb * k;
-                if (hk > 0.0 && safeS.a < 0.995) {
-                    fbHitAccum += hk * k;
-                    fbHitWSum += k;
+                if (hk > 0.0 && safeS.a < 0.995hf) {
+                    fbHitAccum += hk * float(k);
+                    fbHitWSum += float(k);
                 }
                 fbW += k;
             }
         }
     }
-    if (fbW > 1e-4) {
+    if (fbW > 1e-4hf) {
+        float16_t invFbW = 1.0hf / fbW;
         outHitKm = (fbHitWSum > 1e-4) ? (fbHitAccum / fbHitWSum) : 0.0;
-        outHistConf = clamp(fbConfAccum / fbW, 0.0, 1.0);
-        outAmbientScatter = sanitizeFloatMax(fbAmbAccum / fbW, 16.0);
-        return fbAccum / fbW;
+        outHistConf = clamp(float(fbConfAccum * invFbW), 0.0, 1.0);
+        outAmbientScatter = sanitizeFloatMax(float(fbAmbAccum * invFbW), 16.0);
+        return vec4(fbAccum * invFbW);
     }
     outHitKm = 0.0;
     outHistConf = 1.0;
@@ -332,9 +342,10 @@ vec2 selectCloudWorldWindXZ(vec3 cloudCamRel, float hitKm) {
 }
 
 // Depth/normal/material-aware 2x2 upsample of half-res denoised specular reflections.
+// Decodes each half-res tap's actual traced full-res quad offset from s.a so 90-degree corners
+// and depth silhouettes never bleed across intra-quad edges.
 vec4 sampleSpecularUpsampledAt(
     vec2 uv,
-    ivec2 pxPhase,
     float centerDepth,
     vec3 centerN,
     uint centerMatId,
@@ -344,46 +355,52 @@ vec4 sampleSpecularUpsampledAt(
     vec2 giSize = vec2(params.renderAndGiSize.zw);
     vec2 hp = uv * giSize - 0.5;
     ivec2 base = ivec2(floor(hp));
-    vec2 f = hp - vec2(base);
+    f16vec2 f = f16vec2(hp - vec2(base));
     ivec2 renderMax = params.renderAndGiSize.xy - 1;
     ivec2 halfMax = params.renderAndGiSize.zw - 1;
     float depthScale = max(1.0 - centerDepth, 1e-4);
+    f16vec3 cN = f16vec3(centerN);
 
-    vec4 accum = vec4(0.0);
-    float wSum = 0.0;
+    f16vec4 accum = f16vec4(0.0hf);
+    float16_t wSum = 0.0hf;
     for (int dy = 0; dy < 2; ++dy) {
+        float16_t fy = (dy == 0) ? (1.0hf - f.y) : f.y;
         for (int dx = 0; dx < 2; ++dx) {
             ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), halfMax);
             vec4 s = texelFetch(specularHalf, tap, 0);
-            if (s.a <= 1e-4 && dot(s.rgb, vec3(1.0)) <= 1e-6) {
+            if (s.a <= 0.001 && dot(s.rgb, vec3(1.0)) <= 1e-6) {
                 continue;
             }
 
-            ivec2 subPx = clamp(tap * 2 + pxPhase, ivec2(0), renderMax);
+            int tapQuad = clamp(int(floor(s.a)), 0, 3);
+            ivec2 tapQuadOff = ivec2(tapQuad & 1, (tapQuad >> 1) & 1);
+            float16_t tapReactive = float16_t(clamp((fract(s.a) - 0.005) / 0.98, 0.0, 1.0));
+            ivec2 subPx = clamp(tap * 2 + tapQuadOff, ivec2(0), renderMax);
             float tapDepth = texelFetch(gDepth, subPx, 0).r;
             vec4 tapNm = texelFetch(gNormalMat, subPx, 0);
             bool tapMatMatch = (unpackMatId(tapNm.a) == centerMatId);
             float tapDepthDiff = abs(tapDepth - centerDepth);
 
-            vec3 sN = tapNm.rgb;
-            float sNLen = length(sN);
-            sN = (sNLen > 0.001) ? (sN / sNLen) : centerN;
+            f16vec3 sNRaw = f16vec3(tapNm.rgb);
+            float16_t sNLen2 = dot(sNRaw, sNRaw);
+            f16vec3 sN = (sNLen2 > 1e-4hf) ? (sNRaw * inversesqrt(sNLen2)) : cN;
 
-            float bilinear = ((dx == 0) ? (1.0 - f.x) : f.x) * ((dy == 0) ? (1.0 - f.y) : f.y);
+            float16_t bilinear = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
             float relDepth = tapDepthDiff / depthScale;
-            float wDepth = exp(-relDepth * 6.0);
+            float16_t wDepth = float16_t(exp(-relDepth * 6.0));
             if (!tapMatMatch) {
-                wDepth *= (centerIsPuddle ? 0.15 : 0.35);
+                wDepth *= (centerIsPuddle ? 0.15hf : 0.35hf);
             }
-            float nd = clamp(dot(centerN, sN), 0.0, 1.0);
-            float wNorm = nd * nd * nd * nd;
-            float w = bilinear * wDepth * max(wNorm, 0.02);
-            accum += s * w;
+            float16_t nd = clamp(dot(cN, sN), 0.0hf, 1.0hf);
+            float16_t nd2 = nd * nd;
+            float16_t wNorm = nd2 * nd2;
+            float16_t w = bilinear * wDepth * max(wNorm, 0.02hf);
+            accum += f16vec4(f16vec3(min(s.rgb, vec3(60000.0))), tapReactive) * w;
             wSum += w;
         }
     }
-    outWSum = wSum;
-    return (wSum > 1e-5) ? (accum / wSum) : vec4(0.0);
+    outWSum = float(wSum);
+    return (wSum > 1e-4hf) ? vec4(accum / wSum) : vec4(0.0);
 }
 
 vec4 sampleSpecularUpsampled(
@@ -397,14 +414,51 @@ vec4 sampleSpecularUpsampled(
     vec2 renderSizeF = vec2(params.renderAndGiSize.xy);
     vec2 samplePx = clamp(vec2(px) + uvOffsetPx, vec2(0.0), renderSizeF - 1.0);
     vec2 uv = (samplePx + 0.5) / renderSizeF;
-    ivec2 pxPhase = px & 1;
     float wSum;
-    vec4 res = sampleSpecularUpsampledAt(uv, pxPhase, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+    vec4 res = sampleSpecularUpsampledAt(uv, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
     if (wSum <= 1e-5 && dot(uvOffsetPx, uvOffsetPx) > 1e-4) {
         vec2 baseUV = (vec2(px) + 0.5) / renderSizeF;
-        res = sampleSpecularUpsampledAt(baseUV, pxPhase, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+        res = sampleSpecularUpsampledAt(baseUV, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
     }
     return res;
+}
+
+// Physically-based Lambertian diffuse + height-correlated Smith GGX specular lightning flash (no wrap/Phong).
+void accumLightningSlotPhys(
+    vec3 camRelPos, vec3 N, vec3 V, float rough, vec3 F0, float specGate, vec4 slot,
+    inout vec3 diff, inout vec3 spec
+) {
+    if (slot.w <= 0.001) {
+        return;
+    }
+    vec3 toL = slot.xyz - camRelPos;
+    float d = max(length(toL), 1.0);
+    vec3 L = toL / d;
+    float atten = slot.w / (1.0 + d * 0.0020);
+    float ndotl = max(dot(N, L), 0.0);
+    if (ndotl <= 0.0) {
+        return;
+    }
+    vec3 lCol = vec3(0.66, 0.82, 1.0) * (atten * 1.85);
+    diff += lCol * ndotl;
+    if (specGate > 0.01) {
+        spec += (lCol * 3.14159265) * evalGgxDirectSpecular(N, V, L, rough, F0) * specGate;
+    }
+}
+
+vec3 evalLightningSurfaceDirectPhys(
+    vec3 camRelPos, vec3 N, vec3 V, float rough, vec3 F0, float specGate,
+    vec4 l0, vec4 l1, vec4 l2, vec4 l3,
+    out vec3 outSpec
+) {
+    vec3 diff = vec3(0.0);
+    vec3 spec = vec3(0.0);
+    accumLightningSlotPhys(camRelPos, N, V, rough, F0, specGate, l0, diff, spec);
+    accumLightningSlotPhys(camRelPos, N, V, rough, F0, specGate, l1, diff, spec);
+    accumLightningSlotPhys(camRelPos, N, V, rough, F0, specGate, l2, diff, spec);
+    accumLightningSlotPhys(camRelPos, N, V, rough, F0, specGate, l3, diff, spec);
+    outSpec = sanitizeRgb(spec, 16.0);
+    return sanitizeRgb(diff, 16.0);
 }
 
 vec3 samplePhysicalSkyView(vec3 rayDir) {
@@ -551,11 +605,11 @@ vec3 evalAuroraBorealis(vec3 rayDir, ivec2 px, float timeSec) {
     float dither = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
     float tSlow = timeSec * 0.045;
 
-    const vec3 colLower = vec3(0.36, 0.14, 0.52);
-    const vec3 colMid   = vec3(0.08, 0.88, 0.56);
-    const vec3 colUpper = vec3(0.32, 0.82, 0.96);
+    const f16vec3 colLower = f16vec3(0.36hf, 0.14hf, 0.52hf);
+    const f16vec3 colMid   = f16vec3(0.08hf, 0.88hf, 0.56hf);
+    const f16vec3 colUpper = f16vec3(0.32hf, 0.82hf, 0.96hf);
 
-    vec3 accum = vec3(0.0);
+    f16vec3 accum = f16vec3(0.0hf);
     for (int i = 0; i < 8; ++i) {
         float t = (float(i) + dither) * (1.0 / 8.0);
         float altScale = mix(1.0, 1.85, t);
@@ -570,29 +624,30 @@ vec3 evalAuroraBorealis(vec3 rayDir, ivec2 px, float timeSec) {
 
         float w1 = sin(r.x * 2.15 + sin(r.y * 1.35 + tSlow * 0.5) * 1.45 + tSlow * 0.3);
         float w2 = sin(r.x * 3.10 - r.y * 1.65 + cos(r.x * 1.2 - tSlow * 0.4) * 1.2 - tSlow * 0.45);
-        float r1 = clamp(1.0 - abs(w1), 0.0, 1.0);
-        float r1_2 = r1 * r1;
-        float ridge1 = r1_2 * r1_2 * sqrt(r1);
-        float r2 = clamp(1.0 - abs(w2), 0.0, 1.0);
-        float r2_2 = r2 * r2;
-        float ridge2 = r2_2 * r2_2 * r2 * sqrt(r2) * 0.72;
-        float striation = 0.68 + 0.32 * sin(r.x * 9.5 + r.y * 5.0 - tSlow * 1.4);
+        float16_t r1 = float16_t(clamp(1.0 - abs(w1), 0.0, 1.0));
+        float16_t r1_2 = r1 * r1;
+        float16_t ridge1 = r1_2 * r1_2 * sqrt(r1);
+        float16_t r2 = float16_t(clamp(1.0 - abs(w2), 0.0, 1.0));
+        float16_t r2_2 = r2 * r2;
+        float16_t ridge2 = r2_2 * r2_2 * r2 * sqrt(r2) * 0.72hf;
+        float16_t striation = 0.68hf + 0.32hf * float16_t(sin(r.x * 9.5 + r.y * 5.0 - tSlow * 1.4));
 
-        float curtain = (ridge1 + ridge2) * striation;
-        float oneMinusT = clamp(1.0 - t, 0.0, 1.0);
-        float vertEnv = smoothstep(0.0, 0.14, t) * oneMinusT * sqrt(oneMinusT);
-        float domeDistFade = exp(-dot(p, p) * 0.045);
+        float16_t curtain = (ridge1 + ridge2) * striation;
+        float16_t oneMinusT = float16_t(clamp(1.0 - t, 0.0, 1.0));
+        float16_t vertEnv = float16_t(smoothstep(0.0, 0.14, t)) * oneMinusT * sqrt(oneMinusT);
+        float16_t domeDistFade = float16_t(exp(-dot(p, p) * 0.045));
 
-        vec3 sliceCol = mix(colLower, colMid, smoothstep(0.04, 0.32, t));
-        sliceCol = mix(sliceCol, colUpper, smoothstep(0.45, 0.92, t));
+        f16vec3 sliceCol = mix(colLower, colMid, float16_t(smoothstep(0.04, 0.32, t)));
+        sliceCol = mix(sliceCol, colUpper, float16_t(smoothstep(0.45, 0.92, t)));
         accum += sliceCol * (curtain * vertEnv * domeDistFade);
     }
 
-    return sanitizeRgb(accum * (0.55 / 8.0), 1.5);
+    return sanitizeRgb(vec3(accum) * (0.55 / 8.0), 1.5);
 }
 
-vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
+vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc, out vec3 outStars) {
     outCelestialDisc = vec3(0.0);
+    outStars = vec3(0.0);
     if (atmo.atmoFlagsAndFrame.x == 0) {
         float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
         float sLen = length(atmo.visualSunDirAndElev.xyz);
@@ -662,7 +717,8 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
 
         float celestialVis = 1.0 - smoothstep(0.20, 0.90, effRainAtCam);
         outCelestialDisc = (sunDisc + moonDisc) * celestialVis;
-        return procSky + (stars * (1.0 - clamp(moonMask, 0.0, 1.0))) * celestialVis;
+        outStars = (stars * (1.0 - clamp(moonMask, 0.0, 1.0))) * celestialVis;
+        return procSky;
     }
 
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
@@ -713,7 +769,7 @@ void main() {
             || atmo.lightning2.w > 0.001 || atmo.lightning3.w > 0.001));
     float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
     float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
-    vec3 envFogLin = pow(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)), vec3(2.2));
+    vec3 envFogLin = srgbToLinear(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)));
     bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
     bool surfaceInWater = isUnderwater;
 
@@ -740,7 +796,8 @@ void main() {
             if (dimMode == 0) {
                 // Render real sky + clouds so underwater Snell's window stays bright at any depth.
                 vec3 celestialDisc;
-                vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc);
+                vec3 stars;
+                vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc, stars);
                 vec2 cloudUv = uv;
                 if (atmo.atmoFlagsAndFrame.w > 0) {
                     vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
@@ -755,11 +812,12 @@ void main() {
                 vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
                 if (cloud.a >= 0.0) {
                     float cA = clamp(cloud.a, 0.0, 1.0);
-                    hdr = (skyBase + celestialDisc) * cA + cloud.rgb;
+                    float starCloudVis = smoothstep(0.35, 0.92, cA) * (cA * cA);
+                    hdr = (skyBase + celestialDisc) * cA + stars * starCloudVis + cloud.rgb;
                     cloudTrans = cA;
                     cloudsComposited = true;
                 } else {
-                    hdr = skyBase + celestialDisc;
+                    hdr = skyBase + celestialDisc + stars;
                 }
             } else {
                 hdr = dimBackdrop * 0.6;
@@ -794,7 +852,8 @@ void main() {
                 hdr = vec3(0.004);
             } else {
                 vec3 celestialDisc;
-                vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc);
+                vec3 stars;
+                vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc, stars);
                 vec2 cloudUv = uv;
                 if (atmo.atmoFlagsAndFrame.w > 0) {
                     vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
@@ -809,7 +868,8 @@ void main() {
                 vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
                 if (cloud.a >= 0.0) {
                     float cA = clamp(cloud.a, 0.0, 1.0);
-                    hdr = (skyBase + celestialDisc) * cA + cloud.rgb;
+                    float starCloudVis = smoothstep(0.35, 0.92, cA) * (cA * cA);
+                    hdr = (skyBase + celestialDisc) * cA + stars * starCloudVis + cloud.rgb;
                     cloudTrans = cA;
                     cloudsComposited = true;
                 } else {
@@ -817,9 +877,9 @@ void main() {
                     if (atmo.atmoFlagsAndFrame.x == 0 && rayDir.y > 0.0) {
                         vec3 envFallback = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb, 64.0);
                         float envW = smoothstep(0.0, 0.06, rayDir.y) * 0.35;
-                        hdr = mix(skyBase, envFallback, envW) + celestialDisc;
+                        hdr = mix(skyBase, envFallback, envW) + celestialDisc + stars;
                     } else {
-                        hdr = skyBase + celestialDisc;
+                        hdr = skyBase + celestialDisc + stars;
                     }
                 }
                 if (undergroundVoidMask > 0.001) {
@@ -857,12 +917,12 @@ void main() {
                     flashAdded += cFlash;
                 }
             }
-            cloudReactive = clamp((1.0 - cloudTrans) * 0.04 * (1.0 - smoothstep(0.0, 0.35, cloudHistConf)), 0.0, 0.06);
         }
 
         // Write exact unjittered sky/cloud motion vectors for FSR 3.1.4 & DLSS temporal stability.
+        vec2 skyMotion = vec2(0.0);
         ivec2 motionOutSize = imageSize(outMotion);
-        if (motionOutSize.x > 1 && px.x < motionOutSize.x && px.y < motionOutSize.y) {
+        if ((motionOutSize.x > 1 && px.x < motionOutSize.x && px.y < motionOutSize.y) || cloudsComposited) {
             vec3 unjitRayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
             vec4 prevClipSky = atmo.prevUnjitteredVP * vec4(unjitRayDir, 0.0);
             vec2 skyPrevUV = uv;
@@ -888,13 +948,21 @@ void main() {
                     prevUV = mix(skyPrevUV, cloudPrevUV, clamp(1.0 - cloudTrans, 0.0, 1.0) * windDamp);
                 }
             }
-            vec2 skyMotion = uv - prevUV;
+            skyMotion = uv - prevUV;
             if (any(isnan(skyMotion)) || any(isinf(skyMotion))) {
                 skyMotion = vec2(0.0);
             } else {
                 skyMotion = clamp(skyMotion, vec2(-16.0), vec2(16.0));
             }
-            imageStore(outMotion, px, vec4(skyMotion, 0.0, 0.0));
+            if (motionOutSize.x > 1 && px.x < motionOutSize.x && px.y < motionOutSize.y) {
+                imageStore(outMotion, px, vec4(skyMotion, 0.0, 0.0));
+            }
+        }
+        if (cloudsComposited) {
+            float cloudDisocc = 1.0 - smoothstep(0.0, 0.35, cloudHistConf);
+            float cloudMotionPx = length(skyMotion * vec2(renderSize));
+            float cloudMotionW = smoothstep(1.0, 5.0, cloudMotionPx);
+            cloudReactive = clamp((1.0 - cloudTrans) * mix(0.04, 0.24, max(cloudDisocc, cloudMotionW)), 0.0, 0.25);
         }
 
         fogSliceW = maxFroxelW;
@@ -906,7 +974,7 @@ void main() {
         float nLen = length(nm.rgb);
         vec3 N = (nLen > 0.001) ? (nm.rgb / nLen) : vec3(0.0, 1.0, 0.0);
         vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-        vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));
+        vec3 albedoLinear = srgbToLinear(albedoSample.rgb);
         vec3 sun = vec3(0.0);
         vec3 emissive = vec3(0.0);
         vec3 diffuseHdr = vec3(0.0);
@@ -921,7 +989,26 @@ void main() {
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
 
         if (matId == 0u) {
-            hdr = albedoLinear;
+            if (isUnderwater && dimMode == 0 && fogMode < 2) {
+                // Suspended opaque underwater particles (ParticleTypes.UNDERWATER) arrive with dark
+                // vanilla vertex lightmap baked into gAlbedo; apply physical underwater ambient/sky
+                // lighting strictly gated by skyLight (0% leak in sealed underwater caves).
+                float uwSky = max(surfSkyLight, eyeSkyLight * 0.85);
+                float uwSkyGate = smoothstep(0.0, 0.10, uwSky);
+                if (uwSkyGate > 1e-4) {
+                    float dayFactorUw = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
+                    float waterDepthM = max(params.voxelCamOffset.w - (params.camWorldPosAndTime.y + camRelPos.y), 0.0);
+                    vec3 uwAmbient = vec3(0.045, 0.14, 0.22) * mix(0.06, 1.0, dayFactorUw) * uwSky
+                                   * exp(-WATER_SIGMA_T * (waterDepthM * 0.35));
+                    vec3 uwLit = max(albedoLinear, vec3(0.06, 0.10, 0.14) * max(albedoSample.a, 0.25))
+                               * (vec3(0.65) + uwAmbient * 4.5) + uwAmbient * 0.35;
+                    hdr = mix(albedoLinear, uwLit, uwSkyGate);
+                } else {
+                    hdr = albedoLinear;
+                }
+            } else {
+                hdr = albedoLinear;
+            }
         } else {
             sun = texelFetch(sunIrradiance, px, 0).rgb;
             vec3 denoised = texelFetch(denoisedIrradiance, px, 0).rgb;
@@ -943,13 +1030,7 @@ void main() {
             float denoisedCapVis = mix(1.0, baseCapVis, brightBlockDamp);
             denoised *= denoisedCapVis;
             ambientIrr *= baseCapVis;
-            if (matId == SPEC_MAT_ENTITY_METAL) {
-                // direct_lighting.comp already attenuated sun & blockIrradiance by (1 - 0.75) for metallic entities;
-                // gently attenuate indirect GI/ambient to match metallic energy conservation without double-darkening.
-                diffuseHdr = albedoLinear * (sun + denoised * 0.45 + ambientIrr * 0.25);
-            } else {
-                diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
-            }
+            diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
 
             if (!isUnderwater && fogMode < 2) {
                 float rainWetness = clamp(params.blockFogFrac.w, 0.0, 1.0);
@@ -996,25 +1077,28 @@ void main() {
                         float refrNLen = length(refrNm.rgb);
                         vec3 refrN = (refrNLen > 0.001) ? (refrNm.rgb / refrNLen) : vec3(0.0);
                         if (refrN.y > 0.90) {
-                            vec3 refrAlbLin = pow(max(texelFetch(gAlbedo, refrPx, 0).rgb, vec3(0.0)), vec3(2.2));
+                            vec3 refrAlbLin = srgbToLinear(texelFetch(gAlbedo, refrPx, 0).rgb);
                             albedoLinear = mix(albedoLinear, refrAlbLin, 0.70 * ws.puddle);
                             diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
                         }
                     }
                 }
 
-                // Lagarde physical porous wet darkening (division-free internal-reflection darkening) + Beer-Lambert tint
-                if (ws.dampFilm > 0.001 || ws.meniscus > 0.001 || ws.puddle > 0.001) {
-                    vec3 safeAlb = clamp(albedoLinear, vec3(0.0), vec3(1.0));
-                    vec3 lagardeMul = mix(vec3(1.0), safeAlb, clamp(ws.dampFilm * ws.porosity * 0.62, 0.0, 0.62));
-                    float meniscusDark = mix(1.0, 0.66, ws.meniscus * ws.porosity);
-                    float puddleDarkSoft = mix(1.0, 0.66, ws.puddle);
-                    vec3 depthTint = exp(-vec3(0.55, 0.30, 0.16) * (ws.puddleDepth * 0.85));
-                    albedoLinear *= lagardeMul;
-                    diffuseHdr *= lagardeMul * (meniscusDark * puddleDarkSoft * depthTint);
+                // Single physical Lekner-Dorf (1988) / Lagarde porous wet darkening applied uniformly
+                // to BOTH albedoLinear and diffuseHdr BEFORE lightning (replaces 4-layer -73% stacking).
+                float16_t wetCover = float16_t(clamp(max(ws.dampFilm, max(ws.meniscus, ws.puddle)), 0.0, 1.0));
+                if (wetCover > 0.001hf) {
+                    f16vec3 rDry = f16vec3(clamp(albedoLinear, vec3(0.0), vec3(1.0)));
+                    const float16_t n2 = 1.776889hf; // WATER_IOR^2 = 1.333^2
+                    f16vec3 rWet = ((1.0hf - 0.02037hf) * rDry) / max(f16vec3(n2) - rDry * (n2 - 1.0hf), f16vec3(0.25hf));
+                    f16vec3 wetRatio = clamp(rWet / max(rDry, f16vec3(1e-4hf)), f16vec3(0.45hf), f16vec3(1.0hf));
+                    // Physical millimeter-scale puddle film absorption using unified WATER_SIGMA_T
+                    f16vec3 filmTint = f16vec3(exp(-WATER_SIGMA_T * (ws.puddleDepth * 0.015)));
+                    f16vec3 wetAtten = mix(f16vec3(1.0hf), wetRatio, wetCover * float16_t(ws.porosity)) * filmTint;
+                    albedoLinear *= vec3(wetAtten);
+                    diffuseHdr *= vec3(wetAtten);
                 }
 
-                // Zone 2 + Zone 3 analytical wet sun glint & skyLight-occluded meniscus sparkle
                 bool needWetN = (matId == 1u || matId == SPEC_MAT_POLISHED) && (ws.puddle > 0.02 || ws.meniscus > 0.04);
                 vec3 wetN = N;
                 if (ws.dampFilm > 0.02 || ws.meniscus > 0.02 || needWetN) {
@@ -1036,113 +1120,160 @@ void main() {
                     }
                 }
                 vec3 V = -rayDir;
-                float sunLum = dot(sun, vec3(0.2126, 0.7152, 0.0722));
-                float sunVis = (matId == SPEC_MAT_ENTITY_METAL)
-                        ? smoothstep(0.002, 0.025, sunLum)
-                        : smoothstep(0.005, 0.08, sunLum);
-                // Kaplanyan (2016) geometric specular anti-aliasing for entity seams & wet mobs (~6 ALU)
-                vec3 entNx = N;
-                vec3 entNy = N;
-                if (isEntityMat(matId)) {
+                vec3 specN = needWetN ? wetN : N;
+                // Recover exact shadowed + cloud-shadowed direct sun irradiance E = (sun / sunNdotL) * PI.
+                // Strictly vec3(0.0) in sealed caves (0% cave_leak invariant).
+                float sunNdotL = max(dot(N, sunDir), 0.0);
+                vec3 sunVisRad = (sunNdotL > 0.01 && dot(sun, vec3(1.0)) > 1e-5)
+                        ? ((sun / sunNdotL) * 3.14159265)
+                        : vec3(0.0);
+                bool hasDirectSun = dot(sunVisRad, vec3(1.0)) > 1e-4;
+
+                // Kaplanyan (2016) geometric specular anti-aliasing for terrain metals, polished, and entities
+                vec3 geoNx = N;
+                vec3 geoNy = N;
+                bool needSpecAA = isEntityMat(matId) || matId == SPEC_MAT_METAL || matId == SPEC_MAT_POLISHED;
+                if (needSpecAA) {
                     vec3 nRawX = texelFetch(gNormalMat, min(px + ivec2(1, 0), renderSize - 1), 0).rgb;
                     vec3 nRawY = texelFetch(gNormalMat, min(px + ivec2(0, 1), renderSize - 1), 0).rgb;
                     float nxLen = length(nRawX);
                     float nyLen = length(nRawY);
-                    entNx = (nxLen > 0.001) ? (nRawX / nxLen) : N;
-                    entNy = (nyLen > 0.001) ? (nRawY / nyLen) : N;
-                }
-                if (ws.dampFilm > 0.02 || ws.meniscus > 0.02) {
-                    float dryFilmAtten = 1.0 - ws.puddle;
-                    if (sunVis > 0.001 && matId != SPEC_MAT_ENTITY_METAL) {
-                        float glintRough = isEntityMat(matId)
-                                ? applyGeometricSpecularAA(mix(0.42, 0.14, ws.dampFilm), N, entNx, entNy)
-                                : mix(0.42, 0.15, ws.meniscus);
-                        float glint = evalWetGgxSunGlint(isEntityMat(matId) ? N : wetN, V, sunDir, glintRough);
-                        diffuseHdr += sun * (glint * sunVis * max(ws.dampFilm, ws.meniscus) * dryFilmAtten);
-                    }
-                    float skyLightMask = smoothstep(0.80, 0.96, skyLight);
-                    float skySheenWeight = ws.meniscus * 0.07 * skyLightMask * dryFilmAtten;
-                    if (skySheenWeight > 0.001) {
-                        vec3 wetF = evalFresnelSchlick(clamp(dot(wetN, V), 0.0, 1.0), vec3(0.02));
-                        vec3 reflDir = reflect(rayDir, wetN);
-                        vec3 reflSkyDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
-                        vec3 skySheenColor = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(reflSkyDir), 0.0).rgb;
-                        diffuseHdr += sanitizeRgb(skySheenColor, 16.0) * (wetF * skySheenWeight);
-                    }
-                }
-                // Direct sunlit metallic GGX specular highlight on metallic armor / Iron Golem / Minecart
-                if (matId == SPEC_MAT_ENTITY_METAL && sunVis > 0.001) {
-                    float metalRough = applyGeometricSpecularAA(mix(0.26, 0.10, ws.dampFilm), N, entNx, entNy);
-                    vec3 metalF0 = mix(vec3(0.04), max(albedoLinear, vec3(0.12)), 0.78);
-                    vec3 metalF = evalFresnelSchlick(clamp(dot(N, V), 0.0, 1.0), metalF0);
-                    float metalGlint = evalWetGgxSunGlint(N, V, sunDir, metalRough);
-                    // sun was attenuated by (1 - 0.75) = 0.25 in direct_lighting.comp; recover unattenuated sun radiance
-                    diffuseHdr += (sun * 4.0) * (metalGlint * sunVis) * metalF;
+                    geoNx = (nxLen > 0.001) ? (nRawX / nxLen) : N;
+                    geoNy = (nyLen > 0.001) ? (nRawY / nyLen) : N;
                 }
 
-                // Zone 4 + Metals + Polished + Metallic/Wet Entity Reflections
+                // Specular reflections & strict energy-conserving diffuse/specular composite
                 bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
                 float specRoughness;
                 vec3 specF0;
                 float specMetallic;
                 float specWeight;
-                if (specPassEnabled && evalSpecularMaterialWet(matId, albedoLinear, ws, specRoughness, specF0, specMetallic, specWeight)) {
-                    if (isEntityMat(matId)) {
-                        specRoughness = applyGeometricSpecularAA(specRoughness, N, entNx, entNy);
+                bool isSpecMat = evalSpecularMaterialWet(matId, albedoLinear, ws, specRoughness, specF0, specMetallic, specWeight);
+                vec3 specAddedForReactive = vec3(0.0);
+                float rawSpecReactive = 0.0;
+
+                if (isSpecMat) {
+                    if (needSpecAA && !(ws.puddle > 0.02)) {
+                        specRoughness = applyGeometricSpecularAA(specRoughness, N, geoNx, geoNy);
                     }
-                    vec2 specUvOffPx = rippleGrad * (ws.puddle * 14.0 * (1.0 - smoothstep(16.0, 40.0, worldDist)));
-                    vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
-                    vec3 specN = needWetN ? wetN : N;
-                    vec3 F = evalFresnelSchlickRoughness(clamp(dot(specN, -rayDir), 0.0, 1.0), specF0, specRoughness);
-                    if (specMetallic > 0.01) {
-                        // Energy conservation: attenuate diffuse on terrain metals (15u); matId 9u already attenuated above.
-                        if (matId != SPEC_MAT_ENTITY_METAL) {
-                            diffuseHdr *= (1.0 - specMetallic * 0.65);
+                    float NdotV = max(dot(specN, V), 1e-4);
+                    vec3 totalRefl;
+                    vec3 vndfCompWeight = evalGgxVndfCompositeWeight(NdotV, specF0, specRoughness, totalRefl);
+
+                    // Strict energy conservation: kD = (1 - F) * (1 - metallic)
+                    vec3 effRefl = clamp(totalRefl * specWeight, vec3(0.0), vec3(1.0));
+                    vec3 kD = (vec3(1.0) - effRefl) * (1.0 - specMetallic);
+                    diffuseHdr *= kD;
+
+                    // Indirect specular reflection from half-res RT/SSR denoised buffer
+                    if (specPassEnabled) {
+                        vec2 specUvOffPx = vec2(0.0);
+                        if (ws.puddle > 0.02 && worldDist < 36.0) {
+                            vec2 rawOff = rippleGrad * (ws.puddle * 8.0 * (1.0 - smoothstep(16.0, 36.0, worldDist)));
+                            float offLen = length(rawOff);
+                            if (offLen > 6.0) {
+                                rawOff *= (6.0 / offLen);
+                            }
+                            ivec2 candPx = clamp(px + ivec2(round(rawOff)), ivec2(0), renderSize - 1);
+                            float candDepth = texelFetch(gDepth, candPx, 0).r;
+                            vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                            vec3 candN = (length(candNm.rgb) > 0.001) ? normalize(candNm.rgb) : vec3(0.0);
+                            if (candDepth < 0.999999
+                                    && abs(candDepth - depth) < max(1.0 - depth, 1e-4) * 0.04
+                                    && candN.y > 0.90 && unpackMatId(candNm.a) == matId) {
+                                specUvOffPx = rawOff;
+                            }
                         }
-                        diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
-                    } else if (ws.puddle > 0.02) {
-                        vec3 reflMix = clamp(F * specWeight, vec3(0.0), vec3(0.96));
-                        diffuseHdr = diffuseHdr * (vec3(1.0) - reflMix) + sanitizeRgb(specSample.rgb, 60000.0) * reflMix;
-                    } else {
-                        diffuseHdr += sanitizeRgb(specSample.rgb, 60000.0) * (F * specWeight);
+                        vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
+                        vec3 indirectSpec = sanitizeRgb(specSample.rgb, 60000.0) * (vndfCompWeight * specWeight);
+                        diffuseHdr += indirectSpec;
+                        specAddedForReactive += indirectSpec;
+                        rawSpecReactive = specSample.a;
                     }
-                    float maxF = max(F.r, max(F.g, F.b));
-                    specReactive = max(specSample.a, 0.20) * clamp(maxF * 1.4, 0.0, 0.80) * specWeight;
-                    if (isEntityMat(matId)) {
-                        // Keep tracked entity interiors temporally stable under FSR3/DLSS
-                        specReactive *= 0.25;
+
+                    // Unified direct sun GGX on dry/wet MAT_METAL, MAT_POLISHED, MAT_ENTITY_METAL, wet entities & puddles
+                    if (hasDirectSun) {
+                        float sunRough = (ws.puddle > 0.02) ? max(specRoughness, 0.05) : specRoughness;
+                        vec3 directSunSpec = sunVisRad * evalGgxDirectSpecular(specN, V, sunDir, sunRough, specF0) * specWeight;
+                        diffuseHdr += directSunSpec;
+                        specAddedForReactive += directSunSpec;
                     }
-                    if (ws.puddle > 0.02) {
-                        float puddleReactive = clamp(ws.puddle * (0.30 + maxF * 0.50 + length(rippleGrad) * 1.4), 0.0, 0.85);
-                        specReactive = max(specReactive, puddleReactive);
+                } else {
+                    // Non-specular pass surfaces: wet dampFilm/meniscus OR subtle dielectric dry MAT_SOLID/MAT_ENTITY
+                    float dryFilmAtten = 1.0 - ws.puddle;
+                    if (ws.dampFilm > 0.02 || ws.meniscus > 0.02) {
+                        float filmWeight = max(ws.dampFilm, ws.meniscus) * dryFilmAtten;
+                        float glintRough = isEntityMat(matId)
+                                ? applyGeometricSpecularAA(mix(0.42, 0.14, ws.dampFilm), N, geoNx, geoNy)
+                                : mix(0.42, 0.15, ws.meniscus);
+                        vec3 filmN = isEntityMat(matId) ? N : wetN;
+                        vec3 wetF = evalFresnelSchlick(clamp(dot(filmN, V), 0.0, 1.0), vec3(0.02037));
+                        // Energy-conserving diffuse attenuation under wet water film
+                        diffuseHdr *= (vec3(1.0) - wetF * filmWeight);
+                        if (hasDirectSun) {
+                            diffuseHdr += sunVisRad * evalGgxDirectSpecular(filmN, V, sunDir, glintRough, vec3(0.02037)) * filmWeight;
+                        }
+                        float skyLightMask = smoothstep(0.80, 0.96, skyLight);
+                        float skySheenWeight = ws.meniscus * 0.07 * skyLightMask * dryFilmAtten;
+                        if (skySheenWeight > 0.001) {
+                            vec3 reflDir = reflect(rayDir, wetN);
+                            vec3 reflSkyDir = normalize(vec3(reflDir.x, max(reflDir.y, 0.02), reflDir.z));
+                            vec3 skySheenColor = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(reflSkyDir), 0.0).rgb;
+                            diffuseHdr += sanitizeRgb(skySheenColor, 16.0) * (wetF * skySheenWeight);
+                        }
+                    } else if (hasDirectSun && (matId == 1u || matId == SPEC_MAT_ENTITY)) {
+                        // Subtle physical dielectric GGX sun highlight on dry solid blocks & organic entities (F0=0.04, r=0.78)
+                        vec3 dryF = evalFresnelSchlick(clamp(dot(N, V), 0.0, 1.0), vec3(0.04));
+                        diffuseHdr *= (vec3(1.0) - dryF * 0.25);
+                        diffuseHdr += sunVisRad * evalGgxDirectSpecular(N, V, sunDir, 0.78, vec3(0.04));
                     }
                 }
 
-                // Subtle full-res puddle ripple-crest sparkle
+                // Physical sky/env Fresnel ripple highlight on puddles (replaces unlit self-emissive blue sparkle)
                 if (ws.puddle > 0.02) {
-                    vec3 puddleSparkle = vec3(0.0);
-                    if (sunVis > 0.001) {
-                        float puddleGlint = evalWetGgxSunGlint(wetN, V, sunDir, 0.08);
-                        puddleSparkle += sun * (puddleGlint * sunVis * ws.puddle);
+                    float ripLen = length(rippleGrad);
+                    float skyOpen = smoothstep(0.76, 0.95, skyLight);
+                    if (ripLen > 1e-4 && skyOpen > 0.001) {
+                        vec3 ripReflDir = reflect(rayDir, wetN);
+                        vec3 ripSkyDir = normalize(vec3(ripReflDir.x, max(ripReflDir.y, 0.02), ripReflDir.z));
+                        vec3 ripEnv = sanitizeRgb(textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(ripSkyDir), 0.0).rgb, 16.0);
+                        vec3 ripF = evalFresnelSchlick(clamp(dot(wetN, V), 0.0, 1.0), vec3(0.02037));
+                        vec3 ripSparkle = ripEnv * ripF * (min(ripLen * 1.6, 0.45) * skyOpen * ws.puddle);
+                        diffuseHdr += ripSparkle;
+                        specAddedForReactive += ripSparkle;
                     }
-                    puddleSparkle += vec3(0.22, 0.28, 0.36) * (length(rippleGrad) * 0.10 * smoothstep(0.76, 0.95, skyLight) * ws.puddle);
-                    diffuseHdr += puddleSparkle;
                 }
 
-                // Instantaneous diffuse + wet-surface specular flash from 4-slot lightning pool (strictly skyLight-gated).
+                // Drive specReactive from actual parallax divergence * specular luminance share
+                // (drops to 0.0 on static camera so FSR3/DLSS preserves full native-res detail).
+                if (isSpecMat && specPassEnabled) {
+                    float specLuma = dot(specAddedForReactive, vec3(0.2126, 0.7152, 0.0722));
+                    float totalLuma = dot(diffuseHdr + emissive, vec3(0.2126, 0.7152, 0.0722));
+                    float specShare = clamp(specLuma / max(totalLuma, 0.05), 0.0, 1.0);
+                    float rippleVel = (ws.puddle > 0.02) ? clamp(length(rippleGrad) * 1.4 * ws.puddle, 0.0, 0.55) : 0.0;
+                    specReactive = clamp(max(rawSpecReactive, rippleVel) * specShare, 0.0, 0.80);
+                    if (isEntityMat(matId)) {
+                        specReactive *= 0.40;
+                    }
+                }
+
+                // Instantaneous Lambertian diffuse + GGX specular flash from 4-slot lightning pool (strictly skyLight-gated).
                 if (hasLightning && skyLight > 0.02) {
-                    float flashGate = smoothstep(0.08, 0.65, skyLight);
-                    if (flashGate > 0.001) {
+                    float16_t flashGate = float16_t(smoothstep(0.08, 0.65, skyLight));
+                    if (flashGate > 0.001hf) {
                         vec3 lSpec = vec3(0.0);
-                        float wetMask = clamp(ws.puddle + ws.meniscus * 0.6 + ws.dampFilm * 0.25, 0.0, 1.0);
-                        float lRough = mix(0.45, 0.08, ws.puddle);
-                        vec3 lDiff = evalLightningSurfaceDirect(
-                            camRelPos, needWetN ? wetN : N, V, lRough, wetMask,
+                        float wetCoverF = float(wetCover);
+                        float lRough = isSpecMat ? specRoughness : mix(0.78, 0.12, wetCoverF);
+                        vec3 lF0 = isSpecMat ? specF0 : mix(vec3(0.04), vec3(0.02037), wetCoverF);
+                        float lSpecGate = isSpecMat ? specWeight : clamp(0.25 + wetCoverF * 0.75, 0.0, 1.0);
+                        vec3 lDiff = evalLightningSurfaceDirectPhys(
+                            camRelPos, specN, V, lRough, lF0, lSpecGate,
                             atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3,
                             lSpec
                         );
-                        vec3 lBounce = evalLightningSurfaceBounce(needWetN ? wetN : N, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
-                        vec3 surfFlash = (albedoLinear * (lDiff + lBounce) + lSpec) * flashGate;
+                        vec3 lBounce = evalLightningSurfaceBounce(specN, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
+                        float16_t diffScale = isSpecMat ? float16_t(1.0 - specMetallic) : 1.0hf;
+                        vec3 surfFlash = (albedoLinear * ((lDiff + lBounce) * float(diffScale)) + lSpec) * float(flashGate);
                         diffuseHdr += surfFlash;
                         flashAdded += surfFlash;
                     }
@@ -1171,7 +1302,7 @@ void main() {
             float sunL = dot(sun, vec3(0.2126, 0.7152, 0.0722));
             if (sunL > 0.002) {
                 float upW = smoothstep(0.15, 0.65, N.y);
-                vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
+                vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
                 vec3 refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
                 vec3 wPos = params.camWorldPosAndTime.xyz + camRelPos;
                 vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
@@ -1182,7 +1313,7 @@ void main() {
 
         if (isUnderwater && fogMode < 2) {
             float absDist = (dimMode == 0) ? waterDist : worldDist;
-            vec3 waterAbs = pow(vec3(0.10, 0.56, 0.94), vec3(absDist * 0.045));
+            vec3 waterAbs = exp(-WATER_SIGMA_T * absDist);
             hdr *= waterAbs;
         }
     }
@@ -1192,7 +1323,7 @@ void main() {
     float opaqueFroxelBias = 1.0;
     if (isOverworldClear) {
         float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
-        float fogEnd = max(renderDistBlocks - 8.0, 32.0);
+        float fogEnd = max(renderDistBlocks - 16.0, 48.0);
         float skyFogDist = min(farD, renderDistBlocks);
         if (isSky) {
             if (skyCloudsComposited && skyCloudHitKm > 0.0) {
@@ -1200,20 +1331,18 @@ void main() {
             }
             fogSliceW = sqrt(clamp((skyFogDist - nearD) / (farD - nearD), 0.0, 1.0));
         } else {
-            // Single-count atmospheric order:
-            // 1) Full 3-channel spectral aerialPerspectiveLUT (0..renderDist, strictly cave-guarded),
-            // 2) Pre-evaluate foreground clouds over terrain so outer-rim dissolution knows fgBlend,
-            // 3) Outer chunk-border dissolution into cloud-occluded background (NO AP on top),
-            // 4) Composite foreground clouds over terrain/border,
-            // 5) Unified froxelAccum at effFogDist (clamped by foreground cloud hit distance).
+            // Single-count atmospheric order with per-pixel cached ceiling-open check (dedup F-03):
+            float cachedPathSkyOpen = -1.0;
             if (atmo.atmoFlagsAndFrame.w > 0) {
                 float apGate = evalOverworldApGate(surfSkyLight, eyeSkyLight, worldDist, surfWorldY);
                 if (apGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
-                    vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
-                    vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
-                    float midOpen = evalVoxelAirSkyOpen(midAir);
-                    float nearOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
-                    apGate *= midOpen * nearOpen;
+                    if (cachedPathSkyOpen < 0.0) {
+                        vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
+                        vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
+                        float midOpen = evalVoxelAirSkyOpen(midAir);
+                        cachedPathSkyOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
+                    }
+                    apGate *= cachedPathSkyOpen;
                 }
                 if (apGate > 0.001) {
                     vec3 apScatter;
@@ -1255,15 +1384,17 @@ void main() {
                 }
             }
             float farFade = 1.0;
-            if (length(surfCamRel.xz) >= fogEnd * 0.58) {
+            if (length(surfCamRel.xz) >= fogEnd * 0.48) {
                 float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, surfWorldY));
                 float skyBorderGate = max(evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY), aboveCloudBorderGate);
                 if (skyBorderGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
-                    vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
-                    vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
-                    float midOpen = evalVoxelAirSkyOpen(midAir);
-                    float nearOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
-                    skyBorderGate *= midOpen * nearOpen;
+                    if (cachedPathSkyOpen < 0.0) {
+                        vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
+                        vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
+                        float midOpen = evalVoxelAirSkyOpen(midAir);
+                        cachedPathSkyOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
+                    }
+                    skyBorderGate *= cachedPathSkyOpen;
                 }
                 farFade = evalOverworldBorderFogTrans(surfCamRel, rayDir, fogEnd, atmo.weatherGlobal.x, skyBorderGate);
             }
@@ -1326,7 +1457,7 @@ void main() {
                 hdr = mix(hdr, hdr * fgCloud.a + fgCloudRgb, fgBlend);
                 effFogDist = mix(effFogDist, min(effFogDist, fgHitKm * 1000.0), (1.0 - fgCloud.a) * fgBlend);
                 cloudReactive = max(cloudReactive,
-                        clamp((1.0 - fgCloud.a) * fgBlend * 0.04 * (1.0 - smoothstep(0.0, 0.35, fgHistConf)), 0.0, 0.06));
+                        clamp((1.0 - fgCloud.a) * fgBlend * mix(0.04, 0.22, 1.0 - smoothstep(0.0, 0.35, fgHistConf)), 0.0, 0.24));
             }
             fogSliceW = sqrt(clamp((effFogDist - nearD) / (farD - nearD), 0.0, 1.0));
             opaqueFroxelBias = farFade;
@@ -1343,10 +1474,10 @@ void main() {
         float nearFade = smoothstep(0.0, minFroxelW, rawFogSliceW);
         fog = mix(vec4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
     }
-    vec3 fogTransRgb = (isOverworldClear && fog.a < 0.9999)
-            ? pow(vec3(clamp(fog.a, 1e-5, 1.0)), evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0)))
-            : vec3(clamp(fog.a, 0.0, 1.0));
-    hdr = hdr * fogTransRgb + fog.rgb;
+    f16vec3 fogTransRgb = (isOverworldClear && fog.a < 0.9999)
+            ? f16vec3(pow(vec3(clamp(fog.a, 1e-5, 1.0)), evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0))))
+            : f16vec3(float16_t(clamp(fog.a, 0.0, 1.0)));
+    hdr = hdr * vec3(fogTransRgb) + fog.rgb;
     if (!isSky && hasLightning && fogMode == 0 && !isUnderwater) {
         float fogFlashGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY);
         if (fogFlashGate > 0.001) {

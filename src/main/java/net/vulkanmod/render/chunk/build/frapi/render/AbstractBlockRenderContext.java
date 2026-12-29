@@ -228,13 +228,26 @@ public abstract class AbstractBlockRenderContext extends AbstractRenderContext {
 		// TODO: enhanced AO
 		lightPipeline.calculate(quad, this.blockPos, data, quad.cullFace(), quad.lightFace(), quad.diffuseShade());
 
+		if (HybridConfig.ENABLED) {
+			// RAD-01: Strip vanilla baked directional face shade & corner AO (data.br[i]) in hybrid mode
+			// while preserving biome tint colors (quad.color) and smooth skyLight (data.lm[i]).
+			if (emissive) {
+				for (int i = 0; i < 4; i++) {
+					data.lm[i] = (data.lm[i] & 0xFFFF0000) | 0x000000F0;
+				}
+			} else {
+				for (int i = 0; i < 4; i++) {
+					data.lm[i] = ColorHelper.maxBrightness(quad.lightmap(i), data.lm[i]);
+				}
+			}
+			return;
+		}
+
 		if (emissive) {
 			for (int i = 0; i < 4; i++) {
 				quad.color(i, ColorHelper.multiplyRGB(quad.color(i), data.br[i]));
 //				quad.lightmap(i, LightTexture.FULL_BRIGHT);
-				data.lm[i] = HybridConfig.ENABLED
-						? ((data.lm[i] & 0xFFFF0000) | 0x000000F0)
-						: LightTexture.FULL_BRIGHT;
+				data.lm[i] = LightTexture.FULL_BRIGHT;
 			}
 		} else {
 			for (int i = 0; i < 4; i++) {
@@ -261,7 +274,8 @@ public abstract class AbstractBlockRenderContext extends AbstractRenderContext {
 				continue;
 			}
 
-			final List<BlockModelPart> parts = ((BlockStateModel) this).collectParts(random);
+			final RandomSource rand = (randomSupplier != null) ? randomSupplier.get() : this.random;
+			final List<BlockModelPart> parts = model.collectParts(rand);
 			final int partCount = parts.size();
 
 			for (int j = 0; j < partCount; j++) {

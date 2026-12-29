@@ -91,6 +91,8 @@ public final class CelestialState {
     private static final float MIN_SHADOW_ELEVATION = 0.14f;
     private static final float SUN_BASE_ANGULAR_RADIUS_DEG = 0.2665f;
     private static final float MOON_BASE_ANGULAR_RADIUS_DEG = 0.26f;
+    private static final float PHYSICAL_SUN_ANGULAR_RADIUS_DEG = 0.2666f;
+    private static final float PHYSICAL_MOON_ANGULAR_RADIUS_DEG = 0.2590f;
 
     // PLL state
     private long lastDayTime = Long.MIN_VALUE;
@@ -125,8 +127,8 @@ public final class CelestialState {
     private float directMoonIntensity = 0.0f;
     private float shadowLightIntensity = 0.0f;
     private boolean isMoonActive = false;
-    private float sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8 * 1.95);
-    private float moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * 4.5);
+    private float sunAngularRadiusRad = computeSunAngularRadiusRad(1.8f);
+    private float moonAngularRadiusRad = computeMoonAngularRadiusRad(1.8f);
     private float mieTurbidity = 1.0f;
     private float earthshineIntensity = 1.0f;
     private float rainLevel = 0.0f;
@@ -158,8 +160,8 @@ public final class CelestialState {
         this.directMoonIntensity = 0.0f;
         this.shadowLightIntensity = 0.0f;
         this.isMoonActive = false;
-        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * 1.8 * 1.95);
-        this.moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * 4.5);
+        this.sunAngularRadiusRad = computeSunAngularRadiusRad(1.8f);
+        this.moonAngularRadiusRad = computeMoonAngularRadiusRad(1.8f);
         this.mieTurbidity = 1.0f;
         this.earthshineIntensity = 1.0f;
         this.rainLevel = 0.0f;
@@ -415,12 +417,27 @@ public final class CelestialState {
             }
         }
 
-        // Angular radii
-        float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
-        this.sunAngularRadiusRad = (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * safeScale * 1.95f);
-        this.moonAngularRadiusRad = (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG)
-                * Math.max(2.6f, safeScale * 2.5f));
+        // Angular radii (ART-21: physical 0.2666 deg Sun / 0.2590 deg Moon by default;
+        // opt-in legacy enlarged Minecraft discs when HybridConfig.PHYSICAL_CELESTIAL_SCALE == false)
+        this.sunAngularRadiusRad = computeSunAngularRadiusRad(sunAngularScale);
+        this.moonAngularRadiusRad = computeMoonAngularRadiusRad(sunAngularScale);
         this.earthshineIntensity = 1.0f;
+    }
+
+    private static float computeSunAngularRadiusRad(float sunAngularScale) {
+        if (HybridConfig.PHYSICAL_CELESTIAL_SCALE) {
+            return (float) Math.toRadians(PHYSICAL_SUN_ANGULAR_RADIUS_DEG);
+        }
+        float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
+        return (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * safeScale * 1.95f);
+    }
+
+    private static float computeMoonAngularRadiusRad(float sunAngularScale) {
+        if (HybridConfig.PHYSICAL_CELESTIAL_SCALE) {
+            return (float) Math.toRadians(PHYSICAL_MOON_ANGULAR_RADIUS_DEG);
+        }
+        float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
+        return (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * Math.max(2.6f, safeScale * 2.5f));
     }
 
     /**

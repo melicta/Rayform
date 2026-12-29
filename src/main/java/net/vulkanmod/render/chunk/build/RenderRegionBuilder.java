@@ -1,6 +1,8 @@
 package net.vulkanmod.render.chunk.build;
 
 import it.unimi.dsi.fastutil.longs.Long2ReferenceLinkedOpenHashMap;
+import net.fabricmc.fabric.api.blockview.v2.RenderDataBlockEntity;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.world.level.ChunkPos;
@@ -8,6 +10,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -18,6 +21,9 @@ import net.minecraft.world.level.lighting.LevelLightEngine;
 import net.vulkanmod.interfaces.biome.BiomeManagerExtended;
 import net.vulkanmod.render.chunk.build.biome.BiomeData;
 
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.function.IntPredicate;
 
 public class RenderRegionBuilder {
@@ -40,14 +46,22 @@ public class RenderRegionBuilder {
         if (section == null || section.hasOnlyAir())
             return null;
 
-        var blockEntityMap = levelChunk.getBlockEntities();
-
         int minSecX = secX - 1;
         int minSecZ = secZ - 1;
         int minSecY = secY - 1;
         int maxSecX = secX + 1;
         int maxSecZ = secZ + 1;
         int maxSecY = secY + 1;
+
+        final int regionMinX = (secX << 4) - RenderRegion.BOUNDARY_BLOCK_WIDTH;
+        final int regionMinY = (secY << 4) - RenderRegion.BOUNDARY_BLOCK_WIDTH;
+        final int regionMinZ = (secZ << 4) - RenderRegion.BOUNDARY_BLOCK_WIDTH;
+        final int regionMaxX = regionMinX + RenderRegion.REGION_BLOCK_WIDTH;
+        final int regionMaxY = regionMinY + RenderRegion.REGION_BLOCK_WIDTH;
+        final int regionMaxZ = regionMinZ + RenderRegion.REGION_BLOCK_WIDTH;
+
+        HashMap<BlockPos, BlockEntity> blockEntitySnapshot = null;
+        HashMap<BlockPos, Object> blockEntityRenderData = null;
 
         PalettedContainer<BlockState>[] blockData = new PalettedContainer[RenderRegion.SIZE];
 
@@ -70,6 +84,42 @@ public class RenderRegionBuilder {
                 LevelChunk levelChunk1 = getLevelChunk(level, x, z);
                 sections = levelChunk1.getSections();
 
+                // F-11: Snapshot BlockEntities and Fabric RenderDataBlockEntity render data across
+                // all 9 chunks on the main thread so background builders never race live chunk maps
+                // and connected-texture / multi-block mods see neighbor BlockEntities cleanly.
+                Map<BlockPos, BlockEntity> chunkBlockEntities = levelChunk1.getBlockEntities();
+                if (chunkBlockEntities != null && !chunkBlockEntities.isEmpty()) {
+                    for (Map.Entry<BlockPos, BlockEntity> entry : chunkBlockEntities.entrySet()) {
+                        BlockPos bePos = entry.getKey();
+                        BlockEntity be = entry.getValue();
+                        if (bePos == null || be == null) {
+                            continue;
+                        }
+                        int bx = bePos.getX();
+                        int by = bePos.getY();
+                        int bz = bePos.getZ();
+                        if (bx < regionMinX || bx >= regionMaxX
+                                || by < regionMinY || by >= regionMaxY
+                                || bz < regionMinZ || bz >= regionMaxZ) {
+                            continue;
+                        }
+                        BlockPos key = bePos.immutable();
+                        if (blockEntitySnapshot == null) {
+                            blockEntitySnapshot = new HashMap<>();
+                        }
+                        blockEntitySnapshot.put(key, be);
+                        if (be instanceof RenderDataBlockEntity renderDataBe) {
+                            Object renderData = renderDataBe.getRenderData();
+                            if (renderData != null) {
+                                if (blockEntityRenderData == null) {
+                                    blockEntityRenderData = new HashMap<>();
+                                }
+                                blockEntityRenderData.put(key, renderData);
+                            }
+                        }
+                    }
+                }
+
                 for (int y = minSecY; y <= maxSecY; ++y) {
                     int sectionIdx = y - minHeightSec;
                     section = sectionIdx >= 0 && sectionIdx < sections.length ? sections[sectionIdx] : null;
@@ -91,7 +141,15 @@ public class RenderRegionBuilder {
             }
         }
 
-        return new RenderRegion(level, secX, secY, secZ, blockData, lightData, biomeData, blockEntityMap);
+        Map<BlockPos, BlockEntity> immutableBeMap = blockEntitySnapshot == null
+                ? Map.of()
+                : Collections.unmodifiableMap(blockEntitySnapshot);
+        Map<BlockPos, Object> immutableRenderDataMap = blockEntityRenderData == null
+                ? Map.of()
+                : Collections.unmodifiableMap(blockEntityRenderData);
+
+        return new RenderRegion(level, secX, secY, secZ, blockData, lightData, biomeData,
+                immutableBeMap, immutableRenderDataMap);
     }
 
     private Biome getDefaultBiome(Level level) {

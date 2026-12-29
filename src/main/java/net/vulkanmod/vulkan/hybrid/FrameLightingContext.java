@@ -189,4 +189,208 @@ public final class FrameLightingContext {
         this.hasSkyLight = (level != null && this.dimMode == EnvironmentState.DIM_OVERWORLD);
         this.isUnderwater = EnvironmentState.isCameraInWater(mc);
     }
+
+    /**
+     * Phase 1 (pre-shadow, invoked in {@link HybridWorldRenderer#beginShadowAndGbuffer} before
+     * {@link ShadowMap#render}): populates frame identity, render/display/GI dimensions, camera
+     * coordinates &amp; jitter, all camera matrices, voxel &amp; lightGrid origins/offsets,
+     * celestial reference, weather humidity, and environment state.
+     */
+    public void populatePreShadow(
+            int frameIndex,
+            int frameCounter,
+            int renderWidth,
+            int renderHeight,
+            int displayWidth,
+            int displayHeight,
+            int giWidth,
+            int giHeight,
+            double camX,
+            double camY,
+            double camZ,
+            float camDeltaX,
+            float camDeltaY,
+            float camDeltaZ,
+            float jitterX,
+            float jitterY,
+            float prevJitterX,
+            float prevJitterY,
+            boolean hasPrevFrame,
+            Matrix4f currUnjitteredVP,
+            Matrix4f invCurrUnjitteredVP,
+            Matrix4f prevUnjitteredVP,
+            Matrix4f invCurrMVP,
+            Matrix4f currJitteredVP,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            CelestialState celestial,
+            float weatherHumidity,
+            Minecraft mc,
+            Level level
+    ) {
+        this.frameIndex = frameIndex;
+        this.frameCounter = frameCounter;
+
+        this.renderWidth = renderWidth;
+        this.renderHeight = renderHeight;
+        this.displayWidth = displayWidth;
+        this.displayHeight = displayHeight;
+        this.giWidth = giWidth;
+        this.giHeight = giHeight;
+
+        this.camX = camX;
+        this.camY = camY;
+        this.camZ = camZ;
+        this.camDeltaX = camDeltaX;
+        this.camDeltaY = camDeltaY;
+        this.camDeltaZ = camDeltaZ;
+        this.jitterX = jitterX;
+        this.jitterY = jitterY;
+        this.prevJitterX = prevJitterX;
+        this.prevJitterY = prevJitterY;
+        this.jitterDeltaX = hasPrevFrame ? (jitterX - prevJitterX) : 0.0f;
+        this.jitterDeltaY = hasPrevFrame ? (jitterY - prevJitterY) : 0.0f;
+
+        this.currUnjitteredVP.set(currUnjitteredVP);
+        this.invCurrUnjitteredVP.set(invCurrUnjitteredVP);
+        this.prevUnjitteredVP.set(prevUnjitteredVP);
+        this.invCurrMVP.set(invCurrMVP);
+        this.currJitteredVP.set(currJitteredVP);
+
+        if (voxelWorld != null) {
+            this.voxelOriginBlockX = voxelWorld.getOriginBlockX();
+            this.voxelOriginBlockY = voxelWorld.getOriginBlockY();
+            this.voxelOriginBlockZ = voxelWorld.getOriginBlockZ();
+            this.voxelOriginSecX = voxelWorld.getOriginSecX();
+            this.voxelOriginSecY = voxelWorld.getOriginSecY();
+            this.voxelOriginSecZ = voxelWorld.getOriginSecZ();
+            this.voxelOriginModX = this.voxelOriginBlockX & 127;
+            this.voxelOriginModY = this.voxelOriginBlockY & 127;
+            this.voxelOriginModZ = this.voxelOriginBlockZ & 127;
+            this.voxelCamOffsetX = (float) (camX - this.voxelOriginBlockX);
+            this.voxelCamOffsetY = (float) (camY - this.voxelOriginBlockY);
+            this.voxelCamOffsetZ = (float) (camZ - this.voxelOriginBlockZ);
+        } else {
+            this.voxelOriginBlockX = 0;
+            this.voxelOriginBlockY = 0;
+            this.voxelOriginBlockZ = 0;
+            this.voxelOriginSecX = 0;
+            this.voxelOriginSecY = 0;
+            this.voxelOriginSecZ = 0;
+            this.voxelOriginModX = 0;
+            this.voxelOriginModY = 0;
+            this.voxelOriginModZ = 0;
+            this.voxelCamOffsetX = 0.0f;
+            this.voxelCamOffsetY = 0.0f;
+            this.voxelCamOffsetZ = 0.0f;
+        }
+
+        if (lightGrid != null) {
+            this.gridOriginBlockX = lightGrid.getGridOriginBlockX();
+            this.gridOriginBlockY = lightGrid.getGridOriginBlockY();
+            this.gridOriginBlockZ = lightGrid.getGridOriginBlockZ();
+            this.gridOriginCellX = lightGrid.getGridOriginCellX();
+            this.gridOriginCellY = lightGrid.getGridOriginCellY();
+            this.gridOriginCellZ = lightGrid.getGridOriginCellZ();
+            this.gridCamOffsetX = (float) (camX - this.gridOriginBlockX);
+            this.gridCamOffsetY = (float) (camY - this.gridOriginBlockY);
+            this.gridCamOffsetZ = (float) (camZ - this.gridOriginBlockZ);
+            this.activeLightCount = lightGrid.getActiveLightCount();
+        } else {
+            this.gridOriginBlockX = 0;
+            this.gridOriginBlockY = 0;
+            this.gridOriginBlockZ = 0;
+            this.gridOriginCellX = 0;
+            this.gridOriginCellY = 0;
+            this.gridOriginCellZ = 0;
+            this.gridCamOffsetX = 0.0f;
+            this.gridCamOffsetY = 0.0f;
+            this.gridCamOffsetZ = 0.0f;
+            this.activeLightCount = 0;
+        }
+
+        this.celestial = celestial;
+        this.weatherHumidity = weatherHumidity;
+        populateEnvironment(mc, level);
+    }
+
+    /**
+     * Phase 2a (post-shadow, invoked immediately after {@link ShadowMap#render}):
+     * copies sun/moon direction, color, intensity, shadow matrices, far-cascade offset,
+     * and colored-shadow presence so every downstream pass observes fresh shadow data.
+     */
+    public void populateShadowOutputs(ShadowMap shadowMap) {
+        if (shadowMap == null) {
+            this.shadowVP.identity();
+            this.farShadowVP.identity();
+            this.farShadowCamOffX = 0.0f;
+            this.farShadowCamOffY = 0.0f;
+            this.farShadowCamOffZ = 0.0f;
+            this.farCascadeActive = false;
+            this.hasColoredShadow = false;
+            this.sunDirX = 0.0f;
+            this.sunDirY = 1.0f;
+            this.sunDirZ = 0.0f;
+            this.rawSunElevation = 0.0f;
+            this.sunColorR = 0.0f;
+            this.sunColorG = 0.0f;
+            this.sunColorB = 0.0f;
+            this.sunIntensity = 0.0f;
+            return;
+        }
+        this.shadowVP.set(shadowMap.getShadowVPMatrix());
+        this.farShadowVP.set(shadowMap.getFarShadowVPMatrix());
+        var farOff = shadowMap.getFarCamOffset();
+        this.farShadowCamOffX = farOff.x;
+        this.farShadowCamOffY = farOff.y;
+        this.farShadowCamOffZ = farOff.z;
+        this.farCascadeActive = shadowMap.getFarDepthImage() != null && !HybridConfig.skipFarShadowMap();
+        this.hasColoredShadow = shadowMap.hasColoredShadow();
+        var sDir = shadowMap.getSunDirection();
+        var sCol = shadowMap.getSunColor();
+        this.sunDirX = sDir.x;
+        this.sunDirY = sDir.y;
+        this.sunDirZ = sDir.z;
+        this.rawSunElevation = shadowMap.getRawSunElevation();
+        this.sunColorR = sCol.x;
+        this.sunColorG = sCol.y;
+        this.sunColorB = sCol.z;
+        this.sunIntensity = shadowMap.getSunIntensity();
+    }
+
+    /**
+     * Phase 2b (post-GBuffer, invoked before compute Windows A/B): finalizes frame timing,
+     * camera-cut flag, jitter delta, smoothed eye sky-light, rain wetness, water surface Y,
+     * and biome temperature/humidity so all 50+ fields are valid across every compute,
+     * translucent, rain, and post-process pass.
+     */
+    public void populatePostGbuffer(
+            int frameIndex,
+            float timeSec,
+            float dtSec,
+            boolean cameraCut,
+            float jitterDeltaX,
+            float jitterDeltaY,
+            float eyeSkyLight,
+            float rainWetness,
+            float waterSurfaceY,
+            float biomeTemperature,
+            float biomeHumidity,
+            float coldBiomeWeight,
+            boolean biomeHasRain
+    ) {
+        this.frameIndex = frameIndex;
+        this.timeSec = timeSec;
+        this.dtSec = dtSec;
+        this.cameraCut = cameraCut;
+        this.jitterDeltaX = jitterDeltaX;
+        this.jitterDeltaY = jitterDeltaY;
+        this.eyeSkyLight = eyeSkyLight;
+        this.rainWetness = rainWetness;
+        this.waterSurfaceY = waterSurfaceY;
+        this.biomeTemperature = biomeTemperature;
+        this.biomeHumidity = biomeHumidity;
+        this.coldBiomeWeight = coldBiomeWeight;
+        this.biomeHasRain = biomeHasRain;
+    }
 }

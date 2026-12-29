@@ -6,18 +6,8 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
 import net.minecraft.world.TickRateManager;
-import net.minecraft.world.entity.AreaEffectCloud;
-import net.minecraft.world.entity.Display;
 import net.minecraft.world.entity.Entity;
-import net.minecraft.world.entity.ExperienceOrb;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.entity.animal.allay.Allay;
-import net.minecraft.world.entity.animal.squid.GlowSquid;
-import net.minecraft.world.entity.animal.squid.Squid;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
-import net.minecraft.world.entity.monster.Blaze;
-import net.minecraft.world.entity.monster.MagmaCube;
-import net.minecraft.world.entity.monster.Vex;
 import net.minecraft.world.phys.AABB;
 import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.lwjgl.system.MemoryUtil;
@@ -39,9 +29,6 @@ public final class MovingEntityTracker {
     private static final double AABB_PAD_XZ = 0.45;
     private static final double AABB_PAD_Y_MIN = 0.25;
     private static final double AABB_PAD_Y_MAX = 0.45;
-    private static final double SQUID_AABB_PAD_XZ = 1.65;
-    private static final double SQUID_AABB_PAD_Y_MIN = 1.45;
-    private static final double SQUID_AABB_PAD_Y_MAX = 1.45;
     private static final int INITIAL_POS_POOL = 64;
 
     private static final class PrevState {
@@ -111,19 +98,7 @@ public final class MovingEntityTracker {
     }
 
     public static boolean isSelfLitEntity(Entity entity) {
-        if (entity == null) {
-            return false;
-        }
-        if (entity instanceof GlowSquid glowSquid) {
-            return entity.displayFireAnimation()
-                    || DynamicEntityLightManager.evalGlowSquidGlowFactor(glowSquid.getDarkTicksRemaining()) > 0.0f;
-        }
-        return entity.displayFireAnimation()
-                || entity instanceof Blaze
-                || entity instanceof MagmaCube
-                || entity instanceof Allay
-                || entity instanceof Vex
-                || entity instanceof EndCrystal;
+        return EntityVisualTraits.isSelfLit(entity);
     }
 
     public void reset() {
@@ -177,13 +152,7 @@ public final class MovingEntityTracker {
         double farthestDist2 = -1.0;
 
         for (Entity entity : level.entitiesForRendering()) {
-            if (entity == null
-                    || entity.isRemoved()
-                    || entity.isSpectator()
-                    || entity instanceof ExperienceOrb
-                    || entity instanceof AreaEffectCloud
-                    || entity instanceof Display
-                    || (firstPerson && entity == cameraEntity)) {
+            if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)) {
                 continue;
             }
             float entPartialTick = (deltaTracker != null && tickRateManager != null)
@@ -253,10 +222,9 @@ public final class MovingEntityTracker {
             double bxOff = ex - entity.getX();
             double byOff = ey - entity.getY();
             double bzOff = ez - entity.getZ();
-            boolean isSquid = entity instanceof Squid;
-            double padXZ = isSquid ? SQUID_AABB_PAD_XZ : AABB_PAD_XZ;
-            double padYMin = isSquid ? SQUID_AABB_PAD_Y_MIN : AABB_PAD_Y_MIN;
-            double padYMax = isSquid ? SQUID_AABB_PAD_Y_MAX : AABB_PAD_Y_MAX;
+            double padXZ = EntityVisualTraits.getMatchPadXZ(entity, AABB_PAD_XZ);
+            double padYMin = EntityVisualTraits.getMatchPadYMin(entity, AABB_PAD_Y_MIN);
+            double padYMax = EntityVisualTraits.getMatchPadYMax(entity, AABB_PAD_Y_MAX);
             this.topEntries[slot].set(
                     dist2,
                     (float) (bb.minX + bxOff - camX - padXZ),

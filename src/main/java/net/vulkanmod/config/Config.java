@@ -38,7 +38,8 @@ public class Config {
     public String hybridDlssLibDir = "";
     public float hybridSharpness = 0.2f;
     public boolean hybridJitter = true;
-    public int hybridShadowResolution = 4096;
+    /** Near-CSM resolution; {@code 0} = auto (2048 with RT shadows, 4096 with RT off). Any other value is an explicit override. */
+    public int hybridShadowResolution = 0;
     public boolean hybridBlockFog = true;
     public float hybridBlockFogCalibration = 40.0f;
     public String hybridDebugView = "LIT";
@@ -61,6 +62,10 @@ public class Config {
     public boolean hybridCloudShadows = true;
     public float hybridVolumetricRaysIntensity = 1.5f;
     public boolean hybridAtmoAsync = false;
+    /** Opt-in artistic scenic tonemap; {@code false} = pure physical AgX. */
+    public boolean hybridScenicTonemap = false;
+    /** {@code true} = physical Sun/Moon angular size; {@code false} = legacy enlarged Minecraft discs. */
+    public boolean hybridPhysicalCelestialScale = true;
 
     public String perfHudMode = "OFF";
     public String perfHudCorner = "TOP_LEFT";

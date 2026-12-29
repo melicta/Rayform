@@ -15,7 +15,7 @@ const uint RAIN_RIPPLE_FLAG_VALID = 1u << 17u;
 const uint RAIN_RIPPLE_TAG_MASK = 0x3FFu;
 const float RAIN_RIPPLE_MAX_LIFE_WATER = 0.58;
 const float RAIN_RIPPLE_MAX_LIFE_PUDDLE = 0.45;
-const float RAIN_RIPPLE_HEIGHT_TOL = 0.75;
+const float RAIN_RIPPLE_HEIGHT_TOL = 0.15;
 
 struct RainRippleSlot {
     uint localXZPacked; // packUnorm2x16(fract(hitMod1024XZ * 2.0))

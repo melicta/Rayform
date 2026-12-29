@@ -4,7 +4,13 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
 layout (binding = 17) uniform accelerationStructureEXT tlas;
+#define RT_META_BINDING 20
+layout (binding = 21) uniform sampler2D blockAtlas;
+#define RT_CUTOUT_ALPHA_TEST 1
+#include "hybrid/rt_hit_fetch.glsl"
 #endif
 
 #include "hybrid/rt_common.glsl"
@@ -43,8 +49,8 @@ layout (binding = 16) uniform sampler2D shadowMapFar;
 layout (binding = 19) uniform sampler2D transmittanceLUT;
 
 const ivec2 SPATIAL_OFFSETS[2] = ivec2[](
-    ivec2(-5,  3),
-    ivec2( 4, -6)
+    ivec2(-3,  2),
+    ivec2( 2, -3)
 );
 
 vec2 computeShadowRpdb(mat4 vp, vec3 N, int res, float maxSlope) {
@@ -139,7 +145,7 @@ float16_t accumShadowRow(
 }
 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-// Fused single-traversal stained-glass tint + opaque entity occlusion for near-cascade sun rays.
+// Fused single-traversal stained-glass tint (up to 3 stacked panes) + opaque entity occlusion for near-cascade sun rays.
 // Returns false if occluded by an opaque entity (RT_MASK_ENTITY), true otherwise (with glass tint in outTint).
 bool rtEvalGlassAndEntitySun(
     vec3 origTlas,
@@ -152,69 +158,94 @@ bool rtEvalGlassAndEntitySun(
     if (any(isnan(origTlas)) || any(isnan(sunDir)) || dot(sunDir, sunDir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
         return true;
     }
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(
-        rq, tlas,
-        gl_RayFlagsOpaqueEXT,
-        RT_MASK_ENTITY | RT_MASK_GLASS, origTlas, tMin, sunDir, tMax
-    );
-    while (rayQueryProceedEXT(rq)) {}
-    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
-        return true;
-    }
-    uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
-    if (sbtOffset == 0u) {
-        return false;
-    }
-    float glassT = rayQueryGetIntersectionTEXT(rq, true);
-    uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
-    if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
-        vec3 srgb = vec3(
-            float(customIndex & 0x3Fu),
-            float((customIndex >> 6u) & 0x3Fu),
-            float((customIndex >> 12u) & 0x3Fu)
-        ) * (1.0 / 63.0);
-        vec3 entColLin = srgb * srgb;
-        bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
-        vec3 trans = denseCore
-            ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
-            : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
-        float tInnerMin = glassT + 0.02;
-        float tInnerMax = min(tMax, glassT + 2.2);
-        if (!denseCore && tInnerMax > tInnerMin) {
-            rayQueryEXT rqInner;
-            rayQueryInitializeEXT(
-                rqInner, tlas,
-                gl_RayFlagsOpaqueEXT,
-                RT_MASK_GLASS, origTlas, tInnerMin, sunDir, tInnerMax
-            );
-            while (rayQueryProceedEXT(rqInner)) {}
-            if (rayQueryGetIntersectionTypeEXT(rqInner, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                uint innerIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqInner, true);
-                if ((innerIdx & RT_ENTITY_INDEX_BIT) != 0u && ((innerIdx >> 22u) & 1u) != 0u) {
-                    vec3 coreSrgb = vec3(
-                        float(innerIdx & 0x3Fu),
-                        float((innerIdx >> 6u) & 0x3Fu),
-                        float((innerIdx >> 12u) & 0x3Fu)
-                    ) * (1.0 / 63.0);
-                    trans *= mix(vec3(1.0), coreSrgb * coreSrgb, 0.45) * 0.68;
+    vec3 originWin = (origTlas - params.tlasCamOffset.xyz) + params.voxelCamOffset.xyz;
+    float tCur = tMin;
+    uint mask = RT_MASK_ENTITY | RT_MASK_GLASS;
+    int glassHits = 0;
+    ivec3 lastGlassVoxel = ivec3(-999999);
+
+    for (int iter = 0; iter < 6; ++iter) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+            mask, origTlas, tCur, sunDir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            return true;
+        }
+        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if (sbtOffset == 0u) {
+            return false;
+        }
+        float glassT = rayQueryGetIntersectionTEXT(rq, true);
+        uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
+            vec3 srgb = vec3(
+                float(customIndex & 0x3Fu),
+                float((customIndex >> 6u) & 0x3Fu),
+                float((customIndex >> 12u) & 0x3Fu)
+            ) * (1.0 / 63.0);
+            vec3 entColLin = srgbToLinear(srgb);
+            bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
+            vec3 trans = denseCore
+                ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
+                : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
+            float tInnerMin = glassT + 0.02;
+            float tInnerMax = min(tMax, glassT + 2.2);
+            if (!denseCore && tInnerMax > tInnerMin) {
+                rayQueryEXT rqInner;
+                rayQueryInitializeEXT(
+                    rqInner, tlas,
+                    gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                    RT_MASK_GLASS, origTlas, tInnerMin, sunDir, tInnerMax
+                );
+                while (rayQueryProceedEXT(rqInner)) {}
+                if (rayQueryGetIntersectionTypeEXT(rqInner, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    uint innerIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqInner, true);
+                    if ((innerIdx & RT_ENTITY_INDEX_BIT) != 0u && ((innerIdx >> 22u) & 1u) != 0u) {
+                        vec3 coreSrgb = vec3(
+                            float(innerIdx & 0x3Fu),
+                            float((innerIdx >> 6u) & 0x3Fu),
+                            float((innerIdx >> 12u) & 0x3Fu)
+                        ) * (1.0 / 63.0);
+                        trans *= mix(vec3(1.0), srgbToLinear(coreSrgb), 0.45) * 0.68;
+                    }
                 }
             }
+            outTint *= trans;
+            glassHits = 3;
+        } else {
+            vec3 hitWin = originWin + sunDir * (glassT + 0.001);
+            if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+                ivec3 glassVoxel = ivec3(floor(hitWin));
+                if (glassVoxel != lastGlassVoxel) {
+                    ivec3 glassTc = (glassVoxel + params.voxelOriginMod.xyz) & 127;
+                    uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
+                    if (glassVtype == 7u) {
+                        vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, glassTc, 0).rgb);
+                        outTint *= mix(vec3(1.0), glassCol, 0.85);
+                        lastGlassVoxel = glassVoxel;
+                        glassHits++;
+                    }
+                }
+            } else {
+                glassHits++;
+            }
         }
-        outTint = trans;
-    } else {
-        vec3 hitWin = (origTlas - params.tlasCamOffset.xyz) + sunDir * glassT + params.voxelCamOffset.xyz;
-        if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
-            vec3 glassCol = texelFetch(
-                voxelAlbedoEmit,
-                (ivec3(floor(hitWin)) + params.voxelOriginMod.xyz) & 127,
-                0
-            ).rgb;
-            outTint = mix(vec3(1.0), glassCol, 0.85);
+        tCur = glassT + 0.01;
+        if (glassHits >= 3) {
+            if (tCur < 96.0 && rtIsEntityOccluded(origTlas, sunDir, tCur, 96.0)) {
+                return false;
+            }
+            return true;
+        }
+        if (tCur >= tMax) {
+            return true;
         }
     }
-    float tAfterGlass = glassT + 0.002;
-    if (tAfterGlass < 96.0 && rtIsEntityOccluded(origTlas, sunDir, tAfterGlass, 96.0)) {
+    if (tCur < 96.0 && rtIsEntityOccluded(origTlas, sunDir, tCur, 96.0)) {
         return false;
     }
     return true;
@@ -283,7 +314,7 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
 
     int res = max(params.renderSize.z, 1);
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float bias = max(0.00055 * (1.0 - ndotl), 0.00016);
+    float bias = max(0.00055 * (1.0 - ndotl), 0.00009);
     float refZ = ndc.z - bias;
 
     // Smooth deterministic 5x5 Tent PCF via 9 tiled 2x2 textureGather calls with analytical RPDB.
@@ -387,9 +418,9 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
                     }
                 }
             } else {
-                outColorTint = rtEvalGlassSunTint(
-                    voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0,
-                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+                outColorTint = rtEvalColoredGlassTransmittance(
+                    voxelOccupancy, voxelAlbedoEmit, rtSunOrigTlas, sunDir, 0.002, 256.0,
+                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, 0.85);
             }
         }
     } else
@@ -406,13 +437,14 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     return mix(vis, borderTarget, borderBlend);
 }
 
-vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCamRel) {
+vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCamRel, vec3 patchNormal, uint patchFlags) {
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
-    if (totalDist <= 0.25) {
+    if (totalDist <= 0.12) {
         return vec3(1.0);
     }
     vec3 rayDir = delta / totalDist;
+    bool isAreaPatch = isEmissiveAreaPatch(patchFlags);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
@@ -424,13 +456,17 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
         vec3 originCamRel = startCamRel + N * nBias + toCam * camPull;
         vec3 rayDelta = lightPosCamRel - originCamRel;
         float rayDist = length(rayDelta);
-        if (rayDist <= 0.15) {
+        if (rayDist <= 0.08) {
             return vec3(1.0);
         }
         vec3 rtDir = rayDelta / rayDist;
         vec3 originWin = originCamRel + params.voxelCamOffset.xyz;
         vec3 lightPosWin = lightPosCamRel + params.voxelCamOffset.xyz;
-        float tMax = rtClipTMaxToTargetVoxel(originWin, rtDir, lightPosWin, rayDist - 0.05);
+        // F-04: For surface-positioned area patches, stop 3.5 cm short of the sample point
+        // so opaque casings/cages/brackets inside the emitter's own voxel accurately occlude.
+        float tMax = isAreaPatch
+                ? rtClipTMaxToAreaSample(rayDist, true)
+                : rtClipTMaxToTargetVoxel(originWin, rtDir, lightPosWin, rayDist - 0.05);
         if (tMax <= tMin) {
             return vec3(1.0);
         }
@@ -440,9 +476,12 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
             rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
-    float targetDist = totalDist - 0.10;
+    float targetDist = totalDist - (isAreaPatch ? 0.04 : 0.10);
     ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));
-    ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
+    vec3 targetPosWin = lightPosCamRel
+            - (((patchFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u) ? patchNormal * 0.04 : vec3(0.0))
+            + params.voxelCamOffset.xyz;
+    ivec3 targetVoxel = ivec3(floor(targetPosWin));
 
     vec3 p = startCamRel + N * 0.08 + rayDir * 0.03 + params.voxelCamOffset.xyz;
     vec3 invDir = safeInvDir(rayDir);
@@ -496,12 +535,14 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
                     }
                 } else if (vtype == 7u) {
                     // COLORED_GLASS filters transmitted light by stained glass color.
-                    vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                    vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, texCoord, 0).rgb);
                     transmittance *= mix(vec3(1.0), glassCol, 0.82);
                     if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                         return vec3(0.0);
                     }
-                } else if (vtype == 5u) {
+                } else if (vtype == 5u || vtype == 6u) {
+                    // F-12: Intervening PARTIAL_EMISSIVE (6) blocks occlude against their packed sub-voxel AABB
+                    // for other lights (targetVoxel already returned early above).
                     float subT;
                     if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
                         return vec3(0.0);
@@ -511,8 +552,8 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
                     if (intersectSubVoxelOctants(p, rayDir, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
                         return vec3(0.0);
                     }
-                } else if (vtype != 3u && vtype != 6u) {
-                    // SOLID or intervening EMISSIVE blocks visibility (TRANSPARENT=3 and PARTIAL_EMISSIVE=6 pass through).
+                } else if (vtype != 3u) {
+                    // SOLID or intervening EMISSIVE blocks visibility (TRANSPARENT=3 passes through).
                     return vec3(0.0);
                 }
             }
@@ -528,7 +569,7 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
     return transmittance;
 }
 
-vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCamRel, bool skipEntitySelfShadow) {
+vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCamRel, bool skipEntitySelfShadow, bool allowColoredGlass) {
     vec3 delta = lightPosCamRel - startCamRel;
     float totalDist = length(delta);
     if (totalDist <= 0.25) {
@@ -553,6 +594,13 @@ vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 ligh
         }
         vec3 rtDir = rayDelta / max(rayDist, 1e-4);
         vec3 originTlas = originCamRel + params.tlasCamOffset.xyz;
+        // Fast 1-shot hardware opaque any-hit when no colored glass is nearby (or secondary shadow ray):
+        // terminates on first hit with 0 candidate iterations.
+        if (!allowColoredGlass || (rtFlags & RT_FLAG_HAS_COLORED_GLASS) == 0u) {
+            uint occMask = RT_MASK_SOLID | RT_MASK_LEAVES
+                    | ((!skipEntitySelfShadow && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
+            return rtIsOccludedOpaque(originTlas, rtDir, tMin, tMax, occMask) ? vec3(0.0) : vec3(1.0);
+        }
         // Single fused traversal: clear RT_FLAG_HAS_ENTITIES so held torches and self-lit mobs cast
         // crisp terrain/leaves/glass shadows without self-shadowing against their own ModelPart OBBs.
         uint visFlags = skipEntitySelfShadow ? (rtFlags & ~RT_FLAG_HAS_ENTITIES) : rtFlags;
@@ -561,7 +609,7 @@ vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 ligh
             visFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
-    return traceVoxelVisibility(startCamRel, N, matId, lightPosCamRel - rayDir * 0.15);
+    return traceVoxelVisibility(startCamRel, N, matId, lightPosCamRel - rayDir * 0.15, vec3(0.0), EMISSIVE_FLAG_OMNI_SMALL);
 }
 
 // Watertight voxel shadow check invoked ONLY for deep-cave pixels (skyLight==0) that still
@@ -731,13 +779,20 @@ void main() {
         bool cValid = unpackResState(cState, ivec3(0), params.lightGridCamOffset.xyz, selPosCamRel, selPower);
         float M = cColorM.w * 255.0;
         vec3 selColor = cColorM.rgb;
-        float cW = uintBitsToFloat(cStats.y);
+        float cW;
+        vec3 selNormal;
+        float selArea;
+        uint selFlags;
+        unpackRestirStatsY(cStats.y, cW, selNormal, selArea, selFlags);
 
         float sunElev = params.sunDirAndElev.w;
-        float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * step(0.15, sunElev));
+        float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * smoothstep(0.05, 0.25, sunElev));
 
         vec4 selEval = (cValid && selPower > 0.0)
-                ? evalRestirLightContribAndPdf(camRelPos, N, matId, selPosCamRel, params.lightGridCamOffset.xyz, selColor, selPower, min(min(48.0, 10.0 + selPower * 2.5), maxLightRange))
+                ? evalRestirLightContribAndPdf(
+                        camRelPos, N, matId, selPosCamRel,
+                        selNormal, selArea, selFlags,
+                        selColor, selPower, min(evalEmissiveLightRadius(selPower), maxLightRange))
                 : vec4(0.0);
         vec3 selRad = selEval.rgb;
         float selPdf = selEval.w;
@@ -769,7 +824,8 @@ void main() {
                 continue;
             }
             vec3 nbPos = reconstructCamRelPos(params.invCurrMVP, (vec2(nbPx) + 0.5) / vec2(size), nbDepth);
-            if (abs(length(nbPos) - camDist) / max(camDist, 1.0) > 0.10) {
+            float planeTol = max(0.15, camDist * 0.02);
+            if (abs(length(nbPos) - camDist) / max(camDist, 1.0) > 0.10 || abs(dot(nbPos - camRelPos, N)) >= planeTol) {
                 continue;
             }
 
@@ -778,11 +834,18 @@ void main() {
             vec3 nbPosCamRel;
             float nbPower;
             float nbM = min(nColorM.w * 255.0, 8.0);
-            float nbW = uintBitsToFloat(nStats.y);
+            float nbW;
+            vec3 nbNormal;
+            float nbArea;
+            uint nbFlags;
+            unpackRestirStatsY(nStats.y, nbW, nbNormal, nbArea, nbFlags);
 
-            if (nbM > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
-                float nbRad = min(min(48.0, 10.0 + nbPower * 2.5), maxLightRange);
-                vec4 nbEval = evalRestirLightContribAndPdf(camRelPos, N, matId, nbPosCamRel, params.lightGridCamOffset.xyz, nColorM.rgb, nbPower, nbRad);
+            if (nbM > 0.0 && nbW > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
+                float nbRad = min(evalEmissiveLightRadius(nbPower), maxLightRange);
+                vec4 nbEval = evalRestirLightContribAndPdf(
+                        camRelPos, N, matId, nbPosCamRel,
+                        nbNormal, nbArea, nbFlags,
+                        nColorM.rgb, nbPower, nbRad);
                 float pHatNb = nbEval.w;
                 float wNb = pHatNb * nbW * nbM;
                 wSum += wNb;
@@ -791,6 +854,9 @@ void main() {
                     selPosCamRel = nbPosCamRel;
                     selPower = nbPower;
                     selColor = nColorM.rgb;
+                    selNormal = nbNormal;
+                    selArea = nbArea;
+                    selFlags = nbFlags;
                     selRad = nbEval.rgb;
                     selPdf = pHatNb;
                 }
@@ -799,10 +865,10 @@ void main() {
 
         float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 32.0) : 0.0;
 
-        // 2. Final 1-ray Voxel DDA visibility to the selected emissive block (before storing reservoir history)
+        // 2. Final 1-ray Voxel DDA / exact area-patch RT visibility to the selected emissive patch
         bool selOccluded = false;
         if (finalW > 0.0 && selPower > 0.0 && selPdf > 1e-6) {
-            vec3 visRgb = traceVoxelVisibility(camRelPos, N, matId, selPosCamRel);
+            vec3 visRgb = traceVoxelVisibility(camRelPos, N, matId, selPosCamRel, selNormal, selFlags);
             blockIrradiance = selRad * (finalW * visRgb);
             blockVis = max(visRgb.r, max(visRgb.g, visRgb.b));
             if (blockVis <= 0.0) {
@@ -813,19 +879,26 @@ void main() {
 
         uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
         imageStore(outResStateCurr, px, selOccluded ? uvec4(0u) : packResState(selPosCamRel, selPower, params.lightGridCamOffset.xyz));
-        imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, floatBitsToUint(finalW), 0u, 0u));
+        imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, packRestirStatsY(finalW, selNormal, selArea, selFlags), 0u, 0u));
     } else {
         imageStore(outResStateCurr, px, uvec4(0u));
         imageStore(outResStatsCurr, px, uvec4(0u));
     }
 
     // 2b. Dynamic entity lights (held torches/lanterns, burning mobs, Blazes, fireballs, dropped items)
+    // Cap shadowed dynamic light cost to <= 1 ray/px via luminance-weighted RIS (denoised by SVGF).
     vec3 V = -camRelPos / max(camDist, 1e-4);
     float NdotV = max(dot(N, V), 1e-4);
     if (dynCnt > 0u) {
         uint maxShadowDyn = min(dynLights.meta.y, 2u);
-        uint shadowRaysUsed = 0u;
         uint mask = sTileDynMask;
+        uint dynShadowCandCount = 0u;
+        vec3 selDynCand = vec3(0.0);
+        vec3 selDynPos = vec3(0.0);
+        bool selDynSkipEnt = false;
+        float selDynW = 0.0;
+        float dynWSum = 0.0;
+        uint dynRng = 0u;
         while (mask != 0u) {
             uint i = uint(findLSB(mask));
             mask &= mask - 1u;
@@ -848,13 +921,32 @@ void main() {
                 ndotl *= evalBurleyDiffuseFactor(NdotV, clamp(max(dot(N, L), 0.05), 0.0, 1.0), LdotH, 0.78);
             }
             vec3 cand = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
-            if (dl.fogAndFlags.z > 0.5 && shadowRaysUsed < maxShadowDyn && dot(cand, vec3(0.3, 0.6, 0.1)) > 0.004) {
-                shadowRaysUsed++;
+            float candLum = dot(cand, vec3(0.2126, 0.7152, 0.0722));
+            if (dl.fogAndFlags.z > 0.5 && maxShadowDyn > 0u && candLum > 0.004) {
                 uint dlFlags = uint(dl.fogAndFlags.w + 0.5);
                 bool skipEntitySelfShadow = (dlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
-                cand *= traceDynamicLightVisibility(camRelPos, N, matId, dl.posCamRelAndRadius.xyz, skipEntitySelfShadow);
+                dynWSum += candLum;
+                if (dynShadowCandCount == 0u) {
+                    selDynCand = cand;
+                    selDynPos = dl.posCamRelAndRadius.xyz;
+                    selDynSkipEnt = skipEntitySelfShadow;
+                    selDynW = candLum;
+                    dynRng = hashUint(uint(px.x) * 4099u ^ uint(px.y) * 9103u ^ uint(params.voxelOriginMod.w) * 16381u ^ 0x27d4eb2du);
+                } else if (nextRand(dynRng) * dynWSum < candLum) {
+                    selDynCand = cand;
+                    selDynPos = dl.posCamRelAndRadius.xyz;
+                    selDynSkipEnt = skipEntitySelfShadow;
+                    selDynW = candLum;
+                }
+                dynShadowCandCount++;
+            } else {
+                blockIrradiance += cand;
             }
-            blockIrradiance += cand;
+        }
+        if (dynShadowCandCount > 0u) {
+            vec3 dynVis = traceDynamicLightVisibility(camRelPos, N, matId, selDynPos, selDynSkipEnt, dynShadowCandCount == 1u);
+            float risScale = (dynShadowCandCount == 1u) ? 1.0 : min(dynWSum / max(selDynW, 1e-6), 16.0);
+            blockIrradiance += selDynCand * (risScale * dynVis);
         }
     }
 
@@ -932,7 +1024,8 @@ void main() {
         // Skip on entities (matId 8u/9u): sunIrradiance bypasses SVGF, so temporally jittered 1-spp contact
         // shadows flicker on moving limbs/feet, while terrain pixels (matId == 1u) still receive crisp foot shadows.
         if (sunVis > 0.01 && camDist < 24.0 && matId != 2u && matId != 5u && !isEntityMat(matId) && sunNdotL > 0.05) {
-            float contactJitter = ignHash(vec2(px) + vec2(float(params.voxelOriginMod.w & 7) * 5.588238));
+            // Deterministic spatial dither (no frame-varying offset) because sunIrradiance bypasses SVGF.
+            float contactJitter = ignHash(vec2(px));
             float minDiff = max(0.015, camDist * 0.0015);
             vec3 cStart = camRelPos + N * minDiff;
             float distFade = 1.0 - smoothstep(16.0, 24.0, camDist);
@@ -985,18 +1078,8 @@ void main() {
         sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * altSpectralFilter * (params.sunColorAndIntensity.w * sunTerm * sunVis);
     }
 
-    if (matId == 9u) {
-        // Metallic entity (armor, Iron Golem, Minecart): physically-based metallic diffuse attenuation
-        // (metallic = 0.75) keeping readable textures while specular reflections carry metallic energy.
-        const float entityMetallic = 0.75;
-        blockIrradiance *= (1.0 - entityMetallic);
-        sunIrradiance *= (1.0 - entityMetallic);
-    }
-
-    blockIrradiance = sanitizeRgb(blockIrradiance, 65000.0);
-    sunIrradiance = sanitizeRgb(sunIrradiance, 65000.0);
-
-    imageStore(outBlockIrradiance, px, vec4(blockIrradiance, blockVis));
-    imageStore(outSunIrradiance, px, vec4(sunIrradiance, sunVis));
+    // B10G11R11_UFLOAT: sanitize NaN/Inf/negatives and clamp below the 10-bit B max finite (64512).
+    imageStore(outBlockIrradiance, px, vec4(sanitizeRgb(blockIrradiance, B10G11R11_MAX_SAFE), blockVis));
+    imageStore(outSunIrradiance, px, vec4(sanitizeRgb(sunIrradiance, B10G11R11_MAX_SAFE), sunVis));
     imageStore(outPrevDistHistory, px, vec4(camDist, 0.0, 0.0, 0.0));
 }

@@ -24,6 +24,7 @@ import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.client.renderer.item.ItemStackRenderState;
 import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.core.Direction;
 import net.vulkanmod.render.chunk.build.frapi.helper.NormalHelper;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
@@ -82,10 +83,41 @@ public abstract class MutableQuadViewImpl extends QuadViewImpl implements QuadEm
 		return true;
 	};
 
+	/** MC 1.21.11 per-quad lightEmission (0..15) preserved from BakedQuad for hybrid emissive extraction (F-07). */
+	private int quadLightEmission = 0;
+	/** Source sprite captured from BakedQuad for zero-alloc per-quad emissive sub-rect extraction. */
+	private @Nullable TextureAtlasSprite quadSprite = null;
+
 	public final void clear() {
 		System.arraycopy(DEFAULT_QUAD_DATA, 0, data, baseIndex, EncodingFormat.TOTAL_STRIDE);
 		isGeometryInvalid = true;
 		nominalFace = null;
+		quadLightEmission = 0;
+		quadSprite = null;
+	}
+
+	/** Returns the MC 1.21.11 per-quad {@code BakedQuad.lightEmission()} level in {@code [0..15]}. */
+	public final int quadLightEmission() {
+		return quadLightEmission;
+	}
+
+	/** Sets the per-quad light emission level in {@code [0..15]} (clamped). */
+	public final MutableQuadViewImpl quadLightEmission(int emission) {
+		this.quadLightEmission = Math.clamp(emission, 0, 15);
+		return this;
+	}
+
+	/**
+	 * Returns effective per-quad emission level in {@code [0..15]} combining FRAPI {@link #emissive()}
+	 * ({@code 15}) and MC 1.21.11 {@code BakedQuad.lightEmission()} ({@code 0..15}).
+	 */
+	public final int effectiveQuadLightEmission() {
+		return emissive() ? 15 : quadLightEmission;
+	}
+
+	/** Returns the {@link TextureAtlasSprite} captured in {@link #fromBakedQuad(BakedQuad)}, or {@code null}. */
+	public final @Nullable TextureAtlasSprite quadSprite() {
+		return quadSprite;
 	}
 
 	@Override
@@ -228,6 +260,14 @@ public abstract class MutableQuadViewImpl extends QuadViewImpl implements QuadEm
 			faceNormal.set(q.faceNormal);
 		}
 
+		if (quad instanceof MutableQuadViewImpl mutable) {
+			quadLightEmission = mutable.quadLightEmission;
+			quadSprite = mutable.quadSprite;
+		} else {
+			quadLightEmission = q.emissive() ? 15 : 0;
+			quadSprite = null;
+		}
+
 		return this;
 	}
 
@@ -249,7 +289,9 @@ public abstract class MutableQuadViewImpl extends QuadViewImpl implements QuadEm
 		uv(2, UVPair.unpackU(packedUV2), UVPair.unpackV(packedUV2));
 		uv(3, UVPair.unpackU(packedUV3), UVPair.unpackV(packedUV3));
 
-		int lightEmission = quad.lightEmission();
+		int lightEmission = Math.clamp(quad.lightEmission(), 0, 15);
+		this.quadLightEmission = lightEmission;
+		this.quadSprite = quad.sprite();
 		int lightmap = HybridConfig.ENABLED
 				? LightTexture.pack(lightEmission, 0)
 				: LightTexture.pack(lightEmission, lightEmission);

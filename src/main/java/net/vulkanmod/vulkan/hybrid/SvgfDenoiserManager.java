@@ -21,12 +21,12 @@ import static org.lwjgl.vulkan.VK10.*;
  * ({@code directIrradiance + jointUpsampled(giDiffuseHalf)}):
  * <ol>
  *     <li>{@code svgf_temporal.comp}: joint depth/normal bilateral upsample + temporal reprojection + moments/variance</li>
- *     <li>3x {@code svgf_atrous.comp} iterations ({@code stepSize = 1, 2, 5})</li>
+ *     <li>3x {@code svgf_atrous.comp} iterations ({@code stepSize = 1, 2, 4})</li>
  * </ol>
  */
 public class SvgfDenoiserManager {
 
-    private static final int[] ATROUS_STEPS = {1, 2, 5};
+    private static final int[] ATROUS_STEPS = {1, 2, 4};
     // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111] + vec4 jitterDelta [112..127]
     public static final int PARAMS_BYTES = 128;
 
@@ -35,7 +35,7 @@ public class SvgfDenoiserManager {
 
     private final VulkanImage[] history = new VulkanImage[2];
     private final VulkanImage[] moments = new VulkanImage[2];
-    private final VulkanImage[] atrous = new VulkanImage[2];
+    private VulkanImage atrous;
 
     private PerFrameParamBuffer temporalParamsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
@@ -54,7 +54,6 @@ public class SvgfDenoiserManager {
     private ImageDescriptor tMomPrevDesc;
     private ImageDescriptor tOutHistCurrDesc;
     private ImageDescriptor tOutMomCurrDesc;
-    private ImageDescriptor tOutAtrousInitDesc;
 
     private ComputePipeline atrousPipeline;
     private ImageDescriptor aNormalDesc;
@@ -63,7 +62,7 @@ public class SvgfDenoiserManager {
     private ImageDescriptor aOutAtrousDesc;
 
     private final VulkanImage[] temporalReadBatch = new VulkanImage[2];
-    private final VulkanImage[] temporalWriteBatch = new VulkanImage[3];
+    private final VulkanImage[] temporalWriteBatch = new VulkanImage[2];
     private final VulkanImage[] atrousReadBatch = new VulkanImage[1];
     private final VulkanImage[] atrousWriteBatch = new VulkanImage[1];
     private final VulkanImage[] finalReadBatch = new VulkanImage[1];
@@ -85,8 +84,8 @@ public class SvgfDenoiserManager {
         for (int i = 0; i < 2; i++) {
             this.history[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
             this.moments[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfMoments_" + i, this.width, this.height, VK_FORMAT_R32G32_SFLOAT, false, true);
-            this.atrous[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfAtrous_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         }
+        this.atrous = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfAtrous_0", this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.histPing = 0;
         this.hasHistory = false;
     }
@@ -109,7 +108,6 @@ public class SvgfDenoiserManager {
         this.tMomPrevDesc = new ImageDescriptor(10, "sampler2D", "svgfMomentsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tOutHistCurrDesc = new ImageDescriptor(11, "image2D", "outHistoryCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.tOutMomCurrDesc = new ImageDescriptor(12, "image2D", "outMomentsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.tOutAtrousInitDesc = new ImageDescriptor(13, "image2D", "outAtrousInit", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
         this.temporalPipeline = ComputePipeline.builder("svgf_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_temporal.comp")
@@ -126,7 +124,6 @@ public class SvgfDenoiserManager {
                 .addImageDescriptor(this.tMomPrevDesc)
                 .addImageDescriptor(this.tOutHistCurrDesc)
                 .addImageDescriptor(this.tOutMomCurrDesc)
-                .addImageDescriptor(this.tOutAtrousInitDesc)
                 .build();
 
         this.aNormalDesc = new ImageDescriptor(0, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -206,11 +203,11 @@ public class SvgfDenoiserManager {
 
         try (MemoryStack stack = stackPush()) {
             // 1. Temporal accumulation & joint bilateral GI upsample
+            // Writes accumIrrad+variance into histCurr and moments+historyLen into momCurr (no duplicate outAtrousInit).
             this.temporalReadBatch[0] = histPrev;
             this.temporalReadBatch[1] = momPrev;
             this.temporalWriteBatch[0] = histCurr;
             this.temporalWriteBatch[1] = momCurr;
-            this.temporalWriteBatch[2] = this.atrous[0];
             VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
 
             this.tParamsDesc.setBuffer(paramsBuf);
@@ -226,17 +223,26 @@ public class SvgfDenoiserManager {
             this.tMomPrevDesc.setImage(momPrev);
             this.tOutHistCurrDesc.setImage(histCurr);
             this.tOutMomCurrDesc.setImage(momCurr);
-            this.tOutAtrousInitDesc.setImage(this.atrous[0]);
 
             this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
-            // 2. 3x A-Trous edge-stopping iterations (step = 1, 2, 5):
-            // atrous[0] -> atrous[1] -> atrous[0] -> atrous[1]
-            // (histCurr and momCurr are only read next frame; their GENERAL->SHADER_READ_ONLY
-            // transition happens at the start of next frame's render without stalling A-Trous.)
+            // 2. 3x A-Trous edge-stopping iterations (step = 1, 2, 4) without atrous[1]:
+            //   Pass 0 (step=1): histCurr  -> atrous     (histCurr stays untouched & SHADER_READ_ONLY for next frame's histPrev)
+            //   Pass 1 (step=2): atrous    -> histPrev   (histPrev is dead after svgf_temporal)
+            //   Pass 2 (step=4): histPrev  -> atrous     (final denoised output in constant this.atrous)
             for (int s = 0; s < ATROUS_STEPS.length; s++) {
-                VulkanImage src = this.atrous[s & 1];
-                VulkanImage dst = this.atrous[1 - (s & 1)];
+                VulkanImage src;
+                VulkanImage dst;
+                if (s == 0) {
+                    src = histCurr;
+                    dst = this.atrous;
+                } else if (s == 1) {
+                    src = this.atrous;
+                    dst = histPrev;
+                } else {
+                    src = histPrev;
+                    dst = this.atrous;
+                }
 
                 this.atrousReadBatch[0] = src;
                 this.atrousWriteBatch[0] = dst;
@@ -253,8 +259,8 @@ public class SvgfDenoiserManager {
                 this.atrousPipeline.dispatch(cmd, gx, gy, 1);
             }
 
-            // Final output lives in atrous[(ATROUS_STEPS.length) & 1]
-            this.finalReadBatch[0] = getDenoisedIrradiance();
+            // Final denoised output always lives in this.atrous (zero descriptor churn downstream).
+            this.finalReadBatch[0] = this.atrous;
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         }
 
@@ -293,8 +299,8 @@ public class SvgfDenoiserManager {
         for (int i = 0; i < 2; i++) {
             this.history[i] = HybridResourceUtil.freeImage(this.history[i]);
             this.moments[i] = HybridResourceUtil.freeImage(this.moments[i]);
-            this.atrous[i] = HybridResourceUtil.freeImage(this.atrous[i]);
         }
+        this.atrous = HybridResourceUtil.freeImage(this.atrous);
     }
 
     private void freeParamsBuffers() {
@@ -312,6 +318,6 @@ public class SvgfDenoiserManager {
     }
 
     public VulkanImage getDenoisedIrradiance() {
-        return this.atrous[ATROUS_STEPS.length & 1];
+        return this.atrous;
     }
 }

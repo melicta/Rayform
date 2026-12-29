@@ -133,6 +133,17 @@ public class Renderer {
     private boolean hybridWorldPassActive = false;
     private boolean hybridHandPassActive = false;
     private boolean dynamicRenderingActive = false;
+    private DynamicRenderScope activeDynamicScope;
+
+    /**
+     * Zero-allocation lifecycle hook for direct {@code vkCmdBeginRenderingKHR} passes
+     * (e.g. {@code ForwardEntityPassManager}) so {@link #flushCmds()} and {@link #endRenderPass}
+     * can cleanly suspend and resume dynamic rendering across mid-pass command buffer flushes.
+     */
+    public interface DynamicRenderScope {
+        void suspend(VkCommandBuffer cmd);
+        void resume(VkCommandBuffer cmd);
+    }
 
     private final List<Runnable> onResizeCallbacks = new ObjectArrayList<>();
 
@@ -324,7 +335,8 @@ public class Renderer {
                 long fenceStartNs = System.nanoTime();
                 CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.FENCE_WAIT);
                 try {
-                    vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                    int fenceRes = vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+                    Vulkan.checkFenceResult(fenceRes, "Renderer.beginFrame.vkWaitForFences");
                 } finally {
                     CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.FENCE_WAIT);
                 }
@@ -384,6 +396,8 @@ public class Renderer {
 
                 if (vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
                     swapChainUpdate = true;
+                } else if (vkResult == VK_ERROR_DEVICE_LOST) {
+                    Vulkan.handleDeviceLost("Renderer.beginFrame.vkAcquireNextImageKHR", vkResult);
                 } else if (vkResult != VK_SUCCESS) {
                     throw new RuntimeException("Cannot acquire next swap chain image: %s".formatted(VkResult.decode(vkResult)));
                 }
@@ -502,6 +516,7 @@ public class Renderer {
         recordingCmds = false;
         this.boundRenderPass = null;
         this.boundFramebuffer = null;
+        this.activeDynamicScope = null;
         this.dynamicRenderingActive = false;
 
         p.pop();
@@ -552,6 +567,9 @@ public class Renderer {
 
             if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
                 vkResetFences(device, inFlightFences.get(currentFrame));
+                if (vkResult == VK_ERROR_DEVICE_LOST) {
+                    Vulkan.handleDeviceLost("Renderer.submitFrame.vkQueueSubmit", vkResult);
+                }
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
             }
 
@@ -581,6 +599,8 @@ public class Renderer {
                     if (vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR || swapChainUpdate) {
                         swapChainUpdate = true;
                         return;
+                    } else if (vkResult == VK_ERROR_DEVICE_LOST) {
+                        Vulkan.handleDeviceLost("Renderer.submitFrame.vkQueuePresentKHR", vkResult);
                     } else if (vkResult != VK_SUCCESS) {
                         throw new RuntimeException("Failed to present rendered frame: %s".formatted(VkResult.decode(vkResult)));
                     }
@@ -608,6 +628,7 @@ public class Renderer {
         MrtGbuffer prevMrtGbuffer = this.activeMrtGbuffer;
         boolean wasHybridWorldPassActive = this.hybridWorldPassActive;
         boolean wasHybridHandPassActive = this.hybridHandPassActive;
+        DynamicRenderScope prevDynamicScope = this.activeDynamicScope;
         int prevTargetSignature = this.activeTargetSignature;
         RenderPass prevRenderPass = this.boundRenderPass;
         Framebuffer prevFramebuffer = this.boundFramebuffer;
@@ -656,6 +677,9 @@ public class Renderer {
 
             vkResetFences(device, inFlightFences.get(currentFrame));
             if ((vkResult = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), submitInfo, inFlightFences.get(currentFrame))) != VK_SUCCESS) {
+                if (vkResult == VK_ERROR_DEVICE_LOST) {
+                    Vulkan.handleDeviceLost("Renderer.flushCmds.vkQueueSubmit", vkResult);
+                }
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
             }
             if (waitAcquire) {
@@ -664,7 +688,8 @@ public class Renderer {
 
             Synchronization.INSTANCE.scheduleCbReset();
 
-            vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+            int fenceRes = vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+            Vulkan.checkFenceResult(fenceRes, "Renderer.flushCmds.vkWaitForFences");
 
             // Re-open the command buffer without resetting GpuPassProfiler's query slice
             // so pre-flush and post-flush timestamps remain coherent across the frame.
@@ -687,7 +712,13 @@ public class Renderer {
 
             // Restore the previous target with LOAD_OP_LOAD rather than wiping it with mainRenderPass.
             this.hybridWorldPassActive = wasHybridWorldPassActive;
-            if (wasHybridHandPassActive && this.hybridWorldRenderer != null) {
+            if (prevDynamicScope != null) {
+                this.activeDynamicScope = prevDynamicScope;
+                this.dynamicRenderingActive = true;
+                this.activeTargetSignature = prevTargetSignature;
+                this.boundFramebuffer = prevFramebuffer;
+                prevDynamicScope.resume(currentCmdBuffer);
+            } else if (wasHybridHandPassActive && this.hybridWorldRenderer != null) {
                 this.hybridWorldRenderer.resumeNativeHandPass(currentCmdBuffer, this);
             } else if (wasMrtBound && prevMrtGbuffer != null) {
                 this.beginMrtRenderPass(prevMrtGbuffer, false);
@@ -735,6 +766,19 @@ public class Renderer {
 
     public void endRenderPass(VkCommandBuffer commandBuffer) {
         if (!recordingCmds) {
+            return;
+        }
+
+        if (this.activeDynamicScope != null) {
+            DynamicRenderScope scope = this.activeDynamicScope;
+            try {
+                scope.suspend(commandBuffer);
+            } finally {
+                this.activeDynamicScope = null;
+                this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
+                this.boundFramebuffer = null;
+                this.dynamicRenderingActive = false;
+            }
             return;
         }
 
@@ -837,6 +881,19 @@ public class Renderer {
     }
 
     public void endMrtPass(VkCommandBuffer commandBuffer) {
+        if (this.activeDynamicScope != null) {
+            DynamicRenderScope scope = this.activeDynamicScope;
+            try {
+                scope.suspend(commandBuffer);
+            } finally {
+                this.activeDynamicScope = null;
+                this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
+                this.boundFramebuffer = null;
+                this.dynamicRenderingActive = false;
+            }
+            return;
+        }
+
         if (this.hybridHandPassActive) {
             if (this.hybridWorldRenderer != null) {
                 this.hybridWorldRenderer.endHandPassIfOpen(commandBuffer);
@@ -896,6 +953,19 @@ public class Renderer {
         this.dynamicRenderingActive = active;
     }
 
+    /** Registers an active direct dynamic-rendering scope so {@link #flushCmds()} can suspend/resume it. */
+    public void beginDynamicRenderScope(DynamicRenderScope scope) {
+        this.activeDynamicScope = scope;
+        this.dynamicRenderingActive = (scope != null);
+    }
+
+    /** Unregisters the active dynamic-rendering scope (only clears if {@code scope} matches). */
+    public void endDynamicRenderScope(DynamicRenderScope scope) {
+        if (this.activeDynamicScope == scope) {
+            this.activeDynamicScope = null;
+        }
+    }
+
     public void scheduleHybridToggle(boolean enabled) {
         this.pendingHybridEnabled = enabled;
         this.pendingHybridToggle = true;
@@ -936,6 +1006,8 @@ public class Renderer {
         mrtBound = false;
         hybridWorldPassActive = false;
         hybridHandPassActive = false;
+        activeDynamicScope = null;
+        dynamicRenderingActive = false;
 
         if (!targetEnabled) {
             HybridConfig.ENABLED = false;
@@ -1002,6 +1074,9 @@ public class Renderer {
                 if (res == VK_SUCCESS) {
                     markSlotFenceCompleted(i);
                     return true;
+                }
+                if (res == VK_ERROR_DEVICE_LOST) {
+                    Vulkan.handleDeviceLost("Renderer.awaitFrameSerial.vkWaitForFences", res);
                 }
                 return false;
             }
@@ -1181,8 +1256,10 @@ public class Renderer {
                                             .pWaitSemaphores(stack.longs(imageAvailableSemaphores.get(currentFrame)))
                                             .pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT));
 
-            vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), info, inFlightFences.get(currentFrame));
-            vkWaitForFences(device, inFlightFences.get(currentFrame), true, -1);
+            int submitRes = vkQueueSubmit(DeviceManager.getGraphicsQueue().vkQueue(), info, inFlightFences.get(currentFrame));
+            Vulkan.checkResult(submitRes, "Renderer.waitForSwapChain.vkQueueSubmit");
+            int waitRes = vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+            Vulkan.checkFenceResult(waitRes, "Renderer.waitForSwapChain.vkWaitForFences");
         }
     }
 

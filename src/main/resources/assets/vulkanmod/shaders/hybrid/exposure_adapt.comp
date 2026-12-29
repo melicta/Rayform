@@ -1,14 +1,16 @@
 #version 450
+#extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer ExposureParams {
-    ivec4 displayAndRenderSize; // xy = displaySize, zw = renderSize
-    vec4 exposureParams;        // x = sunElevation, y = instantReset, z = baseExposure, w = emaAlpha
-    ivec4 swapchainFlags;       // x = isSrgbSwapchain, y = hasSkyLight, z = dimMode (0=OW, 1=Nether, 2=End), w = stormByte (bits 0..7) | eyeSkyByte (bits 8..15)
+    HYBRID_UPSCALER_PARAMS_FIELDS
 } params;
 
+// Bound to area-averaged linear bloomMip2 by PostProcessManager for full-frame coverage without point-tap aliasing.
 layout (binding = 1) uniform sampler2D inUpscaledHdr;
 layout (binding = 2, std430) buffer ExposureState {
     vec4 state; // x = adaptedExposure, y = sceneLum, z = initialized, w = maxExp
@@ -22,19 +24,25 @@ shared float sAnchorLog;
 void main() {
     uint idx = gl_LocalInvocationIndex;
     vec2 baseUV = vec2(gl_LocalInvocationID.xy) / 16.0;
-    const vec2 subOffsets[4] = vec2[4](
-        vec2(0.25, 0.25) / 16.0,
-        vec2(0.75, 0.25) / 16.0,
-        vec2(0.25, 0.75) / 16.0,
-        vec2(0.75, 0.75) / 16.0
+    // 4x2 sub-taps per thread -> 64x32 = 2048 bilinear taps across linear bloomMip2
+    // (100% overlapping area coverage of the entire display frame, zero point-tap pumping).
+    const vec2 subOffsets[8] = vec2[8](
+        vec2(0.125, 0.25) / 16.0,
+        vec2(0.375, 0.25) / 16.0,
+        vec2(0.625, 0.25) / 16.0,
+        vec2(0.875, 0.25) / 16.0,
+        vec2(0.125, 0.75) / 16.0,
+        vec2(0.375, 0.75) / 16.0,
+        vec2(0.625, 0.75) / 16.0,
+        vec2(0.875, 0.75) / 16.0
     );
 
-    float tapLog[4];
-    float tapW[4];
+    float tapLog[8];
+    float tapW[8];
     float logSum = 0.0;
     float linSum = 0.0;
     float wLocal = 0.0;
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < 8; ++s) {
         vec2 uv = baseUV + subOffsets[s];
         vec3 hdr = texture(inUpscaledHdr, uv).rgb;
         hdr = vec3(
@@ -48,13 +56,13 @@ void main() {
         tapLog[s] = lg;
         tapW[s] = w;
         logSum += lg * w;
-        linSum += min(lum, 8.0) * w;
+        linSum += min(lum, 16.0) * w;
         wLocal += w;
     }
 
-    float myLog = logSum * 0.25;
-    float myLin = linSum * 0.25;
-    float myW   = wLocal * 0.25;
+    float myLog = logSum * 0.125;
+    float myLin = linSum * 0.125;
+    float myW   = wLocal * 0.125;
 
     float sgLog = subgroupAdd(myLog);
     float sgLin = subgroupAdd(myLin);
@@ -88,10 +96,10 @@ void main() {
     float minLog = anchorLog - 4.158883; // -6.0 * ln(2)
     float maxLog = anchorLog + 1.386294; // +2.0 * ln(2)
     float clampedLogSum = 0.0;
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < 8; ++s) {
         clampedLogSum += clamp(tapLog[s], minLog, maxLog) * tapW[s];
     }
-    float sgClampedLog = subgroupAdd(clampedLogSum * 0.25);
+    float sgClampedLog = subgroupAdd(clampedLogSum * 0.125);
     if (subgroupElect() && gl_SubgroupID < 64u) {
         sLogLum[gl_SubgroupID] = sgClampedLog;
     }
@@ -108,15 +116,9 @@ void main() {
         float arithAvgLum = totalLin / wSum;
         float sceneLum = mix(geomAvgLum, arithAvgLum, 0.25);
 
-        bool hasSkyLight = (params.swapchainFlags.y != 0);
         int dimMode = params.swapchainFlags.z;
-        float storm = float(params.swapchainFlags.w & 255) * (1.0 / 255.0);
-        float eyeSky = float((params.swapchainFlags.w >> 8) & 255) * (1.0 / 255.0);
-        float outdoorW = smoothstep(0.08, 0.45, eyeSky);
-        float isDay = hasSkyLight ? smoothstep(-0.04, 0.12, params.exposureParams.x) : 0.0;
-        float nightMax = mix(1.75, mix(0.90, 0.82, storm), outdoorW);
-        float maxExp = mix(nightMax, mix(2.35, 1.48, storm), isDay);
-        float darkTarget = mix(0.92, 0.80, (1.0 - isDay) * outdoorW);
+        float maxExp = 2.35;
+        float darkTarget = 0.95;
         if (dimMode == 1) {
             maxExp = 1.65;
             darkTarget = 1.15;
@@ -124,16 +126,17 @@ void main() {
             maxExp = 1.80;
             darkTarget = 1.25;
         }
-        // Only suppress adaptation in truly pitch-black sealed underground voids (not sunlit/lit caves 12m back)
+        // Only suppress adaptation in truly pitch-black sealed underground voids (not moonlit/lit scenes)
         float darkFactor = smoothstep(0.0002, 0.0012, arithAvgLum);
-        float desired = clamp(pow(0.145 / max(sceneLum, 0.03), 0.68), 0.55, maxExp);
+        // Physical EV100 / 18% middle-gray metering (allows down to 0.15 in bright sun/snow and up to maxExp at night)
+        float desired = clamp(0.18 / max(sceneLum, 0.015), 0.15, maxExp);
         float targetExp = mix(darkTarget, desired, darkFactor);
 
         bool instant = (exposureOut.state.z < 0.5) || (params.exposureParams.y > 0.5);
         float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.005, 1.0);
         float rawPrev = exposureOut.state.x;
         bool prevValid = (exposureOut.state.z >= 0.5) && !isnan(rawPrev) && !isinf(rawPrev);
-        float prevExp = prevValid ? clamp(rawPrev, 0.50, 2.35) : targetExp;
+        float prevExp = prevValid ? clamp(rawPrev, 0.15, 2.35) : targetExp;
         float newExp = mix(prevExp, targetExp, alpha);
         if (isnan(newExp) || isinf(newExp)) {
             newExp = targetExp;

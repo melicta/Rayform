@@ -4,12 +4,12 @@
 
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
+#include "hybrid/params.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer PrefilterParams {
-    ivec4 renderAndGiSize; // xy = renderSize, zw = giSize
-    ivec4 flags;           // z = frameCounter
+    HYBRID_GI_PREFILTER_PARAMS_FIELDS
 } params;
 
 layout (binding = 1) uniform sampler2D gDepth;
@@ -67,7 +67,7 @@ void main() {
                 sLinDepth[idx] = max(1.0 - d, 1e-5);
                 sMat[idx] = matClassOf(unpackMatId(nm.a));
                 vec3 radRaw = texelFetch(inGiDiffuseHalf, p, 0).rgb;
-                sRad[idx] = f16vec3(sanitizeRgb(radRaw, 65504.0));
+                sRad[idx] = f16vec3(sanitizeRgb(radRaw, B10G11R11_MAX_SAFE));
             }
         }
     }
@@ -90,33 +90,109 @@ void main() {
     f16vec3 centerN = sNorm[cIdx];
     uint centerMatClass = sMat[cIdx];
 
-    // Local 3x3 cross reference mean for 1-spp sun-bounce firefly suppression before 5x5 blur
-    // (stops single bright spikes from smearing into 10x10 full-res blotches that fool SVGF variance).
-    vec3 refSum = vec3(sRad[cIdx]);
-    float refCnt = 1.0;
-    const ivec2 REF_OFF[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    float refDepthTol = linCenter * 0.18;
-    for (int i = 0; i < 4; ++i) {
-        int rIdx = (cy + REF_OFF[i].y) * 12 + (cx + REF_OFF[i].x);
-        if (sLinDepth[rIdx] >= 0.0 && sMat[rIdx] == centerMatClass
-                && abs(sLinDepth[rIdx] - linCenter) <= refDepthTol
-                && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
-            refSum += vec3(sRad[rIdx]);
-            refCnt += 1.0;
+    // Projective screen-space depth-plane gradient on 1/z (linDepth = 1 - d = zNear / z is
+    // strictly affine on flat sloped planes). Min-abs one-sided derivatives avoid bridging across
+    // silhouette discontinuities while keeping distant sloped terrain smooth.
+    float gradX = 0.0;
+    {
+        int idxL = cIdx - 1;
+        int idxR = cIdx + 1;
+        float maxStep = linCenter * 0.35;
+        bool okL = (sLinDepth[idxL] >= 0.0 && sMat[idxL] == centerMatClass
+                && dot(centerN, sNorm[idxL]) >= 0.85hf && abs(sLinDepth[idxL] - linCenter) <= maxStep);
+        bool okR = (sLinDepth[idxR] >= 0.0 && sMat[idxR] == centerMatClass
+                && dot(centerN, sNorm[idxR]) >= 0.85hf && abs(sLinDepth[idxR] - linCenter) <= maxStep);
+        if (okL && okR) {
+            float dL = linCenter - sLinDepth[idxL];
+            float dR = sLinDepth[idxR] - linCenter;
+            gradX = (abs(dL) < abs(dR)) ? dL : dR;
+        } else if (okL) {
+            gradX = linCenter - sLinDepth[idxL];
+        } else if (okR) {
+            gradX = sLinDepth[idxR] - linCenter;
+        }
+        gradX = clamp(gradX, -linCenter * 0.25, linCenter * 0.25);
+    }
+    float gradY = 0.0;
+    {
+        int idxU = cIdx - 12;
+        int idxD = cIdx + 12;
+        float maxStep = linCenter * 0.35;
+        bool okU = (sLinDepth[idxU] >= 0.0 && sMat[idxU] == centerMatClass
+                && dot(centerN, sNorm[idxU]) >= 0.85hf && abs(sLinDepth[idxU] - linCenter) <= maxStep);
+        bool okD = (sLinDepth[idxD] >= 0.0 && sMat[idxD] == centerMatClass
+                && dot(centerN, sNorm[idxD]) >= 0.85hf && abs(sLinDepth[idxD] - linCenter) <= maxStep);
+        if (okU && okD) {
+            float dU = linCenter - sLinDepth[idxU];
+            float dD = sLinDepth[idxD] - linCenter;
+            gradY = (abs(dU) < abs(dD)) ? dU : dD;
+        } else if (okU) {
+            gradY = linCenter - sLinDepth[idxU];
+        } else if (okD) {
+            gradY = sLinDepth[idxD] - linCenter;
+        }
+        gradY = clamp(gradY, -linCenter * 0.25, linCenter * 0.25);
+    }
+    float slopeFactor = clamp(1.0 + (abs(gradX) + abs(gradY)) / max(linCenter * 0.06, 1e-6), 1.0, 4.0);
+
+    // Neighbor-only 3x3 (excluding center!) firefly rejection statistics (FP32 to avoid sq overflow).
+    // Trims the single highest neighbor when >= 3 valid neighbors exist so a neighboring firefly cannot
+    // inflate maxTapLum and smear itself into a +-shaped 6x6 blotch.
+    const f16vec3 LUMA_W_H = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
+    const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
+    float refDepthTol = linCenter * 0.18 * slopeFactor;
+    float nbLumSum = 0.0;
+    float nbLumSqSum = 0.0;
+    float nbLumMax = 0.0;
+    float nbCnt = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        int row = (cy + dy) * 12 + cx;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            int rIdx = row + dx;
+            float rDepth = sLinDepth[rIdx];
+            if (rDepth >= 0.0 && sMat[rIdx] == centerMatClass
+                    && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
+                float predDepth = linCenter + float(dx) * gradX + float(dy) * gradY;
+                if (abs(rDepth - predDepth) <= refDepthTol) {
+                    float nLum = max(dot(vec3(sRad[rIdx]), LUMA_W), 0.0);
+                    nbLumSum += nLum;
+                    nbLumSqSum += nLum * nLum;
+                    nbLumMax = max(nbLumMax, nLum);
+                    nbCnt += 1.0;
+                }
+            }
         }
     }
-    const f16vec3 LUMA_W_H = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
-    vec3 localRef = refSum / refCnt;
-    float16_t maxTapLumH = float16_t(min(dot(localRef, vec3(0.2126, 0.7152, 0.0722)) * 3.0 + 0.45, 65504.0));
+
+    float maxTapLum = B10G11R11_MAX_SAFE;
+    if (nbCnt >= 1.0) {
+        float statCnt = nbCnt;
+        float statSum = nbLumSum;
+        float statSqSum = nbLumSqSum;
+        if (nbCnt >= 3.0) {
+            statCnt = nbCnt - 1.0;
+            statSum = max(nbLumSum - nbLumMax, 0.0);
+            statSqSum = max(nbLumSqSum - nbLumMax * nbLumMax, 0.0);
+        }
+        float nbMean = statSum / statCnt;
+        float nbStd = sqrt(max(statSqSum / statCnt - nbMean * nbMean, 0.0));
+        maxTapLum = min(max(nbMean * 2.5, nbMean + 2.5 * nbStd) + 0.04, B10G11R11_MAX_SAFE);
+    }
+
+    float16_t maxTapLumH = float16_t(maxTapLum);
     f16vec3 cRadH = sRad[cIdx];
     float16_t cLumH = dot(cRadH, LUMA_W_H);
     if (cLumH > maxTapLumH) {
         cRadH *= (maxTapLumH / max(cLumH, 1e-4hf));
     }
 
-    f16vec3 sumRad = cRadH;
-    float16_t sumW = 1.0hf;
-    float invDepthScale = -1.44269504 / (linCenter * 0.12);
+    // FP32 accumulators (NUM-02): 25 bright FP16 taps must never overflow 65504 to +Inf before division.
+    vec3 sumRad = vec3(cRadH);
+    float sumW = 1.0;
+    float invDepthScale = -1.44269504 / (linCenter * 0.14 * slopeFactor);
 
     // 5x5 edge-aware bilateral prefilter from shared memory
     for (int dy = -2; dy <= 2; ++dy) {
@@ -137,7 +213,8 @@ void main() {
             float16_t nd4 = nd2 * nd2;
             float16_t nd8 = nd4 * nd4;
             float16_t wNorm = nd8 * nd8;
-            float16_t wDepth = float16_t(exp2(abs(nbDepth - linCenter) * invDepthScale));
+            float predDepth = linCenter + float(dx) * gradX + float(dy) * gradY;
+            float16_t wDepth = float16_t(exp2(abs(nbDepth - predDepth) * invDepthScale));
             float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
             f16vec3 nRadH = sRad[nbIdx];
@@ -145,8 +222,8 @@ void main() {
             if (nLumH > maxTapLumH) {
                 nRadH *= (maxTapLumH / max(nLumH, 1e-4hf));
             }
-            sumRad += nRadH * w;
-            sumW += w;
+            sumRad += vec3(nRadH) * float(w);
+            sumW += float(w);
         }
     }
 
@@ -154,5 +231,5 @@ void main() {
     if (any(isnan(outRad)) || any(isinf(outRad))) {
         outRad = vec3(0.0);
     }
-    imageStore(outGiPrefilteredHalf, giPx, vec4(max(outRad, vec3(0.0)), 1.0));
+    imageStore(outGiPrefilteredHalf, giPx, vec4(sanitizeRgb(outRad, B10G11R11_MAX_SAFE), 1.0));
 }

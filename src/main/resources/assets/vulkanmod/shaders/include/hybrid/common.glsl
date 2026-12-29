@@ -44,6 +44,24 @@ vec3 sanitizeRgb(vec3 v, float maxVal) {
     );
 }
 
+// Safe upper clamp for every imageStore to r11f_g11f_b10f (B10G11R11_UFLOAT_PACK32).
+// The 10-bit B channel (5e5m) max finite is 64512.0 (R/G 11-bit: 65024.0); anything above rounds
+// to +Inf on store. Keep a margin below 64512.0 so rounding never produces Inf.
+// Usage: imageStore(img, px, vec4(sanitizeRgb(v, B10G11R11_MAX_SAFE), a));
+const float B10G11R11_MAX_SAFE = 64000.0;
+
+// Exact IEC 61966-2-1 sRGB EOTF (piecewise; NOT the pow(c, 2.2) approximation).
+vec3 srgbToLinear(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+// Exact IEC 61966-2-1 inverse sRGB EOTF (linear -> sRGB-encoded).
+vec3 linearToSrgb(vec3 c) {
+    c = max(c, vec3(0.0));
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
 vec3 reconstructCamRelPos(mat4 invCurrMVP, vec2 uv, float depth) {
     vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float oneMinusD = 1.0 - depth;

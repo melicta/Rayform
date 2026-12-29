@@ -24,7 +24,6 @@ layout (binding = 10) uniform sampler2D svgfMomentsPrev;
 
 layout (binding = 11, rgba16f) uniform writeonly image2D outHistoryCurr;
 layout (binding = 12, rg32f) uniform writeonly image2D outMomentsCurr;
-layout (binding = 13, rgba16f) uniform writeonly image2D outAtrousInit;
 
 // Exact 5x5 half-res shared-memory tile for jointBilateralUpsampleGi:
 // For px = wg * 8 + lid (lid in 0..7), floor(px * 0.5) = wg * 4 + (lid >> 1) in [wg*4 .. wg*4+3],
@@ -39,6 +38,33 @@ float16_t luminance16(f16vec3 c) {
 
 vec3 sanitizeVec3(vec3 v) {
     return vec3(sanitizeFloat(v.x), sanitizeFloat(v.y), sanitizeFloat(v.z));
+}
+
+// Pack historyLen in [0.0, 64.0] (0.5-frame step, 8 bits: 0..128) into the 4 LSBs of each
+// strictly-normal FP32 moment (exp in [87..143], 19-bit mantissa retained -> <2e-6 rel err).
+// This allows outHistoryCurr.a to store variance directly for svgf_atrous pass 0 without
+// a duplicate outAtrousInit imageStore.
+vec2 packMomentsAndLen(float m1, float m2, float histLen) {
+    float cm1 = clamp(sanitizeFloat(m1), 0.0, 256.0);
+    float cm2 = clamp(sanitizeFloat(m2), cm1 * cm1, 256.0 * 256.0);
+    uint q = uint(clamp(round(histLen * 2.0), 0.0, 255.0));
+    uint b1 = (floatBitsToUint(max(cm1, 1e-12)) & 0xFFFFFFF0u) | (q & 0xFu);
+    uint b2 = (floatBitsToUint(max(cm2, 1e-12)) & 0xFFFFFFF0u) | ((q >> 4u) & 0xFu);
+    return vec2(uintBitsToFloat(b1), uintBitsToFloat(b2));
+}
+
+void unpackMomentsAndLen(vec2 raw, out vec2 outMoments, out float outHistLen) {
+    if (any(isnan(raw)) || any(isinf(raw))) {
+        outMoments = vec2(0.0);
+        outHistLen = 0.0;
+        return;
+    }
+    uint b1 = floatBitsToUint(raw.x);
+    uint b2 = floatBitsToUint(raw.y);
+    outHistLen = float((b1 & 0xFu) | ((b2 & 0xFu) << 4u)) * 0.5;
+    float m1Unp = uintBitsToFloat(b1 & 0xFFFFFFF0u);
+    float m2Unp = uintBitsToFloat(b2 & 0xFFFFFFF0u);
+    outMoments = vec2(max(sanitizeFloat(m1Unp), 0.0), max(sanitizeFloat(m2Unp), 0.0));
 }
 
 f16vec3 jointBilateralUpsampleGi(ivec2 px, float centerDist, f16vec3 centerN) {
@@ -125,7 +151,6 @@ void main() {
     if (currMatId == 0u) {
         imageStore(outHistoryCurr, px, vec4(0.0));
         imageStore(outMomentsCurr, px, vec4(0.0));
-        imageStore(outAtrousInit, px, vec4(0.0));
         return;
     }
     vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
@@ -182,18 +207,20 @@ void main() {
             float distTol = currIsEntity ? entDistTol : (max(expectedPrevDist, 1.0) * 0.10);
             float16_t minNormDot = currIsEntity ? 0.78hf : 0.85hf;
 
-            for (int dy = 0; dy <= 1; ++dy) {
-                float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
-                for (int dx = 0; dx <= 1; ++dx) {
-                    ivec2 pp = prevBase + ivec2(dx, dy);
-                    if (pp.x < 0 || pp.y < 0 || pp.x >= renderSize.x || pp.y >= renderSize.y) {
-                        continue;
+            // Static-camera nearest-pixel snap (matches specular_denoise.comp): avoids Halton-jitter
+            // +-1 px bilinear feedback smear and repeated 90-degree block-edge rejections on distant hills.
+            if (motionPx < 0.25) {
+                ivec2 nearestPx = clamp(ivec2(floor(prevUV * vec2(renderSize))), ivec2(0), renderSize - 1);
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    ivec2 snapPx = (attempt == 0) ? nearestPx : px;
+                    if (attempt == 1 && (motionPx >= 0.05 || nearestPx == px)) {
+                        break;
                     }
-                    float prevDist = texelFetch(prevDistHistory, pp, 0).r;
+                    float prevDist = texelFetch(prevDistHistory, snapPx, 0).r;
                     if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
                         continue;
                     }
-                    vec4 prevNm = texelFetch(prevNormalHistory, pp, 0);
+                    vec4 prevNm = texelFetch(prevNormalHistory, snapPx, 0);
                     uint prevMatId = unpackMatId(prevNm.a);
                     if (prevMatId == 0u || isEntityMat(prevMatId) != currIsEntity) {
                         continue;
@@ -202,50 +229,96 @@ void main() {
                     if (dot(N, prevN) < minNormDot) {
                         continue;
                     }
-
-                    float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
-                    float bwf = float(bw);
-                    vec4 hPrev = texelFetch(svgfHistoryPrev, pp, 0);
-                    vec3 hPrevRgb = max(sanitizeVec3(hPrev.rgb), vec3(0.0));
-                    float hPrevLen = max(sanitizeFloat(hPrev.a), 0.0);
-                    vec2 mPrevRaw = texelFetch(svgfMomentsPrev, pp, 0).rg;
-                    vec2 mPrev = vec2(max(sanitizeFloat(mPrevRaw.x), 0.0), max(sanitizeFloat(mPrevRaw.y), 0.0));
-                    prevIrradSum += f16vec3(min(hPrevRgb, vec3(65504.0))) * bw;
-                    prevLenSum += hPrevLen * bwf;
-                    prevMomSum += mPrev * bwf;
-                    validWeightSum += bw;
+                    vec4 hPrev = texelFetch(svgfHistoryPrev, snapPx, 0);
+                    prevIrradF = max(sanitizeVec3(hPrev.rgb), vec3(0.0));
+                    vec2 mPrevRaw = texelFetch(svgfMomentsPrev, snapPx, 0).rg;
+                    vec2 mPrev;
+                    float hPrevLen;
+                    unpackMomentsAndLen(mPrevRaw, mPrev, hPrevLen);
+                    prevLen = hPrevLen;
+                    pm1 = clamp(sanitizeFloat(mPrev.x), 0.0, 256.0);
+                    float pm2 = clamp(sanitizeFloat(mPrev.y), pm1 * pm1, 256.0 * 256.0);
+                    prevMoments = vec2(pm1, pm2);
+                    prevVar = max(0.0, pm2 - pm1 * pm1);
+                    validHistory = true;
+                    break;
                 }
             }
 
-            if (validWeightSum > 0.01hf) {
-                validHistory = true;
-                float16_t invValid16 = 1.0hf / validWeightSum;
-                float invValid = float(invValid16);
-                prevIrradF = max(sanitizeVec3(vec3(prevIrradSum * invValid16)), vec3(0.0));
-                prevLen = prevLenSum * invValid;
-                prevMoments = prevMomSum * invValid;
-                pm1 = clamp(sanitizeFloat(prevMoments.x), 0.0, 256.0);
-                float pm2 = clamp(sanitizeFloat(prevMoments.y), pm1 * pm1, 256.0 * 256.0);
-                prevMoments = vec2(pm1, pm2);
-                prevVar = max(0.0, pm2 - pm1 * pm1);
+            if (!validHistory) {
+                for (int dy = 0; dy <= 1; ++dy) {
+                    float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
+                    for (int dx = 0; dx <= 1; ++dx) {
+                        ivec2 pp = prevBase + ivec2(dx, dy);
+                        if (pp.x < 0 || pp.y < 0 || pp.x >= renderSize.x || pp.y >= renderSize.y) {
+                            continue;
+                        }
+                        float prevDist = texelFetch(prevDistHistory, pp, 0).r;
+                        if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
+                            continue;
+                        }
+                        vec4 prevNm = texelFetch(prevNormalHistory, pp, 0);
+                        uint prevMatId = unpackMatId(prevNm.a);
+                        if (prevMatId == 0u || isEntityMat(prevMatId) != currIsEntity) {
+                            continue;
+                        }
+                        f16vec3 prevN = f16vec3(prevNm.rgb);
+                        if (dot(N, prevN) < minNormDot) {
+                            continue;
+                        }
+
+                        float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
+                        float bwf = float(bw);
+                        vec4 hPrev = texelFetch(svgfHistoryPrev, pp, 0);
+                        vec3 hPrevRgb = max(sanitizeVec3(hPrev.rgb), vec3(0.0));
+                        vec2 mPrevRaw = texelFetch(svgfMomentsPrev, pp, 0).rg;
+                        vec2 mPrev;
+                        float hPrevLen;
+                        unpackMomentsAndLen(mPrevRaw, mPrev, hPrevLen);
+                        prevIrradSum += f16vec3(min(hPrevRgb, vec3(65504.0))) * bw;
+                        prevLenSum += hPrevLen * bwf;
+                        prevMomSum += mPrev * bwf;
+                        validWeightSum += bw;
+                    }
+                }
+
+                if (validWeightSum > 0.01hf) {
+                    validHistory = true;
+                    float16_t invValid16 = 1.0hf / validWeightSum;
+                    float invValid = float(invValid16);
+                    prevIrradF = max(sanitizeVec3(vec3(prevIrradSum * invValid16)), vec3(0.0));
+                    prevLen = prevLenSum * invValid;
+                    prevMoments = prevMomSum * invValid;
+                    pm1 = clamp(sanitizeFloat(prevMoments.x), 0.0, 256.0);
+                    float pm2 = clamp(sanitizeFloat(prevMoments.y), pm1 * pm1, 256.0 * 256.0);
+                    prevMoments = vec2(pm1, pm2);
+                    prevVar = max(0.0, pm2 - pm1 * pm1);
+                }
             }
         }
     }
 
     f16vec3 clampLow = f16vec3(0.0hf);
     f16vec3 clampHigh = f16vec3(65504.0hf);
-    if (!validHistory || prevLen < 4.0) {
-        // 5-tap stride-2 cross statistical variance clamp (FP32 second moments avoid overflow)
-        vec3 currF = vec3(currIrrad);
-        vec3 sumM1 = currF;
-        vec3 sumM2 = currF * currF;
-        float lumM1 = currLum;
-        float lumM2 = currLum * currLum;
-        float sampleCount = 1.0;
+    f16vec3 filteredCurr = currIrrad;
+    float filteredCurrLum = currLum;
+    if (!validHistory || prevLen < 6.0) {
+        // Lightweight 3x3 stride-2 spatial neighborhood clamp for pan/disocclusion (prevLen < 6.0):
+        // computes neighbor-only trimmed luminance bounds to reject incoming fireflies before they
+        // poison history, plus statistical bounds & variance for freshly disoccluded pixels.
+        vec3 nbSumM1 = vec3(0.0);
+        vec3 nbSumM2 = vec3(0.0);
+        float nbLumSum = 0.0;
+        float nbLumSqSum = 0.0;
+        float nbLumMax = 0.0;
+        float nbCount = 0.0;
 
         float clampDistTol = max(currDist * 0.10, 0.15);
-        const ivec2 CLAMP_OFFSETS[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
-        for (int i = 0; i < 4; ++i) {
+        const ivec2 CLAMP_OFFSETS[8] = ivec2[8](
+            ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2),
+            ivec2(-2, -2), ivec2( 2, -2), ivec2(-2,  2), ivec2( 2,  2)
+        );
+        for (int i = 0; i < 8; ++i) {
             ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), renderSize - 1);
             float nbDist = texelFetch(currDistHistory, np, 0).r;
             if (nbDist > 1e8 || abs(nbDist - currDist) > clampDistTol) {
@@ -267,38 +340,63 @@ void main() {
                     + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb
             ), vec3(0.0));
             nIrrad = min(nIrrad, vec3(65504.0));
-            sumM1 += nIrrad;
-            sumM2 += nIrrad * nIrrad;
+            nbSumM1 += nIrrad;
+            nbSumM2 += nIrrad * nIrrad;
             float nLum = min(max(dot(nIrrad, vec3(0.2126, 0.7152, 0.0722)), 0.0), 256.0);
-            lumM1 += nLum;
-            lumM2 += nLum * nLum;
-            sampleCount += 1.0;
+            nbLumSum += nLum;
+            nbLumSqSum += nLum * nLum;
+            nbLumMax = max(nbLumMax, nLum);
+            nbCount += 1.0;
         }
+
+        if (nbCount >= 1.0) {
+            float statCnt = nbCount;
+            float statSum = nbLumSum;
+            float statSqSum = nbLumSqSum;
+            if (nbCount >= 3.0) {
+                statCnt = nbCount - 1.0;
+                statSum = max(nbLumSum - nbLumMax, 0.0);
+                statSqSum = max(nbLumSqSum - nbLumMax * nbLumMax, 0.0);
+            }
+            float nbMeanLum = statSum / statCnt;
+            float nbStdLum = sqrt(max(statSqSum / statCnt - nbMeanLum * nbMeanLum, 0.0));
+            float maxSpatLum = max(nbMeanLum * 2.5, nbMeanLum + 2.5 * nbStdLum) + 0.05;
+            if (currLum > maxSpatLum) {
+                float s = maxSpatLum / max(currLum, 1e-4);
+                filteredCurr = f16vec3(min(currIrradF * s, vec3(65504.0)));
+                filteredCurrLum = maxSpatLum;
+            }
+        }
+
+        vec3 filtF = vec3(filteredCurr);
+        float sampleCount = nbCount + 1.0;
         float invCount = 1.0 / sampleCount;
-        vec3 meanIrrad = sumM1 * invCount;
-        vec3 stdIrrad = sqrt(max(vec3(0.0), sumM2 * invCount - meanIrrad * meanIrrad));
+        vec3 meanIrrad = (nbSumM1 + filtF) * invCount;
+        vec3 stdIrrad = sqrt(max(vec3(0.0), (nbSumM2 + filtF * filtF) * invCount - meanIrrad * meanIrrad));
         clampLow = f16vec3(max(vec3(0.0), meanIrrad - stdIrrad * 3.2 - vec3(0.05)));
         clampHigh = f16vec3(min(meanIrrad + stdIrrad * 3.2 + vec3(0.05), vec3(65504.0)));
-        float meanLum = lumM1 * invCount;
-        spatialLumVar = max(0.0, lumM2 * invCount - meanLum * meanLum);
+        float meanLum = (nbLumSum + filteredCurrLum) * invCount;
+        spatialLumVar = max(0.0, (nbLumSqSum + filteredCurrLum * filteredCurrLum) * invCount - meanLum * meanLum);
+
+        accumIrrad = filteredCurr;
+        m1 = filteredCurrLum;
+        m2 = filteredCurrLum * filteredCurrLum;
     }
 
     if (validHistory) {
         // For freshly disoccluded history (< 4 frames), clamp history with local neighborhood.
-        // For converged stochastic GI (>= 4 frames), preserve accumulated sun-bounce history
-        // instead of crushing it down to a 5-tap single-frame miss, and soft-clamp incoming fireflies.
+        // For converged stochastic GI (>= 6 frames), preserve accumulated history and apply a
+        // luminance-adaptive incoming firefly clamp (no +1.0 floor poisoning dark caves/moonlight).
         f16vec3 prevIrrad;
-        f16vec3 filteredCurr = currIrrad;
-        float filteredCurrLum = currLum;
         if (prevLen < 4.0) {
             prevIrrad = clamp(f16vec3(min(prevIrradF, vec3(65504.0))), clampLow, clampHigh);
         } else {
             prevIrrad = f16vec3(min(prevIrradF, vec3(65504.0)));
             if (prevLen >= 6.0) {
-                float maxAllowedLum = max(pm1 + 4.5 * sqrt(prevVar) + 0.45, pm1 * 3.5 + 0.35);
+                float maxAllowedLum = max(pm1 + 3.5 * sqrt(prevVar) + max(0.05, pm1 * 0.25), pm1 * 2.8 + 0.05);
                 if (currLum > maxAllowedLum) {
                     float s = maxAllowedLum / max(currLum, 1e-4);
-                    filteredCurr = f16vec3(currIrradF * s);
+                    filteredCurr = f16vec3(min(currIrradF * s, vec3(65504.0)));
                     filteredCurrLum = maxAllowedLum;
                 }
             }
@@ -323,7 +421,6 @@ void main() {
         variance = max(variance, spatialLumVar);
     }
 
-    imageStore(outHistoryCurr, px, vec4(vec3(accumIrrad), historyLen));
-    imageStore(outMomentsCurr, px, vec4(m1, m2, 0.0, 0.0));
-    imageStore(outAtrousInit, px, vec4(vec3(accumIrrad), variance));
+    imageStore(outHistoryCurr, px, vec4(vec3(accumIrrad), variance));
+    imageStore(outMomentsCurr, px, vec4(packMomentsAndLen(m1, m2, historyLen), 0.0, 0.0));
 }

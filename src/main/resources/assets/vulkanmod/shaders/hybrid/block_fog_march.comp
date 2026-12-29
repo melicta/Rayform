@@ -47,10 +47,10 @@ layout (binding = 7, std430) readonly buffer AtmosphereParams {
 const int MARCH_STEPS = 16;
 const float MARCH_RANGE = 32.0;
 const float INV_4PI = 0.0795774715;
-const float UNDERWATER_DENSITY = 0.020;
-// Underwater density is ~10x the air density near ground, so the same field calibration
-// would be ~10x brighter. 0.85 keeps underwater lanterns/lava glowing warmly without blowing out.
-const float UNDERWATER_CALIBRATION = 0.85;
+const float UNDERWATER_DENSITY = 0.022;
+const float UNDERWATER_OMEGA0_SCALE = 0.85;
+const float WATER_IOR = 1.333;
+const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
 const mat2 CAUSTIC_ROT = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
 
 bool isVoxelWater(vec3 camRelPos, bool fallbackUnderwater) {
@@ -139,6 +139,111 @@ vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bo
         }
     }
     return sampleBlockFogField(clampedPos);
+}
+
+// Visibility check for dynamic entity lights in block_fog_march.comp so held torches,
+// Blazes, and fireballs never leak volumetric glow through solid cave walls.
+float evalDynLightFogVis(vec3 posCamRel, vec3 lightPosCamRel, vec3 rayDir, float dist, uint dlFlags) {
+    if (dist <= 0.35) {
+        return 1.0;
+    }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
+        uint mask = RT_MASK_SOLID | RT_MASK_LEAVES;
+        if ((dlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) == 0u) {
+            mask |= RT_MASK_ENTITY;
+        }
+        return rtIsOccludedOpaque(
+            posCamRel + params.tlasCamOffset.xyz,
+            rayDir,
+            0.05,
+            max(dist - 0.15, 0.05),
+            mask
+        ) ? 0.0 : 1.0;
+    }
+#endif
+    vec3 startWin = posCamRel + params.voxelCamOffset.xyz;
+    vec3 endWin = lightPosCamRel + params.voxelCamOffset.xyz;
+    ivec3 startVoxel = ivec3(floor(startWin));
+    ivec3 targetVoxel = ivec3(floor(endWin));
+    if (all(equal(startVoxel, targetVoxel))) {
+        return 1.0;
+    }
+
+    ivec3 vCoord = startVoxel;
+    ivec3 stepDir = ivec3(
+        rayDir.x >= 0.0 ? 1 : -1,
+        rayDir.y >= 0.0 ? 1 : -1,
+        rayDir.z >= 0.0 ? 1 : -1
+    );
+    vec3 invDir = safeInvDir(rayDir);
+    vec3 nextBound = vec3(
+        rayDir.x >= 0.0 ? float(vCoord.x + 1) : float(vCoord.x),
+        rayDir.y >= 0.0 ? float(vCoord.y + 1) : float(vCoord.y),
+        rayDir.z >= 0.0 ? float(vCoord.z + 1) : float(vCoord.z)
+    );
+    vec3 tMax = vec3(
+        abs(rayDir.x) > 1e-6 ? (nextBound.x - startWin.x) * invDir.x : 1e30,
+        abs(rayDir.y) > 1e-6 ? (nextBound.y - startWin.y) * invDir.y : 1e30,
+        abs(rayDir.z) > 1e-6 ? (nextBound.z - startWin.z) * invDir.z : 1e30
+    );
+    vec3 tDelta = vec3(
+        abs(rayDir.x) > 1e-6 ? abs(invDir.x) : 1e30,
+        abs(rayDir.y) > 1e-6 ? abs(invDir.y) : 1e30,
+        abs(rayDir.z) > 1e-6 ? abs(invDir.z) : 1e30
+    );
+
+    float targetDist = max(dist - 0.10, 0.05);
+    float t = 0.0;
+    float vis = 1.0;
+    ivec3 originMod = params.voxelOriginMod.xyz;
+
+    for (int iter = 0; iter < 24; ++iter) {
+        if (tMax.x <= tMax.y && tMax.x <= tMax.z) {
+            t = tMax.x;
+            tMax.x += tDelta.x;
+            vCoord.x += stepDir.x;
+        } else if (tMax.y <= tMax.z) {
+            t = tMax.y;
+            tMax.y += tDelta.y;
+            vCoord.y += stepDir.y;
+        } else {
+            t = tMax.z;
+            tMax.z += tDelta.z;
+            vCoord.z += stepDir.z;
+        }
+        if (t >= targetDist || all(equal(vCoord, targetVoxel))) {
+            return vis;
+        }
+        if (any(lessThan(vCoord, ivec3(0))) || any(greaterThanEqual(vCoord, ivec3(128)))) {
+            return vis;
+        }
+        ivec3 tc = (vCoord + originMod) & 127;
+        uint occ = texelFetch(voxelOccupancy, tc, 0).r;
+        if (occ == 0u) {
+            continue;
+        }
+        uint vtype = occ >> 28u;
+        if (vtype == 1u || vtype == 4u) {
+            return 0.0;
+        } else if (vtype == 2u) {
+            vis *= 0.50;
+            if (vis < 0.05) {
+                return 0.0;
+            }
+        } else if (vtype == 5u) {
+            float hitT;
+            if (intersectSubVoxelAabb(startWin, invDir, vCoord, occ, hitT) && hitT < targetDist) {
+                return 0.0;
+            }
+        } else if (vtype == 8u) {
+            float hitT;
+            if (intersectSubVoxelOctants(startWin, rayDir, invDir, vCoord, occ, hitT) && hitT < targetDist) {
+                return 0.0;
+            }
+        }
+    }
+    return vis;
 }
 
 shared uint sTileDynMask;
@@ -245,9 +350,9 @@ void main() {
     float ign = 0.5;
     if (shaftGate > 0.001) {
         sunDir = normalize(params.sunDirAndElev.xyz);
-        vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / 1.2);
+        vec3 rawRefr = refract(-sunDir, vec3(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
         refrSun = (length(rawRefr) > 0.1) ? normalize(rawRefr) : -sunDir;
-        hg = min(phaseHG(dot(rayDir, -refrSun), 0.68) * 12.56637, 6.5);
+        hg = min(phaseHG(dot(rayDir, -refrSun), 0.68), 1.5);
         ign = ignHash(vec2(giPx) + vec2(float(params.froxelSize.w & 15) * 5.588238));
     }
 
@@ -277,8 +382,13 @@ void main() {
     float transmittance = 1.0;
     bool hitSolidBf = false;
 
-    // Pre-filter tile-culled dynamic lights once per pixel against [rayOrigin, rayOrigin + rayDir * tEnd].
+    // Pre-filter tile-culled dynamic lights once per pixel against [rayOrigin, rayOrigin + rayDir * tEnd]
+    // and select at most min(dynLights.meta.y, 2u) shadowed fog lights (lazy 1..2 peak-scatter rays/light).
     uint activeDynMask = 0u;
+    uint maxShadowFogLights = min(dynLights.meta.y, 2u);
+    uint shadowFogIdx[2] = uint[2](0xFFFFFFFFu, 0xFFFFFFFFu);
+    float shadowFogVis[2] = float[2](-1.0, -1.0);
+    uint shadowFogCount = 0u;
     if (dynCnt > 0u && sTileDynMask != 0u) {
         uint tileMask = sTileDynMask;
         while (tileMask != 0u) {
@@ -292,6 +402,9 @@ void main() {
             vec3 diff = lPos - closest;
             if (dot(diff, diff) < fogRad * fogRad) {
                 activeDynMask |= (1u << dlIdx);
+                if (shadowFogCount < maxShadowFogLights && dl.fogAndFlags.z > 0.5) {
+                    shadowFogIdx[shadowFogCount++] = dlIdx;
+                }
             }
         }
     }
@@ -321,19 +434,28 @@ void main() {
             } else {
                 float worldY = params.camWorldPosAndTime.y + pos.y;
 
+                // Match froxel_inject.comp density profile across all dimensions and enforce physical
+                // single-scattering albedo omega0 <= 0.95 (compatibility-scaled from blockFogParams.x / 40.0).
                 float density;
-                float stepCalib = params.blockFogParams.x;
+                float omega0 = clamp(params.blockFogParams.x * (1.0 / 40.0), 0.0, 0.95);
                 if (posInWater) {
                     density = UNDERWATER_DENSITY;
-                    stepCalib *= UNDERWATER_CALIBRATION;
+                    omega0 *= UNDERWATER_OMEGA0_SCALE;
                 } else if (dimMode == 1) {
                     float heightMask = exp(-max(worldY - 32.0, 0.0) * 0.022);
-                    density = 0.0045 + 0.0035 * heightMask;
+                    density = 0.010 + 0.005 * heightMask;
                 } else if (dimMode == 2) {
-                    density = 0.0022;
+                    density = 0.0045;
                 } else {
-                    float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-                    density = 0.00065 + 0.0014 * heightMask;
+                    float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+                    float thunder = clamp(atmo.weatherGlobal.y, 0.0, 1.0);
+                    float turb = clamp(atmo.sunRadianceAndTurb.w, 0.30, 6.0);
+                    float dryTurb = max(turb - 1.35 * rain - 0.85 * thunder, 0.35);
+                    float dryTurbNorm = clamp(dryTurb / 0.42, 0.5, 4.0);
+                    float heightMask = exp2(-max(worldY - 66.0, 0.0) / mix(20.0, 42.0, rain));
+                    float mistBase = 0.000055 * dryTurbNorm + 0.00085 * rain * (1.0 + 0.35 * thunder);
+                    float subCloudBase = 0.000045 * dryTurbNorm + 0.00014 * rain;
+                    density = clamp((mistBase + subCloudBase) * heightMask, 0.00008, 0.015);
                 }
 
                 // Fade out well before the toroidal wrap seam (2x2x4 +Z limit = +30.0m) so stale cells never leak in.
@@ -341,10 +463,12 @@ void main() {
                 float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
                 if (edgeFade > 0.0) {
                     vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin, centerVType) * edgeFade;
-                    accum += transmittance * field * (density * dt * INV_4PI * stepCalib);
+                    accum += transmittance * field * (density * dt * INV_4PI * omega0);
                 }
-                // Zero-lag analytic dynamic entity light in-scatter (held torches, Blazes, fireballs, burning mobs)
+                // Zero-lag analytic dynamic entity light in-scatter with contribution early-out and
+                // lazy 1..2 peak-scatter visibility evaluation (0 wasted RT rays in clear indoor air).
                 if (activeDynMask != 0u) {
+                    float stepScatterScale = density * dt * INV_4PI * omega0;
                     vec3 dynField = vec3(0.0);
                     uint mask = activeDynMask;
                     while (mask != 0u) {
@@ -353,7 +477,8 @@ void main() {
                         DynamicLight dl = dynLights.lights[dlIdx];
                         float fogStr = dl.fogAndFlags.x;
                         float fogRad = dl.fogAndFlags.y;
-                        vec3 toL = dl.posCamRelAndRadius.xyz - pos;
+                        vec3 lPos = dl.posCamRelAndRadius.xyz;
+                        vec3 toL = lPos - pos;
                         float dist2 = dot(toL, toL);
                         float r2 = fogRad * fogRad;
                         if (dist2 >= r2) {
@@ -361,16 +486,44 @@ void main() {
                         }
                         float win = 1.0 - dist2 / r2;
                         float atten = (win * win) / (dist2 + 0.65);
-                        vec3 L = toL * inversesqrt(max(dist2, 1e-4));
-                        float hgDyn = 0.55 + 0.45 * min(phaseHG(dot(rayDir, L), 0.55) * 12.56637, 4.0);
-                        bool isHeld = (uint(dl.fogAndFlags.w + 0.5) & DYN_LIGHT_FLAG_PLAYER_HELD) != 0u;
+                        float approxInscatter = dl.colorAndPower.w * fogStr * atten * stepScatterScale;
+                        if (approxInscatter < 2e-4) {
+                            continue;
+                        }
+
+                        float distL = sqrt(max(dist2, 1e-4));
+                        vec3 L = toL / distL;
+                        uint dlFlags = uint(dl.fogAndFlags.w + 0.5);
+
+                        float vis = 1.0;
+                        int sSlot = (dlIdx == shadowFogIdx[0]) ? 0 : ((dlIdx == shadowFogIdx[1]) ? 1 : -1);
+                        if (sSlot >= 0) {
+                            if (shadowFogVis[sSlot] < 0.0) {
+                                float tPeak = clamp(dot(lPos - rayOrigin, rayDir), 0.05, tEnd);
+                                vec3 peakPos = rayOrigin + rayDir * tPeak;
+                                vec3 peakToL = lPos - peakPos;
+                                float peakDist = sqrt(max(dot(peakToL, peakToL), 1e-4));
+                                float vPeak = evalDynLightFogVis(peakPos, lPos, peakToL / peakDist, peakDist, dlFlags);
+                                if (abs(stepDist - tPeak) > 1.25) {
+                                    float vFlank = evalDynLightFogVis(pos, lPos, L, distL, dlFlags);
+                                    vPeak = 0.65 * vPeak + 0.35 * vFlank;
+                                }
+                                shadowFogVis[sSlot] = vPeak;
+                            }
+                            vis = shadowFogVis[sSlot];
+                        }
+                        if (vis <= 0.01) {
+                            continue;
+                        }
+                        float hgDyn = mix(1.0, min(phaseHG(dot(rayDir, L), 0.50) * 12.56637, 4.0), 0.35);
+                        bool isHeld = (dlFlags & DYN_LIGHT_FLAG_PLAYER_HELD) != 0u;
                         float nearFade = isHeld ? smoothstep(0.35, 1.35, stepDist) : 1.0;
-                        dynField += dl.colorAndPower.rgb * (dl.colorAndPower.w * fogStr * atten * hgDyn * nearFade);
+                        dynField += dl.colorAndPower.rgb * (dl.colorAndPower.w * fogStr * vis * atten * hgDyn * nearFade);
                     }
                     float dynLum = dot(dynField, vec3(0.2126, 0.7152, 0.0722));
                     if (dynLum > 1e-6) {
                         dynField *= (6.0 / dynLum) * tanh(dynLum / 6.0);
-                        accum += transmittance * dynField * (density * dt * INV_4PI * stepCalib);
+                        accum += transmittance * dynField * stepScatterScale;
                     }
                 }
                 transmittance *= exp(-density * dt);
@@ -408,17 +561,19 @@ void main() {
             }
             if (hasSunSample) {
                 if (sunVis > 0.5 && atmo.cloudShadowBounds.w > 0.5) {
-                    sunVis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, uPos, atmo.cloudShadowBounds);
+                    sunVis *= sampleBeerShadowMapCumulus(beerShadowMap, atmo.cloudShadowVP, uPos, atmo.cloudShadowBounds);
                 }
                 if (sunVis > 0.01) {
                     vec3 wPos = params.camWorldPosAndTime.xyz + uPos;
                     vec2 cUV = wPos.xz - (-refrSun.xz / max(-refrSun.y, 0.25)) * wPos.y;
                     float caust = evalVolumetricCaustics(cUV, params.camWorldPosAndTime.w);
                     float caust3 = 0.28 + 2.4 * (caust * caust * caust);
-                    vec3 uwAtt = pow(vec3(0.10, 0.56, 0.94), vec3(uDist * 0.04)) * exp(-UNDERWATER_DENSITY * uDist);
-                    float distNorm = 1.0 / max(3.5, uDist * 0.16);
-                    accum += vec3(0.18, 0.68, 1.00) * params.sunColorAndIntensity.rgb
-                            * (params.sunColorAndIntensity.w * caust3 * hg * distNorm * shaftGate * shaftDt * 0.036 * sunVis) * uwAtt;
+                    float subDepth = max(params.voxelCamOffset.w - wPos.y, 0.0);
+                    float lightPath = subDepth / max(-refrSun.y, 0.25);
+                    vec3 uwAtt = exp(-WATER_SIGMA_T * (lightPath + uDist));
+                    accum += params.sunColorAndIntensity.rgb
+                            * (params.sunColorAndIntensity.w * caust3 * hg * UNDERWATER_DENSITY * UNDERWATER_OMEGA0_SCALE * shaftGate * shaftDt * sunVis)
+                            * uwAtt;
                 }
             }
         }

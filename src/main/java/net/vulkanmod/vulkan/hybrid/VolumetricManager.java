@@ -31,7 +31,7 @@ import static org.lwjgl.vulkan.VK10.*;
 /**
  * Step 6 volumetric atmosphere &amp; clouds manager:
  * <ul>
- *     <li>Unified {@code 512x512} cloud coverage map + Beer Shadow Map ({@code cloud_prep.comp})</li>
+ *     <li>Unified {@code 512x512} cloud coverage map + {@code 768x768} Beer Shadow Map ({@code cloud_prep.comp})</li>
  *     <li>Split Window A/B volumetric clouds ({@code cloud_raymarch.comp} +
  *         {@code cloud_temporal_resolve.comp}) with dynamic {@link HybridConfig.CloudQuality} sizing</li>
  *     <li>{@code 128x64x64} froxel volumetric fog ({@code froxel_inject.comp} + {@code froxel_raymarch.comp})
@@ -51,12 +51,13 @@ public class VolumetricManager {
     private static final float CLOUD_BOTTOM_Y = WeatherSimulationManager.MACRO_ORIGIN_Y;
     private static final float CLOUD_TOP_Y = WeatherSimulationManager.MACRO_ORIGIN_Y + WeatherSimulationManager.MACRO_HEIGHT_M;
 
-    public static final int BSM_DIM = 512;
+    public static final int BSM_DIM = 768;
     public static final float BSM_HALF_EXTENT_M = 256.0f;
     private static final float BSM_ANCHOR_SNAP_M = 64.0f;
     private static final float BSM_Z_RANGE = 4096.0f;
     private static final float BSM_SUN_DOT_REBUILD = 0.998f;
-    private static final float BSM_MIN_LIGHT_Y = 0.06f;
+    // Aligned with CelestialState.MIN_SHADOW_ELEVATION (0.14f) so cloud shadows match terrain shadows.
+    private static final float BSM_MIN_LIGHT_Y = 0.14f;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
@@ -629,8 +630,17 @@ public class VolumetricManager {
             this.bsmLightDir.mul((float) (1.0 / Math.sqrt(lenSq)));
         }
         if (this.bsmLightDir.y < BSM_MIN_LIGHT_Y) {
-            this.bsmLightDir.y = BSM_MIN_LIGHT_Y;
-            this.bsmLightDir.normalize();
+            float horizLen = (float) Math.sqrt(
+                    this.bsmLightDir.x * this.bsmLightDir.x + this.bsmLightDir.z * this.bsmLightDir.z);
+            float targetHoriz = (float) Math.sqrt(1.0f - BSM_MIN_LIGHT_Y * BSM_MIN_LIGHT_Y);
+            if (horizLen > 1.0e-6f) {
+                float scale = targetHoriz / horizLen;
+                this.bsmLightDir.x *= scale;
+                this.bsmLightDir.z *= scale;
+                this.bsmLightDir.y = BSM_MIN_LIGHT_Y;
+            } else {
+                this.bsmLightDir.set(targetHoriz, BSM_MIN_LIGHT_Y, 0.0f);
+            }
         }
 
         double snapX = Math.floor(camX / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
@@ -764,8 +774,8 @@ public class VolumetricManager {
     }
 
     /**
-     * Pre-Window A sub-batch: runs unified {@code cloud_prep.comp} ({@code 512x512}, {@code 64x64} WGs)
-     * writing {@code cloudCoverageMap} ({@code R16F}) and {@code beerShadowMap} ({@code RGBA8_UNORM}).
+     * Pre-Window A sub-batch: runs unified {@code cloud_prep.comp} ({@code 768x768}, {@code 96x96} WGs)
+     * writing {@code cloudCoverageMap} ({@code 512x512 R16F}) and {@code beerShadowMap} ({@code 768x768 RGBA8_UNORM}).
      * Leaves both targets in {@code GENERAL} so {@link AtmosphereManager#dispatchPreWindowAEnv}
      * immediately transitions them to {@code SHADER_READ_ONLY_OPTIMAL} with {@code readInFragment = true}
      * in one batched barrier.
@@ -807,8 +817,9 @@ public class VolumetricManager {
         this.pOutBsmDesc.setImage(this.beerShadowMap);
         this.pWorleyBubblyDesc.setImage(worleyBubbly);
 
-        int gx = HybridResourceUtil.divUp(BSM_DIM, 8);
-        int gy = HybridResourceUtil.divUp(BSM_DIM, 8);
+        int dispatchDim = Math.max(BSM_DIM, WeatherSimulationManager.COVERAGE_MAP_DIM);
+        int gx = HybridResourceUtil.divUp(dispatchDim, 8);
+        int gy = HybridResourceUtil.divUp(dispatchDim, 8);
         this.cloudPrepPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
 
         this.bsmForceFull = false;

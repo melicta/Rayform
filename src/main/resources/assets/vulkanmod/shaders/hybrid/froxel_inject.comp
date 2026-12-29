@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 #extension GL_EXT_ray_query : require
 layout (binding = 6) uniform accelerationStructureEXT tlas;
@@ -156,9 +157,11 @@ float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
         if (fallback <= 0.0) {
             return 0.0;
         }
-        return rtIsOccludedOpaque(
+        return rtIsSolidOrOpaqueCutoutOccluded(
+            voxelOccupancy,
             camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : fallback;
+            RT_MASK_SOLID | RT_MASK_ENTITY,
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? 0.0 : fallback;
     }
 #endif
     return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
@@ -211,9 +214,11 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
         if (fallback <= 0.0) {
             return 0.0;
         }
-        return rtIsOccludedOpaque(
+        return rtIsSolidOrOpaqueCutoutOccluded(
+            voxelOccupancy,
             camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : fallback;
+            RT_MASK_SOLID | RT_MASK_ENTITY,
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? 0.0 : fallback;
     }
 #endif
     vec4 sc = params.shadowVP * vec4(camRelPos, 1.0);
@@ -283,12 +288,12 @@ float evalCapsuleDirectionalShadowMasked(vec3 camRelPos, vec3 lightDir, float ta
 }
 
 shared vec3 sRayDir[8][8];
-shared float sSunPhase[64];
-shared float sMoonPhase[64];
-shared vec3 sSunIrr;
-shared vec3 sMoonIrr;
-shared vec3 sSkyAmbRad;
-shared vec3 sExtRatios;
+shared float16_t sSunPhase[64];
+shared float16_t sMoonPhase[64];
+shared f16vec3 sSunIrr;
+shared f16vec3 sMoonIrr;
+shared f16vec3 sSkyAmbRad;
+shared f16vec3 sExtRatios;
 shared float sCloudBaseWorldY;
 shared float sCamUwSky;
 shared uint sTileCapMask;
@@ -332,8 +337,8 @@ void main() {
         if (isOwClear) {
             // Use true unclamped visual light directions so Mie forward scattering aligns
             // directly with the visual sun/moon and BSM cloud gaps at low elevations.
-            sSunPhase[rayIdx] = evalFroxelMiePhase(clamp(dot(rDir, visSunDir), -1.0, 1.0), rainWg);
-            sMoonPhase[rayIdx] = evalFroxelMiePhase(clamp(dot(rDir, visMoonDir), -1.0, 1.0), rainWg);
+            sSunPhase[rayIdx] = float16_t(evalFroxelMiePhase(clamp(dot(rDir, visSunDir), -1.0, 1.0), rainWg));
+            sMoonPhase[rayIdx] = float16_t(evalFroxelMiePhase(clamp(dot(rDir, visMoonDir), -1.0, 1.0), rainWg));
         }
 
         if (lid.x == 0u && lid.y == 0u) {
@@ -341,7 +346,7 @@ void main() {
             sCamUwSky = ((isUnderwater > 0.5 || fogMode == 1) && dimMode == 0)
                     ? evalCeilingSkyFactor(vec3(0.0), camEyeSky, params.camWorldPosAndTime.y, false)
                     : camEyeSky;
-            sExtRatios = evalFroxelSpectralExtRatios(rainWg);
+            sExtRatios = f16vec3(evalFroxelSpectralExtRatios(rainWg));
             sCloudBaseWorldY = (weather.camCloudPosAndScale.w > 1e-4 && weather.layerRadiiM.x > CLOUD_PLANET_RADIUS_M)
                     ? (CLOUD_SEA_LEVEL_Y + (weather.layerRadiiM.x - CLOUD_PLANET_RADIUS_M) / weather.camCloudPosAndScale.w)
                     : (CLOUD_SEA_LEVEL_Y + 120.0);
@@ -351,49 +356,51 @@ void main() {
                 float cloudCoverWg = clamp(atmo.weatherGlobal.z, 0.0, 1.0);
                 bool cloudsOnWg = (atmo.atmoFlagsAndFrame.y & 1) != 0;
                 float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.002);
-                float fallbackDirectAtten = (atmo.cloudShadowBounds.w > 0.5)
-                        ? 1.0
-                        : mix(1.0, 0.35, clamp(rainWg * 0.65 + thunderWg * 0.35, 0.0, 1.0));
+                float16_t fallbackDirectAtten = (atmo.cloudShadowBounds.w > 0.5)
+                        ? 1.0hf
+                        : mix(1.0hf, 0.35hf, float16_t(clamp(rainWg * 0.65 + thunderWg * 0.35, 0.0, 1.0)));
 
-                vec3 transSun = atmoSampleTransmittance(transmittanceLUT, camR, max(visSunElev, 0.005));
-                float sunHorizVis = smoothstep(-0.02, 0.06, visSunElev);
-                sSunIrr = sanitizeRgb(atmo.sunRadianceAndTurb.rgb * transSun * (sunHorizVis * fallbackDirectAtten), 32.0);
+                f16vec3 transSun = f16vec3(atmoSampleTransmittance(transmittanceLUT, camR, max(visSunElev, 0.005)));
+                float16_t sunHorizVis = float16_t(smoothstep(-0.02, 0.06, visSunElev));
+                f16vec3 sunIrr16 = f16vec3(sanitizeRgb(atmo.sunRadianceAndTurb.rgb * vec3(transSun) * float(sunHorizVis * fallbackDirectAtten), 32.0));
+                sSunIrr = sunIrr16;
 
-                vec3 transMoon = atmoSampleTransmittance(transmittanceLUT, camR, max(visMoonElev, 0.005));
-                float moonPhaseWg = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
-                float moonNightW = 1.0 - smoothstep(-0.14, -0.02, visSunElev);
-                float moonHorizVis = smoothstep(-0.02, 0.06, visMoonElev);
-                sMoonIrr = sanitizeRgb(
-                    atmo.moonRadianceAndEarth.rgb * transMoon
-                        * ((0.04 + 0.96 * moonPhaseWg) * moonHorizVis * moonNightW * fallbackDirectAtten),
+                f16vec3 transMoon = f16vec3(atmoSampleTransmittance(transmittanceLUT, camR, max(visMoonElev, 0.005)));
+                float16_t moonPhaseWg = float16_t(clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0));
+                float16_t moonNightW = 1.0hf - float16_t(smoothstep(-0.14, -0.02, visSunElev));
+                float16_t moonHorizVis = float16_t(smoothstep(-0.02, 0.06, visMoonElev));
+                f16vec3 moonIrr16 = f16vec3(sanitizeRgb(
+                    atmo.moonRadianceAndEarth.rgb * vec3(transMoon)
+                        * float((0.04hf + 0.96hf * moonPhaseWg) * moonHorizVis * moonNightW * fallbackDirectAtten),
                     8.0
-                );
+                ));
+                sMoonIrr = moonIrr16;
 
                 float sunScaleF = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
                 float moonScaleF = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
-                                 * (0.04 + 0.96 * moonPhaseWg) * (1.0 - smoothstep(-0.14, -0.01, visSunElev));
-                vec3 eSkyIrr = sunScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visSunElev)
-                             + moonScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visMoonElev);
-                float overcastW = cloudsOnWg
-                        ? clamp(rainWg * 0.65 + thunderWg * 0.35 + smoothstep(0.65, 0.98, cloudCoverWg) * 0.35, 0.0, 1.0)
-                        : 0.0;
+                                 * float(0.04hf + 0.96hf * moonPhaseWg) * (1.0 - smoothstep(-0.14, -0.01, visSunElev));
+                f16vec3 eSkyIrr = f16vec3(sunScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visSunElev)
+                                        + moonScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visMoonElev));
+                float16_t overcastW = cloudsOnWg
+                        ? float16_t(clamp(rainWg * 0.65 + thunderWg * 0.35 + smoothstep(0.65, 0.98, cloudCoverWg) * 0.35, 0.0, 1.0))
+                        : 0.0hf;
                 // Under overcast/rain decks, achromatic cloud droplets mix direct solar/lunar light
                 // with clear-sky Rayleigh irradiance so rain mist matches the overcast sky instead of pure blue.
-                float eSkyLum = dot(eSkyIrr, vec3(0.2126, 0.7152, 0.0722));
-                vec3 dirSpec = sSunIrr + sMoonIrr;
-                float dirLum = dot(dirSpec, vec3(0.2126, 0.7152, 0.0722));
-                vec3 overcastSpec = (dirLum > 1e-4) ? (dirSpec * (eSkyLum / dirLum)) : vec3(eSkyLum);
-                vec3 effSkyIrr = mix(eSkyIrr, mix(eSkyIrr, overcastSpec, 0.72), overcastW);
-                float cloudDiffAtten = mix(1.0, 0.45, overcastW);
-                sSkyAmbRad = sanitizeRgb(effSkyIrr * (ATMO_INV_PI * 0.50 * cloudDiffAtten), 16.0);
+                float16_t eSkyLum = dot(eSkyIrr, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
+                f16vec3 dirSpec = sunIrr16 + moonIrr16;
+                float16_t dirLum = dot(dirSpec, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
+                f16vec3 overcastSpec = (dirLum > 1e-4hf) ? (dirSpec * (eSkyLum / dirLum)) : f16vec3(eSkyLum);
+                f16vec3 effSkyIrr = mix(eSkyIrr, mix(eSkyIrr, overcastSpec, 0.72hf), overcastW);
+                float16_t cloudDiffAtten = mix(1.0hf, 0.45hf, overcastW);
+                sSkyAmbRad = f16vec3(sanitizeRgb(vec3(effSkyIrr) * (ATMO_INV_PI * 0.50 * float(cloudDiffAtten)), 16.0));
             } else if (isOwClear) {
-                sSunIrr = sanitizeRgb(params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ATMO_PI), 32.0);
-                sMoonIrr = vec3(0.0);
-                sSkyAmbRad = sanitizeRgb(params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * 0.15), 4.0);
+                sSunIrr = f16vec3(sanitizeRgb(params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ATMO_PI), 32.0));
+                sMoonIrr = f16vec3(0.0hf);
+                sSkyAmbRad = f16vec3(sanitizeRgb(params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * 0.15), 4.0));
             } else {
-                sSunIrr = vec3(0.0);
-                sMoonIrr = vec3(0.0);
-                sSkyAmbRad = vec3(0.0);
+                sSunIrr = f16vec3(0.0hf);
+                sMoonIrr = f16vec3(0.0hf);
+                sSkyAmbRad = f16vec3(0.0hf);
             }
         }
     } else if (lid.z == 1u && lid.x == 0u && lid.y == 0u) {
@@ -577,6 +584,36 @@ void main() {
             return;
         }
 
+        // F-09: Distant Z-slice temporal stagger (z >= 32 -> >~83m; zero near-field lag, 0% cave_leak).
+        // Alternate (x + y + z + frame) & 1 updates when temporal history is valid (!cameraCut)
+        // and the reprojected sample lies in-bounds with low screen-space pan velocity.
+        if (fCoord.z >= 32 && params.lightGridOriginCell.w != 0
+                && ((uint(fCoord.x + fCoord.y + fCoord.z + frameCounter) & 1u) != 0u)) {
+            float tStagger = (float(fCoord.z) + 0.5) / float(fSize.z);
+            float distStagger = nearD + (farD - nearD) * (tStagger * tStagger);
+            vec3 prevCamRelS = rayDir * distStagger + params.cameraDeltaAndNear.xyz;
+            float prevDistS = length(prevCamRelS);
+            vec4 prevClipS = params.prevUnjitteredVP * vec4(prevCamRelS, 1.0);
+            if (prevClipS.w > 0.001 && prevDistS >= nearD && prevDistS <= farD) {
+                vec2 prevNdcS = prevClipS.xy / prevClipS.w;
+                vec2 prevUVS = vec2(prevNdcS.x * 0.5 + 0.5, 0.5 - prevNdcS.y * 0.5);
+                if (all(greaterThanEqual(prevUVS, vec2(0.0))) && all(lessThan(prevUVS, vec2(1.0)))) {
+                    vec2 currUVS = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
+                    if (length(prevUVS - currUVS) < 0.025) {
+                        float minPrevWS = 0.5 / float(max(fSize.z, 1));
+                        float maxPrevWS = 1.0 - minPrevWS;
+                        float prevWS = clamp(sqrt(clamp((prevDistS - nearD) / (farD - nearD), 0.0, 1.0)), minPrevWS, maxPrevWS);
+                        vec4 prevValS = texture(inFroxelPrev, vec3(prevUVS, prevWS));
+                        imageStore(outFroxelRaw, fCoord, vec4(
+                            sanitizeRgb(prevValS.rgb, 65504.0),
+                            sanitizeFloatMax(prevValS.a, 65504.0)
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+
         // Above Overworld build height (Y > 320): no terrain/ceiling can occlude an upward sun/sky ray.
         float sunVis = (worldY > 320.0 && shadowDir.y > 0.0)
                 ? ((params.sunColorAndIntensity.w > 0.001) ? 1.0 : 0.0)
@@ -586,26 +623,26 @@ void main() {
             sunVis *= evalCapsuleDirectionalShadowMasked(camRelPos, shadowDir, 0.06, sTileCapMask);
         }
 
-        float bsmVis = 1.0;
+        float16_t bsmVis = 1.0hf;
         if (atmo.cloudShadowBounds.w > 0.5) {
-            float bsmHeightFade = 1.0 - smoothstep(sCloudBaseWorldY + 2.0, sCloudBaseWorldY + 122.0, worldY);
-            if (bsmHeightFade > 0.001) {
+            float16_t bsmHeightFade = 1.0hf - float16_t(smoothstep(sCloudBaseWorldY + 2.0, sCloudBaseWorldY + 122.0, worldY));
+            if (bsmHeightFade > 0.001hf) {
                 vec2 bsmRG = sampleBeerShadowMapVolumetric(beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds);
-                float rawBsmVis = clamp(bsmRG.r, 0.0, 1.0) * mix(1.0, clamp(bsmRG.g, 0.0, 1.0), 0.70);
-                bsmVis = mix(1.0, rawBsmVis, bsmHeightFade);
+                float16_t rawBsmVis = float16_t(clamp(bsmRG.r, 0.0, 1.0)) * mix(1.0hf, float16_t(clamp(bsmRG.g, 0.0, 1.0)), 0.70hf);
+                bsmVis = mix(1.0hf, rawBsmVis, bsmHeightFade);
             }
         }
 
-        float skyOpen = (worldY > 320.0 || (geomSunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0))
-                ? 1.0
-                : evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY, true);
+        float16_t skyOpen = (worldY > 320.0 || (geomSunVis > 0.5 && eyeSkyLight > 0.5 && worldY > 64.0))
+                ? 1.0hf
+                : float16_t(evalCeilingSkyFactor(camRelPos, eyeSkyLight, worldY, true));
         if (worldY < 62.0 || eyeSkyLight < 0.35) {
-            sunVis *= skyOpen;
+            sunVis *= float(skyOpen);
         }
 
         bool sunOwnsShadow = (visSunElev >= -0.025);
-        float visSun = sunOwnsShadow ? (sunVis * bsmVis) : (skyOpen * bsmVis);
-        float visMoon = (!sunOwnsShadow) ? (sunVis * bsmVis) : (skyOpen * bsmVis);
+        float16_t visSun = sunOwnsShadow ? (float16_t(sunVis) * bsmVis) : (skyOpen * bsmVis);
+        float16_t visMoon = (!sunOwnsShadow) ? (float16_t(sunVis) * bsmVis) : (skyOpen * bsmVis);
 
         float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
         float thunder = clamp(atmo.weatherGlobal.y, 0.0, 1.0);
@@ -629,35 +666,30 @@ void main() {
         float lowSunBand = smoothstep(-0.08, 0.05, visSunElev) * (1.0 - smoothstep(0.08, 0.34, visSunElev));
         float morningW = lowSunBand * smoothstep(-0.15, 0.25, visSunDir.x);
         float morningValley = morningW * exp2(-abs(worldY - 65.0) / 14.0)
-                * (1.0 - rain) * mistAltGate * mistNoise * skyOpen * 0.00024;
+                * (1.0 - rain) * mistAltGate * mistNoise * float(skyOpen) * 0.00024;
 
         float mistBase = 0.000055 * dryTurbNorm + 0.00085 * rain * (1.0 + 0.35 * thunder);
-        float sigmaMist = mistBase * dMistProf * skyOpen + morningValley;
+        float sigmaMist = mistBase * dMistProf * float(skyOpen) + morningValley;
 
         float raysIntensity = clamp(sanitizeFloat(params.fogParams.y), 0.0, 3.0);
         float subCloudProf = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 165.0, rain))
                            * (1.0 - smoothstep(sCloudBaseWorldY - 36.0, sCloudBaseWorldY - 4.0, worldY))
-                           * mistAltGate * skyOpen;
+                           * mistAltGate * float(skyOpen);
         float sigmaSubCloud = raysIntensity * (0.000045 * dryTurbNorm + 0.00014 * rain + 0.00006 * cloudCover) * subCloudProf;
 
         float sigmaT = sigmaMist + sigmaSubCloud;
         float omega0 = mix(0.91, 0.992, rain);
         // Spectral scattering coefficient sigma_s(lambda) = omega0 * c_lambda * sigma_t,550 (strict energy conservation)
-        vec3 sigmaSRgb = (sigmaT * omega0) * sExtRatios;
+        vec3 sigmaSRgb = (sigmaT * omega0) * vec3(sExtRatios);
 
-        float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
-        vec3 directInScat = sSunIrr * (sSunPhase[rayIdx] * visSun) + sMoonIrr * (sMoonPhase[rayIdx] * visMoon);
-        vec3 ambInScat = sSkyAmbRad * (0.75 + 0.25 * heightMask) * (1.0 + nightVision * 0.12)
-                * smoothstep(28.0, 58.0, worldY);
-        vec3 totalInScat = sigmaSRgb * (directInScat + ambInScat);
+        float16_t heightMask = float16_t(exp(-max(worldY - 62.0, 0.0) * 0.045));
+        f16vec3 directInScat = sSunIrr * (sSunPhase[rayIdx] * visSun) + sMoonIrr * (sMoonPhase[rayIdx] * visMoon);
+        f16vec3 ambInScat = sSkyAmbRad * (0.75hf + 0.25hf * heightMask) * (1.0hf + float16_t(nightVision) * 0.12hf)
+                * float16_t(smoothstep(28.0, 58.0, worldY));
+        vec3 totalInScat = sigmaSRgb * vec3(directInScat + ambInScat);
 
-        // Chromaticity-preserving FP16 luminance soft-cap (never shifts golden sunset shafts to yellow):
-        float inLum = dot(totalInScat, vec3(0.2126, 0.7152, 0.0722));
-        if (inLum > 0.025) {
-            totalInScat *= (0.025 / inLum);
-        }
-
-        owTotalScatter = sanitizeRgb(totalInScat, 0.05);
+        // Physical clear-air/mist in-scattering (no artificial 0.025 luminance cap; finite FP16 guard only).
+        owTotalScatter = sanitizeRgb(totalInScat, 16.0);
         density = sanitizeFloatMax(sigmaT, 0.25);
         isOverworldClear = true;
     }

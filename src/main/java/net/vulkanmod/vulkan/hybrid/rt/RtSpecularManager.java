@@ -76,6 +76,7 @@ public final class RtSpecularManager {
     private VulkanImage specularRawHalf;
     private final VulkanImage[] specularHistory = new VulkanImage[2];
     private final VulkanImage[] specularMoments = new VulkanImage[2];
+    private VulkanImage specularFiltered;
     private StorageBuffer specTileList;
     private StorageBuffer specTileFlags;
     private StorageBuffer specIndirectArgs;
@@ -156,8 +157,10 @@ public final class RtSpecularManager {
 
     private final VulkanImage[] denoiseReadBatch = new VulkanImage[3];
     private final VulkanImage[] denoiseWriteBatch = new VulkanImage[2];
-    private final VulkanImage[] finalReadBatch = new VulkanImage[2];
-    private final VulkanImage[] clearReadBatch = new VulkanImage[4];
+    private final VulkanImage[] spatialReadBatch = new VulkanImage[2];
+    private final VulkanImage[] spatialWriteBatch = new VulkanImage[2];
+    private final VulkanImage[] finalReadBatch = new VulkanImage[1];
+    private final VulkanImage[] clearReadBatch = new VulkanImage[5];
 
     private boolean pipelinesActive = false;
     private boolean pipelinesUseRt = false;
@@ -205,10 +208,12 @@ public final class RtSpecularManager {
                 "Hybrid SpecRawHalf", this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         for (int i = 0; i < 2; i++) {
             this.specularHistory[i] = createClearableTarget(
-                    "Hybrid SpecHistory_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true);
+                    "Hybrid SpecHistory_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false);
             this.specularMoments[i] = createClearableTarget(
-                    "Hybrid SpecMoments_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R16G16_SFLOAT, true);
+                    "Hybrid SpecMoments_" + i, this.halfWidth, this.halfHeight, VK_FORMAT_R32G32_SFLOAT, false);
         }
+        this.specularFiltered = createClearableTarget(
+                "Hybrid SpecFiltered", this.halfWidth, this.halfHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false);
         long tileBytes = (long) Math.max(1, this.tileCount) * Integer.BYTES;
         this.specTileList = new StorageBuffer("Hybrid SpecTileList", tileBytes, MemoryTypes.GPU_MEM);
         this.specTileFlags = new StorageBuffer("Hybrid SpecTileFlags", tileBytes, MemoryTypes.GPU_MEM);
@@ -384,6 +389,7 @@ public final class RtSpecularManager {
 
         this.denoisePipeline = ComputePipeline.builder("specular_denoise")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/specular_denoise.comp")
+                .setPushConstantSize(16)
                 .addStorageBuffer(this.dParamsDesc)
                 .addImageDescriptor(this.dDepthDesc)
                 .addImageDescriptor(this.dNormalDesc)
@@ -463,10 +469,10 @@ public final class RtSpecularManager {
     }
 
     public VulkanImage getDenoisedSpecular() {
-        if (!isActive() || !this.hasHistory) {
+        if (!isActive() || !this.hasHistory || this.specularFiltered == null) {
             return SharedDummyResources.getBlack2D();
         }
-        return this.specularHistory[this.lastOutputPing];
+        return this.specularFiltered;
     }
 
     public void ensureDummyZeroCleared(VkCommandBuffer cmd) {
@@ -547,7 +553,9 @@ public final class RtSpecularManager {
 
         int dimMode = ctx != null ? ctx.dimMode : EnvironmentState.DIM_OVERWORLD;
         float rainWetness = ctx != null ? ctx.rainWetness : 0.0f;
-        boolean isUnderwater = ctx != null && ctx.isUnderwater;
+        // SPEC-13: fold opaque-fog modes (lava/powder snow/blindness/darkness, fogMode >= 2)
+        // into existing bit 9 early-out so Hi-Z/SSR/RT/denoise skip completely when discarded.
+        boolean isUnderwater = ctx != null && (ctx.isUnderwater || ctx.fogMode >= 2);
 
         if (dimMode != this.prevDimMode) {
             this.prevDimMode = dimMode;
@@ -758,7 +766,7 @@ public final class RtSpecularManager {
         if (cmd == null || this.tracePipeline == null || this.denoisePipeline == null || this.paramsBuffers == null
                 || gbuffer == null || directLight == null || svgf == null || shadowMap == null
                 || voxelWorld == null || lightGrid == null || gi == null
-                || this.hizDepth == null || this.specTileList == null
+                || this.hizDepth == null || this.specularFiltered == null || this.specTileList == null
                 || this.specTileFlags == null || this.specIndirectArgs == null) {
             this.preparedThisFrame = false;
             return;
@@ -781,6 +789,7 @@ public final class RtSpecularManager {
                 this.clearReadBatch[1] = this.specularHistory[1];
                 this.clearReadBatch[2] = this.specularMoments[0];
                 this.clearReadBatch[3] = this.specularMoments[1];
+                this.clearReadBatch[4] = this.specularFiltered;
                 clearImagesToZero(cmd, stack, this.clearReadBatch);
                 VulkanImage.batchTransitionToShaderRead(stack, cmd, this.clearReadBatch);
                 this.pendingHistoryClear = false;
@@ -915,7 +924,7 @@ public final class RtSpecularManager {
 
             this.tracePipeline.dispatchIndirect(cmd, frameIndex, this.specIndirectArgs.getId(), 0L);
 
-            // 3. Temporal + spatial specular denoise with moments
+            // 3a. Pass 0: Temporal accumulation into UN-BLURRED specularHistory[writePing] + FP32 moments
             this.denoiseReadBatch[0] = this.specularRawHalf;
             this.denoiseReadBatch[1] = this.specularHistory[readPing];
             this.denoiseReadBatch[2] = this.specularMoments[readPing];
@@ -939,10 +948,28 @@ public final class RtSpecularManager {
             VulkanImage currDist = directLight.getCurrDistHistory();
             this.dPrevDistDesc.setImage(prevDist != null ? prevDist : (currDist != null ? currDist : SharedDummyResources.getBlack2D()));
 
-            this.denoisePipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
+            this.denoisePipeline.bind(cmd, frameIndex);
+            this.denoisePipeline.pushConstantsInt4(cmd, 0, 0, 0, 0);
+            this.denoisePipeline.dispatch(cmd, this.tileCountX, this.tileCountY, 1);
 
-            this.finalReadBatch[0] = this.specularHistory[writePing];
-            this.finalReadBatch[1] = this.specularMoments[writePing];
+            // 3b. Pass 1: Post-temporal roughness- & variance-guided spatial filter into specularFiltered
+            //     (never feeds spatial blur back into specularHistory[writePing])
+            this.spatialReadBatch[0] = this.specularHistory[writePing];
+            this.spatialReadBatch[1] = this.specularMoments[writePing];
+            this.spatialWriteBatch[0] = this.specularFiltered;
+            this.spatialWriteBatch[1] = this.specularMoments[readPing];
+            VulkanImage.batchTransitionToCompute(stack, cmd, this.spatialReadBatch, this.spatialWriteBatch);
+
+            this.dInSpecHistDesc.setImage(this.specularHistory[writePing]);
+            this.dOutSpecHistDesc.setImage(this.specularFiltered);
+            this.dInSpecMomentsDesc.setImage(this.specularMoments[writePing]);
+            this.dOutSpecMomentsDesc.setImage(this.specularMoments[readPing]);
+
+            this.denoisePipeline.bind(cmd, frameIndex);
+            this.denoisePipeline.pushConstantsInt4(cmd, 1, 0, 0, 0);
+            this.denoisePipeline.dispatch(cmd, this.tileCountX, this.tileCountY, 1);
+
+            this.finalReadBatch[0] = this.specularFiltered;
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         } finally {
             Renderer.popDebugSection();
@@ -1123,6 +1150,7 @@ public final class RtSpecularManager {
             this.specularHistory[i] = HybridResourceUtil.freeImage(this.specularHistory[i]);
             this.specularMoments[i] = HybridResourceUtil.freeImage(this.specularMoments[i]);
         }
+        this.specularFiltered = HybridResourceUtil.freeImage(this.specularFiltered);
         if (this.specTileList != null) {
             this.specTileList.scheduleFree();
             this.specTileList = null;

@@ -34,11 +34,6 @@
 
 layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
-struct EmissiveLight {
-    vec4 posAndRadius;
-    vec4 colorAndPower;
-};
-
 layout (binding = 0, std430) readonly buffer VolumetricParams {
     HYBRID_VOLUMETRIC_PARAMS_FIELDS
 } params;
@@ -277,12 +272,12 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) 
                     return vec3(0.0);
                 }
             } else if (vtype == 7u) {
-                vec3 glassCol = texelFetch(voxelAlbedoEmit, texCoord, 0).rgb;
+                vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, texCoord, 0).rgb);
                 transmittance *= mix(vec3(1.0), glassCol, 0.82);
                 if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                     return vec3(0.0);
                 }
-            } else if (vtype == 5u) {
+            } else if (vtype == 5u || vtype == 6u) {
                 float subT;
                 if (intersectSubVoxelAabb(startWin, invDir, vCoord, occ, subT) && (subT < targetDist)) {
                     return vec3(0.0);
@@ -292,7 +287,7 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) 
                 if (intersectSubVoxelOctants(startWin, rayDir, invDir, vCoord, occ, subT) && (subT < targetDist)) {
                     return vec3(0.0);
                 }
-            } else if (vtype != 3u && vtype != 6u) {
+            } else if (vtype != 3u) {
                 return vec3(0.0);
             }
         }
@@ -348,13 +343,18 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (int(lightIdx) >= totalLights) {
             continue;
         }
-        vec4 fogData = fog[lightIdx];
-        float strength = fogData.x;
-        float radius = fogData.y;
+        EmissiveLight l = lights[lightIdx];
+        vec2 fogProf = unpackEmissiveFog(l);
+        float strength = fogProf.x;
+        float radius = fogProf.y;
+        if (strength <= 0.0 || radius <= 0.0) {
+            vec4 legacyFog = fog[lightIdx];
+            strength = legacyFog.x;
+            radius = legacyFog.y;
+        }
         if (strength <= 0.0 || radius <= 0.0) {
             continue;
         }
-        EmissiveLight l = lights[lightIdx];
         vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
         vec3 toL = lPosCamRel - centerRel;
         float distSq = dot(toL, toL);
@@ -363,12 +363,13 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         }
         float invD = inversesqrt(max(distSq, 1e-4));
         vec3 lightToCell = -toL * invD;
-        float dirW = evalDirectionalEmitterWeight(l.posAndRadius.xyz, lightToCell);
+        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, getEmissiveLightFlags(l), lightToCell);
         if (dirW <= 0.001) {
             continue;
         }
         float window = scatterWindow(distSq, radius);
-        float score = (l.colorAndPower.w * strength / (distSq + 0.65)) * window * dirW;
+        float denom = distSq + max(l.normalAndArea.w * 0.31831, 0.04) + 0.25;
+        float score = (l.colorAndPower.w * strength / denom) * window * dirW;
         if (score <= bestScore[3]) {
             continue;
         }
@@ -474,8 +475,6 @@ void main() {
         outValue = mix(imageLoad(blockFogVolume, texel).rgb, value, EMA_ALPHA);
     }
 
-    outValue = sanitizeRgb(outValue, 65000.0);
-
-    imageStore(blockFogVolume, texel, vec4(outValue, 1.0));
+    imageStore(blockFogVolume, texel, vec4(sanitizeRgb(outValue, B10G11R11_MAX_SAFE), 1.0));
     imageStore(blockFogMeta, texel, uvec4((idHash << 8u) | stamp));
 }

@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.hybrid;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -99,5 +100,139 @@ class VoxelSectionDataTest {
         assertEquals(1.5f, VoxelSectionData.unpackFogStrength(clampedHigh), 1e-5f);
         assertEquals(127.5f, VoxelSectionData.unpackFogRadius(clampedHigh), 1e-5f);
         assertTrue(VoxelSectionData.unpackFogStrength(clampedHigh) <= 1.5f + 1e-6f);
+    }
+
+    @Test
+    void emissivePatchSoaPackingAndGettersPreserveGeometryMetadata() {
+        assertEquals(1, VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED);
+        assertEquals(2, VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED);
+        assertEquals(4, VoxelSectionData.PATCH_FLAG_OMNI_SMALL);
+        assertEquals(14, VoxelSectionData.PATCH_FLOAT_STRIDE);
+        assertEquals(2, VoxelSectionData.PATCH_INT_STRIDE);
+
+        assertFalse(VoxelSectionData.EMPTY.hasPatches());
+        assertEquals(0, VoxelSectionData.EMPTY.patchCount());
+
+        // Over-provisioned scratch arrays verify exact trimming on construction.
+        float[] patchFloats = new float[3 * VoxelSectionData.PATCH_FLOAT_STRIDE];
+        int[] patchInts = new int[3 * VoxelSectionData.PATCH_INT_STRIDE];
+
+        // Patch 0: planar one-sided shifted panel on +X wall (hx=0.5, hy=0.25 -> area=0.5 m^2)
+        int f0 = 0;
+        patchFloats[f0] = 3.96875f;
+        patchFloats[f0 + 1] = 7.5f;
+        patchFloats[f0 + 2] = 11.25f;
+        patchFloats[f0 + 3] = 1.0f;
+        patchFloats[f0 + 4] = 0.0f;
+        patchFloats[f0 + 5] = 0.0f;
+        patchFloats[f0 + 6] = 0.0f;
+        patchFloats[f0 + 7] = 1.0f;
+        patchFloats[f0 + 8] = 0.0f;
+        patchFloats[f0 + 9] = 0.5f;
+        patchFloats[f0 + 10] = 0.25f;
+        patchFloats[f0 + 11] = 4.25f;
+        patchFloats[f0 + 12] = 0.45f;
+        patchFloats[f0 + 13] = 11.5f;
+        patchInts[0] = 0xFFAA44;
+        patchInts[1] = VoxelSectionData.packPatchMeta(0xABC, 15, VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED);
+
+        // Patch 1: omni small emitter (e.g., torch flame) with masked overflow bits in packPatchMeta
+        int f1 = VoxelSectionData.PATCH_FLOAT_STRIDE;
+        patchFloats[f1] = 1.5f;
+        patchFloats[f1 + 1] = 2.625f;
+        patchFloats[f1 + 2] = 14.5f;
+        patchFloats[f1 + 3] = 0.0f;
+        patchFloats[f1 + 4] = 0.0f;
+        patchFloats[f1 + 5] = 0.0f;
+        patchFloats[f1 + 6] = 1.0f;
+        patchFloats[f1 + 7] = 0.0f;
+        patchFloats[f1 + 8] = 0.0f;
+        patchFloats[f1 + 9] = 0.125f;
+        patchFloats[f1 + 10] = 0.125f;
+        patchFloats[f1 + 11] = 1.75f;
+        patchFloats[f1 + 12] = 0.20f;
+        patchFloats[f1 + 13] = 10.0f;
+        patchInts[2] = 0xFF38E0E8; // upper alpha byte must be masked cleanly by patchRgb24
+        patchInts[3] = VoxelSectionData.packPatchMeta(0xF123, 0xFF, VoxelSectionData.PATCH_FLAG_OMNI_SMALL | VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED);
+
+        VoxelSectionData sec = new VoxelSectionData(null, null, null, 0, patchFloats, patchInts, 2, true, false);
+        assertTrue(sec.hasPatches());
+        assertEquals(2, sec.patchCount());
+        assertEquals(2 * VoxelSectionData.PATCH_FLOAT_STRIDE, sec.patchFloats.length);
+        assertEquals(2 * VoxelSectionData.PATCH_INT_STRIDE, sec.patchInts.length);
+
+        assertEquals(3.96875f, sec.patchLocalPosX(0), 1e-6f);
+        assertEquals(7.5f, sec.patchLocalPosY(0), 1e-6f);
+        assertEquals(11.25f, sec.patchLocalPosZ(0), 1e-6f);
+        assertEquals(1.0f, sec.patchNormalX(0), 1e-6f);
+        assertEquals(0.0f, sec.patchNormalY(0), 1e-6f);
+        assertEquals(0.0f, sec.patchNormalZ(0), 1e-6f);
+        assertEquals(0.0f, sec.patchTangentX(0), 1e-6f);
+        assertEquals(1.0f, sec.patchTangentY(0), 1e-6f);
+        assertEquals(0.0f, sec.patchTangentZ(0), 1e-6f);
+        assertEquals(0.5f, sec.patchHalfExtentX(0), 1e-6f);
+        assertEquals(0.25f, sec.patchHalfExtentY(0), 1e-6f);
+        assertEquals(0.5f, sec.patchArea(0), 1e-6f);
+        assertEquals(4.25f, sec.patchFlux(0), 1e-6f);
+        assertEquals(0.45f, sec.patchFogStrength(0), 1e-6f);
+        assertEquals(11.5f, sec.patchFogRadius(0), 1e-6f);
+        assertEquals(0xFFAA44, sec.patchRgb24(0));
+        assertEquals(0xABC, sec.patchBlockLocalIdx(0));
+        assertEquals(15, sec.patchEmission(0));
+        assertEquals(VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED, sec.patchFlags(0));
+
+        assertEquals(1.5f, sec.patchLocalPosX(1), 1e-6f);
+        assertEquals(2.625f, sec.patchLocalPosY(1), 1e-6f);
+        assertEquals(14.5f, sec.patchLocalPosZ(1), 1e-6f);
+        assertEquals(0.0625f, sec.patchArea(1), 1e-6f);
+        assertEquals(1.75f, sec.patchFlux(1), 1e-6f);
+        assertEquals(0x38E0E8, sec.patchRgb24(1));
+        assertEquals(0x123, sec.patchBlockLocalIdx(1));
+        assertEquals(0xF, sec.patchEmission(1));
+        assertEquals(VoxelSectionData.PATCH_FLAG_OMNI_SMALL | VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED, sec.patchFlags(1));
+
+        long emGenBefore = VoxelSectionData.getEmissiveChangeGeneration();
+        VoxelSectionData.notifySectionChanged(VoxelSectionData.EMPTY, sec);
+        assertTrue(VoxelSectionData.getEmissiveChangeGeneration() > emGenBefore,
+                "Patch-only section updates must bump emissive change generation");
+    }
+
+    @Test
+    void packEmissiveVoxelAuxEncodesSixBitFaceMaskAndValidBit() {
+        assertEquals(0x40, VoxelSectionData.EMISSIVE_FACE_MASK_VALID_BIT);
+        assertEquals(0x3F, VoxelSectionData.FACE_MASK_ALL);
+
+        // Legacy entries without valid bit (0x40) default to all 6 faces lit.
+        assertEquals(VoxelSectionData.FACE_MASK_ALL, VoxelSectionData.unpackEmissiveFaceMask(0));
+        assertEquals(VoxelSectionData.FACE_MASK_ALL, VoxelSectionData.unpackEmissiveFaceMask(VoxelSectionData.FULL_AABB));
+
+        int allSingleFaces = VoxelSectionData.FACE_MASK_POS_X
+                | VoxelSectionData.FACE_MASK_NEG_X
+                | VoxelSectionData.FACE_MASK_POS_Y
+                | VoxelSectionData.FACE_MASK_NEG_Y
+                | VoxelSectionData.FACE_MASK_POS_Z
+                | VoxelSectionData.FACE_MASK_NEG_Z;
+        assertEquals(VoxelSectionData.FACE_MASK_ALL, allSingleFaces);
+
+        int[] masks = {
+                0,
+                VoxelSectionData.FACE_MASK_POS_X,
+                VoxelSectionData.FACE_MASK_NEG_X,
+                VoxelSectionData.FACE_MASK_POS_Y,
+                VoxelSectionData.FACE_MASK_NEG_Y,
+                VoxelSectionData.FACE_MASK_POS_Z,
+                VoxelSectionData.FACE_MASK_NEG_Z,
+                VoxelSectionData.FACE_MASK_POS_X | VoxelSectionData.FACE_MASK_NEG_Z,
+                VoxelSectionData.FACE_MASK_ALL
+        };
+        for (int mask : masks) {
+            int subInfo = 0x15A5A;
+            int aux = VoxelSectionData.packEmissiveVoxelAux(mask, subInfo);
+            assertEquals(VoxelSectionData.EMISSIVE_FACE_MASK_VALID_BIT, aux & VoxelSectionData.EMISSIVE_FACE_MASK_VALID_BIT,
+                    "Valid bit 0x40 must always be set");
+            assertEquals(mask, VoxelSectionData.unpackEmissiveFaceMask(aux));
+            assertEquals(subInfo, (aux >>> 7) & 0x1FFFF);
+            assertEquals(0, aux >>> 24, "packEmissiveVoxelAux must fit strictly in 24 bits");
+        }
     }
 }

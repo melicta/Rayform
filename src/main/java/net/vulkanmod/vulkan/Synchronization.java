@@ -63,13 +63,16 @@ public class Synchronization {
         VkDevice device = Vulkan.getVkDevice();
 
         fences.limit(idx);
-
-        vkWaitForFences(device, fences, true, VUtil.UINT64_MAX);
+        try {
+            int res = vkWaitForFences(device, fences, true, VUtil.UINT64_MAX);
+            Vulkan.checkFenceResult(res, "Synchronization.waitFences");
+        } finally {
+            fences.limit(ALLOCATION_SIZE);
+        }
 
         this.fenceCbs.forEach(CommandPool.CommandBuffer::reset);
         this.fenceCbs.clear();
 
-        fences.limit(ALLOCATION_SIZE);
         idx = 0;
     }
 
@@ -104,7 +107,8 @@ public class Synchronization {
     public static void waitFence(long fence) {
         VkDevice device = Vulkan.getVkDevice();
 
-        vkWaitForFences(device, fence, true, VUtil.UINT64_MAX);
+        int res = vkWaitForFences(device, fence, true, VUtil.UINT64_MAX);
+        Vulkan.checkFenceResult(res, "Synchronization.waitFence");
     }
 
     public static boolean checkFenceStatus(long fence) {

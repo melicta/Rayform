@@ -1,5 +1,11 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import com.mojang.blaze3d.pipeline.BlendFunction;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.resources.Identifier;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
@@ -50,7 +56,19 @@ class ShaderContractTest {
     private static final Pattern FLOAT_MIN_UPPER_PATTERN = Pattern.compile(
             "\\bmin\\s*\\([^,]+,\\s*(?:vec[234]\\s*\\(\\s*)?([0-9]+\\.[0-9]*(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)f?\\s*\\)?"
     );
-    private static final double B10G11R11_MAX_FINITE = 65024.0;
+    private static final Pattern SANITIZE_RGB_CALL_PATTERN = Pattern.compile("\\bsanitizeRgb\\s*\\(");
+    private static final Pattern IDENTIFIER_PATTERN = Pattern.compile("\\b([A-Za-z_][A-Za-z0-9_]*)\\b");
+    private static final Pattern NUMERIC_LITERAL_PATTERN = Pattern.compile(
+            "^\\s*([0-9]+(?:\\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\\.[0-9]+(?:[eE][+-]?[0-9]+)?)[fF]?\\s*$"
+    );
+    private static final Pattern REVERSED_SMOOTHSTEP_PATTERN = Pattern.compile(
+            "\\bsmoothstep\\s*\\(\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[fF]?\\s*,"
+                    + "\\s*([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)[fF]?\\s*,"
+    );
+    private static final Path ALL_SHADERS_DIR = Path.of("src/main/resources/assets/vulkanmod/shaders");
+    /** Max finite value of the 10-bit (5e5m) B channel of B10G11R11_UFLOAT_PACK32 (R/G 11-bit: 65024.0). */
+    private static final double B10G11R11_MAX_FINITE = 64512.0;
+    private static final String B10G11R11_MAX_SAFE_NAME = "B10G11R11_MAX_SAFE";
 
     @Test
     void allHybridIncludesResolveViaSpirvCompilerClasspath() throws IOException {
@@ -125,6 +143,168 @@ class ShaderContractTest {
         assertTrue(compiled > 0, "Expected at least one hybrid shader compilation");
     }
 
+    @Test
+    void terrainTranslucentCompilesWithoutDualSrcBlend() throws IOException {
+        Path translucent = HYBRID_SHADERS_DIR.resolve("terrain_translucent.fsh");
+        assertTrue(Files.isRegularFile(translucent), "Missing shader: " + translucent);
+        String src = Files.readString(translucent);
+        assertTrue(src.contains("HYBRID_DUAL_SRC_BLEND"), "terrain_translucent.fsh must guard dual-src output with HYBRID_DUAL_SRC_BLEND");
+
+        compileAndAssertValid(
+                "terrain_translucent.fsh", src, SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
+                Map.of("HYBRID_USE_RT", "0", "HYBRID_DUAL_SRC_BLEND", "0")
+        );
+        compileAndAssertValid(
+                "terrain_translucent.fsh", src, SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
+                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "0", "HYBRID_DUAL_SRC_BLEND", "0")
+        );
+        compileAndAssertValid(
+                "terrain_translucent.fsh", src, SpirvCompiler.ShaderKind.FRAGMENT_SHADER,
+                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1", "HYBRID_DUAL_SRC_BLEND", "0")
+        );
+    }
+
+    @Test
+    void hybridEntityShaderPatcherCompilesVanillaAndModdedShadersToSpirv() {
+        String vanillaVsh = """
+                #version 450
+                layout(std140) uniform Globals {
+                    mat4 ProjMat;
+                    mat4 ModelViewMat;
+                    vec4 Light0_Direction;
+                    vec4 Light1_Direction;
+                };
+                in vec3 Position;
+                in vec4 Color;
+                in vec2 UV0;
+                in ivec2 UV1;
+                in ivec2 UV2;
+                in vec3 Normal;
+                out vec4 vertexColor;
+                out vec4 lightMapColor;
+                out vec4 overlayColor;
+                out vec2 texCoord0;
+                vec4 minecraft_mix_light(vec3 d0, vec3 d1, vec3 n, vec4 c) {
+                    return c * max(0.4, dot(n, d0) * 0.5 + 0.5);
+                }
+                void main() {
+                    gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
+                    vertexColor = minecraft_mix_light(Light0_Direction.xyz, Light1_Direction.xyz, Normal, Color);
+                    lightMapColor = vec4(vec3(float(UV2.x) / 240.0, float(UV2.y) / 240.0, float(UV2.y) / 240.0), 1.0);
+                    overlayColor = vec4(float(UV1.x), float(UV1.y), 0.0, 1.0);
+                    texCoord0 = UV0;
+                }
+                """;
+        String vanillaFsh = """
+                #version 450
+                uniform sampler2D Sampler0;
+                in vec4 vertexColor;
+                in vec4 lightMapColor;
+                in vec4 overlayColor;
+                in vec2 texCoord0;
+                out vec4 fragColor;
+                void main() {
+                    vec4 color = texture(Sampler0, texCoord0);
+                    if (color.a < 0.1) {
+                        discard;
+                    }
+                    color *= vertexColor;
+                    color *= lightMapColor;
+                    color.rgb = mix(overlayColor.rgb, color.rgb, overlayColor.a);
+                    fragColor = color;
+                }
+                """;
+        String moddedVsh = """
+                #version 450
+                layout(std140) uniform ModGlobals {
+                    mat4 ProjMat;
+                    mat4 ModelViewMat;
+                };
+                in vec3 Position;
+                in vec4 Color;
+                in vec2 UV0;
+                in ivec2 UV2;
+                in vec3 Normal;
+                out vec4 modColor;
+                out vec2 texCoord0;
+                void main() {
+                    gl_Position = ProjMat * ModelViewMat * vec4(Position, 1.0);
+                    modColor = Color;
+                    texCoord0 = UV0;
+                }
+                """;
+        String moddedFsh = """
+                #version 450
+                uniform sampler2D Sampler0;
+                in vec4 modColor;
+                in vec2 texCoord0;
+                layout(location = 0) out vec4 outColor;
+                void main() {
+                    vec4 sampled = texture(Sampler0, texCoord0) * modColor;
+                    if (sampled.a < 0.05) {
+                        discard;
+                    }
+                    outColor = sampled;
+                }
+                """;
+
+        RenderPipeline vanillaPipeline = RenderPipeline.builder()
+                .withLocation(Identifier.withDefaultNamespace("pipeline/entity_cutout"))
+                .withVertexShader(Identifier.withDefaultNamespace("core/entity"))
+                .withFragmentShader(Identifier.withDefaultNamespace("core/entity"))
+                .withSampler("Sampler0")
+                .withVertexFormat(DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS)
+                .build();
+
+        RenderPipeline moddedPipeline = RenderPipeline.builder()
+                .withLocation(Identifier.fromNamespaceAndPath("testmod", "pipeline/custom_mob_translucent"))
+                .withVertexShader(Identifier.fromNamespaceAndPath("testmod", "core/custom_mob"))
+                .withFragmentShader(Identifier.fromNamespaceAndPath("testmod", "core/custom_mob"))
+                .withSampler("Sampler0")
+                .withBlend(BlendFunction.TRANSLUCENT)
+                .withVertexFormat(DefaultVertexFormat.NEW_ENTITY, VertexFormat.Mode.QUADS)
+                .build();
+
+        boolean prevSupported = DeviceManager.hybridSupported;
+        DeviceManager.hybridSupported = true;
+        try {
+            HybridEntityShaderPatcher.PatchedShaders vanillaPatched = HybridEntityShaderPatcher.patchIfEligible(
+                    vanillaPipeline,
+                    Identifier.withDefaultNamespace("core/entity"),
+                    vanillaVsh,
+                    vanillaFsh
+            );
+            assertNotNull(vanillaPatched.mrtFshSrc(), "Vanilla entity MRT shader must be generated");
+            assertNotNull(vanillaPatched.fwdFshSrc(), "Vanilla entity Forward HDR shader must be generated");
+            assertTrue(vanillaPatched.mrtFshSrc().contains("_mrtAlbedo"));
+            assertTrue(vanillaPatched.fwdFshSrc().contains("_fwdHdrColor"));
+            assertTrue(vanillaPatched.mrtFshSrc().contains("_hybridSampleEntityTex"));
+
+            compileAndAssertValid("synthetic_vanilla_entity.vsh", vanillaPatched.vshSrc(), SpirvCompiler.ShaderKind.VERTEX_SHADER, null);
+            compileAndAssertValid("synthetic_vanilla_entity.fsh", vanillaPatched.fshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+            compileAndAssertValid("synthetic_vanilla_entity_mrt.fsh", vanillaPatched.mrtFshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+            compileAndAssertValid("synthetic_vanilla_entity_fwd.fsh", vanillaPatched.fwdFshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+
+            HybridEntityShaderPatcher.PatchedShaders moddedPatched = HybridEntityShaderPatcher.patchIfEligible(
+                    moddedPipeline,
+                    Identifier.fromNamespaceAndPath("testmod", "core/custom_mob"),
+                    moddedVsh,
+                    moddedFsh
+            );
+            assertNotNull(moddedPatched.mrtFshSrc(), "Modded custom outColor MRT shader must be generated");
+            assertNotNull(moddedPatched.fwdFshSrc(), "Modded custom outColor Forward HDR shader must be generated");
+            assertTrue(moddedPatched.mrtFshSrc().contains("#define _HYBRID_FRAG_OUT outColor"));
+            assertTrue(moddedPatched.fwdFshSrc().contains("#define _HYBRID_FRAG_OUT outColor"));
+
+            compileAndAssertValid("synthetic_modded_entity.vsh", moddedPatched.vshSrc(), SpirvCompiler.ShaderKind.VERTEX_SHADER, null);
+            compileAndAssertValid("synthetic_modded_entity.fsh", moddedPatched.fshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+            compileAndAssertValid("synthetic_modded_entity_mrt.fsh", moddedPatched.mrtFshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+            compileAndAssertValid("synthetic_modded_entity_fwd.fsh", moddedPatched.fwdFshSrc(), SpirvCompiler.ShaderKind.FRAGMENT_SHADER, null);
+        } finally {
+            DeviceManager.hybridSupported = prevSupported;
+        }
+    }
+
     private static void compileAndAssertValid(
             String name,
             String src,
@@ -191,16 +371,15 @@ class ShaderContractTest {
                     }
 
                     int scopeStart = (storeMatcher.start() >= mainIdx) ? mainIdx : 0;
-                    String prefix = src.substring(scopeStart, closeParen + 1);
-                    boolean hasSanitizeRgb = prefix.contains("sanitizeRgb(");
-                    boolean hasNanInfGuard = prefix.contains("sanitizeFloat(")
-                            || (prefix.contains("isnan(") && prefix.contains("isinf("));
-                    boolean hasUpperClamp = hasFloatUpperClampAtMost(prefix, B10G11R11_MAX_FINITE);
+                    String scope = src.substring(scopeStart, storeMatcher.start());
+                    boolean ok = isB10G11R11SafeStoreValue(valueArg, scope);
 
                     assertTrue(
-                            hasSanitizeRgb || (hasNanInfGuard && hasUpperClamp),
-                            () -> name + " must sanitize (sanitizeRgb(...) or isnan/isinf + upper clamp <= 65024.0) "
-                                    + "before imageStore to r11f_g11f_b10f image '" + imgName + "' (arg: " + valueArg + ")"
+                            ok,
+                            () -> name + " must sanitize the imageStore value to r11f_g11f_b10f image '" + imgName
+                                    + "' at the store (or in the immediately preceding assignment of the stored variable) via "
+                                    + "sanitizeRgb(v, B10G11R11_MAX_SAFE | literal <= 64512.0) or isnan/isinf + upper clamp "
+                                    + "<= 64512.0 (arg: " + valueArg + ")"
                     );
                 }
 
@@ -220,6 +399,51 @@ class ShaderContractTest {
                 checkedShaders.contains("bloom_upsample.comp"),
                 () -> "Expected bloom_upsample.comp in r11f_g11f_b10f shader list: " + checkedShaders
         );
+    }
+
+    @Test
+    void b10g11r11MaxSafeConstantIsBelowTenBitMaxFinite() throws IOException {
+        String src = stripGlslComments(Files.readString(HYBRID_INCLUDES_DIR.resolve("common.glsl")));
+        Matcher m = Pattern.compile("\\bconst\\s+float\\s+" + B10G11R11_MAX_SAFE_NAME
+                + "\\s*=\\s*([0-9]+(?:\\.[0-9]*)?(?:[eE][+-]?[0-9]+)?)[fF]?\\s*;").matcher(src);
+        assertTrue(m.find(), "common.glsl must define const float " + B10G11R11_MAX_SAFE_NAME);
+        double val = Double.parseDouble(m.group(1));
+        assertTrue(val > 0.0 && val < B10G11R11_MAX_FINITE,
+                B10G11R11_MAX_SAFE_NAME + " must be strictly below the 10-bit B max finite 64512.0, got " + val);
+    }
+
+    @Test
+    void noReversedLiteralSmoothstepBounds() throws IOException {
+        // GLSL 4.50 §8.3: smoothstep(edge0, edge1, x) is undefined if edge0 >= edge1.
+        List<String> violations = new ArrayList<>();
+        int scanned = 0;
+        try (Stream<Path> files = Files.walk(ALL_SHADERS_DIR)) {
+            List<Path> sorted = files.filter(Files::isRegularFile).filter(p -> {
+                String n = p.getFileName().toString();
+                return n.endsWith(".comp") || n.endsWith(".vsh") || n.endsWith(".fsh") || n.endsWith(".glsl");
+            }).sorted().toList();
+            for (Path path : sorted) {
+                scanned++;
+                String src = stripGlslComments(Files.readString(path));
+                Matcher m = REVERSED_SMOOTHSTEP_PATTERN.matcher(src);
+                while (m.find()) {
+                    double edge0 = Double.parseDouble(m.group(1));
+                    double edge1 = Double.parseDouble(m.group(2));
+                    if (edge0 >= edge1) {
+                        int line = 1;
+                        for (int i = 0; i < m.start(); i++) {
+                            if (src.charAt(i) == '\n') {
+                                line++;
+                            }
+                        }
+                        violations.add(ALL_SHADERS_DIR.relativize(path) + ":" + line + " " + m.group());
+                    }
+                }
+            }
+        }
+        assertTrue(scanned > 0, "Expected shader files to scan under " + ALL_SHADERS_DIR);
+        assertTrue(violations.isEmpty(),
+                () -> "Reversed literal smoothstep(edge0 >= edge1) is UB (use 1.0 - smoothstep(lo, hi, x)): " + violations);
     }
 
     @Test
@@ -330,9 +554,13 @@ class ShaderContractTest {
     @Test
     void paramsGlslMacroByteSizesMatchJavaManagerConstants() throws IOException {
         String src = Files.readString(PARAMS_GLSL);
+        int giPrefilterParamsBytes = readStaticInt(GiManager.class, "PREFILTER_PARAMS_BYTES");
+        assertEquals(32, giPrefilterParamsBytes, "GiManager.PREFILTER_PARAMS_BYTES must be 32 bytes");
+
         Map<String, Integer> expected = Map.ofEntries(
                 Map.entry("HYBRID_DIRECT_LIGHT_PARAMS_FIELDS", DirectLightManager.PARAMS_BYTES),
                 Map.entry("HYBRID_GI_PARAMS_FIELDS", GiManager.PARAMS_BYTES),
+                Map.entry("HYBRID_GI_PREFILTER_PARAMS_FIELDS", giPrefilterParamsBytes),
                 Map.entry("HYBRID_VOLUMETRIC_PARAMS_FIELDS", VolumetricManager.PARAMS_BYTES),
                 Map.entry("HYBRID_SVGF_PARAMS_FIELDS", SvgfDenoiserManager.PARAMS_BYTES),
                 Map.entry("HYBRID_UPSCALER_PARAMS_FIELDS", PostProcessManager.PARAMS_BYTES),
@@ -349,6 +577,75 @@ class ShaderContractTest {
             int glslBytes = computeMacroByteSize(src, macroName);
             assertEquals(javaBytes, glslBytes, "std430 byte size mismatch for " + macroName);
         }
+
+        String exposureSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("exposure_adapt.comp")));
+        assertTrue(exposureSrc.contains("#include \"hybrid/params.glsl\""),
+                "exposure_adapt.comp must include hybrid/params.glsl");
+        assertTrue(exposureSrc.contains("HYBRID_UPSCALER_PARAMS_FIELDS"),
+                "exposure_adapt.comp must use HYBRID_UPSCALER_PARAMS_FIELDS");
+
+        String prefilterSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("gi_prefilter.comp")));
+        assertTrue(prefilterSrc.contains("#include \"hybrid/params.glsl\""),
+                "gi_prefilter.comp must include hybrid/params.glsl");
+        assertTrue(prefilterSrc.contains("HYBRID_GI_PREFILTER_PARAMS_FIELDS"),
+                "gi_prefilter.comp must use HYBRID_GI_PREFILTER_PARAMS_FIELDS");
+    }
+
+    @Test
+    void emissiveLightStructIsCanonical64BytesDefinedOnceInLightCommon() throws IOException {
+        int words = readStaticInt(LightGridManager.class, "LIGHT_STRUCT_WORDS");
+        int bytes = readStaticInt(LightGridManager.class, "LIGHT_STRUCT_BYTES");
+        assertEquals(16, words, "LightGridManager.LIGHT_STRUCT_WORDS must be 16 (64 B EmissiveLightPatch)");
+        assertEquals(64, bytes, "LightGridManager.LIGHT_STRUCT_BYTES must be 64");
+
+        Pattern structDef = Pattern.compile("\\bstruct\\s+EmissiveLight\\s*\\{([^}]*)\\}");
+        List<String> definingFiles = new ArrayList<>();
+        String canonicalBody = null;
+        try (Stream<Path> files = Files.walk(ALL_SHADERS_DIR)) {
+            List<Path> sorted = files.filter(Files::isRegularFile).filter(p -> {
+                String n = p.getFileName().toString();
+                return n.endsWith(".comp") || n.endsWith(".vsh") || n.endsWith(".fsh") || n.endsWith(".glsl");
+            }).sorted().toList();
+            for (Path p : sorted) {
+                String stripped = stripGlslComments(Files.readString(p));
+                Matcher m = structDef.matcher(stripped);
+                while (m.find()) {
+                    String rel = ALL_SHADERS_DIR.relativize(p).toString().replace('\\', '/');
+                    definingFiles.add(rel);
+                    canonicalBody = m.group(1);
+                }
+            }
+        }
+        assertEquals(
+                List.of("include/hybrid/light_common.glsl"),
+                definingFiles,
+                "struct EmissiveLight must have exactly one canonical definition in include/hybrid/light_common.glsl"
+        );
+        assertNotNull(canonicalBody);
+
+        int structBytes = 0;
+        Matcher fieldMatcher = FIELD_PATTERN.matcher(canonicalBody);
+        while (fieldMatcher.find()) {
+            String type = fieldMatcher.group(1);
+            structBytes += switch (type) {
+                case "mat4" -> 64;
+                case "vec4", "ivec4", "uvec4" -> 16;
+                case "float", "int", "uint" -> 4;
+                default -> throw new IllegalStateException("Unsupported type in EmissiveLight: " + type);
+            };
+        }
+        assertEquals(64, structBytes, "Canonical struct EmissiveLight std430 size must equal 64 bytes");
+    }
+
+    @Test
+    void environmentStateHasZeroHotPathAsFloatBufferCalls() throws IOException {
+        Path envStatePath = Path.of("src/main/java/net/vulkanmod/vulkan/hybrid/EnvironmentState.java");
+        assertTrue(Files.isRegularFile(envStatePath), "Missing source file: " + envStatePath);
+        String stripped = stripGlslComments(Files.readString(envStatePath));
+        assertFalse(
+                stripped.contains(".asFloatBuffer("),
+                "EnvironmentState.java must not allocate FloatBuffer views via .asFloatBuffer() on hot paths"
+        );
     }
 
     @Test
@@ -523,6 +820,116 @@ class ShaderContractTest {
             }
         }
         return (argIdx >= 2) ? args.substring(start) : "";
+    }
+
+    /**
+     * A B10G11R11 store value is safe when the imageStore expression itself sanitizes, or when a variable
+     * referenced by it was sanitized in its immediately preceding assignment (no later reassignment, including
+     * compound ops), or when the expression applies an upper clamp and the variable carries a NaN/Inf guard
+     * from an earlier assignment in the same scope.
+     */
+    private static boolean isB10G11R11SafeStoreValue(String valueExpr, String scopeBeforeStore) {
+        if (isSanitizedB10G11R11Expr(valueExpr)) {
+            return true;
+        }
+        boolean exprHasUpperClamp = hasFloatUpperClampAtMost(valueExpr, B10G11R11_MAX_FINITE);
+        Set<String> seen = new HashSet<>();
+        Matcher idm = IDENTIFIER_PATTERN.matcher(valueExpr);
+        while (idm.find()) {
+            String var = idm.group(1);
+            if (!seen.add(var)) {
+                continue;
+            }
+            List<String> assigns = findAssignmentStatements(scopeBeforeStore, var);
+            if (assigns.isEmpty()) {
+                continue;
+            }
+            if (isSanitizedB10G11R11Expr(assigns.get(assigns.size() - 1))) {
+                return true;
+            }
+            if (exprHasUpperClamp) {
+                for (String a : assigns) {
+                    if (hasNanInfGuard(a)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSanitizedB10G11R11Expr(String expr) {
+        if (hasBoundedSanitizeRgb(expr)) {
+            return true;
+        }
+        boolean rawNanInf = expr.contains("sanitizeFloat(") || (expr.contains("isnan(") && expr.contains("isinf("));
+        return rawNanInf && hasFloatUpperClampAtMost(expr, B10G11R11_MAX_FINITE);
+    }
+
+    private static boolean hasNanInfGuard(String expr) {
+        return SANITIZE_RGB_CALL_PATTERN.matcher(expr).find()
+                || expr.contains("sanitizeFloat(")
+                || (expr.contains("isnan(") && expr.contains("isinf("));
+    }
+
+    /** True if expr contains sanitizeRgb(v, bound) with bound == B10G11R11_MAX_SAFE or a literal <= 64512.0. */
+    private static boolean hasBoundedSanitizeRgb(String expr) {
+        Matcher m = SANITIZE_RGB_CALL_PATTERN.matcher(expr);
+        while (m.find()) {
+            int open = expr.indexOf('(', m.start());
+            int close = findMatchingParen(expr, open);
+            if (close < 0) {
+                continue;
+            }
+            String bound = extractSecondArgument(expr.substring(open + 1, close)).trim();
+            if (bound.equals(B10G11R11_MAX_SAFE_NAME)) {
+                return true;
+            }
+            Matcher lit = NUMERIC_LITERAL_PATTERN.matcher(bound);
+            if (lit.matches()) {
+                double v = Double.parseDouble(lit.group(1));
+                if (v >= 0.0 && v <= B10G11R11_MAX_FINITE) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Returns the full text of every (plain or compound) assignment statement to var, in source order. */
+    private static List<String> findAssignmentStatements(String code, String var) {
+        List<String> out = new ArrayList<>();
+        Matcher m = Pattern.compile("(?<![A-Za-z0-9_.])" + Pattern.quote(var) + "\\s*(?:[-+*/]?=)(?!=)").matcher(code);
+        while (m.find()) {
+            int end = code.indexOf(';', m.end());
+            if (end < 0) {
+                end = code.length();
+            }
+            out.add(code.substring(m.start(), end));
+        }
+        return out;
+    }
+
+    private static String extractSecondArgument(String args) {
+        int depth = 0;
+        int argIdx = 0;
+        int start = 0;
+        for (int i = 0; i < args.length(); i++) {
+            char c = args.charAt(i);
+            if (c == '(' || c == '[' || c == '{') {
+                depth++;
+            } else if (c == ')' || c == ']' || c == '}') {
+                depth--;
+            } else if (c == ',' && depth == 0) {
+                argIdx++;
+                if (argIdx == 1) {
+                    start = i + 1;
+                } else if (argIdx == 2) {
+                    return args.substring(start, i);
+                }
+            }
+        }
+        return (argIdx >= 1) ? args.substring(start) : "";
     }
 
     private static boolean hasFloatUpperClampAtMost(String code, double maxAllowed) {
