@@ -565,23 +565,24 @@ public class LightGridManager {
     /** Matches {@code evalEmissiveLightRadius(power)} in {@code light_common.glsl}. */
     static float evalEmissiveLightRadius(float power) {
         float safePower = Math.max(power, 0.0f);
-        return Math.min(MAX_EMISSIVE_RADIUS, Math.min(8.0f, 2.0f + safePower * 2.0f) + safePower * 1.6f);
+        return Math.min(MAX_EMISSIVE_RADIUS, 1.0f + 7.0f * (float) Math.sqrt(safePower));
     }
 
     /**
      * Calibrates area-weighted effective power ({@code colorAndPower.w}) from physical patch flux so
-     * a small 2x2 px indicator LED has proportionally smaller flux/power than a full 1 m^2 glowing panel
-     * while matching the existing {@code 0.25} energy scale cleanly for standard blocks.
+     * a small 2x2 px indicator LED or partial-crack low-em block (e.g., magma_block, em=3) has
+     * proportionally smaller flux/power than a full 1 m^2 glowing panel while matching the existing
+     * {@code 0.25} energy scale cleanly for standard high-emission blocks (em >= 8).
      */
     static float calibratePatchPower(int emission, float patchArea, float patchFlux, int flags) {
         float power;
         if ((flags & VoxelSectionData.PATCH_FLAG_OMNI_SMALL) != 0) {
-            float effArea = (emission > 0) ? (patchFlux / ((float) Math.PI * emission)) : patchArea;
-            if (patchArea >= 0.60f && effArea > 1.5f) {
-                // Full 5/6-face symmetric cube (floating glowstone/sea lantern): radiant intensity = flux / (4*PI).
+            if (patchArea >= 0.90f) {
+                // Full 5/6-face symmetric cube (floating glowstone/sea lantern/magma): radiant intensity = flux / (4*PI).
                 power = patchFlux / (4.0f * (float) Math.PI);
             } else {
-                // Compact small omni emitter (torch, candle, lantern, end rod, small bead).
+                // Compact small omni emitter (torch, candle, lantern, end rod, small bead, fallback lava).
+                float effArea = (emission > 0) ? (patchFlux / ((float) Math.PI * emission)) : patchArea;
                 float areaScale = Math.clamp((float) Math.sqrt(Math.max(effArea, 0.005f) / 0.20f), 0.25f, 1.0f);
                 power = Math.max(emission, 0.25f) * areaScale;
             }
@@ -591,6 +592,10 @@ public class LightGridManager {
         } else {
             // Single-sided planar emitter: BlockRenderer stores flux = PI*A*em -> on-axis intensity = A*em.
             power = patchFlux / (float) Math.PI;
+        }
+        if (emission > 0 && emission < 8) {
+            // Perceptual rolloff for low-emission blocks (em <= 7) while keeping em >= 8 untouched.
+            power *= (0.15f + 0.85f * (emission / 8.0f));
         }
         return Math.clamp(power, 0.02f, 250.0f);
     }
@@ -704,7 +709,9 @@ public class LightGridManager {
                 float relX = (section.xOffset + lx - originBlockX) + offX;
                 float relY = (section.yOffset + ly - originBlockY) + offY;
                 float relZ = (section.zOffset + lz - originBlockZ) + offZ;
-                float power = (float) emission;
+                float power = (emission < 8)
+                        ? (float) emission * (0.15f + 0.85f * (emission / 8.0f))
+                        : (float) emission;
                 float radius = evalEmissiveLightRadius(power);
 
                 float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];

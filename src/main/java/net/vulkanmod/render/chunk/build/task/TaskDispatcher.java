@@ -184,12 +184,14 @@ public class TaskDispatcher {
         }
 
         if (compileResult.fullUpdate) {
+            boolean hasColoredGlass = compileResult.voxelSectionData != null
+                    && compileResult.voxelSectionData.hasColoredGlass;
             var renderLayers = compileResult.renderedLayers;
             for (TerrainRenderType renderType : TerrainRenderType.VALUES) {
                 UploadBuffer uploadBuffer = renderLayers.get(renderType);
 
                 if (uploadBuffer != null) {
-                    drawBuffers.upload(section, uploadBuffer, renderType);
+                    drawBuffers.upload(section, uploadBuffer, renderType, hasColoredGlass);
                 }
                 else {
                     section.resetDrawParameters(renderType);

@@ -895,17 +895,17 @@ public class HybridWorldRenderer {
         this.pendingLevelReset = false;
         this.frameWasFirst = false;
 
-        if (rainWorldReset) {
+        boolean timeJump = this.shadowMap != null
+                && this.shadowMap.getCelestialState() != null
+                && this.shadowMap.getCelestialState().consumeTimeJump();
+        if (rainWorldReset || timeJump) {
             if (this.sharcRadianceCache != null) {
                 this.sharcRadianceCache.resetHistory();
             }
         }
-        if (cameraCut) {
+        if (cameraCut || timeJump) {
             if (this.rtSpecularManager != null) {
                 this.rtSpecularManager.resetHistory();
-            }
-            if (this.directLightManager != null) {
-                this.directLightManager.resetHistory();
             }
             if (this.giManager != null) {
                 this.giManager.resetHistory();
@@ -915,6 +915,11 @@ public class HybridWorldRenderer {
             }
             if (this.volumetricManager != null) {
                 this.volumetricManager.resetHistory();
+            }
+        }
+        if (cameraCut) {
+            if (this.directLightManager != null) {
+                this.directLightManager.resetHistory();
             }
             if (this.upscalerManager != null) {
                 this.upscalerManager.requestReset();
@@ -1545,6 +1550,10 @@ public class HybridWorldRenderer {
                     }
                 }
 
+                VulkanImage blueNoiseImg = (this.weatherSimulationManager != null)
+                        ? this.weatherSimulationManager.getCloudNoise2D()
+                        : null;
+
                 // Diffuse GI + prefilter reads sunIrradiance, blockIrradiance, ircVolume, and skyCloudEnvLUT
                 this.giManager.dispatchDiffuseAndPrefilter(
                         cmd,
@@ -1560,7 +1569,8 @@ public class HybridWorldRenderer {
                         skyCloudEnv,
                         this.atmosphereManager,
                         beerShadowImg,
-                        dynLightsBuf
+                        dynLightsBuf,
+                        blueNoiseImg
                 );
 
                 if (this.svgfDenoiserManager != null) {
@@ -1593,7 +1603,8 @@ public class HybridWorldRenderer {
                             skyCloudEnv,
                             this.atmosphereManager,
                             beerShadowImg,
-                            dynLightsBuf
+                            dynLightsBuf,
+                            blueNoiseImg
                     );
                 }
 

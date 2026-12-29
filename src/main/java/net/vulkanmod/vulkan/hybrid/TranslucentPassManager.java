@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import com.mojang.blaze3d.opengl.GlStateManager;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.TextureFilteringMethod;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
@@ -81,6 +82,9 @@ public class TranslucentPassManager {
     private boolean pipelinePosFetchEnabled = false;
     private boolean pipelineDualSrcEnabled = false;
     private long translucentAtlasSampler = 0L;
+    private int cachedAtlasMaxLod = -1;
+    private boolean cachedAtlasAnisotropy = false;
+    private int cachedAtlasMaxAnisotropy = -1;
     private boolean warnedNoDualSrc = false;
 
     public void setFrameContext(FrameLightingContext ctx) {
@@ -394,8 +398,18 @@ public class TranslucentPassManager {
             this.sectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
         }
 
-        if (this.translucentAtlasSampler == 0L) {
-            this.translucentAtlasSampler = SamplerManager.getSampler(true, false, 0, false, 0);
+        Minecraft mc = Minecraft.getInstance();
+        boolean useAnisotropy = mc.options.textureFiltering().get() == TextureFilteringMethod.ANISOTROPIC;
+        int maxAnisotropy = mc.options.maxAnisotropyValue();
+        int maxLod = Math.max(0, atlasImg.mipLevels - 1);
+        if (this.translucentAtlasSampler == 0L
+                || maxLod != this.cachedAtlasMaxLod
+                || useAnisotropy != this.cachedAtlasAnisotropy
+                || maxAnisotropy != this.cachedAtlasMaxAnisotropy) {
+            this.translucentAtlasSampler = SamplerManager.getSampler(true, true, maxLod, useAnisotropy, maxAnisotropy);
+            this.cachedAtlasMaxLod = maxLod;
+            this.cachedAtlasAnisotropy = useAnisotropy;
+            this.cachedAtlasMaxAnisotropy = maxAnisotropy;
         }
         atlasImg.setSampler(this.translucentAtlasSampler);
         VRenderSystem.setShaderTexture(0, atlasTexView);

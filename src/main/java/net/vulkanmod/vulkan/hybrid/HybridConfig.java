@@ -412,6 +412,15 @@ public final class HybridConfig {
 		0.0f,
 		3.0f
 	);
+	public static final float AERIAL_PERSPECTIVE_SCALE_MIN = 1.0f;
+	public static final float AERIAL_PERSPECTIVE_SCALE_MAX = 60.0f;
+	public static volatile float AERIAL_PERSPECTIVE_SCALE = parseFloatProperty(
+		"vulkanmod.hybrid.aerialPerspectiveScale",
+		STARTUP_CONFIG != null ? STARTUP_CONFIG.hybridAerialPerspectiveScale : 44.0f,
+		44.0f,
+		AERIAL_PERSPECTIVE_SCALE_MIN,
+		AERIAL_PERSPECTIVE_SCALE_MAX
+	);
 	/**
 	 * Opt-in scenic tonemap. {@code false} (default) = pure physical {@code agxTonemap};
 	 * {@code true} = artistic scenic grade. {@code -Dvulkanmod.hybrid.scenicTonemap}.
@@ -848,6 +857,16 @@ public final class HybridConfig {
 		}
 	}
 
+	public static void setAerialPerspectiveScale(float scale) {
+		float clamped = Float.isFinite(scale)
+			? Math.clamp(scale, AERIAL_PERSPECTIVE_SCALE_MIN, AERIAL_PERSPECTIVE_SCALE_MAX)
+			: 44.0f;
+		AERIAL_PERSPECTIVE_SCALE = clamped;
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridAerialPerspectiveScale = clamped;
+		}
+	}
+
 	/** @deprecated Reserved no-op flag retained for config/test compatibility. */
 	@Deprecated(forRemoval = false)
 	public static void setAtmoAsyncCompute(boolean enabled) {
@@ -916,7 +935,7 @@ public final class HybridConfig {
 	public static void logStartupConfig() {
 		if (ENABLED) {
 			Initializer.LOGGER.info(
-				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, skyPalette={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, volumetricRaysIntensity={}, atmoAsync={})",
+				"[HybridConfig] Hybrid pipeline ENABLED (scale={}, upscaler={}, dlssPreset={}, sharpness={}, debugView={}, jitter={}, shadowRes={}, voxelVolume={}x{}x{}, lightGrid={}x{}x{}, blockFog={}, blockFogCalibration={}, rtMode={}, rtRadius={}, rtPosFetch={}, rtOmm={}, rtAsync={}, rtSpecular={}, rtSharc={}, rtRainPuddles={}, gpuRain={}, rainDensity={}, rainSplashes={}, cloudQuality={}, skyPalette={}, dynamicWeather={}, cloudCoverageBias={}, sunAngularScale={}, cloudShadows={}, volumetricRaysIntensity={}, aerialPerspectiveScale={}, atmoAsync={})",
 				String.format(Locale.ROOT, "%.2f", RENDER_SCALE),
 				UPSCALER_MODE.name(),
 				DLSS_PRESET,
@@ -950,6 +969,7 @@ public final class HybridConfig {
 				String.format(Locale.ROOT, "%.2f", SUN_ANGULAR_SCALE),
 				CLOUD_SHADOWS_ENABLED,
 				String.format(Locale.ROOT, "%.2f", VOLUMETRIC_RAYS_INTENSITY),
+				String.format(Locale.ROOT, "%.1f", AERIAL_PERSPECTIVE_SCALE),
 				ATMO_ASYNC_COMPUTE
 			);
 		}

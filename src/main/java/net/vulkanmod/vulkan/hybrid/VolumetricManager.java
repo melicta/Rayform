@@ -52,7 +52,7 @@ public class VolumetricManager {
     private static final float CLOUD_TOP_Y = WeatherSimulationManager.MACRO_ORIGIN_Y + WeatherSimulationManager.MACRO_HEIGHT_M;
 
     public static final int BSM_DIM = 768;
-    public static final float BSM_HALF_EXTENT_M = 256.0f;
+    public static final float BSM_HALF_EXTENT_M = 128.0f;
     private static final float BSM_ANCHOR_SNAP_M = 64.0f;
     private static final float BSM_Z_RANGE = 4096.0f;
     private static final float BSM_SUN_DOT_REBUILD = 0.998f;
@@ -666,12 +666,16 @@ public class VolumetricManager {
         float anchorRelY = (float) (this.bsmOriginY - camY);
         float anchorRelZ = (float) (this.bsmOriginZ - camZ);
 
-        // Matches ShadowMap convention: constant up=(0,0,1), zZeroToOne=true for Vulkan [0,1] depth.
+        // Use up=(0,1,0) (fallback (0,0,1) near zenith) and scale ortho Y by max(L.y, 0.22f)
+        // so ground-plane BSM texels remain square/isotropic across all sun elevations (0 oblique stretch).
+        float upY = (this.bsmLightDir.y > 0.99f) ? 0.0f : 1.0f;
+        float upZ = (this.bsmLightDir.y > 0.99f) ? 1.0f : 0.0f;
+        float halfY = BSM_HALF_EXTENT_M * Math.max(this.bsmLightDir.y, 0.22f);
         this.bsmView.identity()
-                .lookAlong(-this.bsmLightDir.x, -this.bsmLightDir.y, -this.bsmLightDir.z, 0.0f, 0.0f, 1.0f)
+                .lookAlong(-this.bsmLightDir.x, -this.bsmLightDir.y, -this.bsmLightDir.z, 0.0f, upY, upZ)
                 .translate(-anchorRelX, -anchorRelY, -anchorRelZ);
         this.bsmProj.identity()
-                .orthoSymmetric(2.0f * BSM_HALF_EXTENT_M, 2.0f * BSM_HALF_EXTENT_M, -BSM_Z_RANGE, BSM_Z_RANGE, true);
+                .ortho(-BSM_HALF_EXTENT_M, BSM_HALF_EXTENT_M, -halfY, halfY, -BSM_Z_RANGE, BSM_Z_RANGE, true);
         this.bsmProj.mul(this.bsmView, this.cloudShadowVP);
         this.bsmActive = true;
     }

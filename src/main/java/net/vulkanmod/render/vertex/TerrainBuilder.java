@@ -364,14 +364,14 @@ public class TerrainBuilder {
                 || descId.contains("_ore") || descId.contains("raw_")) {
             return false;
         }
+        // Thin 1px cutout lattices (IRON_BARS, IRON_CHAIN) stay MAT_SOLID dielectric to avoid
+        // unstable half-res 1-spp RT specular + high reactive mask flickering under Halton jitter.
         return block instanceof WeatheringCopper
                 || block instanceof AnvilBlock
                 || block instanceof AbstractCauldronBlock
                 || block == Blocks.IRON_BLOCK
                 || block == Blocks.GOLD_BLOCK
                 || block == Blocks.NETHERITE_BLOCK
-                || block == Blocks.IRON_BARS
-                || block == Blocks.IRON_CHAIN
                 || block == Blocks.IRON_DOOR
                 || block == Blocks.IRON_TRAPDOOR
                 || block == Blocks.HEAVY_WEIGHTED_PRESSURE_PLATE

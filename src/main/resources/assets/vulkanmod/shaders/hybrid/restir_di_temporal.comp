@@ -190,62 +190,68 @@ void main() {
                 vec3 prevLightCamRel;
                 float prevPower;
 
-                if (prevM > 0.0 && prevW > 0.0 && unpackResState(pState, params.prevLightGridOriginDelta.xyz, gridOriginToCam, prevLightCamRel, prevPower) && prevPower > 0.0) {
-                    bool prevIsPlanar = (prevFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u;
-                    vec3 lightWin = prevLightCamRel - (prevIsPlanar ? prevNormal * 0.04 : vec3(0.0)) + params.voxelCamOffset.xyz;
-                    bool lightStillValid = true;
-                    ivec3 prevLightVoxel = ivec3(floor(lightWin));
-                    if (all(greaterThanEqual(lightWin, vec3(0.0))) && all(lessThan(lightWin, vec3(128.0)))) {
-                        ivec3 lCoord = (prevLightVoxel + params.voxelOriginMod.xyz) & 127;
-                        uint occ = texelFetch(voxelOccupancy, lCoord, 0).r;
-                        uint vt = occ >> 28u;
-                        uint em = (occ >> 24u) & 0xFu;
-                        lightStillValid = ((vt == 4u || vt == 6u || vt == 3u) && em > 0u);
-                        if (lightStillValid && vt == 4u && prevIsPlanar && !isVoxelEmissiveFaceLit(occ, prevNormal)) {
-                            lightStillValid = false;
-                        }
-                    }
-                    // Validate dynamic color/power/position deltas against current cell patches (F-16)
-                    // so color-changing or intensity-modulated emitters do not ghost across 16 frames.
-                    if (lightStillValid && cellLightCount > 0u) {
-                        for (uint k = 0u; k < cellLightCount; ++k) {
-                            uint lightIdx = cells[cellBase + 1u + k];
-                            if (int(lightIdx) >= totalLights) {
-                                continue;
+                if (prevM > 0.0) {
+                    if (pState.w == 0u || prevW <= 0.0) {
+                        // Occluded previous-frame reservoir: still accumulate prevM (with wTemporal = 0)
+                        // so occluded history dilutes surviving faint unoccluded emitters.
+                        M += prevM;
+                    } else if (unpackResState(pState, params.prevLightGridOriginDelta.xyz, gridOriginToCam, prevLightCamRel, prevPower) && prevPower > 0.0) {
+                        bool prevIsPlanar = (prevFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u;
+                        vec3 lightWin = prevLightCamRel - (prevIsPlanar ? prevNormal * 0.04 : vec3(0.0)) + params.voxelCamOffset.xyz;
+                        bool lightStillValid = true;
+                        ivec3 prevLightVoxel = ivec3(floor(lightWin));
+                        if (all(greaterThanEqual(lightWin, vec3(0.0))) && all(lessThan(lightWin, vec3(128.0)))) {
+                            ivec3 lCoord = (prevLightVoxel + params.voxelOriginMod.xyz) & 127;
+                            uint occ = texelFetch(voxelOccupancy, lCoord, 0).r;
+                            uint vt = occ >> 28u;
+                            uint em = (occ >> 24u) & 0xFu;
+                            lightStillValid = ((vt == 4u || vt == 6u || vt == 3u) && em > 0u);
+                            if (lightStillValid && vt == 4u && prevIsPlanar && !isVoxelEmissiveFaceLit(occ, prevNormal)) {
+                                lightStillValid = false;
                             }
-                            EmissiveLight l = lights[lightIdx];
-                            vec3 lWin = l.posAndRadius.xyz - gridOriginToCam + params.voxelCamOffset.xyz;
-                            if (ivec3(floor(lWin)) == prevLightVoxel) {
-                                bool sameOrient = !prevIsPlanar || (dot(l.normalAndArea.xyz, prevNormal) > 0.70);
-                                if (sameOrient) {
-                                    float colDiff = dot(abs(l.colorAndPower.rgb - pColorM.rgb), vec3(1.0));
-                                    float powDiff = abs(l.colorAndPower.w - prevPower);
-                                    if (colDiff > 0.22 || powDiff > 0.28 * max(prevPower, 0.25)) {
-                                        lightStillValid = false;
+                        }
+                        // Validate dynamic color/power/position deltas against current cell patches (F-16)
+                        // so color-changing or intensity-modulated emitters do not ghost across 16 frames.
+                        if (lightStillValid && cellLightCount > 0u) {
+                            for (uint k = 0u; k < cellLightCount; ++k) {
+                                uint lightIdx = cells[cellBase + 1u + k];
+                                if (int(lightIdx) >= totalLights) {
+                                    continue;
+                                }
+                                EmissiveLight l = lights[lightIdx];
+                                vec3 lWin = l.posAndRadius.xyz - gridOriginToCam + params.voxelCamOffset.xyz;
+                                if (ivec3(floor(lWin)) == prevLightVoxel) {
+                                    bool sameOrient = !prevIsPlanar || (dot(l.normalAndArea.xyz, prevNormal) > 0.70);
+                                    if (sameOrient) {
+                                        float colDiff = dot(abs(l.colorAndPower.rgb - pColorM.rgb), vec3(1.0));
+                                        float powDiff = abs(l.colorAndPower.w - prevPower);
+                                        if (colDiff > 0.22 || powDiff > 0.28 * max(prevPower, 0.25)) {
+                                            lightStillValid = false;
+                                        }
+                                        break;
                                     }
-                                    break;
                                 }
                             }
                         }
-                    }
-                    if (lightStillValid) {
-                        float prevRadius = min(evalEmissiveLightRadius(prevPower), maxLightRange);
-                        float pHatPrev = evalRestirLightContribAndPdf(
-                                camRelPos, N, matId, prevLightCamRel,
-                                prevNormal, prevArea, prevFlags,
-                                pColorM.rgb, prevPower, prevRadius
-                        ).w;
-                        float wTemporal = pHatPrev * prevW * prevM;
-                        wSum += wTemporal;
-                        M += prevM;
-                        if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
-                            selPosCamRel = prevLightCamRel;
-                            selPower = prevPower;
-                            selColor = pColorM.rgb;
-                            selNormal = prevNormal;
-                            selArea = prevArea;
-                            selFlags = prevFlags;
-                            selTargetPdf = pHatPrev;
+                        if (lightStillValid) {
+                            float prevRadius = min(evalEmissiveLightRadius(prevPower), maxLightRange);
+                            float pHatPrev = evalRestirLightContribAndPdf(
+                                    camRelPos, N, matId, prevLightCamRel,
+                                    prevNormal, prevArea, prevFlags,
+                                    pColorM.rgb, prevPower, prevRadius
+                            ).w;
+                            float wTemporal = pHatPrev * prevW * prevM;
+                            wSum += wTemporal;
+                            M += prevM;
+                            if (wTemporal > 0.0 && nextRand(rng) * wSum < wTemporal) {
+                                selPosCamRel = prevLightCamRel;
+                                selPower = prevPower;
+                                selColor = pColorM.rgb;
+                                selNormal = prevNormal;
+                                selArea = prevArea;
+                                selFlags = prevFlags;
+                                selTargetPdf = pHatPrev;
+                            }
                         }
                     }
                 }
@@ -254,7 +260,7 @@ void main() {
     }
 
     float W = (selTargetPdf > 1e-6 && M > 0.0) ? (wSum / (M * selTargetPdf)) : 0.0;
-    W = min(W, 32.0);
+    W = min(W, max(float(cellLightCount), 4.0));
     uint packedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 32.0) * (1.0 / 255.0)));
 
     imageStore(outResStateTmp, px, packResState(selPosCamRel, selPower, gridOriginToCam));

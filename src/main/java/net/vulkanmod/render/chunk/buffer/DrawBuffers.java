@@ -78,6 +78,11 @@ public class DrawBuffers {
     }
 
     public void upload(RenderSection section, UploadBuffer buffer, TerrainRenderType renderType) {
+        VoxelSectionData vox = section.getVoxelSectionData();
+        upload(section, buffer, renderType, vox != null && vox.hasColoredGlass);
+    }
+
+    public void upload(RenderSection section, UploadBuffer buffer, TerrainRenderType renderType, boolean hasColoredGlass) {
         var vertexBuffers = buffer.getVertexBuffers();
 
         if (buffer.indexOnly) {
@@ -177,8 +182,6 @@ public class DrawBuffers {
         HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
         RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
         if (rt != null && rt.isActive()) {
-            VoxelSectionData vox = section.getVoxelSectionData();
-            boolean hasColoredGlass = vox != null && vox.hasColoredGlass;
             if (doUpload && segment != null && areaBuffer != null) {
                 var gpuBuf = areaBuffer.getBuffer();
                 rt.onSectionUploaded(

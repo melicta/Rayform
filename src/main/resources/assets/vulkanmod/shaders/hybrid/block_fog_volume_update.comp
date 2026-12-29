@@ -108,7 +108,7 @@ bool isStartInsideSolid(vec3 startWin) {
         return false;
     }
     uint startType = startOcc >> 28u;
-    if (startType == 1u || startType == 4u) {
+    if (startType == 1u) {
         return true;
     }
     if (startType == 5u) {
@@ -149,7 +149,8 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) 
     float targetDist = totalDist - 0.05;
     ivec3 targetVoxel = ivec3(floor(lightPosCamRel + params.voxelCamOffset.xyz));
 
-    ivec3 vCoord = ivec3(floor(startWin));
+    ivec3 startVoxel = ivec3(floor(startWin));
+    ivec3 vCoord = startVoxel;
     ivec3 stepDir = ivec3(
         rayDir.x >= 0.0 ? 1 : -1,
         rayDir.y >= 0.0 ? 1 : -1,
@@ -270,6 +271,15 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 startWin, vec3 lightPosCamRel) 
                 transmittance *= 0.45;
                 if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                     return vec3(0.0);
+                }
+            } else if (vtype == 4u) {
+                // Skip starting emissive/lava voxel on iteration 0 so cells inside lava evaluate
+                // smooth peak radiance; apply soft 0.5 attenuation through neighboring lava blocks.
+                if (iter > 0 || vCoord != startVoxel) {
+                    transmittance *= 0.50;
+                    if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
+                        return vec3(0.0);
+                    }
                 }
             } else if (vtype == 7u) {
                 vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, texCoord, 0).rgb);

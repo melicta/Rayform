@@ -135,58 +135,65 @@ void main() {
     }
     float slopeFactor = clamp(1.0 + (abs(gradX) + abs(gradY)) / max(linCenter * 0.06, 1e-6), 1.0, 4.0);
 
-    // Neighbor-only 3x3 (excluding center!) firefly rejection statistics (FP32 to avoid sq overflow).
-    // Trims the single highest neighbor when >= 3 valid neighbors exist so a neighboring firefly cannot
-    // inflate maxTapLum and smear itself into a +-shaped 6x6 blotch.
-    const f16vec3 LUMA_W_H = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
+    // Symmetric 3x3 (including center) 2-max-trimmed firefly rejection statistics (FP32 to avoid sq overflow).
+    // Including center + trimming top-2 values eliminates hollow 2-dot/bowtie artifacts on sparse speckles,
+    // while max(luma, maxCh * 0.5) ensures saturated red/orange/blue fireflies clamp as cleanly as white.
     const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
     float refDepthTol = linCenter * 0.18 * slopeFactor;
-    float nbLumSum = 0.0;
-    float nbLumSqSum = 0.0;
-    float nbLumMax = 0.0;
+    float nbSum = 0.0;
+    float nbSqSum = 0.0;
+    float nbMax1 = 0.0;
+    float nbMax2 = 0.0;
     float nbCnt = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
         int row = (cy + dy) * 12 + cx;
         for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
             int rIdx = row + dx;
             float rDepth = sLinDepth[rIdx];
             if (rDepth >= 0.0 && sMat[rIdx] == centerMatClass
                     && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
                 float predDepth = linCenter + float(dx) * gradX + float(dy) * gradY;
                 if (abs(rDepth - predDepth) <= refDepthTol) {
-                    float nLum = max(dot(vec3(sRad[rIdx]), LUMA_W), 0.0);
-                    nbLumSum += nLum;
-                    nbLumSqSum += nLum * nLum;
-                    nbLumMax = max(nbLumMax, nLum);
+                    vec3 rCol = vec3(sRad[rIdx]);
+                    float nEnergy = max(max(dot(rCol, LUMA_W), 0.0), max(rCol.r, max(rCol.g, rCol.b)) * 0.5);
+                    nbSum += nEnergy;
+                    nbSqSum += nEnergy * nEnergy;
+                    if (nEnergy >= nbMax1) {
+                        nbMax2 = nbMax1;
+                        nbMax1 = nEnergy;
+                    } else if (nEnergy > nbMax2) {
+                        nbMax2 = nEnergy;
+                    }
                     nbCnt += 1.0;
                 }
             }
         }
     }
 
-    float maxTapLum = B10G11R11_MAX_SAFE;
+    float maxTapEnergy = B10G11R11_MAX_SAFE;
     if (nbCnt >= 1.0) {
         float statCnt = nbCnt;
-        float statSum = nbLumSum;
-        float statSqSum = nbLumSqSum;
-        if (nbCnt >= 3.0) {
+        float statSum = nbSum;
+        float statSqSum = nbSqSum;
+        if (nbCnt >= 5.0) {
+            statCnt = nbCnt - 2.0;
+            statSum = max(nbSum - nbMax1 - nbMax2, 0.0);
+            statSqSum = max(nbSqSum - nbMax1 * nbMax1 - nbMax2 * nbMax2, 0.0);
+        } else if (nbCnt >= 3.0) {
             statCnt = nbCnt - 1.0;
-            statSum = max(nbLumSum - nbLumMax, 0.0);
-            statSqSum = max(nbLumSqSum - nbLumMax * nbLumMax, 0.0);
+            statSum = max(nbSum - nbMax1, 0.0);
+            statSqSum = max(nbSqSum - nbMax1 * nbMax1, 0.0);
         }
         float nbMean = statSum / statCnt;
         float nbStd = sqrt(max(statSqSum / statCnt - nbMean * nbMean, 0.0));
-        maxTapLum = min(max(nbMean * 2.5, nbMean + 2.5 * nbStd) + 0.04, B10G11R11_MAX_SAFE);
+        maxTapEnergy = min(max(nbMean * 2.5, nbMean + 2.5 * nbStd) + 0.04, B10G11R11_MAX_SAFE);
     }
 
-    float16_t maxTapLumH = float16_t(maxTapLum);
     f16vec3 cRadH = sRad[cIdx];
-    float16_t cLumH = dot(cRadH, LUMA_W_H);
-    if (cLumH > maxTapLumH) {
-        cRadH *= (maxTapLumH / max(cLumH, 1e-4hf));
+    vec3 cCol = vec3(cRadH);
+    float cEnergy = max(max(dot(cCol, LUMA_W), 0.0), max(cCol.r, max(cCol.g, cCol.b)) * 0.5);
+    if (cEnergy > maxTapEnergy) {
+        cRadH *= float16_t(maxTapEnergy / max(cEnergy, 1e-4));
     }
 
     // FP32 accumulators (NUM-02): 25 bright FP16 taps must never overflow 65504 to +Inf before division.
@@ -218,9 +225,10 @@ void main() {
             float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
 
             f16vec3 nRadH = sRad[nbIdx];
-            float16_t nLumH = dot(nRadH, LUMA_W_H);
-            if (nLumH > maxTapLumH) {
-                nRadH *= (maxTapLumH / max(nLumH, 1e-4hf));
+            vec3 nCol = vec3(nRadH);
+            float nEnergy = max(max(dot(nCol, LUMA_W), 0.0), max(nCol.r, max(nCol.g, nCol.b)) * 0.5);
+            if (nEnergy > maxTapEnergy) {
+                nRadH *= float16_t(maxTapEnergy / max(nEnergy, 1e-4));
             }
             sumRad += vec3(nRadH) * float(w);
             sumW += float(w);

@@ -91,6 +91,7 @@ public class GiManager {
     private StorageBufferDescriptor gAtmoParamsDesc;
     private StorageBufferDescriptor gDynLightsDesc;
     private ImageDescriptor gSkyIrradianceDesc;
+    private ImageDescriptor gBlueNoiseDesc;
     private AccelerationStructureDescriptor gTlasDesc;
     private StorageBufferDescriptor gSectionMetaDesc;
     private ImageDescriptor gBlockAtlasDesc;
@@ -195,6 +196,7 @@ public class GiManager {
         this.gAtmoParamsDesc = new StorageBufferDescriptor(22, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.gDynLightsDesc = new StorageBufferDescriptor(23, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.gSkyIrradianceDesc = new ImageDescriptor(24, "sampler2D", "skyIrradianceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.gBlueNoiseDesc = new ImageDescriptor(25, "sampler2D", "blueNoiseTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         buildDiffusePipeline();
 
         this.pParamsDesc = new StorageBufferDescriptor(0, "PrefilterParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -277,7 +279,8 @@ public class GiManager {
                 .addImageDescriptor(this.gBeerShadowDesc)
                 .addStorageBuffer(this.gAtmoParamsDesc)
                 .addStorageBuffer(this.gDynLightsDesc)
-                .addImageDescriptor(this.gSkyIrradianceDesc);
+                .addImageDescriptor(this.gSkyIrradianceDesc)
+                .addImageDescriptor(this.gBlueNoiseDesc);
         if (useRt) {
             this.gTlasDesc = new AccelerationStructureDescriptor(15, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             this.gSectionMetaDesc = new StorageBufferDescriptor(16, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -519,6 +522,28 @@ public class GiManager {
             VulkanImage beerShadowMap,
             StorageBuffer dynLightsBuf
     ) {
+        dispatchDiffuseAndPrefilter(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, rtManager,
+                sharcCache, directIrradiance, blockIrradiance, skyCloudEnvLUT, atmosphereManager, beerShadowMap,
+                dynLightsBuf, null);
+    }
+
+    public void dispatchDiffuseAndPrefilter(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage directIrradiance,
+            VulkanImage blockIrradiance,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf,
+            VulkanImage blueNoiseTex
+    ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         StorageBuffer preBuf = this.prefilterParamsBuffers != null ? this.prefilterParamsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || preBuf == null || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -557,6 +582,7 @@ public class GiManager {
                 atmosphereManager != null && atmosphereManager.getSkyIrradianceLUT() != null
                         ? atmosphereManager.getSkyIrradianceLUT()
                         : SharedDummyResources.getBlack2D());
+        this.gBlueNoiseDesc.setImage(blueNoiseTex != null ? blueNoiseTex : SharedDummyResources.getWhite2D());
         if (this.gTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -660,9 +686,9 @@ public class GiManager {
                         (float) (camY - lightGrid.getGridOriginBlockY()),
                         (float) (camZ - lightGrid.getGridOriginBlockZ()),
                         (float) lightGrid.getActiveLightCount())
-                // offset 256: worldPhase (xyz unused; w = dimMode + nightVisionScale * 0.5)
+                // offset 256: worldPhase (x = tlasRadiusBlocks; yz unused; w = dimMode + nightVisionScale * 0.5)
                 .putVec4(
-                        0.0f,
+                        (float) ((HybridConfig.RT_RADIUS_CHUNKS + 1) * 16),
                         0.0f,
                         0.0f,
                         (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f)

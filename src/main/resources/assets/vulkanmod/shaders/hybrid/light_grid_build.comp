@@ -105,9 +105,10 @@ void main() {
             if (slot < 64u) {
                 vec4 cp = lights[idx].colorAndPower;
                 float lum = dot(cp.rgb, vec3(0.2126, 0.7152, 0.0722));
+                float effLum = max(lum, max(cp.r, max(cp.g, cp.b)) * 0.5);
                 sPosRadius[slot] = pr;
                 sNormalArea[slot] = na;
-                sEffectivePower[slot] = cp.w * clamp(lum * 2.5, 0.15, 1.5);
+                sEffectivePower[slot] = cp.w * clamp(effLum * 2.5, 0.15, 1.5);
                 sFlags[slot] = flags;
                 sLightId[slot] = uint(idx);
             }
@@ -141,10 +142,19 @@ void main() {
                     dirFactor = (dCenter > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, pFlags, toCenter / dCenter), 0.10) : 1.0;
                 }
 
-                float rRatio2 = dist2 / max(r * r, 1.0);
+                // Score using smooth cell-center distance (while keeping closest-point dist2 <= r*r
+                // for conservative inclusion) and boost near-field emitters so close low-em blocks
+                // like magma are never evicted at 2x2x2 cell boundaries by distant occluded em=15 lights.
+                vec3 diffC = pr.xyz - cellCenter;
+                float dist2C = dot(diffC, diffC);
+                float rEff = r + 1.73205;
+                float rRatio2 = clamp(dist2C / max(rEff * rEff, 1.0), 0.0, 1.0);
                 float w = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
-                float denom = dist2 + max(na.w * 0.31831, 0.25);
+                float denom = dist2C + max(na.w * 0.31831, 0.25);
                 float score = (sEffectivePower[j] * dirFactor / denom) * (w * w);
+                if (dist2C < 36.0) {
+                    score *= 1.0 + 12.0 / (dist2C + 0.5);
+                }
                 if (count < MAX_CELL_LIGHTS) {
                     bestIdx[count] = sLightId[j];
                     bestScore[count] = score;

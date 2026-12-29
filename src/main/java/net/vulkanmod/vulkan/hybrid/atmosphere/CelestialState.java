@@ -99,6 +99,7 @@ public final class CelestialState {
     private long lastDayTimeAdvanceNs = 0L;
     private boolean daylightAdvancing = false;
     private double smoothDayTime = 0.0;
+    private boolean timeJumpedThisFrame = false;
 
     // Reusable celestial vectors (zero allocations per frame)
     private final Vector3f visualSunDir = new Vector3f(0.0f, 1.0f, 0.0f);
@@ -139,6 +140,7 @@ public final class CelestialState {
         this.lastDayTimeAdvanceNs = 0L;
         this.daylightAdvancing = false;
         this.smoothDayTime = 0.0;
+        this.timeJumpedThisFrame = false;
 
         this.visualSunDir.set(0.0f, 1.0f, 0.0f);
         this.visualMoonDir.set(0.0f, -1.0f, 0.0f);
@@ -238,6 +240,10 @@ public final class CelestialState {
         } else if (paused) {
             this.lastDayTimeAdvanceNs = nowNs;
             if (dayTime != this.lastDayTime) {
+                long delta = dayTime - this.lastDayTime;
+                if (Math.abs(delta) > 40L) {
+                    this.timeJumpedThisFrame = true;
+                }
                 this.lastDayTime = dayTime;
                 this.smoothDayTime = (double) dayTime;
             }
@@ -248,6 +254,9 @@ public final class CelestialState {
                 this.lastDayTimeAdvanceNs = nowNs;
                 this.daylightAdvancing = true;
             } else if (delta != 0L) {
+                if (Math.abs(delta) > 40L) {
+                    this.timeJumpedThisFrame = true;
+                }
                 this.lastDayTime = dayTime;
                 this.lastDayTimeAdvanceNs = nowNs;
                 this.daylightAdvancing = false;
@@ -260,6 +269,7 @@ public final class CelestialState {
                 this.smoothDayTime += safeDt * 20.0;
                 double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
                 if (Math.abs(drift) > 20.0) {
+                    this.timeJumpedThisFrame = true;
                     this.smoothDayTime = (double) dayTime;
                 } else {
                     double nudgeAlpha = 1.0 - Math.exp(-1.5 * safeDt);
@@ -611,6 +621,16 @@ public final class CelestialState {
 
     public boolean isDaylightAdvancing() {
         return this.daylightAdvancing;
+    }
+
+    /**
+     * Returns {@code true} once if an abrupt {@code dayTime} discontinuity (e.g. {@code /time set})
+     * occurred since the last consumption, then clears the flag.
+     */
+    public boolean consumeTimeJump() {
+        boolean jumped = this.timeJumpedThisFrame;
+        this.timeJumpedThisFrame = false;
+        return jumped;
     }
 
     public float getRainLevel() {

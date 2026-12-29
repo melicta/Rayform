@@ -61,6 +61,7 @@ public class Config {
     public float hybridSunAngularScale = 1.8f;
     public boolean hybridCloudShadows = true;
     public float hybridVolumetricRaysIntensity = 1.5f;
+    public float hybridAerialPerspectiveScale = 44.0f;
     public boolean hybridAtmoAsync = false;
     /** Opt-in artistic scenic tonemap; {@code false} = pure physical AgX. */
     public boolean hybridScenicTonemap = false;

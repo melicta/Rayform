@@ -287,6 +287,11 @@ public class SectionGraph {
 
             this.chunkAreaQueue.add(renderSection.getChunkArea());
 
+            if (renderSection.containsBlockEntities()) {
+                this.blockEntitiesSections.ensureCapacity(1);
+                this.blockEntitiesSections.add(renderSection);
+            }
+
             if (renderSection.isDirty()) {
                 this.rebuildQueue.ensureCapacity(1);
                 this.rebuildQueue.add(renderSection);

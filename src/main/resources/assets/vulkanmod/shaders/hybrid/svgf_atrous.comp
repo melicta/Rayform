@@ -453,7 +453,7 @@ void main() {
     float16_t centerLum = luminance16(centerSample.rgb);
     float centerLumF = float(centerLum);
     // Converged low-variance early-skip (luminance-relative so dim/moonlit surfaces still denoise).
-    if (float(centerSample.a) < max(1e-6, centerLumF * centerLumF * 1e-4)) {
+    if (float(centerSample.a) < max(1e-6, centerLumF * centerLumF * 1e-5)) {
         imageStore(outAtrous, px, vec4(vec3(centerSample.rgb), isLastPass ? 0.0 : float(centerSample.a)));
         return;
     }

@@ -7,7 +7,9 @@ import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
+import net.minecraft.world.level.block.entity.BeaconBeamOwner;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.TheEndGatewayBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.vulkanmod.render.chunk.RenderSection;
@@ -181,6 +183,8 @@ public class BuildTask extends ChunkTask {
                                 int patchMaxEm = blockRenderer.getLastBuiltMaxEmission();
                                 int patchDomRgb = blockRenderer.getLastBuiltDominantRgb24();
                                 int faceMask6 = blockRenderer.getLastBuiltFaceMask6();
+                                boolean patchPartialEm = blockRenderer.isLastBuiltPartialEmissive();
+                                float patchEmCov = blockRenderer.getLastBuiltEmissiveCoverage();
 
                                 // Promote blocks emitting via FRAPI quad.emissive() / BakedQuad.lightEmission() / LabPBR
                                 if (packedVoxel == 0) {
@@ -189,7 +193,6 @@ public class BuildTask extends ChunkTask {
                                             : HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
                                     emission = patchMaxEm;
                                     rgb24 = patchDomRgb;
-                                    packedVoxel = VoxelSectionData.packVoxel(vtype, emission, rgb24);
                                 } else {
                                     if (patchMaxEm > emission) {
                                         emission = patchMaxEm;
@@ -199,11 +202,16 @@ public class BuildTask extends ChunkTask {
                                     } else if (vtype == HybridConfig.VOXEL_TYPE_PARTIAL || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT) {
                                         vtype = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
                                     }
-                                    if (patchDomRgb != 0) {
+                                    // Keep dark-crust partial/low-em block albedo in uVoxelAlbedoEmit instead of
+                                    // overwriting with bright crack/hearth tint; only adopt patch RGB for uniform high-em blocks.
+                                    if (patchDomRgb != 0 && !patchPartialEm && patchMaxEm > 6) {
                                         rgb24 = patchDomRgb;
                                     }
-                                    packedVoxel = VoxelSectionData.packVoxel(vtype, emission, rgb24);
                                 }
+                                int voxelEmit = (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE && patchPartialEm && patchEmCov < 0.95f)
+                                        ? Math.max(1, Math.round(emission * patchEmCov))
+                                        : emission;
+                                packedVoxel = VoxelSectionData.packVoxel(vtype, voxelEmit, rgb24);
 
                                 // Pack 6-bit emissiveFaceMask into unused low 24 bits of uVoxelOccupancy for VOXEL_TYPE_EMISSIVE (4)
                                 if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
@@ -293,7 +301,7 @@ public class BuildTask extends ChunkTask {
                                     float offX = hasSub ? (((sub >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
                                     float offY = hasSub ? (((sub >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
                                     float offZ = hasSub ? (((sub >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                                    float halfExt = blockState.is(Blocks.LAVA) ? 0.50f : 0.30f;
+                                    float halfExt = blockState.is(Blocks.LAVA) ? 0.45f : 0.30f;
                                     float area = 4.0f * halfExt * halfExt;
                                     int pfOff = patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE;
                                     patchFloatBuf[pfOff] = x + offX;
@@ -415,11 +423,13 @@ public class BuildTask extends ChunkTask {
     private <E extends BlockEntity> void handleBlockEntity(CompileResult compileResult, E blockEntity) {
         BlockEntityRenderer<E, BlockEntityRenderState> blockEntityRenderer = Minecraft.getInstance().getBlockEntityRenderDispatcher().getRenderer(blockEntity);
         if (blockEntityRenderer != null) {
-            compileResult.blockEntities.add(blockEntity);
-            if (blockEntityRenderer.shouldRenderOffScreen()) {
+            if (blockEntityRenderer.shouldRenderOffScreen()
+                    || blockEntity instanceof BeaconBeamOwner
+                    || blockEntity instanceof TheEndGatewayBlockEntity) {
                 compileResult.globalBlockEntities.add(blockEntity);
+            } else {
+                compileResult.blockEntities.add(blockEntity);
             }
         }
-
     }
 }

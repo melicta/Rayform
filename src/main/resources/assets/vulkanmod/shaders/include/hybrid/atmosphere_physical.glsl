@@ -36,9 +36,9 @@ const float ATMO_OZONE_HALF_WIDTH_KM = 15.0;
 // AgX HDR range alongside the diffraction solar corona and Bloom knee.
 const float ATMO_SUN_DISC_PEAK_SCALE = 5.5;
 
-// Horizontal world-to-atmosphere aerial perspective scale (matches CLOUD_SCALE = 10.0;
+// Default horizontal world-to-atmosphere aerial perspective distance scale (overridden by UI slider 1..60;
 // gated by elevation in atmo_aerial_lut.comp so steep vertical/cave rays remain 1.0x).
-const float ATMO_AERIAL_DIST_SCALE = 10.0;
+const float ATMO_AERIAL_DIST_SCALE = 44.0;
 
 // Exact column sums of ATMO_SPEC_TO_RGB_LO + ATMO_SPEC_TO_RGB_HI for unit-transmittance normalization.
 const vec3 ATMO_SPEC_UNIT_RGB = vec3(1.198553, 0.950321, 0.907187);
@@ -722,10 +722,10 @@ float evalOverworldApGate(float surfSkyLight, float eyeSkyLight, float distM, fl
     float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
     float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
     float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
-    // Only apply outdoor eyeSkyLight fallback on above-ground surfaces with non-zero skylight
-    // (MC shaded outdoor overhangs retain skyLight >= 1/15 ~= 0.067; enclosed caves are 0.0).
-    float surfAboveCave = smoothstep(54.0, 66.0, surfWorldY) * smoothstep(0.0, 0.05, surfSkyLight);
-    float outdoorAirGate = smoothstep(0.85, 0.98, eyeSkyLight) * smoothstep(96.0, 160.0, distM) * surfAboveCave;
+    // Aerial perspective integrates along the camera-to-surface air path, not inside the hit surface:
+    // an outdoor camera looking into a distant cave mouth (surfSkyLight == 0) still views it through sunlit air.
+    // Callers further guard eyeSkyLight < 0.85 || surfSkyLight < 0.35 via 3D voxel sky-open probes (0% cave_leak).
+    float outdoorAirGate = smoothstep(0.35, 0.75, eyeSkyLight);
     float caveOutView = smoothstep(0.85, 0.98, surfSkyLight) * smoothstep(64.0, 128.0, distM);
     return max(max(sharedSky, outdoorAirGate), caveOutView) * apDistOnset;
 }
@@ -734,10 +734,9 @@ float evalOverworldBorderGate(float surfSkyLight, float eyeSkyLight, float surfW
     float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
     float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
     float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
-    // Allow outdoor underwater ocean seabed/kelp (surfWorldY > 24 when eyeSkyLight > 0.85 && surfSkyLight > 0.0)
-    // while strictly preserving 0% cave leak for sealed caves (surfSkyLight == 0.0).
-    float surfAboveDeepCave = smoothstep(24.0, 36.0, surfWorldY) * smoothstep(0.0, 0.04, surfSkyLight);
-    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight) * surfAboveDeepCave;
+    // Border fog integrates along the distant outdoor air path (only active for distXZ >= fogEnd * 0.42).
+    // Callers further guard eyeSkyLight < 0.85 || surfSkyLight < 0.35 via 3D voxel sky-open probes (0% cave_leak).
+    float outdoorEyeGate = smoothstep(0.35, 0.75, eyeSkyLight);
     float caveOutBorder = smoothstep(0.85, 0.98, surfSkyLight);
     return max(max(sharedSky, outdoorEyeGate), caveOutBorder);
 }
@@ -755,13 +754,13 @@ float evalOverworldBorderFogTrans(
         return 1.0;
     }
     float distXZ = length(camRelPos.xz);
-    float safeFogEnd = max(fogEnd, 48.0);
+    float safeFogEnd = max(fogEnd, 32.0);
     float dNorm = clamp(distXZ / safeFogEnd, 0.0, 1.25);
     float rain = clamp(rainLevel, 0.0, 1.0);
     float ridgeLift = smoothstep(0.03, 0.16, rayDir.y);
-    float baseStart = mix(0.60, 0.50, rain);
-    float dStart = min(mix(baseStart, max(baseStart, 0.68), ridgeLift), max(0.50, 1.0 - 24.0 / safeFogEnd));
-    float u = clamp((dNorm - dStart) / max(0.995 - dStart, 1e-4), 0.0, 1.0);
+    float baseStart = mix(0.54, 0.44, rain);
+    float dStart = min(mix(baseStart, max(baseStart, 0.62), ridgeLift), max(0.44, 0.96 - 24.0 / safeFogEnd));
+    float u = clamp((dNorm - dStart) / max(0.96 - dStart, 1e-4), 0.0, 1.0);
     float u2 = u * u;
     const float EXP_TAIL = 0.027323722; // exp(-3.6)
     const float INV_SPAN = 1.028091281; // 1.0 / (1.0 - exp(-3.6))
@@ -769,9 +768,9 @@ float evalOverworldBorderFogTrans(
     return mix(1.0, baseTrans, skyBorderGate);
 }
 
-// Non-X-ray Overworld border fog color: smoothly floors downward ray elevation near the horizon
-// (+0.008..0.014) when sampling skyViewLUT so distant chunks dissolve into matching horizon haze,
-// and blends skyCloudEnvLUT strictly at the extreme unloaded rim (farFade < 0.15) or heavy uniform rain.
+// Seamless Overworld border fog color: samples skyViewLUT at exact ray direction d so farFade == 0.0
+// matches adjacent isSky pixels bit-for-bit at every altitude and pitch, and blends skyCloudEnvLUT
+// strictly at the extreme unloaded rim (farFade < 0.15) or heavy uniform rain above the horizon.
 vec3 evalOverworldBorderFogColorWithClouds(
     vec3 rayDir,
     vec3 sunDirXZ,
@@ -787,15 +786,8 @@ vec3 evalOverworldBorderFogColorWithClouds(
 ) {
     float rLen = length(rayDir);
     vec3 d = (rLen > 1e-6) ? (rayDir / rLen) : vec3(0.0, 0.0, 1.0);
-    const float BORDER_HORIZ_SOFT = 0.014;
-    float borderY = max(0.5 * (d.y + sqrt(d.y * d.y + BORDER_HORIZ_SOFT * BORDER_HORIZ_SOFT)), 0.008);
-    float dXZLen = length(d.xz);
-    float bHorizR = sqrt(max(1.0 - borderY * borderY, 0.0));
-    vec3 dBorder = (dXZLen > 1e-6)
-        ? normalize(vec3((d.x / dXZLen) * bHorizR, borderY, (d.z / dXZLen) * bHorizR))
-        : vec3(0.0, 1.0, 0.0);
     vec3 borderSky = sanitizeRgb(
-        textureLod(skyViewLUT, atmoSkyViewUvFromDir(dBorder, sunDirXZ, camR), 0.0).rgb,
+        textureLod(skyViewLUT, atmoSkyViewUvFromDir(d, sunDirXZ, camR), 0.0).rgb,
         64.0
     );
     if (cloudsEnabled && d.y > 0.0) {

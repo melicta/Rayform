@@ -24,6 +24,7 @@ import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import org.joml.Vector3d;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -396,18 +397,22 @@ public class RenderSection {
             sectionSet.clear();
             sectionSet.addAll(fullSet);
 
-            // TODO
-//            Minecraft.getInstance().levelRenderer.updateGlobalBlockEntities(toRemove, toAdd);
+            WorldRenderer worldRenderer = WorldRenderer.getInstance();
+            if (worldRenderer != null) {
+                worldRenderer.updateGlobalBlockEntities(toRemove, toAdd);
+            }
         }
     }
 
     private void reset() {
         this.originGeneration.incrementAndGet();
         this.cancelTasks();
+        this.updateGlobalBlockEntities(Collections.emptyList());
         this.compileStatus.compiledSection = CompiledSection.UNCOMPILED;
         this.dirty = true;
         this.visibility = 0;
         this.completelyEmpty = true;
+        this.containsBlockEntities = false;
         if (this.voxelSectionData != null) {
             VoxelSectionData prev = this.voxelSectionData;
             this.voxelSectionData = null;

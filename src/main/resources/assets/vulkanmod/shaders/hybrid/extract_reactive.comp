@@ -45,8 +45,12 @@ void main() {
 
     uint currMatId = readMatId(gNormalMat, sPx, srcMax);
     bool currIsEntity = isEntityMat(currMatId);
-    // Entity silhouette disocclusion caps at 0.35; if alpha already meets/exceeds it, skip motion & 3x3 prev fetches.
-    if (currIsEntity && a >= 0.35) {
+    // Medium-band translucent glass/gel reactive (0.47 < a < 0.64; clouds <= 0.25, water <= 0.45,
+    // glass/gel 0.54..0.58, emissive 0.85): needs gMotion so static glass/gel gets full DLSS/FSR3
+    // temporal AA while moving glass/gel rejects parallax shimmer, with smooth band edges (no cliff).
+    bool isMedTranslucentBand = (a > 0.47 && a < 0.64);
+    // Entity silhouette disocclusion caps at 0.35; if alpha already meets/exceeds it outside the damped band, early-out.
+    if (currIsEntity && a >= 0.35 && !isMedTranslucentBand) {
         imageStore(outReactiveMask, px, vec4(a, 0.0, 0.0, 1.0));
         return;
     }
@@ -58,6 +62,14 @@ void main() {
     if (any(isnan(motion)) || any(isinf(motion))) {
         motion = vec2(0.0);
     }
+    if (isMedTranslucentBand) {
+        float motionPx = length(motion * srcSizeF);
+        float moveW = smoothstep(0.10, 1.40, motionPx);
+        float fastBoost = smoothstep(1.20, 4.00, motionPx);
+        float fastReactive = max(a, min(a * 1.25, 0.65));
+        float bandW = smoothstep(0.47, 0.51, a) * (1.0 - smoothstep(0.60, 0.64, a));
+        a = mix(a, mix(a, fastReactive, fastBoost) * moveW, bandW);
+    }
     vec2 prevUV = uv - motion + pc.jitterAndFlags.xy * invSize;
     bool prevInBounds = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)));
 
@@ -65,29 +77,31 @@ void main() {
         // Tracked opaque entity pixels (organic 8u & metallic 9u) emit exact per-part affine motion vectors,
         // so keep reactive = 0.0 on reprojected interiors to preserve FSR3/DLSS subpixel temporal stability.
         // Only genuinely disoccluded leading silhouettes / off-screen entries get a gentle reactive boost.
-        float entReact = 0.0;
-        if (!prevInBounds) {
-            entReact = 0.35;
-        } else {
-            ivec2 prevPx = clamp(ivec2(floor(prevUV * srcSizeF)), ivec2(0), srcMax);
-            // Check reprojected center first so entity interiors exit in 1 fetch instead of scanning (-1,-1)..(1,1).
-            bool prevWasEntity = isEntityMat(readMatId(prevNormalMat, prevPx, srcMax));
-            for (int dy = -1; dy <= 1 && !prevWasEntity; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0) {
-                        continue;
-                    }
-                    if (isEntityMat(readMatId(prevNormalMat, prevPx + ivec2(dx, dy), srcMax))) {
-                        prevWasEntity = true;
-                        break;
+        if (a < 0.35) {
+            float entReact = 0.0;
+            if (!prevInBounds) {
+                entReact = 0.35;
+            } else {
+                ivec2 prevPx = clamp(ivec2(floor(prevUV * srcSizeF)), ivec2(0), srcMax);
+                // Check reprojected center first so entity interiors exit in 1 fetch instead of scanning (-1,-1)..(1,1).
+                bool prevWasEntity = isEntityMat(readMatId(prevNormalMat, prevPx, srcMax));
+                for (int dy = -1; dy <= 1 && !prevWasEntity; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) {
+                            continue;
+                        }
+                        if (isEntityMat(readMatId(prevNormalMat, prevPx + ivec2(dx, dy), srcMax))) {
+                            prevWasEntity = true;
+                            break;
+                        }
                     }
                 }
+                if (!prevWasEntity) {
+                    entReact = 0.35;
+                }
             }
-            if (!prevWasEntity) {
-                entReact = 0.35;
-            }
+            a = max(a, entReact);
         }
-        a = max(a, entReact);
     } else if (prevInBounds) {
         // Distinguish true moving-mob disocclusion wakes from stationary entity silhouettes flipping
         // across pixel centers under Halton(2,3) jitter.

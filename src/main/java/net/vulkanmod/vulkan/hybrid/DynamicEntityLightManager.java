@@ -769,7 +769,7 @@ public final class DynamicEntityLightManager {
                                 em,
                                 this.itemEmitScratch[1], this.itemEmitScratch[2], this.itemEmitScratch[3],
                                 this.itemEmitScratch[4], this.itemEmitScratch[5],
-                                (em >= 10.0f) ? 1.0f : 0.0f);
+                                1.0f);
                         markExplicitEmitted(entity.getId());
                     } else if (stack.hasFoil()) {
                         float phase = (entity.getId() & 0xFF) * 0.37f;
@@ -953,7 +953,7 @@ public final class DynamicEntityLightManager {
                     rgb24,
                     VoxelSectionData.unpackFogStrength(fogPacked),
                     VoxelSectionData.unpackFogRadius(fogPacked),
-                    (em >= 10) ? 1.0f : 0.0f,
+                    1.0f,
                     FLAG_ENTITY_EMITTER
             );
         }
@@ -1070,7 +1070,7 @@ public final class DynamicEntityLightManager {
             out[3] = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
             out[4] = VoxelSectionData.unpackFogStrength(fogParams);
             out[5] = VoxelSectionData.unpackFogRadius(fogParams);
-            out[6] = (em >= 7) ? 1.0f : 0.0f;
+            out[6] = 1.0f;
             return true;
         }
 
@@ -1090,7 +1090,7 @@ public final class DynamicEntityLightManager {
         } else if (item == Items.NETHER_STAR) {
             em = 13; rgb24 = 0xFFF6D8; fogStr = 0.45f; fogRad = 14.0f;
         } else if (item == Items.SPECTRAL_ARROW) {
-            em = 9; rgb24 = 0xFFE060; fogStr = 0.16f; fogRad = 9.0f; shadowPrio = 0.0f;
+            em = 9; rgb24 = 0xFFE060; fogStr = 0.16f; fogRad = 9.0f;
         } else if (item == Items.GLOW_INK_SAC) {
             em = 8; rgb24 = 0x38E0D4; fogStr = 0.18f; fogRad = 8.0f;
         } else if (item == Items.END_CRYSTAL) {

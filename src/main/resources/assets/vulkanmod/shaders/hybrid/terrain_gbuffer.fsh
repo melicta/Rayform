@@ -72,15 +72,28 @@ float evalEmissionMask(uint matId, vec3 texRgb) {
     return 1.0;
 }
 
-vec4 sampleTerrainRaw(vec2 uv, float eyeDepth) {
+vec4 sampleTerrainRaw(vec2 uv, float eyeDepth, out float outLod) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
+    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
+    vec2 duTex = du / safePixelSize;
+    vec2 dvTex = dv / safePixelSize;
+    float maxDerivSq = max(dot(duTex, duTex), dot(dvTex, dvTex));
+    outLod = max(0.0, 0.5 * log2(max(maxDerivSq, 1e-12)));
     // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip pixel-art snap
     // ALU while keeping unconditional quad derivatives to avoid non-uniform derivative UB.
     if (eyeDepth > 24.0) {
         return textureGrad(Sampler0, uv, du, dv);
     }
-    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
+    float snapWeight = 1.0;
+    if (AlphaCutout > 0.01) {
+        // Smoothly disable hard UV snap as cutout texels approach mip 1 so 1px glass streaks and
+        // iron bars don't oscillate across the discard edge under Halton jitter.
+        snapWeight = 1.0 - smoothstep(0.25, 0.90, outLod);
+        if (snapWeight <= 0.001) {
+            return textureGrad(Sampler0, uv, du, dv);
+        }
+    }
     vec2 uvTexelCoords = uv / safePixelSize;
     vec2 texelCenter = round(uvTexelCoords) - 0.5;
     vec2 texelOffset = uvTexelCoords - texelCenter;
@@ -88,13 +101,18 @@ vec4 sampleTerrainRaw(vec2 uv, float eyeDepth) {
     vec2 invFootprint = inversesqrt(max(du * du + dv * dv, vec2(1e-12)));
     texelOffset = clamp((texelOffset - 0.5) * safePixelSize * invFootprint + 0.5, 0.0, 1.0);
     vec2 snappedUV = (texelCenter + texelOffset) * safePixelSize;
-    return textureGrad(Sampler0, snappedUV, du, dv);
+    vec2 finalUV = mix(uv, snappedUV, snapWeight);
+    return textureGrad(Sampler0, finalUV, du, dv);
 }
 
 void main() {
-    vec4 texSample = sampleTerrainRaw(texCoord0, currUnjitteredClip.w);
+    float texLod = 0.0;
+    vec4 texSample = sampleTerrainRaw(texCoord0, currUnjitteredClip.w, texLod);
     vec4 albedo = texSample * vertexColor;
-    if (albedo.a < AlphaCutout) {
+    float effCutout = (AlphaCutout > 0.01)
+            ? mix(AlphaCutout, min(AlphaCutout, 0.22), clamp(texLod, 0.0, 1.5) / 1.5)
+            : AlphaCutout;
+    if (albedo.a < effCutout) {
         discard;
     }
 

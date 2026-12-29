@@ -539,10 +539,12 @@ public class AtmosphereManager {
         float overcast = clamp01(rain * 0.45f + thunder * 0.45f);
         boolean weatherActive = (weatherMgr != null && weatherMgr.isActiveThisFrame());
         boolean classicPalette = (HybridConfig.SKY_PALETTE == HybridConfig.SkyPalette.CLASSIC);
+        int apScaleTenths = Math.clamp(Math.round(HybridConfig.AERIAL_PERSPECTIVE_SCALE * 10.0f), 10, 600);
         int atmoFlags = (cloudsEnabled ? 1 : 0)
                 | (bsmActive ? 2 : 0)
                 | (weatherActive ? 4 : 0)
-                | (classicPalette ? 8 : 0);
+                | (classicPalette ? 8 : 0)
+                | ((apScaleTenths & 0xFFF) << 16);
 
         this.pendingTurbidity = turbidity;
         this.pendingRain = rain;

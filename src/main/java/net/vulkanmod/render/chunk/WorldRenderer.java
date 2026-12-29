@@ -1,10 +1,10 @@
 package net.vulkanmod.render.chunk;
 
-import com.google.common.collect.Sets;
 import com.mojang.blaze3d.opengl.GlStateManager;
 import com.mojang.blaze3d.vertex.PoseStack;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import it.unimi.dsi.fastutil.objects.ReferenceOpenHashSet;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.TextureFilteringMethod;
@@ -62,6 +62,7 @@ import org.joml.Vector3d;
 import org.lwjgl.opengl.GL11;
 
 import java.util.*;
+import java.util.function.Consumer;
 
 public class WorldRenderer {
     private static WorldRenderer INSTANCE;
@@ -108,7 +109,10 @@ public class WorldRenderer {
     private SectionGraph sectionGraph;
     private boolean graphNeedsUpdate;
 
-    private final Set<BlockEntity> globalBlockEntities = Sets.newHashSet();
+    private final ReferenceOpenHashSet<BlockEntity> globalBlockEntities = new ReferenceOpenHashSet<>();
+    private final ReferenceOpenHashSet<BlockEntity> extractedGlobalBlockEntities = new ReferenceOpenHashSet<>();
+    private final ObjectArrayList<BlockEntity> globalBlockEntitiesScratch = new ObjectArrayList<>();
+    private final Consumer<BlockEntity> collectGlobalBlockEntity = this.globalBlockEntitiesScratch::add;
 
     private final TaskDispatcher taskDispatcher;
 
@@ -277,6 +281,8 @@ public class WorldRenderer {
             synchronized (this.globalBlockEntities) {
                 this.globalBlockEntities.clear();
             }
+            this.extractedGlobalBlockEntities.clear();
+            this.globalBlockEntitiesScratch.clear();
 
             this.sectionGrid = new SectionGrid(this.level, this.renderDistance);
             this.sectionGraph = new SectionGraph(this.level, this.sectionGrid, this.taskDispatcher);
@@ -321,6 +327,12 @@ public class WorldRenderer {
             this.taskDispatcher.clearBatchQueue();
             this.taskDispatcher.clearCompileResults();
 
+            synchronized (this.globalBlockEntities) {
+                this.globalBlockEntities.clear();
+            }
+            this.extractedGlobalBlockEntities.clear();
+            this.globalBlockEntitiesScratch.clear();
+
             if (this.sectionGrid != null) {
                 this.sectionGrid.freeAllBuffers();
                 this.sectionGrid = null;
@@ -329,6 +341,17 @@ public class WorldRenderer {
             this.graphNeedsUpdate = true;
         }
 
+    }
+
+    public void updateGlobalBlockEntities(Collection<BlockEntity> toRemove, Collection<BlockEntity> toAdd) {
+        synchronized (this.globalBlockEntities) {
+            if (!toRemove.isEmpty()) {
+                this.globalBlockEntities.removeAll(toRemove);
+            }
+            if (!toAdd.isEmpty()) {
+                this.globalBlockEntities.addAll(toAdd);
+            }
+        }
     }
 
     public void addOnAllChangedCallback(Runnable runnable) {
@@ -520,19 +543,59 @@ public class WorldRenderer {
             }
         }
 
-        Iterator<BlockEntity> iterator = this.level.getGloballyRenderedBlockEntities().iterator();
+        this.extractedGlobalBlockEntities.clear();
 
-        while (iterator.hasNext()) {
-            BlockEntity blockEntity2 = iterator.next();
-            if (blockEntity2.isRemoved()) {
-                iterator.remove();
-            } else {
-                BlockEntityRenderState blockEntityRenderState2 = this.blockEntityRenderDispatcher.tryExtractRenderState(blockEntity2, this.partialTick, null);
-                if (blockEntityRenderState2 != null) {
-                    levelRenderState.blockEntityRenderStates.add(blockEntityRenderState2);
+        Set<BlockEntity> levelGlobalBlockEntities = this.level.getGloballyRenderedBlockEntities();
+        if (!levelGlobalBlockEntities.isEmpty()) {
+            Iterator<BlockEntity> iterator = levelGlobalBlockEntities.iterator();
+            while (iterator.hasNext()) {
+                BlockEntity blockEntity2 = iterator.next();
+                if (blockEntity2.isRemoved()) {
+                    iterator.remove();
+                } else if (this.extractedGlobalBlockEntities.add(blockEntity2)) {
+                    BlockEntityRenderState blockEntityRenderState2 = this.blockEntityRenderDispatcher.tryExtractRenderState(blockEntity2, this.partialTick, null);
+                    if (blockEntityRenderState2 != null) {
+                        levelRenderState.blockEntityRenderStates.add(blockEntityRenderState2);
+                    }
                 }
             }
         }
+
+        this.globalBlockEntitiesScratch.clear();
+        synchronized (this.globalBlockEntities) {
+            if (!this.globalBlockEntities.isEmpty()) {
+                this.globalBlockEntities.forEach(this.collectGlobalBlockEntity);
+            }
+        }
+
+        int sectionGlobalCount = this.globalBlockEntitiesScratch.size();
+        if (sectionGlobalCount > 0) {
+            boolean hasRemovedGlobal = false;
+            for (int i = 0; i < sectionGlobalCount; i++) {
+                BlockEntity blockEntity2 = this.globalBlockEntitiesScratch.get(i);
+                if (blockEntity2.isRemoved()) {
+                    hasRemovedGlobal = true;
+                } else if (this.extractedGlobalBlockEntities.add(blockEntity2)) {
+                    BlockEntityRenderState blockEntityRenderState2 = this.blockEntityRenderDispatcher.tryExtractRenderState(blockEntity2, this.partialTick, null);
+                    if (blockEntityRenderState2 != null) {
+                        levelRenderState.blockEntityRenderStates.add(blockEntityRenderState2);
+                    }
+                }
+            }
+            if (hasRemovedGlobal) {
+                synchronized (this.globalBlockEntities) {
+                    for (int i = 0; i < sectionGlobalCount; i++) {
+                        BlockEntity blockEntity2 = this.globalBlockEntitiesScratch.get(i);
+                        if (blockEntity2.isRemoved()) {
+                            this.globalBlockEntities.remove(blockEntity2);
+                        }
+                    }
+                }
+            }
+            this.globalBlockEntitiesScratch.clear();
+        }
+
+        this.extractedGlobalBlockEntities.clear();
 
         for (BlockEntityRenderState blockEntityRenderState : levelRenderState.blockEntityRenderStates) {
             BlockPos blockPos = blockEntityRenderState.blockPos;

@@ -585,6 +585,14 @@ public final class VoxelBlockClassifier {
                 out[5] = 0x1C1824;
                 return TINT_NONE;
             }
+            if (state.is(Blocks.SLIME_BLOCK)) {
+                out[5] = 0x76BE6D;
+                return TINT_NONE;
+            }
+            if (state.is(Blocks.HONEY_BLOCK)) {
+                out[5] = 0xF0A830;
+                return TINT_NONE;
+            }
             if (state.getBlock() instanceof BeaconBeamBlock beamBlock) {
                 out[5] = beamBlock.getColor().getTextureDiffuseColor() & 0x00FFFFFF;
                 return TINT_NONE;
@@ -914,7 +922,9 @@ public final class VoxelBlockClassifier {
     private static boolean isColoredGlassBlock(BlockState state) {
         if (state.getBlock() instanceof StainedGlassBlock
                 || state.getBlock() instanceof StainedGlassPaneBlock
-                || state.is(Blocks.TINTED_GLASS)) {
+                || state.is(Blocks.TINTED_GLASS)
+                || state.is(Blocks.SLIME_BLOCK)
+                || state.is(Blocks.HONEY_BLOCK)) {
             return true;
         }
         // F-08: Generic Fabric conventional tags for modded stained/tinted glass

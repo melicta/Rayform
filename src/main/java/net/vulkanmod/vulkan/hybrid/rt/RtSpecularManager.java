@@ -140,6 +140,7 @@ public final class RtSpecularManager {
     private ImageDescriptor tBeerShadowDesc;
     private StorageBufferDescriptor tAtmoParamsDesc;
     private StorageBufferDescriptor tDynLightsDesc;
+    private ImageDescriptor tBlueNoiseDesc;
 
     private ComputePipeline denoisePipeline;
     private StorageBufferDescriptor dParamsDesc;
@@ -294,6 +295,7 @@ public final class RtSpecularManager {
         this.tBeerShadowDesc = new ImageDescriptor(22, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tAtmoParamsDesc = new StorageBufferDescriptor(23, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tDynLightsDesc = new StorageBufferDescriptor(24, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tBlueNoiseDesc = new ImageDescriptor(25, "sampler2D", "blueNoiseTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.dDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -375,7 +377,8 @@ public final class RtSpecularManager {
                 .addStorageBuffer(this.tTileListDesc)
                 .addImageDescriptor(this.tBeerShadowDesc)
                 .addStorageBuffer(this.tAtmoParamsDesc)
-                .addStorageBuffer(this.tDynLightsDesc);
+                .addStorageBuffer(this.tDynLightsDesc)
+                .addImageDescriptor(this.tBlueNoiseDesc);
 
         if (useRt) {
             traceBuilder
@@ -759,6 +762,28 @@ public final class RtSpecularManager {
             VulkanImage beerShadowMap,
             StorageBuffer dynLightsBuf
     ) {
+        render(cmd, frameIndex, gbuffer, directLight, svgf, shadowMap, voxelWorld, lightGrid,
+                gi, rtManager, sharcCache, skyCloudEnvLUT, atmosphereManager, beerShadowMap, dynLightsBuf, null);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            SvgfDenoiserManager svgf,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            GiManager gi,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf,
+            VulkanImage blueNoiseTex
+    ) {
         if (!isActive() || !this.preparedThisFrame) {
             this.preparedThisFrame = false;
             return;
@@ -906,6 +931,7 @@ public final class RtSpecularManager {
             this.tBeerShadowDesc.setImage(bsmImg);
             this.tAtmoParamsDesc.setBuffer(atmoBuf);
             this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+            this.tBlueNoiseDesc.setImage(blueNoiseTex != null ? blueNoiseTex : SharedDummyResources.getWhite2D());
 
             if (this.pipelinesUseRt) {
                 long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;

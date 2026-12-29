@@ -83,6 +83,53 @@ float evalVoxelAirSkyOpen(vec3 camRelPos) {
     return 1.0;
 }
 
+// Counts solid/opaque overburden voxels above a 3D probe inside the 128^3 voxel window.
+// Distinguishes thin man-made roofs/hangars (<= 3 solid voxels) from genuine subterranean
+// rock overburden (>= 6 solid voxels), returning early once threshold 6 is reached.
+int evalVoxelSolidOverburdenCount(vec3 camRelPos) {
+    if (params.camWorldPosAndTime.y + camRelPos.y >= 320.0) {
+        return 0;
+    }
+    vec3 p = camRelPos + params.voxelCamOffset.xyz;
+    if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        return 0;
+    }
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    int tx = (int(floor(p.x)) + originMod.x) & 127;
+    int vy0 = int(floor(p.y));
+    int tz = (int(floor(p.z)) + originMod.z) & 127;
+    int maxDy = min(56, 127 - vy0);
+    int solidCount = 0;
+    for (int dy = 1; dy <= maxDy; dy += (dy < 16 ? 1 : (dy < 36 ? 2 : 4))) {
+        int ty = (vy0 + dy + originMod.y) & 127;
+        uint occ = texelFetch(voxelOccupancy, ivec3(tx, ty, tz), 0).r;
+        if (occ != 0u && ((0x132u & (1u << (occ >> 28u))) != 0u)) {
+            ++solidCount;
+            if (solidCount >= 6) {
+                return solidCount;
+            }
+        }
+    }
+    return solidCount;
+}
+
+// Distinguishes outdoor camera viewing a distant cave mouth (checks open outdoor air along the
+// first half of the path without requiring nearSurfAir inside the cave mouth) from indoor/cave
+// camera (requires both midAir and nearSurfAir unobstructed -> strictly 0.0 in cave_leak/cave_sealed).
+float evalPathSkyOpen(vec3 rayDir, float worldDist, float eyeSkyLight) {
+    float eyeOpen = (eyeSkyLight >= 0.35) ? evalVoxelAirSkyOpen(vec3(0.0)) : 0.0;
+    float midOpen = evalVoxelAirSkyOpen(rayDir * min(worldDist * 0.5, 48.0));
+    if (eyeSkyLight >= 0.35 && eyeOpen > 0.5) {
+        float quarterOpen = evalVoxelAirSkyOpen(rayDir * min(worldDist * 0.25, 32.0));
+        return 0.5 * (midOpen + quarterOpen);
+    }
+    if (midOpen <= 0.5) {
+        return 0.0;
+    }
+    vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
+    return evalVoxelAirSkyOpen(nearSurfAir);
+}
+
 // Shared Jerlov II / coastal water optical extinction (synced with translucent_water_optics.glsl & block_fog_march.comp).
 const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
 
@@ -129,11 +176,10 @@ vec3 sampleBlockFogUpsampled(ivec2 px, float worldDist, bool isSky) {
                 float16_t w = bilinear * depthWeight;
                 weightedSum += sRgb * w;
                 wSum += w;
-                if (s.a <= refDist + 0.75) {
-                    float16_t ratio = float16_t(clamp(refDist / max(s.a, 0.20), 0.0, 1.0));
-                    scaledSum += (sRgb * ratio) * bilinear;
-                    scaledWeight += bilinear;
-                }
+                float16_t ratio = float16_t(clamp(refDist / max(s.a, 0.20), 0.0, 1.0));
+                float16_t proxW = bilinear * float16_t(1.0 / (1.0 + depthDiff * 0.25));
+                scaledSum += (sRgb * ratio) * proxW;
+                scaledWeight += proxW;
             }
         }
     }
@@ -794,30 +840,37 @@ void main() {
             hdr = vec3(0.004, 0.005, 0.008);
         } else if (isUnderwater) {
             if (dimMode == 0) {
-                // Render real sky + clouds so underwater Snell's window stays bright at any depth.
-                vec3 celestialDisc;
-                vec3 stars;
-                vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc, stars);
-                vec2 cloudUv = uv;
-                if (atmo.atmoFlagsAndFrame.w > 0) {
-                    vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
-                    if (unjitClip.w > 0.001) {
-                        vec2 ndc = unjitClip.xy / unjitClip.w;
-                        vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                        if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
-                            cloudUv = projUv;
+                if (rayDir.y > 1e-4) {
+                    // Render real sky + clouds attenuated by Beer-Lambert path to water surface
+                    // so overhead Snell's window stays bright while horizontal/grazing void has zero sky leak.
+                    vec3 celestialDisc;
+                    vec3 stars;
+                    vec3 skyBase = evalAtmosphericSky(rayDir, px, celestialDisc, stars);
+                    vec2 cloudUv = uv;
+                    if (atmo.atmoFlagsAndFrame.w > 0) {
+                        vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
+                        if (unjitClip.w > 0.001) {
+                            vec2 ndc = unjitClip.xy / unjitClip.w;
+                            vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                            if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
+                                cloudUv = projUv;
+                            }
                         }
                     }
-                }
-                vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
-                if (cloud.a >= 0.0) {
-                    float cA = clamp(cloud.a, 0.0, 1.0);
-                    float starCloudVis = smoothstep(0.35, 0.92, cA) * (cA * cA);
-                    hdr = (skyBase + celestialDisc) * cA + stars * starCloudVis + cloud.rgb;
-                    cloudTrans = cA;
-                    cloudsComposited = true;
+                    vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
+                    if (cloud.a >= 0.0) {
+                        float cA = clamp(cloud.a, 0.0, 1.0);
+                        float starCloudVis = smoothstep(0.35, 0.92, cA) * (cA * cA);
+                        hdr = (skyBase + celestialDisc) * cA + stars * starCloudVis + cloud.rgb;
+                        cloudTrans = cA;
+                        cloudsComposited = true;
+                    } else {
+                        hdr = skyBase + celestialDisc + stars;
+                    }
+                    float tExit = max(params.voxelCamOffset.w - params.camWorldPosAndTime.y, 0.0) / rayDir.y;
+                    hdr *= exp(-WATER_SIGMA_T * min(tExit, 128.0));
                 } else {
-                    hdr = skyBase + celestialDisc + stars;
+                    hdr = vec3(0.0);
                 }
             } else {
                 hdr = dimBackdrop * 0.6;
@@ -838,15 +891,15 @@ void main() {
                 hdr = dimBackdrop + vanillaLin * 0.85;
             }
         } else {
-            undergroundVoidMask = (1.0 - smoothstep(0.0, 0.08, eyeSkyLight))
-                                * (1.0 - smoothstep(50.0, 62.0, params.camWorldPosAndTime.y))
-                                * (1.0 - smoothstep(0.28, 0.52, rayDir.y));
-            if (params.camWorldPosAndTime.y < 62.0 && rayDir.y < 0.28 && undergroundVoidMask < 0.999) {
-                if (evalVoxelAirSkyOpen(rayDir * 44.0) < 0.5 && evalVoxelAirSkyOpen(rayDir * 56.0) < 0.5) {
-                    float roofVoidMask = (1.0 - smoothstep(54.0, 62.0, params.camWorldPosAndTime.y))
-                                       * (1.0 - smoothstep(0.12, 0.28, rayDir.y));
-                    undergroundVoidMask = max(undergroundVoidMask, roofVoidMask);
-                }
+            if (rayDir.y < 0.04 && eyeSkyLight < 0.05 && params.camWorldPosAndTime.y < 54.0
+                    && evalVoxelSolidOverburdenCount(vec3(0.0)) >= 6
+                    && evalVoxelAirSkyOpen(rayDir * 12.0) < 0.5
+                    && evalVoxelAirSkyOpen(rayDir * 28.0) < 0.5
+                    && evalVoxelAirSkyOpen(rayDir * 48.0) < 0.5
+                    && evalVoxelAirSkyOpen(rayDir * 56.0) < 0.5) {
+                undergroundVoidMask = (1.0 - smoothstep(0.0, 0.05, eyeSkyLight))
+                                    * (1.0 - smoothstep(46.0, 54.0, params.camWorldPosAndTime.y))
+                                    * (1.0 - smoothstep(-0.04, 0.04, rayDir.y));
             }
             if (undergroundVoidMask >= 0.999) {
                 hdr = vec3(0.004);
@@ -1129,17 +1182,27 @@ void main() {
                         : vec3(0.0);
                 bool hasDirectSun = dot(sunVisRad, vec3(1.0)) > 1e-4;
 
-                // Kaplanyan (2016) geometric specular anti-aliasing for terrain metals, polished, and entities
+                // Kaplanyan (2016) geometric specular anti-aliasing for terrain metals, polished, and entities.
+                // Guard neighbor fetches by depth + matId so thin silhouettes never inherit background normal variance.
                 vec3 geoNx = N;
                 vec3 geoNy = N;
                 bool needSpecAA = isEntityMat(matId) || matId == SPEC_MAT_METAL || matId == SPEC_MAT_POLISHED;
                 if (needSpecAA) {
-                    vec3 nRawX = texelFetch(gNormalMat, min(px + ivec2(1, 0), renderSize - 1), 0).rgb;
-                    vec3 nRawY = texelFetch(gNormalMat, min(px + ivec2(0, 1), renderSize - 1), 0).rgb;
-                    float nxLen = length(nRawX);
-                    float nyLen = length(nRawY);
-                    geoNx = (nxLen > 0.001) ? (nRawX / nxLen) : N;
-                    geoNy = (nyLen > 0.001) ? (nRawY / nyLen) : N;
+                    float depthTol = max(1.0 - depth, 1e-4) * 0.04;
+                    ivec2 pxX = min(px + ivec2(1, 0), renderSize - 1);
+                    ivec2 pxY = min(px + ivec2(0, 1), renderSize - 1);
+                    float dNbX = texelFetch(gDepth, pxX, 0).r;
+                    vec4 nmNbX = texelFetch(gNormalMat, pxX, 0);
+                    if (abs(dNbX - depth) < depthTol && unpackMatId(nmNbX.a) == matId) {
+                        float nxLen = length(nmNbX.rgb);
+                        geoNx = (nxLen > 0.001) ? (nmNbX.rgb / nxLen) : N;
+                    }
+                    float dNbY = texelFetch(gDepth, pxY, 0).r;
+                    vec4 nmNbY = texelFetch(gNormalMat, pxY, 0);
+                    if (abs(dNbY - depth) < depthTol && unpackMatId(nmNbY.a) == matId) {
+                        float nyLen = length(nmNbY.rgb);
+                        geoNy = (nyLen > 0.001) ? (nmNbY.rgb / nyLen) : N;
+                    }
                 }
 
                 // Specular reflections & strict energy-conserving diffuse/specular composite
@@ -1194,7 +1257,8 @@ void main() {
                     // Unified direct sun GGX on dry/wet MAT_METAL, MAT_POLISHED, MAT_ENTITY_METAL, wet entities & puddles
                     if (hasDirectSun) {
                         float sunRough = (ws.puddle > 0.02) ? max(specRoughness, 0.05) : specRoughness;
-                        vec3 directSunSpec = sunVisRad * evalGgxDirectSpecular(specN, V, sunDir, sunRough, specF0) * specWeight;
+                        float moonSpecDamp = mix(0.18, 1.0, smoothstep(-0.08, 0.04, params.sunDirAndElev.w));
+                        vec3 directSunSpec = sunVisRad * evalGgxDirectSpecular(specN, V, sunDir, sunRough, specF0) * (specWeight * moonSpecDamp);
                         diffuseHdr += directSunSpec;
                         specAddedForReactive += directSunSpec;
                     }
@@ -1323,7 +1387,7 @@ void main() {
     float opaqueFroxelBias = 1.0;
     if (isOverworldClear) {
         float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
-        float fogEnd = max(renderDistBlocks - 16.0, 48.0);
+        float fogEnd = max(renderDistBlocks - min(36.0, renderDistBlocks * 0.25), 32.0);
         float skyFogDist = min(farD, renderDistBlocks);
         if (isSky) {
             if (skyCloudsComposited && skyCloudHitKm > 0.0) {
@@ -1337,10 +1401,7 @@ void main() {
                 float apGate = evalOverworldApGate(surfSkyLight, eyeSkyLight, worldDist, surfWorldY);
                 if (apGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
                     if (cachedPathSkyOpen < 0.0) {
-                        vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
-                        vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
-                        float midOpen = evalVoxelAirSkyOpen(midAir);
-                        cachedPathSkyOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
+                        cachedPathSkyOpen = evalPathSkyOpen(rayDir, worldDist, eyeSkyLight);
                     }
                     apGate *= cachedPathSkyOpen;
                 }
@@ -1384,15 +1445,12 @@ void main() {
                 }
             }
             float farFade = 1.0;
-            if (length(surfCamRel.xz) >= fogEnd * 0.48) {
+            if (length(surfCamRel.xz) >= fogEnd * 0.42) {
                 float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, surfWorldY));
                 float skyBorderGate = max(evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY), aboveCloudBorderGate);
                 if (skyBorderGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
                     if (cachedPathSkyOpen < 0.0) {
-                        vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
-                        vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
-                        float midOpen = evalVoxelAirSkyOpen(midAir);
-                        cachedPathSkyOpen = (midOpen > 0.5) ? evalVoxelAirSkyOpen(nearSurfAir) : 0.0;
+                        cachedPathSkyOpen = evalPathSkyOpen(rayDir, worldDist, eyeSkyLight);
                     }
                     skyBorderGate *= cachedPathSkyOpen;
                 }
@@ -1491,18 +1549,18 @@ void main() {
     if (!isSky && !isOverworldClear && fogMode < 2) {
         if (isUnderwater) {
             float absDist = (dimMode == 0) ? waterDist : worldDist;
-            float tailBlend = smoothstep(24.0, 48.0, absDist);
-            if (tailBlend > 0.0) {
-                vec3 abyss;
-                if (dimMode == 0) {
-                    float dayFactor = clamp((params.sunDirAndElev.w + 0.08) * 2.5, 0.0, 1.0);
-                    float uwAbyssSky = max(smoothstep(0.02, 0.35, eyeSkyLight), smoothstep(0.002, 0.015, fog.b));
-                    abyss = vec3(0.005, 0.044, 0.092) * mix(0.20, 1.0, dayFactor) * mix(0.002, 1.0, uwAbyssSky);
-                } else {
-                    abyss = dimBackdrop * 0.45;
-                }
-                float tailTrans = exp(-max(absDist - 24.0, 0.0) * 0.035);
-                hdr = mix(hdr, mix(abyss, hdr, tailTrans), tailBlend);
+            float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
+            float uwFogEnd = min(max(renderDistBlocks - min(36.0, renderDistBlocks * 0.25), 32.0), 88.0);
+            float radialFade = (surfaceInWater || dimMode != 0)
+                    ? (1.0 - smoothstep(uwFogEnd * 0.45, uwFogEnd, length(surfCamRel.xz)))
+                    : 1.0;
+            float uwFade = exp(-max(absDist - 18.0, 0.0) * 0.038) * radialFade;
+            if (uwFade < 0.999) {
+                vec4 skyFog = texture(froxelAccum, vec3(uv, maxFroxelW));
+                vec3 uwVoid = (dimMode == 0)
+                        ? skyFog.rgb
+                        : ((dimBackdrop * 0.6) * skyFog.a + skyFog.rgb);
+                hdr = mix(uwVoid, hdr, uwFade);
             }
         } else if (dimMode == 1 || dimMode == 2) {
             float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;

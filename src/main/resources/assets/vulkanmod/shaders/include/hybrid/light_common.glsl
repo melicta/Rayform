@@ -139,7 +139,7 @@ vec3 sampleEmissivePatchPoint(EmissiveLight l, vec2 xi) {
 // Canonical emissive light radius matching LightGridManager.evalEmissiveLightRadius().
 float evalEmissiveLightRadius(float power) {
     float p = max(power, 0.0);
-    return min(32.0, min(8.0, 2.0 + p * 2.0) + p * 1.6);
+    return min(32.0, 1.0 + 7.0 * sqrt(p));
 }
 
 // Area-aware solid-angle direct irradiance & ReSTIR target PDF evaluation.

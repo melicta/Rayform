@@ -809,10 +809,6 @@ void main() {
             if (nbPx.x < 0 || nbPx.y < 0 || nbPx.x >= size.x || nbPx.y >= size.y) {
                 continue;
             }
-            uvec4 nState = texelFetch(resStateTmp, nbPx, 0);
-            if (nState.w == 0u) {
-                continue;
-            }
             float nbDepth = texelFetch(gDepth, nbPx, 0).r;
             if (nbDepth >= 0.999999) {
                 continue;
@@ -831,16 +827,27 @@ void main() {
 
             uvec2 nStats = texelFetch(resStatsTmp, nbPx, 0).xy;
             vec4 nColorM = unpackUnorm4x8(nStats.x);
+            float nbM = min(nColorM.w * 255.0, 8.0);
+            if (nbM <= 0.0) {
+                continue;
+            }
+            // Always account for valid-geometry neighbor M (even when occluded / nState.w == 0u / nbW <= 0)
+            // to eliminate occluded-reservoir survivorship bias on faint unoccluded emitters.
+            M += nbM;
+
+            uvec4 nState = texelFetch(resStateTmp, nbPx, 0);
+            if (nState.w == 0u) {
+                continue;
+            }
             vec3 nbPosCamRel;
             float nbPower;
-            float nbM = min(nColorM.w * 255.0, 8.0);
             float nbW;
             vec3 nbNormal;
             float nbArea;
             uint nbFlags;
             unpackRestirStatsY(nStats.y, nbW, nbNormal, nbArea, nbFlags);
 
-            if (nbM > 0.0 && nbW > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
+            if (nbW > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
                 float nbRad = min(evalEmissiveLightRadius(nbPower), maxLightRange);
                 vec4 nbEval = evalRestirLightContribAndPdf(
                         camRelPos, N, matId, nbPosCamRel,
@@ -849,7 +856,6 @@ void main() {
                 float pHatNb = nbEval.w;
                 float wNb = pHatNb * nbW * nbM;
                 wSum += wNb;
-                M += nbM;
                 if (wNb > 0.0 && nextRand(rng) * wSum < wNb) {
                     selPosCamRel = nbPosCamRel;
                     selPower = nbPower;
@@ -863,7 +869,7 @@ void main() {
             }
         }
 
-        float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 32.0) : 0.0;
+        float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 16.0) : 0.0;
 
         // 2. Final 1-ray Voxel DDA / exact area-patch RT visibility to the selected emissive patch
         bool selOccluded = false;
@@ -886,43 +892,46 @@ void main() {
     }
 
     // 2b. Dynamic entity lights (held torches/lanterns, burning mobs, Blazes, fireballs, dropped items)
-    // Cap shadowed dynamic light cost to <= 1 ray/px via luminance-weighted RIS (denoised by SVGF).
+    // Route ALL dynamic lights with candLum > 0.0005 through the 1-ray/px RIS pool (never add unshadowed!).
     vec3 V = -camRelPos / max(camDist, 1e-4);
     float NdotV = max(dot(N, V), 1e-4);
     if (dynCnt > 0u) {
         uint maxShadowDyn = min(dynLights.meta.y, 2u);
-        uint mask = sTileDynMask;
-        uint dynShadowCandCount = 0u;
-        vec3 selDynCand = vec3(0.0);
-        vec3 selDynPos = vec3(0.0);
-        bool selDynSkipEnt = false;
-        float selDynW = 0.0;
-        float dynWSum = 0.0;
-        uint dynRng = 0u;
-        while (mask != 0u) {
-            uint i = uint(findLSB(mask));
-            mask &= mask - 1u;
-            DynamicLight dl = dynLights.lights[i];
-            vec3 toL = dl.posCamRelAndRadius.xyz - camRelPos;
-            float dist2 = dot(toL, toL);
-            float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
-            if (atten <= 0.0) {
-                continue;
-            }
-            vec3 L = toL * inversesqrt(max(dist2, 1e-6));
-            float ndotl = evalDynamicLightNdotL(N, L, matId);
-            if (ndotl <= 0.0) {
-                continue;
-            }
-            if (matId == 8u) {
-                vec3 hRaw = V + L;
-                float hLen2 = dot(hRaw, hRaw);
-                float LdotH = (hLen2 > 1e-8) ? max(dot(L, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
-                ndotl *= evalBurleyDiffuseFactor(NdotV, clamp(max(dot(N, L), 0.05), 0.0, 1.0), LdotH, 0.78);
-            }
-            vec3 cand = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
-            float candLum = dot(cand, vec3(0.2126, 0.7152, 0.0722));
-            if (dl.fogAndFlags.z > 0.5 && maxShadowDyn > 0u && candLum > 0.004) {
+        if (maxShadowDyn > 0u) {
+            uint mask = sTileDynMask;
+            uint dynShadowCandCount = 0u;
+            vec3 selDynCand = vec3(0.0);
+            vec3 selDynPos = vec3(0.0);
+            bool selDynSkipEnt = false;
+            float selDynW = 0.0;
+            float dynWSum = 0.0;
+            uint dynRng = 0u;
+            while (mask != 0u) {
+                uint i = uint(findLSB(mask));
+                mask &= mask - 1u;
+                DynamicLight dl = dynLights.lights[i];
+                vec3 toL = dl.posCamRelAndRadius.xyz - camRelPos;
+                float dist2 = dot(toL, toL);
+                float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
+                if (atten <= 0.0) {
+                    continue;
+                }
+                vec3 L = toL * inversesqrt(max(dist2, 1e-6));
+                float ndotl = evalDynamicLightNdotL(N, L, matId);
+                if (ndotl <= 0.0) {
+                    continue;
+                }
+                if (matId == 8u) {
+                    vec3 hRaw = V + L;
+                    float hLen2 = dot(hRaw, hRaw);
+                    float LdotH = (hLen2 > 1e-8) ? max(dot(L, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
+                    ndotl *= evalBurleyDiffuseFactor(NdotV, clamp(max(dot(N, L), 0.05), 0.0, 1.0), LdotH, 0.78);
+                }
+                vec3 cand = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
+                float candLum = max(dot(cand, vec3(0.2126, 0.7152, 0.0722)), max(cand.r, max(cand.g, cand.b)) * 0.25);
+                if (candLum <= 0.0005) {
+                    continue;
+                }
                 uint dlFlags = uint(dl.fogAndFlags.w + 0.5);
                 bool skipEntitySelfShadow = (dlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
                 dynWSum += candLum;
@@ -939,14 +948,12 @@ void main() {
                     selDynW = candLum;
                 }
                 dynShadowCandCount++;
-            } else {
-                blockIrradiance += cand;
             }
-        }
-        if (dynShadowCandCount > 0u) {
-            vec3 dynVis = traceDynamicLightVisibility(camRelPos, N, matId, selDynPos, selDynSkipEnt, dynShadowCandCount == 1u);
-            float risScale = (dynShadowCandCount == 1u) ? 1.0 : min(dynWSum / max(selDynW, 1e-6), 16.0);
-            blockIrradiance += selDynCand * (risScale * dynVis);
+            if (dynShadowCandCount > 0u) {
+                vec3 dynVis = traceDynamicLightVisibility(camRelPos, N, matId, selDynPos, selDynSkipEnt, dynShadowCandCount == 1u);
+                float risScale = (dynShadowCandCount == 1u) ? 1.0 : min(dynWSum / max(selDynW, 1e-6), 16.0);
+                blockIrradiance += selDynCand * (risScale * dynVis);
+            }
         }
     }
 

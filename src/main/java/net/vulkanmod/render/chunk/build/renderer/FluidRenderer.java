@@ -346,6 +346,11 @@ public class FluidRenderer implements FluidRendering.DefaultRenderer {
             if (isFaceOccludedByState(region, Math.max(h1, h2), direction, blockPos, adjState))
                 continue;
 
+            if (HybridConfig.ENABLED
+                    && fluidState.is(FluidTags.WATER)
+                    && (adjState.is(Blocks.ICE) || adjState.is(Blocks.FROSTED_ICE)))
+                continue;
+
             TextureAtlasSprite sprite = sprites[1];
             boolean isOverlay = false;
 

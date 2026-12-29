@@ -725,6 +725,15 @@ public abstract class Options {
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.volumetricRaysIntensity.tooltip"))
                 .setImpact(PerformanceImpact.LOW);
 
+        var aerialPerspectiveScaleOption = new RangeOption(
+                Component.translatable("vulkanmod.options.hybrid.aerialPerspectiveScale"),
+                1, 60, 1,
+                v -> Component.literal(v + "x"),
+                v -> HybridConfig.setAerialPerspectiveScale((float) v),
+                () -> Math.clamp(Math.round(HybridConfig.AERIAL_PERSPECTIVE_SCALE), 1, 60))
+                .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.aerialPerspectiveScale.tooltip"))
+                .setImpact(PerformanceImpact.LOW);
+
         var rtSpecularOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.rtSpecular"),
                 HybridConfig::setRtSpecularEnabled,
@@ -876,7 +885,8 @@ public abstract class Options {
                         dynamicWeatherOption,
                         cloudShadowsOption,
                         cloudCoverageBiasOption,
-                        volumetricRaysIntensityOption
+                        volumetricRaysIntensityOption,
+                        aerialPerspectiveScaleOption
                 }),
                 new OptionBlock("", new Option<?>[]{
                         rtModeOption,

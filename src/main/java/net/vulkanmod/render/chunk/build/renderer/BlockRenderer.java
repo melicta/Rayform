@@ -79,6 +79,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     private final float[] clipPts = new float[12]; // 4 clipped corners * xyz
     private final int[] bucketCount = new int[6];
     private final float[] bucketAreaSum = new float[6];
+    private final float[] bucketEmitAreaSum = new float[6];
     private final float[] bucketNx = new float[6];
     private final float[] bucketNy = new float[6];
     private final float[] bucketNz = new float[6];
@@ -107,6 +108,8 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     private int lastBuiltFaceMask6 = 0;
     private int lastBuiltMaxEmission = 0;
     private int lastBuiltDominantRgb24 = 0;
+    private boolean lastBuiltIsPartialEmissive = false;
+    private float lastBuiltEmissiveCoverage = 1.0f;
 
     public void setResources(BuilderResources resources) {
         this.resources = resources;
@@ -186,6 +189,14 @@ public class BlockRenderer extends AbstractBlockRenderContext {
 
     public int getLastBuiltDominantRgb24() {
         return this.lastBuiltDominantRgb24;
+    }
+
+    public boolean isLastBuiltPartialEmissive() {
+        return this.lastBuiltIsPartialEmissive;
+    }
+
+    public float getLastBuiltEmissiveCoverage() {
+        return this.lastBuiltEmissiveCoverage;
     }
 
     public float[] getLastBuiltPatchFloats() {
@@ -346,6 +357,8 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         this.lastBuiltFaceMask6 = 0;
         this.lastBuiltMaxEmission = 0;
         this.lastBuiltDominantRgb24 = classifiedRgb24;
+        this.lastBuiltIsPartialEmissive = false;
+        this.lastBuiltEmissiveCoverage = 1.0f;
 
         int rawCount = this.collectedQuadCount;
         if (rawCount <= 0) {
@@ -380,6 +393,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         for (int b = 0; b < 6; b++) {
             this.bucketCount[b] = 0;
             this.bucketAreaSum[b] = 0.0f;
+            this.bucketEmitAreaSum[b] = 0.0f;
             this.bucketNx[b] = 0.0f;
             this.bucketNy[b] = 0.0f;
             this.bucketNz[b] = 0.0f;
@@ -401,6 +415,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         }
 
         // Pass 2: Clip each emitting quad to its sprite's dominant emitting sub-rect UV & accumulate per face bucket
+        boolean anyPartialEmissive = false;
         for (int i = 0; i < rawCount; i++) {
             SpriteEmissiveAnalyzer.SpriteEmitInfo info = this.qInfos[i];
             int explicitEm = this.qExplicitEm[i];
@@ -501,8 +516,16 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             float cy = 0.25f * (this.clipPts[1] + this.clipPts[4] + this.clipPts[7] + this.clipPts[10]);
             float cz = 0.25f * (this.clipPts[2] + this.clipPts[5] + this.clipPts[8] + this.clipPts[11]);
 
+            float quadEmitFill = 1.0f;
+            if (info.isPartialEmissive || info.hasLabPbrEmissive) {
+                anyPartialEmissive = true;
+                float subRectFrac = Math.max((info.uMax - info.uMin) * (info.vMax - info.vMin), 1e-4f);
+                quadEmitFill = Math.clamp(info.emissiveCoverage / subRectFrac, 0.05f, 1.0f);
+            }
+
             this.bucketCount[bucket]++;
             this.bucketAreaSum[bucket] += area;
+            this.bucketEmitAreaSum[bucket] += area * quadEmitFill;
             this.bucketNx[bucket] += nx * area;
             this.bucketNy[bucket] += ny * area;
             this.bucketNz[bucket] += nz * area;
@@ -537,6 +560,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         int activeBuckets = 0;
         int faceMask6 = 0;
         float totalArea = 0.0f;
+        float totalEmitArea = 0.0f;
         float allMinX = Float.MAX_VALUE, allMinY = Float.MAX_VALUE, allMinZ = Float.MAX_VALUE;
         float allMaxX = -Float.MAX_VALUE, allMaxY = -Float.MAX_VALUE, allMaxZ = -Float.MAX_VALUE;
         float allCx = 0.0f, allCy = 0.0f, allCz = 0.0f;
@@ -550,6 +574,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             activeBuckets++;
             faceMask6 |= (1 << b);
             totalArea += this.bucketAreaSum[b];
+            totalEmitArea += this.bucketEmitAreaSum[b];
             allCx += this.bucketWeightedCx[b];
             allCy += this.bucketWeightedCy[b];
             allCz += this.bucketWeightedCz[b];
@@ -573,6 +598,8 @@ public class BlockRenderer extends AbstractBlockRenderContext {
 
         this.lastBuiltFaceMask6 = faceMask6;
         this.lastBuiltMaxEmission = allMaxEm;
+        this.lastBuiltIsPartialEmissive = anyPartialEmissive;
+        this.lastBuiltEmissiveCoverage = Math.clamp(totalEmitArea / totalArea, 0.05f, 1.0f);
         int blockLocalIdx = (ly << 8) | (lz << 4) | lx;
 
         float spanX = allMaxX - allMinX;
@@ -583,8 +610,14 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         // Case A: Compact small/crossed omnidirectional emitter (torches, candles, lanterns, end rods, blossoms)
         boolean isSmallOmni = isCandle
                 || (!state.isSolidRender() && activeBuckets >= 3 && (totalArea < 0.45f || maxSpan < 0.48f));
-        // Case B: Symmetric 5- or 6-face exposed uniform full cube (e.g., floating glowstone/sea lantern/lamp)
-        boolean isFullUniformCube = !isSmallOmni && activeBuckets >= 5 && areActiveBucketsUniformColor(allLinR / totalArea, allLinG / totalArea, allLinB / totalArea);
+        // Case B: Symmetric 5- or 6-face exposed uniform full cube (or 4+ faces on a solid cube with at least
+        // one opposite face pair, e.g. wall-adjacent magma/glowstone, keeping emission smooth and radial).
+        boolean hasOppositeFacePair = ((faceMask6 & 0x03) == 0x03)
+                || ((faceMask6 & 0x0C) == 0x0C)
+                || ((faceMask6 & 0x30) == 0x30);
+        boolean isFullUniformCube = !isSmallOmni
+                && (activeBuckets >= 5 || (state.isSolidRender() && activeBuckets >= 4 && hasOppositeFacePair))
+                && areActiveBucketsUniformColor(allLinR / totalArea, allLinG / totalArea, allLinB / totalArea);
 
         if (isSmallOmni || isFullUniformCube) {
             float invA = 1.0f / totalArea;
@@ -595,14 +628,20 @@ public class BlockRenderer extends AbstractBlockRenderContext {
                 // F-17: Lift flame center above the 6/16 (0.375) wax body to y ~= 0.44 while keeping exact multi-candle XZ centroid!
                 cy = Math.max(cy, 0.44f);
             }
-            float hx = isCandle ? 0.045f : Math.clamp(0.5f * Math.max(spanX, spanZ), 0.03f, 0.50f);
-            float hy = isCandle ? 0.055f : Math.clamp(0.5f * spanY, 0.03f, 0.50f);
-            float effArea = isFullUniformCube ? totalArea : Math.max(totalArea, 4.0f * hx * hy);
+            float hx = isFullUniformCube
+                    ? 0.50f
+                    : (isCandle ? 0.045f : Math.clamp(0.5f * Math.max(spanX, spanZ), 0.03f, 0.45f));
+            float hy = isFullUniformCube
+                    ? 0.50f
+                    : (isCandle ? 0.055f : Math.clamp(0.5f * spanY, 0.03f, 0.45f));
+            float effArea = isFullUniformCube
+                    ? totalEmitArea
+                    : Math.max(totalEmitArea, 4.0f * hx * hy * this.lastBuiltEmissiveCoverage);
             float linR = allLinR * invA;
             float linG = allLinG * invA;
             float linB = allLinB * invA;
-            int rgb24 = calibrateLinearToRgb24(linR, linG, linB, classifiedRgb24);
-            // Physical flux scales with emitting area A and emission level
+            int rgb24 = calibrateLinearToRgb24(linR, linG, linB, classifiedRgb24, allMaxEm);
+            // Physical flux scales with coverage-weighted emitting area and emission level
             float flux = (float) Math.PI * effArea * allMaxEm;
             int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, allMaxEm, effArea);
             writePatch(
@@ -635,6 +674,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             int opp = b ^ 1;
             boolean mergedDoubleSided = false;
             float aSum = this.bucketAreaSum[b];
+            float emitASum = this.bucketEmitAreaSum[b];
             float wCx = this.bucketWeightedCx[b];
             float wCy = this.bucketWeightedCy[b];
             float wCz = this.bucketWeightedCz[b];
@@ -654,6 +694,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
                     consumedMask |= (1 << opp);
                     mergedDoubleSided = true;
                     aSum += this.bucketAreaSum[opp];
+                    emitASum += this.bucketEmitAreaSum[opp];
                     wCx += this.bucketWeightedCx[opp];
                     wCy += this.bucketWeightedCy[opp];
                     wCz += this.bucketWeightedCz[opp];
@@ -722,14 +763,16 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             float hx = Math.clamp(0.5f * (Math.abs(tx) * extX + Math.abs(ty) * extY + Math.abs(tz) * extZ), 0.02f, 0.50f);
             float hy = Math.clamp(0.5f * (Math.abs(bx) * extX + Math.abs(by) * extY + Math.abs(bz) * extZ), 0.02f, 0.50f);
             float patchArea = 4.0f * hx * hy;
+            float emitFill = Math.clamp(emitASum * invA, 0.05f, 1.0f);
+            float emitPatchArea = patchArea * emitFill;
 
             int flags = mergedDoubleSided
                     ? VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED
                     : VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED;
             float hemiFactor = mergedDoubleSided ? (float) (2.0 * Math.PI) : (float) Math.PI;
-            float flux = hemiFactor * patchArea * maxEm;
-            int rgb24 = calibrateLinearToRgb24(lR * invA, lG * invA, lB * invA, classifiedRgb24);
-            int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, maxEm, patchArea);
+            float flux = hemiFactor * emitPatchArea * maxEm;
+            int rgb24 = calibrateLinearToRgb24(lR * invA, lG * invA, lB * invA, classifiedRgb24, maxEm);
+            int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, maxEm, emitPatchArea);
 
             writePatch(
                     built,
@@ -929,13 +972,24 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         };
     }
 
-    private static int calibrateLinearToRgb24(float linR, float linG, float linB, int fallbackRgb24) {
+    private static int calibrateLinearToRgb24(float linR, float linG, float linB, int fallbackRgb24, int emission) {
         float peak = Math.max(linR, Math.max(linG, linB));
         if (!Float.isFinite(peak) || peak < 1e-4f) {
             return fallbackRgb24 & 0x00FFFFFF;
         }
-        // Preserve vivid emissive chromaticity when linear peak is modest (e.g. colored lamps/LEDs)
-        float scale = (peak < 0.65f) ? Math.min(0.85f / peak, 3.0f) : (peak > 1.0f ? (1.0f / peak) : 1.0f);
+        float scale;
+        if (peak > 1.0f) {
+            scale = 1.0f / peak;
+        } else if (emission <= 6) {
+            // Preserve natural linear exitance for low-emission dark-crust blocks (e.g., magma_block)
+            scale = 1.0f;
+        } else if (peak < 0.65f) {
+            // Preserve vivid emissive chromaticity when linear peak is modest (e.g. colored lamps/LEDs)
+            float maxBoost = (emission >= 10) ? 3.0f : (1.0f + 0.5f * (emission - 6));
+            scale = Math.min(0.85f / peak, maxBoost);
+        } else {
+            scale = 1.0f;
+        }
         return SpriteEmissiveAnalyzer.linearRgbToSrgb24(linR * scale, linG * scale, linB * scale);
     }
 
