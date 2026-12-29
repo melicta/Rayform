@@ -528,7 +528,11 @@ public class AtmosphereManager {
         groundG = lerp(groundG, 0.62f, snowW);
         groundB = lerp(groundB, 0.68f, snowW);
 
-        float camAltitudeKm = Math.max(0.05f, ((float) camY - 62.0f) * 0.001f + 0.20f);
+        float camAltitudeKm = Math.clamp(
+                0.20f + ((float) camY - 62.0f) * 0.001f + Math.max((float) camY - 175.0f, 0.0f) * 0.0115f,
+                0.05f,
+                99.9f
+        );
         float cloudCover = (weatherMgr != null)
                 ? weatherMgr.getMeanCloudCoverage()
                 : (rain * 0.65f + thunder * 0.30f);

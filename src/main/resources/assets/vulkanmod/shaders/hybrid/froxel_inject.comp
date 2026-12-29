@@ -40,13 +40,6 @@ layout (binding = 13, std430) readonly buffer WeatherParams {
     HYBRID_WEATHER_PARAMS_FIELDS
 } weather;
 
-float evalFroxelMiePhase(float cosTheta, float rain) {
-    float gFwd = mix(0.76, 0.84, rain);
-    float pSingle = 0.72 * atmoMiePhase(cosTheta, gFwd) + 0.28 * atmoMiePhase(cosTheta, 0.25);
-    float msBlend = clamp(0.12 + 0.26 * rain, 0.12, 0.38);
-    return mix(pSingle, 1.0 / (4.0 * ATMO_PI), msBlend);
-}
-
 float hash21Mist(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -86,8 +79,11 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool
 #endif
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+        if (worldY < 60.0) {
+            return 0.0;
+        }
         if (worldY < 320.0) {
-            return smoothstep(0.80, 0.96, eyeSkyLight);
+            return smoothstep(60.0, 68.0, worldY) * smoothstep(0.80, 0.96, eyeSkyLight);
         }
         return 1.0;
     }
@@ -378,10 +374,18 @@ void main() {
                                  * (0.04 + 0.96 * moonPhaseWg) * (1.0 - smoothstep(-0.14, -0.01, visSunElev));
                 vec3 eSkyIrr = sunScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visSunElev)
                              + moonScaleF * atmoSampleSkyIrradiance(skyIrradianceLUT, camR, visMoonElev);
-                float cloudDiffAtten = cloudsOnWg
-                        ? mix(1.0, 0.45, clamp(rainWg * 0.65 + thunderWg * 0.35 + smoothstep(0.65, 0.98, cloudCoverWg) * 0.35, 0.0, 1.0))
-                        : 1.0;
-                sSkyAmbRad = sanitizeRgb(eSkyIrr * (ATMO_INV_PI * 0.50 * cloudDiffAtten), 16.0);
+                float overcastW = cloudsOnWg
+                        ? clamp(rainWg * 0.65 + thunderWg * 0.35 + smoothstep(0.65, 0.98, cloudCoverWg) * 0.35, 0.0, 1.0)
+                        : 0.0;
+                // Under overcast/rain decks, achromatic cloud droplets mix direct solar/lunar light
+                // with clear-sky Rayleigh irradiance so rain mist matches the overcast sky instead of pure blue.
+                float eSkyLum = dot(eSkyIrr, vec3(0.2126, 0.7152, 0.0722));
+                vec3 dirSpec = sSunIrr + sMoonIrr;
+                float dirLum = dot(dirSpec, vec3(0.2126, 0.7152, 0.0722));
+                vec3 overcastSpec = (dirLum > 1e-4) ? (dirSpec * (eSkyLum / dirLum)) : vec3(eSkyLum);
+                vec3 effSkyIrr = mix(eSkyIrr, mix(eSkyIrr, overcastSpec, 0.72), overcastW);
+                float cloudDiffAtten = mix(1.0, 0.45, overcastW);
+                sSkyAmbRad = sanitizeRgb(effSkyIrr * (ATMO_INV_PI * 0.50 * cloudDiffAtten), 16.0);
             } else if (isOwClear) {
                 sSunIrr = sanitizeRgb(params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ATMO_PI), 32.0);
                 sMoonIrr = vec3(0.0);
@@ -568,7 +572,7 @@ void main() {
             }
         }
 #endif
-        if ((eyeSkyLight < 0.08 && worldY < 320.0) || (deepRtWeight <= 0.0 && worldY <= 38.0)) {
+        if ((eyeSkyLight < 0.08 && worldY < 320.0) || worldY <= 18.0 || (deepRtWeight <= 0.0 && worldY <= 38.0)) {
             imageStore(outFroxelRaw, fCoord, vec4(0.0));
             return;
         }
@@ -610,7 +614,7 @@ void main() {
         float dryTurb = max(turb - 1.35 * rain - 0.85 * thunder, 0.35);
         float dryTurbNorm = clamp(dryTurb / 0.42, 0.5, 4.0);
 
-        float mistAltGate = mix(smoothstep(38.0, 62.0, worldY), 1.0, deepRtWeight);
+        float mistAltGate = mix(smoothstep(38.0, 62.0, worldY), smoothstep(18.0, 52.0, worldY), deepRtWeight);
         float n = smoothValueNoise2DPeriodic16(
                 (params.camWorldPosAndTime.xz + camRelPos.xz) * (16.0 / 1024.0) + params.camWorldPosAndTime.w * 0.015);
         float nPatch = smoothValueNoise2DPeriodic(
@@ -643,7 +647,8 @@ void main() {
 
         float heightMask = exp(-max(worldY - 62.0, 0.0) * 0.045);
         vec3 directInScat = sSunIrr * (sSunPhase[rayIdx] * visSun) + sMoonIrr * (sMoonPhase[rayIdx] * visMoon);
-        vec3 ambInScat = sSkyAmbRad * (0.75 + 0.25 * heightMask) * (1.0 + nightVision * 0.12);
+        vec3 ambInScat = sSkyAmbRad * (0.75 + 0.25 * heightMask) * (1.0 + nightVision * 0.12)
+                * smoothstep(28.0, 58.0, worldY);
         vec3 totalInScat = sigmaSRgb * (directInScat + ambInScat);
 
         // Chromaticity-preserving FP16 luminance soft-cap (never shifts golden sunset shafts to yellow):

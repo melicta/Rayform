@@ -165,7 +165,8 @@ void main() {
             vec2 axParCu  = sunHoriz * rParCu;
             vec2 axPerpCu = sunPerp * rPerpCu;
 
-            float extScaleCu = max(weather.l0OpticsAndShadow.x, 0.0) * (1.0 / 0.10);
+            float rawExtRatio = max(weather.l0OpticsAndShadow.x, 0.0) * 10.0;
+            float extScaleCu = (rawExtRatio > 1e-4) ? pow(rawExtRatio, 0.55) : 0.0;
             float tauScaleCu = distFade * 0.085 * extScaleCu * (cuEffThick * 0.045) * invMuSoft;
             float scatterLobeCu = mix(0.28, 0.10, stormAmt);
 
@@ -212,9 +213,9 @@ void main() {
                 );
             }
             float avgD3D = dRay0 * 0.32 + dRay1 * 0.42 + dRay2 * 0.26;
-            float extCoeffCu = max(weather.l0OpticsAndShadow.x, 0.02);
+            float extCoeffRays = (rawExtRatio > 1e-4) ? (0.10 * pow(rawExtRatio, 0.35)) : 0.0;
             float invMuRays = 1.0 / max(abs(rd.y), 0.12);
-            float tauRays3D = max(distFade * extCoeffCu * (0.55 * cuEffThick) * invMuRays * avgD3D, 0.0);
+            float tauRays3D = max(distFade * extCoeffRays * (0.55 * cuEffThick) * invMuRays * avgD3D, 0.0);
             shadowCuRays = clamp(exp(-tauRays3D), 0.0, 1.0);
 
             if (cuPre.stBlend <= 0.001) {

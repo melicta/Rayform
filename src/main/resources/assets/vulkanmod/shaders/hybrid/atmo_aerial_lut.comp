@@ -66,8 +66,9 @@ void main() {
     // multi-scattered diffuse air light intact (zero color tint).
     float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
     bool cloudsOn = (params.atmoFlagsAndFrame.y & 1) != 0;
+    float belowOvercastDeck = 1.0 - smoothstep(210.0, 340.0, params.camWorldPosAndTime.y);
     float overcastBlock = cloudsOn
-        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0)
+        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0) * belowOvercastDeck
         : 0.0;
     float directCloudVis = mix(1.0, 0.22, overcastBlock);
 
@@ -102,11 +103,14 @@ void main() {
     vec4 accumHi = vec4(0.0);
     float prevDistKm = 0.0;
 
+    // Compress macro landscape distances only near the horizon (|rd.y| <= 0.25); steep upward
+    // cave-opening rays and steep downward pit rays use true 1x physical meters.
+    float horizScale = 1.0 - smoothstep(0.25, 0.78, abs(rd.y));
     for (int z = 0; z < halfSlices; ++z) {
         float tNorm = float(z) / float(max(halfSlices - 1, 1));
         float distM = (tNorm * tNorm) * apMaxDistM;
-        float macroRamp = smoothstep(32.0, 160.0, distM);
-        float effDistM = distM + (ATMO_AERIAL_DIST_SCALE - 1.0) * max(distM - 32.0, 0.0) * macroRamp;
+        float macroRamp = smoothstep(32.0, 128.0, distM);
+        float effDistM = distM + (ATMO_AERIAL_DIST_SCALE - 1.0) * max(distM - 32.0, 0.0) * macroRamp * horizScale;
         float distKm = effDistM * 0.001;
         float dt = max(distKm - prevDistKm, 0.0);
         float tMid = prevDistKm + 0.5 * dt;

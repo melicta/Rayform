@@ -628,11 +628,13 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
         // Cold-biome Aurora Borealis added to procSky so clouds automatically occlude it via * cA
         // (0.00 ms cost in daytime/warm biomes; 0% cave_leak).
         float sunElev = atmo.visualSunDirAndElev.w;
+        float belowOvercastDeck = 1.0 - smoothstep(210.0, 340.0, params.camWorldPosAndTime.y);
+        float effRainAtCam = clamp(atmo.weatherGlobal.x, 0.0, 1.0) * belowOvercastDeck;
         if (sunElev < -0.10 && params.fogParams.z > 0.01 && rayDir.y > 0.03) {
             float nightW = 1.0 - smoothstep(-0.20, -0.10, sunElev);
             float auroraContrast = 1.0 - smoothstep(0.006, 0.030, skyLum);
             float coldW = clamp(params.fogParams.z, 0.0, 1.0);
-            float rainGate = 1.0 - smoothstep(0.0, 0.75, clamp(atmo.weatherGlobal.x, 0.0, 1.0));
+            float rainGate = 1.0 - smoothstep(0.0, 0.75, effRainAtCam);
             float horizW = smoothstep(0.03, 0.16, rayDir.y);
             float auroraGate = nightW * auroraContrast * coldW * rainGate * horizW;
             if (auroraGate > 1e-4) {
@@ -651,14 +653,14 @@ vec3 evalAtmosphericSky(vec3 rayDir, ivec2 px, out vec3 outCelestialDisc) {
             float heroW = heroNight * heroContrast;
             float faintW = faintNight * faintContrast;
             if (heroW > 1e-4 || faintW > 1e-4) {
-                float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0));
+                float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0) * belowOvercastDeck);
                 float lunarGlare = 1.0 - 0.75 * exp(-max(1.0 - dot(rayDir, moonDir), 0.0) * 60.0);
                 vec3 procStars = evalProceduralStars(rayDir, sunDir, camR, params.camWorldPosAndTime.w, heroW, faintW) * 1.25;
                 stars = procStars * (stormAtten * lunarGlare);
             }
         }
 
-        float celestialVis = 1.0 - smoothstep(0.20, 0.90, clamp(atmo.weatherGlobal.x, 0.0, 1.0));
+        float celestialVis = 1.0 - smoothstep(0.20, 0.90, effRainAtCam);
         outCelestialDisc = (sunDisc + moonDisc) * celestialVis;
         return procSky + (stars * (1.0 - clamp(moonMask, 0.0, 1.0))) * celestialVis;
     }
@@ -781,6 +783,13 @@ void main() {
             undergroundVoidMask = (1.0 - smoothstep(0.0, 0.08, eyeSkyLight))
                                 * (1.0 - smoothstep(50.0, 62.0, params.camWorldPosAndTime.y))
                                 * (1.0 - smoothstep(0.28, 0.52, rayDir.y));
+            if (params.camWorldPosAndTime.y < 62.0 && rayDir.y < 0.28 && undergroundVoidMask < 0.999) {
+                if (evalVoxelAirSkyOpen(rayDir * 44.0) < 0.5 && evalVoxelAirSkyOpen(rayDir * 56.0) < 0.5) {
+                    float roofVoidMask = (1.0 - smoothstep(54.0, 62.0, params.camWorldPosAndTime.y))
+                                       * (1.0 - smoothstep(0.12, 0.28, rayDir.y));
+                    undergroundVoidMask = max(undergroundVoidMask, roofVoidMask);
+                }
+            }
             if (undergroundVoidMask >= 0.999) {
                 hdr = vec3(0.004);
             } else {
@@ -1179,6 +1188,7 @@ void main() {
     }
 
     bool isOverworldClear = (dimMode == 0 && fogMode == 0 && !isUnderwater);
+    float surfWorldY = params.camWorldPosAndTime.y + surfCamRel.y;
     float opaqueFroxelBias = 1.0;
     if (isOverworldClear) {
         float renderDistBlocks = (params.blockFogParams.z > 16.0) ? params.blockFogParams.z : 256.0;
@@ -1197,8 +1207,8 @@ void main() {
             // 4) Composite foreground clouds over terrain/border,
             // 5) Unified froxelAccum at effFogDist (clamped by foreground cloud hit distance).
             if (atmo.atmoFlagsAndFrame.w > 0) {
-                float apGate = evalOverworldApGate(surfSkyLight, eyeSkyLight, worldDist);
-                if (apGate > 0.001 && eyeSkyLight < 0.85) {
+                float apGate = evalOverworldApGate(surfSkyLight, eyeSkyLight, worldDist, surfWorldY);
+                if (apGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
                     vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
                     vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
                     float midOpen = evalVoxelAirSkyOpen(midAir);
@@ -1216,7 +1226,8 @@ void main() {
                 }
             }
             float camWorldY = params.camWorldPosAndTime.y;
-            float cloudCaveGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight);
+            float camAboveCloudGate = smoothstep(0.75, 0.92, eyeSkyLight) * smoothstep(175.0, 192.0, camWorldY);
+            float cloudCaveGate = max(evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY), camAboveCloudGate);
             bool hasFgCloud = false;
             float fgBlend = 0.0;
             vec4 fgCloud = vec4(0.0, 0.0, 0.0, 1.0);
@@ -1225,7 +1236,7 @@ void main() {
             float fgAmbScatter = 0.0;
             vec2 cloudUv = uv;
             bool cloudUvComputed = false;
-            if (cloudsEnabledFlag && cloudCaveGate > 0.001 && worldDist > 4.0 && max(camWorldY, camWorldY + surfCamRel.y) > 175.0) {
+            if (cloudsEnabledFlag && cloudCaveGate > 0.001 && worldDist > 4.0 && max(camWorldY, surfWorldY) > 175.0) {
                 if (atmo.atmoFlagsAndFrame.w > 0) {
                     vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
                     if (unjitClip.w > 0.001) {
@@ -1245,8 +1256,9 @@ void main() {
             }
             float farFade = 1.0;
             if (length(surfCamRel.xz) >= fogEnd * 0.58) {
-                float skyBorderGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight);
-                if (skyBorderGate > 0.001 && eyeSkyLight < 0.85) {
+                float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, surfWorldY));
+                float skyBorderGate = max(evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY), aboveCloudBorderGate);
+                if (skyBorderGate > 0.001 && (eyeSkyLight < 0.85 || surfSkyLight < 0.35)) {
                     vec3 midAir = rayDir * min(worldDist * 0.5, 48.0);
                     vec3 nearSurfAir = rayDir * max(min(worldDist - 1.5, 56.0), 1.0);
                     float midOpen = evalVoxelAirSkyOpen(midAir);
@@ -1336,7 +1348,7 @@ void main() {
             : vec3(clamp(fog.a, 0.0, 1.0));
     hdr = hdr * fogTransRgb + fog.rgb;
     if (!isSky && hasLightning && fogMode == 0 && !isUnderwater) {
-        float fogFlashGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight);
+        float fogFlashGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY);
         if (fogFlashGate > 0.001) {
             vec3 fogFlash = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3)
                     * ((1.0 - fog.a) * 0.09 * fogFlashGate);

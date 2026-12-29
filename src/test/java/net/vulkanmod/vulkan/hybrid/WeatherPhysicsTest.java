@@ -110,7 +110,9 @@ class WeatherPhysicsTest {
                 100.0, 0L, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, false, -1.0f, -1.0f, out
         );
 
-        assertEquals(out.l0Extinction, out.l0Scattering, EPS);
+        float clearAlbedo = out.l0Scattering / out.l0Extinction;
+        assertTrue(clearAlbedo >= 0.995f && clearAlbedo <= 1.0f,
+                () -> "Expected clear droplet albedo in [0.995, 1.0], got " + clearAlbedo);
         assertTrue(out.l0CovMax >= 0.15f && out.l0CovMax <= 0.70f,
                 () -> "Expected clear l0CovMax in [0.15, 0.70], got " + out.l0CovMax);
         assertTrue(out.l0Detail0 > 0.1f,
@@ -119,7 +121,11 @@ class WeatherPhysicsTest {
 
     @Test
     void evaluatePhotonWeatherRainDarkensAndFormsStratusOvercast() {
+        WeatherSimulationManager.CloudsParams clear = new WeatherSimulationManager.CloudsParams();
         WeatherSimulationManager.CloudsParams out = new WeatherSimulationManager.CloudsParams();
+        WeatherSimulationManager.evaluatePhotonWeather(
+                100.0, 0L, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, false, -1.0f, -1.0f, clear
+        );
         WeatherSimulationManager.evaluatePhotonWeather(
                 100.0, 0L, 0.5f, 0.5f, 0.5f, 1.0f, 0.0f, 0.0f, false, -1.0f, -1.0f, out
         );
@@ -130,7 +136,10 @@ class WeatherPhysicsTest {
         assertTrue(out.l1CovMax >= 0.70f,
                 () -> "Expected rain l1CovMax >= 0.70, got " + out.l1CovMax);
         float rainAlbedo = out.l0Scattering / out.l0Extinction;
-        assertTrue(rainAlbedo < 0.70f, () -> "Expected rain albedo < 0.70, got " + rainAlbedo);
+        assertTrue(rainAlbedo >= 0.980f && rainAlbedo <= 1.0f,
+                () -> "Expected physical rain droplet albedo in [0.980, 1.0], got " + rainAlbedo);
+        assertTrue(out.l0Extinction > clear.l0Extinction * 1.4f,
+                () -> "Expected elevated rain optical depth > 1.4x clear (" + clear.l0Extinction + "), got " + out.l0Extinction);
     }
 
     @Test
@@ -144,12 +153,13 @@ class WeatherPhysicsTest {
                 100.0, 0L, 0.5f, 0.5f, 0.5f, 1.0f, 1.0f, 0.0f, false, -1.0f, -1.0f, thunder
         );
 
-        float rainAlbedo = rain.l0Scattering / rain.l0Extinction;
         float thunderAlbedo = thunder.l0Scattering / thunder.l0Extinction;
         assertTrue(thunder.l0CovMin >= 0.80f,
                 () -> "Expected thunder l0CovMin >= 0.80, got " + thunder.l0CovMin);
-        assertTrue(thunderAlbedo < rainAlbedo,
-                () -> "Expected thunder albedo " + thunderAlbedo + " < rain albedo " + rainAlbedo);
+        assertTrue(thunderAlbedo >= 0.975f && thunderAlbedo <= 1.0f,
+                () -> "Expected physical thunder droplet albedo in [0.975, 1.0], got " + thunderAlbedo);
+        assertTrue(thunder.l0Extinction > rain.l0Extinction,
+                () -> "Expected thunder extinction " + thunder.l0Extinction + " > rain extinction " + rain.l0Extinction);
         assertTrue(thunder.l0Shadow >= 0.80f,
                 () -> "Expected thunder l0Shadow >= 0.80, got " + thunder.l0Shadow);
         assertTrue(thunder.congestusBlend > 0.3f,

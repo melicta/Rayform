@@ -129,7 +129,7 @@ public class VolumetricManager {
     private ImageDescriptor pOutCoverageDesc;
     private ImageDescriptor pOutBsmDesc;
 
-    // cloud_raymarch.comp (16 B PC, bindings 0..12)
+    // cloud_raymarch.comp (16 B PC, bindings 0..13)
     private ComputePipeline cloudRaymarchPipeline;
     private StorageBufferDescriptor crVolParamsDesc;
     private StorageBufferDescriptor crAtmoParamsDesc;
@@ -144,6 +144,7 @@ public class VolumetricManager {
     private ImageDescriptor crBsmDesc;
     private ImageDescriptor crOutRawDesc;
     private ImageDescriptor crOutAuxDesc;
+    private ImageDescriptor crSkyIrradianceDesc;
 
     // cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
     private ComputePipeline cloudResolvePipeline;
@@ -358,7 +359,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.pWorleyBubblyDesc)
                 .build();
 
-        // 2. cloud_raymarch.comp (16 B PC, bindings 0..12)
+        // 2. cloud_raymarch.comp (16 B PC, bindings 0..13)
         this.crVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.crAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.crWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -372,6 +373,7 @@ public class VolumetricManager {
         this.crBsmDesc = new ImageDescriptor(10, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.crOutRawDesc = new ImageDescriptor(11, "image2D", "outCloudRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.crOutAuxDesc = new ImageDescriptor(12, "image2D", "outCloudAux", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.crSkyIrradianceDesc = new ImageDescriptor(13, "sampler2D", "skyIrradianceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.cloudRaymarchPipeline = ComputePipeline.builder("cloud_raymarch")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_raymarch.comp")
@@ -389,6 +391,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.crBsmDesc)
                 .addImageDescriptor(this.crOutRawDesc)
                 .addImageDescriptor(this.crOutAuxDesc)
+                .addImageDescriptor(this.crSkyIrradianceDesc)
                 .build();
 
         // 3. cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
@@ -855,6 +858,10 @@ public class VolumetricManager {
                                 ? atmoMgr.getDummyWhiteBsm()
                                 : SharedDummyResources.getWhite2D()));
 
+        VulkanImage skyIrrImg = (atmoMgr.getSkyIrradianceLUT() != null)
+                ? atmoMgr.getSkyIrradianceLUT()
+                : SharedDummyResources.getBlack2D();
+
         this.crVolParamsDesc.setBuffer(volBuf);
         this.crAtmoParamsDesc.setBuffer(atmoBuf);
         this.crWeatherParamsDesc.setBuffer(weatherBuf);
@@ -868,6 +875,7 @@ public class VolumetricManager {
         this.crBsmDesc.setImage(bsmImg);
         this.crOutRawDesc.setImage(this.cloudRawCurr);
         this.crOutAuxDesc.setImage(this.cloudAuxCurr);
+        this.crSkyIrradianceDesc.setImage(skyIrrImg);
 
         int gx = HybridResourceUtil.divUp(this.cloudRawW, 8);
         int gy = HybridResourceUtil.divUp(this.cloudRawH, 8);

@@ -816,12 +816,13 @@ public class WeatherSimulationManager {
         float l0Shadow = clamp01(Math.max(l1Shadow, rain * 0.45f + thunder * 0.40f));
 
         float extCoeff = lerp(0.065f, 0.105f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
-        extCoeff *= lerp(1.0f, 1.24f, rain) * lerp(1.0f, 1.15f, thunder);
-        extCoeff *= (1.0f - 0.18f * stBlend);
-        extCoeff = Math.clamp(extCoeff, 0.065f, 0.135f);
+        extCoeff *= lerp(1.0f, 1.95f, rain) * lerp(1.0f, 1.38f, thunder);
+        extCoeff *= (1.0f - 0.18f * stBlend * (1.0f - rain));
+        extCoeff = Math.clamp(extCoeff, 0.065f, 0.28f);
 
-        // Single-scattering albedo drops from 1.0 (white cumulus) -> 0.58 (rain) -> ~0.464 (thunder)
-        float albedo = lerp(1.0f, 0.58f, rain) * lerp(1.0f, 0.80f, thunder);
+        // Physical cloud liquid-water droplet single-scattering albedo (omega0 ~ 0.982..0.999);
+        // storm undersides darken physically via elevated liquid-water optical depth tau + L1 shading.
+        float albedo = lerp(0.999f, 0.990f, rain) * lerp(1.0f, 0.992f, thunder);
         float scatCoeff = extCoeff * albedo;
 
         // 10. Crepuscular rays (active in fair/partly-cloudy skies and daytime storms; strictly 0 when testCoverage == 0)

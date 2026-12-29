@@ -32,22 +32,20 @@ void evalStaggeredSunMoonRad(
     vec3 sunDir,
     vec3 moonDir,
     float layerRKm,
-    float rain,
-    float thunder,
+    float upperDeckTrans,
     out vec3 outSunRad,
     out vec3 outMoonRad,
     out float outSunFade,
     out float outMoonFade
 ) {
     float moonPhase = clamp(params.moonSunLightDirAndInt.w, 0.0, 1.0);
-    float sunFade = smoothstep(-0.025, 0.010, sunElev);
-    float moonFade = (1.0 - smoothstep(-0.16, -0.025, sunElev)) * smoothstep(0.0, 0.08, moonDir.y);
-    float weatherDirectAtten = mix(1.0, 0.36, rain) * mix(1.0, 0.72, thunder);
+    float sunFade = smoothstep(switchElev, switchElev + 0.025, sunElev);
+    float moonFade = (1.0 - smoothstep(switchElev - 0.135, switchElev, sunElev)) * smoothstep(-0.02, 0.06, moonDir.y);
 
-    vec3 sunTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(sunDir.y, -0.02));
+    vec3 sunTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(sunDir.y, -0.025));
     vec3 moonTrans = atmoSampleTransmittance(transmittanceLUT, layerRKm, max(moonDir.y, 0.0));
-    outSunRad = sanitizeRgb(params.sunRadianceAndTurb.rgb * sunTrans * sunFade * weatherDirectAtten * 0.36, 32.0);
-    outMoonRad = sanitizeRgb(params.moonRadianceAndEarth.rgb * moonTrans * (0.22 + 0.78 * moonPhase) * moonFade * weatherDirectAtten * 0.95, 32.0);
+    outSunRad = sanitizeRgb(params.sunRadianceAndTurb.rgb * sunTrans * sunFade * upperDeckTrans * 0.36, 32.0);
+    outMoonRad = sanitizeRgb(params.moonRadianceAndEarth.rgb * moonTrans * (0.04 + 0.96 * moonPhase) * moonFade * upperDeckTrans * 0.95, 32.0);
     outSunFade = sunFade;
     outMoonFade = moonFade;
 }
@@ -108,8 +106,11 @@ void main() {
             32.0
         );
 
+        float l1Cover = clamp(0.25 * weather.l1Params.x + 0.75 * weather.l1Params.y, 0.0, 1.0);
+        float l1UpperTrans = exp(-l1Cover * mix(0.35, 1.45, rain) * (1.0 + 0.55 * thunder));
+
         // Exact Bruneton hemispherical sky irradiance converted to spherical scalar irradiance (2 * E_sky),
-        // keeping rain/thunder ambient damping aligned with cloud_raymarch.comp until Phase 5 unification.
+        // unified with cloud_raymarch.comp.
         float sunScaleEnv = dot(max(params.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
         float moonPhaseEnv = clamp(params.moonSunLightDirAndInt.w, 0.0, 1.0);
         float nightWEnv = 1.0 - smoothstep(-0.14, -0.01, sunElev);
@@ -121,8 +122,8 @@ void main() {
             + moonScaleEnv * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, moonDir.y),
             32.0
         );
-        vec3 skyAmbColor = eSkyCloud * (2.0 * mix(1.0, 0.62, rain) * mix(1.0, 0.72, thunder));
-        vec3 skyAmbHazeBase = eSkyCloud * ATMO_INV_PI;
+        float ambDeckAtten = mix(1.0, 0.55, clamp(l1Cover * (0.45 + 0.55 * rain) + 0.25 * thunder, 0.0, 1.0));
+        vec3 skyAmbColor = eSkyCloud * (2.0 * ambDeckAtten);
         float groundAlb = clamp(dot(params.groundAlbedoAndPlanetH.rgb, vec3(0.2126, 0.7152, 0.0722)), 0.05, 0.85);
 
         float cuBaseR = weather.layerRadiiM.x;
@@ -149,8 +150,8 @@ void main() {
                 vec3 sunRadL0, moonRadL0;
                 float sunFadeL0, moonFadeL0;
                 evalStaggeredSunMoonRad(
-                    sunElev, -0.040, sunDir, moonDir,
-                    (cuBaseR + 0.5 * cuEffThick) * 0.001, rain, thunder,
+                    sunElev, -0.025, sunDir, moonDir,
+                    (cuBaseR + 0.5 * cuEffThick) * 0.001, l1UpperTrans,
                     sunRadL0, moonRadL0, sunFadeL0, moonFadeL0
                 );
                 bool useSunL0 = (sunFadeL0 > 1e-4);
@@ -285,7 +286,7 @@ void main() {
                     vec3 hitPos = roCloud + dir * appDist;
                     layerScatter = evalCloudAerialPerspective(
                         layerScatter, layerT, roCloud, hitPos, dir,
-                        clearSky, skyAmbHazeBase, rain, thunder, transmittanceLUT
+                        clearSky, params.sunRadianceAndTurb.w, rain
                     );
 
                     CloudLayerResult l0Res;
@@ -309,13 +310,14 @@ void main() {
                 float dt = rayLen * 0.25;
                 vec3 sunRadL1, moonRadL1;
                 float sunFadeL1, moonFadeL1;
+                float l1StormUpperTrans = exp(-rain * 0.65 - thunder * 0.35);
                 evalStaggeredSunMoonRad(
-                    sunElev, -0.045, sunDir, moonDir,
-                    (acBaseR + 0.5 * acThick) * 0.001, rain, thunder,
+                    sunElev, -0.025, sunDir, moonDir,
+                    (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans,
                     sunRadL1, moonRadL1, sunFadeL1, moonFadeL1
                 );
                 float highCovBoost = 1.0 + 0.4 * cloudLinearStep(0.5, 0.6, weather.l1Params.x)
-                                   * cloudDampen(clamp(sunElev * 2.0, 0.0, 1.0));
+                                   * cloudDampen(clamp(sunElev * 2.0, 0.0, 1.0)) * (1.0 - rain);
                 sunRadL1 *= highCovBoost;
                 moonRadL1 *= highCovBoost;
 
@@ -327,8 +329,8 @@ void main() {
                 float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float sb = clamp(weather.l1Params.z, 0.0, 1.0);
-                float extCoeff = mix(0.08, 0.16, dayFactor) * (2.0 - sb);
-                float scatCoeff = extCoeff * mix(1.0, 0.75, rain);
+                float extCoeff = mix(0.08, 0.16, dayFactor) * (2.0 - sb) * mix(1.0, 1.55, rain);
+                float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
 
                 float l1T = 1.0;
                 float l1ScatSun = 0.0;
@@ -446,7 +448,7 @@ void main() {
                     vec3 hitPos = roCloud + dir * appDist;
                     layerScatter = evalCloudAerialPerspective(
                         layerScatter, layerT, roCloud, hitPos, dir,
-                        clearSky, skyAmbHazeBase, rain, thunder, transmittanceLUT
+                        clearSky, params.sunRadianceAndTurb.w, rain
                     );
 
                     CloudLayerResult l1Res;

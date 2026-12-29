@@ -217,9 +217,9 @@ vec2 evalCloudScattering8OctPrecomp(
     vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
     vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
     float shadowMix = clamp(l0Shadow, 0.0, 1.0);
-    float directWeight = 1.0 - 0.5 * shadowMix;
+    float directWeight = 1.0 - 0.70 * shadowMix;
     float groundWeight = isoPhase * bouncedLight;
-    float skyShadowWeight = isoPhase * shadowMix * 0.5;
+    float skyShadowWeight = isoPhase * shadowMix * 0.35;
 
     for (int i = 0; i < 5; ++i) {
         vec3 eLKG = exp2(negExtLog2 * tLKG);
@@ -1317,7 +1317,10 @@ float evalAltocumulusDensitySimple(
     density = max(density, 0.0);
     density = cloudLift(density, mix(sharp.x, sharp.y, altFrac));
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
-    density *= (1.0 - smoothstep(0.86, 1.0, altFrac));
+    vec2 topWaveXZ = cloudRot2D(advXZ, 3.0 / 5.0, 4.0 / 5.0) * 0.000035;
+    float topWave = textureLod(noise2D, fract(topWaveXZ + vec2(0.17, 0.43)), 0.0).r;
+    float topHeight = mix(1.0, mix(0.64, 0.98, topWave), sb);
+    density *= (1.0 - smoothstep(topHeight - 0.16, topHeight, altFrac));
     return sanitizeFloatMax(density, 1.0);
 }
 
@@ -1354,7 +1357,10 @@ float evalAltocumulusDensity(
     density = max(density, 0.0);
     density = cloudLift(density, mix(sharp.x, sharp.y, altFrac));
     density *= 0.1 + 0.9 * smoothstep(0.2, 0.7, altFrac);
-    density *= (1.0 - smoothstep(0.86, 1.0, altFrac));
+    vec2 topWaveXZ = cloudRot2D(advXZ, 3.0 / 5.0, 4.0 / 5.0) * 0.000035;
+    float topWave = textureLod(noise2D, fract(topWaveXZ + vec2(0.17, 0.43)), 0.0).r;
+    float topHeight = mix(1.0, mix(0.62, 0.98, 0.55 * topWave + 0.45 * (1.0 - worley)), sb);
+    density *= (1.0 - smoothstep(topHeight - 0.16, topHeight, altFrac));
     return sanitizeFloatMax(density, 1.0);
 }
 
@@ -1641,60 +1647,49 @@ vec3 evalCloudAerialPerspective(
     vec3 rayEndCloudM,
     vec3 rayDir,
     vec3 clearSky,
-    vec3 skyAmbBase,
-    float rain,
-    float thunder,
-    sampler2D transLUT
+    float turbidity,
+    float rain
 ) {
-    // Exact segment endpoints (no 1.6x overshoot that plunged downward rays underground).
-    float r0 = max(length(roCloudM), CLOUD_PLANET_RADIUS_M);
-    float r1 = max(length(rayEndCloudM), CLOUD_PLANET_RADIUS_M);
-    float r0Km = r0 * 0.001;
-    float r1Km = r1 * 0.001;
+    float r0Km = max(length(roCloudM), CLOUD_PLANET_RADIUS_M) * 0.001;
+    float r1Km = max(length(rayEndCloudM), CLOUD_PLANET_RADIUS_M) * 0.001;
     float distKm = length(rayEndCloudM - roCloudM) * 0.001;
-
-    // Symmetric 3-point Simpson optical depth for grazing / horizontal chords (C-inf across r0 == r1).
+    if (distKm <= 1e-5) {
+        return cloudScat;
+    }
     float h0Km = max(r0Km - ATMO_BOTTOM_RADIUS_KM, 0.0);
     float h1Km = max(r1Km - ATMO_BOTTOM_RADIUS_KM, 0.0);
-    float rMidKm = max(length(0.5 * (roCloudM + rayEndCloudM)) * 0.001, ATMO_BOTTOM_RADIUS_KM);
-    float hMidKm = max(rMidKm - ATMO_BOTTOM_RADIUS_KM, 0.0);
-    vec3 extAvg = (sampleAtmoMedium(h0Km, 1.0).extinction
-                 + 4.0 * sampleAtmoMedium(hMidKm, 1.0).extinction
-                 + sampleAtmoMedium(h1Km, 1.0).extinction) * (1.0 / 6.0);
-    vec3 chordTrans = exp(-distKm * extAvg);
-
-    // Ordered endpoint LUT ratio for steep upward/downward segments, blended smoothly with chordTrans
-    // so there is zero flip discontinuity near r0 ~= r1 or on dipping horizontal chords.
-    bool ascending = (r1 >= r0);
-    vec3 pLow = ascending ? roCloudM : rayEndCloudM;
-    vec3 pHigh = ascending ? rayEndCloudM : roCloudM;
-    float rLow = ascending ? r0 : r1;
-    float rHigh = ascending ? r1 : r0;
-    vec3 dUp = ascending ? rayDir : -rayDir;
-
-    float muLow = dot(pLow / max(rLow, 1.0), dUp);
-    float muHigh = dot(pHigh / max(rHigh, 1.0), dUp);
-    float lutW = smoothstep(0.004, 0.030, muLow);
-
-    vec3 airTrans = chordTrans;
-    if (lutW > 1e-4 && distKm > 1e-5) {
-        vec3 tLow = atmoSampleTransmittance(transLUT, rLow * 0.001, max(muLow, 0.004));
-        vec3 tHigh = atmoSampleTransmittance(transLUT, rHigh * 0.001, max(muHigh, 0.004));
-        vec3 lutTrans = clamp(tLow / max(tHigh, vec3(1e-4)), vec3(0.0), vec3(1.0));
-        airTrans = mix(chordTrans, lutTrans, lutW);
-    }
-    // Gentle 1.35x optical depth scaling keeps distant horizon clouds smoothly dissolved into clearSky
-    // without distorting segment geometry or plunging endpoints underground.
-    airTrans = clamp(airTrans, vec3(0.0), vec3(1.0));
-    airTrans = airTrans * pow(max(airTrans, vec3(1e-6)), vec3(0.35));
-
+    float turb = clamp(turbidity, 0.30, 6.0);
     float rainC = clamp(rain, 0.0, 1.0);
-    float thunderC = clamp(thunder, 0.0, 1.0);
-    airTrans *= exp(-distKm * (0.055 * rainC + 0.045 * thunderC));
 
-    // 75% desaturation toward monochrome transmittance & overcast haze hue in rain
-    airTrans = clamp(mix(airTrans, vec3(airTrans.x), 0.75 * rainC), vec3(0.0), vec3(1.0));
-    // Energy-conserving Continuum-style cloud aerial perspective: dissolves seamlessly into glare-free clearSky.
+    vec4 tauLo = vec4(0.0);
+    vec4 tauHi = vec4(0.0);
+    if (abs(h1Km - h0Km) <= 10.0) {
+        // Exact symmetric 3-point 8-band Simpson chord (error < 0.004 across L0/L1/Cong/L2, grazing & r0 > r1).
+        float rMidKm = max(length(0.5 * (roCloudM + rayEndCloudM)) * 0.001, ATMO_BOTTOM_RADIUS_KM);
+        float hMidKm = max(rMidKm - ATMO_BOTTOM_RADIUS_KM, 0.0);
+        AtmoMediumSpec8 m0 = sampleAtmoMediumSpec8(h0Km, turb, rainC);
+        AtmoMediumSpec8 mM = sampleAtmoMediumSpec8(hMidKm, turb, rainC);
+        AtmoMediumSpec8 m1 = sampleAtmoMediumSpec8(h1Km, turb, rainC);
+        tauLo = (m0.extinction.lo + 4.0 * mM.extinction.lo + m1.extinction.lo) * (distKm / 6.0);
+        tauHi = (m0.extinction.hi + 4.0 * mM.extinction.hi + m1.extinction.hi) * (distKm / 6.0);
+    } else {
+        // 4-step quadratic 8-band chord anchored at lower-altitude endpoint (resolves sea-level Mie spike for 80 km NLC).
+        vec3 pLow = (r0Km <= r1Km) ? roCloudM : rayEndCloudM;
+        vec3 pDelta = (r0Km <= r1Km) ? (rayEndCloudM - roCloudM) : (roCloudM - rayEndCloudM);
+        for (int i = 0; i < 4; ++i) {
+            float u0 = float(i) * 0.25;
+            float u1 = float(i + 1) * 0.25;
+            float s0 = u0 * u0;
+            float s1 = u1 * u1;
+            float dsKm = (s1 - s0) * distKm;
+            vec3 pMid = pLow + pDelta * (0.5 * (s0 + s1));
+            float hMidKm = max(length(pMid) * 0.001 - ATMO_BOTTOM_RADIUS_KM, 0.0);
+            AtmoMediumSpec8 m = sampleAtmoMediumSpec8(hMidKm, turb, rainC);
+            tauLo += m.extinction.lo * dsKm;
+            tauHi += m.extinction.hi * dsKm;
+        }
+    }
+    vec3 airTrans = clamp(atmoSpec8ToTransRgb(exp(-tauLo), exp(-tauHi)), vec3(0.0), vec3(1.0));
     return mix((1.0 - clamp(cloudTrans, 0.0, 1.0)) * clearSky, cloudScat, airTrans);
 }
 

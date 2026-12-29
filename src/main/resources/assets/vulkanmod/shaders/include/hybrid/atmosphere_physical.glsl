@@ -37,7 +37,7 @@ const float ATMO_OZONE_HALF_WIDTH_KM = 15.0;
 const float ATMO_SUN_DISC_PEAK_SCALE = 5.5;
 
 // World-to-atmosphere aerial perspective distance scale (Hillaire 2020 §5.4).
-const float ATMO_AERIAL_DIST_SCALE = 24.0;
+const float ATMO_AERIAL_DIST_SCALE = 44.0;
 
 // Exact column sums of ATMO_SPEC_TO_RGB_LO + ATMO_SPEC_TO_RGB_HI for unit-transmittance normalization.
 const vec3 ATMO_SPEC_UNIT_RGB = vec3(1.198553, 0.950321, 0.907187);
@@ -717,22 +717,26 @@ vec3 evalLightningSurfaceDirect(
 
 // Canonical Overworld cave-safe gates shared identically by opaque and translucent passes
 // (coupled to eyeSkyLight so dark cave air never integrates sunlit atmosphere onto partially-lit cave walls).
-float evalOverworldApGate(float surfSkyLight, float eyeSkyLight, float distM) {
+float evalOverworldApGate(float surfSkyLight, float eyeSkyLight, float distM, float surfWorldY) {
     // Real sea-level air is optically transparent below ~28m (tau_R < 0.0007 even at noon).
     float apDistOnset = smoothstep(28.0, 88.0, distM);
     float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
     float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
     float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
-    float outdoorAirGate = smoothstep(0.85, 0.98, eyeSkyLight) * smoothstep(96.0, 160.0, distM);
+    // Only apply outdoor eyeSkyLight fallback on above-ground surfaces with non-zero skylight
+    // (MC shaded outdoor overhangs retain skyLight >= 1/15 ~= 0.067; enclosed caves are 0.0).
+    float surfAboveCave = smoothstep(54.0, 66.0, surfWorldY) * smoothstep(0.0, 0.05, surfSkyLight);
+    float outdoorAirGate = smoothstep(0.85, 0.98, eyeSkyLight) * smoothstep(96.0, 160.0, distM) * surfAboveCave;
     float caveOutView = smoothstep(0.85, 0.98, surfSkyLight) * smoothstep(64.0, 128.0, distM);
     return max(max(sharedSky, outdoorAirGate), caveOutView) * apDistOnset;
 }
 
-float evalOverworldBorderGate(float surfSkyLight, float eyeSkyLight) {
+float evalOverworldBorderGate(float surfSkyLight, float eyeSkyLight, float surfWorldY) {
     float surfTerm = smoothstep(0.15, 0.65, surfSkyLight);
     float eyeTerm = smoothstep(0.20, 0.70, eyeSkyLight);
     float sharedSky = (surfTerm * surfTerm) * (eyeTerm * eyeTerm);
-    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight);
+    float surfAboveCave = smoothstep(56.0, 68.0, surfWorldY) * smoothstep(0.0, 0.05, surfSkyLight);
+    float outdoorEyeGate = smoothstep(0.85, 0.98, eyeSkyLight) * surfAboveCave;
     float caveOutBorder = smoothstep(0.85, 0.98, surfSkyLight);
     return max(max(sharedSky, outdoorEyeGate), caveOutBorder);
 }
@@ -754,13 +758,13 @@ float evalOverworldBorderFogTrans(
     float dNorm = clamp(distXZ / safeFogEnd, 0.0, 1.25);
     float rain = clamp(rainLevel, 0.0, 1.0);
     float ridgeLift = smoothstep(0.03, 0.16, rayDir.y);
-    float baseStart = mix(0.70, 0.60, rain);
-    float dStart = min(mix(baseStart, max(baseStart, 0.76), ridgeLift), max(0.58, 1.0 - 24.0 / safeFogEnd));
+    float baseStart = mix(0.68, 0.58, rain);
+    float dStart = min(mix(baseStart, max(baseStart, 0.74), ridgeLift), max(0.58, 1.0 - 24.0 / safeFogEnd));
     float u = clamp((dNorm - dStart) / max(0.995 - dStart, 1e-4), 0.0, 1.0);
     float u2 = u * u;
-    const float EXP_TAIL = 0.014995577; // exp(-4.2)
-    const float INV_SPAN = 1.01522386;  // 1.0 / (1.0 - exp(-4.2))
-    float baseTrans = clamp((exp(-4.2 * u2 * u) - EXP_TAIL) * INV_SPAN, 0.0, 1.0);
+    const float EXP_TAIL = 0.027323722; // exp(-3.6)
+    const float INV_SPAN = 1.028091281; // 1.0 / (1.0 - exp(-3.6))
+    float baseTrans = clamp((exp(-3.6 * u2 * sqrt(u)) - EXP_TAIL) * INV_SPAN, 0.0, 1.0);
     return mix(1.0, baseTrans, skyBorderGate);
 }
 
@@ -811,6 +815,16 @@ vec3 evalOverworldBorderFogColorWithClouds(
 vec3 evalFroxelSpectralExtRatios(float rainLevel) {
     float alpha = mix(1.15, 0.15, clamp(rainLevel, 0.0, 1.0));
     return pow(vec3(550.0 / 612.0, 550.0 / 549.0, 550.0 / 464.0), vec3(alpha));
+}
+
+// Unit-normalized (integral over 4*pi == 1) Cornette-Shanks + isotropic multi-scatter
+// aerosol phase function shared by froxel_inject.comp and cloud_raymarch.comp.
+float evalFroxelMiePhase(float cosTheta, float rain) {
+    float r = clamp(rain, 0.0, 1.0);
+    float gFwd = mix(0.76, 0.84, r);
+    float pSingle = 0.64 * atmoMiePhase(cosTheta, gFwd) + 0.36 * atmoMiePhase(cosTheta, 0.35);
+    float msBlend = clamp(0.12 + 0.26 * r, 0.12, 0.38);
+    return mix(pSingle, 1.0 / (4.0 * ATMO_PI), msBlend);
 }
 
 #endif

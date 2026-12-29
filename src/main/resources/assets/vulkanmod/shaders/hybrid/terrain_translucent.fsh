@@ -754,10 +754,11 @@ vec4 sampleCloudResolvedTranslucent(vec2 cloudUv, out float outHitKm) {
     float minA = min(min(a4.x, a4.y), min(a4.z, a4.w));
     if (!any(isnan(a4)) && !any(isinf(a4)) && minA >= 0.0) {
         vec4 s = textureLod(CloudResolved, cloudUv, 0.0);
+        float safeA = clamp(s.a, 0.0, 1.0);
         ivec2 px = clamp(ivec2(floor(cloudUv * vec2(cSize))), ivec2(0), cSize - 1);
         float hitKm = texelFetch(CloudMeta, px, 0).r;
-        outHitKm = (!isnan(hitKm) && !isinf(hitKm) && hitKm > 0.0) ? hitKm : 0.0;
-        return vec4(sanitizeRgb(s.rgb, 32.0), clamp(s.a, 0.0, 1.0));
+        outHitKm = (!isnan(hitKm) && !isinf(hitKm) && hitKm > 0.0 && safeA < 0.995) ? hitKm : 0.0;
+        return vec4(sanitizeRgb(s.rgb, 32.0), safeA);
     }
 
     vec2 f = cloudUv * vec2(cSize) - 0.5;
@@ -772,22 +773,25 @@ vec4 sampleCloudResolvedTranslucent(vec2 cloudUv, out float outHitKm) {
     ivec2 offs[4] = ivec2[4](ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1));
     vec4 sum = vec4(0.0);
     float hitSum = 0.0;
+    float hitWSum = 0.0;
     float wSum = 0.0;
     for (int i = 0; i < 4; ++i) {
         ivec2 p = clamp(base + offs[i], ivec2(0), cSize - 1);
         vec4 s = texelFetch(CloudResolved, p, 0);
         if (!any(isnan(s)) && !any(isinf(s)) && s.a >= 0.0) {
             float wi = wts[i];
-            sum += vec4(sanitizeRgb(s.rgb, 32.0), clamp(s.a, 0.0, 1.0)) * wi;
+            float safeA = clamp(s.a, 0.0, 1.0);
+            sum += vec4(sanitizeRgb(s.rgb, 32.0), safeA) * wi;
             float hk = texelFetch(CloudMeta, p, 0).r;
-            if (!isnan(hk) && !isinf(hk) && hk > 0.0) {
+            if (!isnan(hk) && !isinf(hk) && hk > 0.0 && safeA < 0.995) {
                 hitSum += hk * wi;
+                hitWSum += wi;
             }
             wSum += wi;
         }
     }
     if (wSum > 1e-5) {
-        outHitKm = hitSum / wSum;
+        outHitKm = (hitWSum > 1e-4) ? (hitSum / hitWSum) : 0.0;
         return sum / wSum;
     }
     return vec4(0.0, 0.0, 0.0, -1.0);
@@ -798,7 +802,12 @@ vec3 evalOverworldBorderFogColor(vec2 uv, vec3 rayDir, float farFade, float fgCl
     outBgCloudTrans = 1.0;
     vec2 sXZ = TranslucentRainRipple4.zw;
     vec3 visSunXZ = (dot(sXZ, sXZ) > 1e-6) ? vec3(sXZ.x, 0.0, sXZ.y) : vec3(0.0, 0.0, 1.0);
-    float camR = ATMO_BOTTOM_RADIUS_KM + max(((TranslucentCamTime4.y - 62.0) * 0.001 + 0.20), 0.05);
+    float camAltKm = clamp(
+        0.20 + (TranslucentCamTime4.y - 62.0) * 0.001 + max(TranslucentCamTime4.y - 175.0, 0.0) * 0.0115,
+        0.05,
+        99.9
+    );
+    float camR = ATMO_BOTTOM_RADIUS_KM + camAltKm;
     bool cloudsOn = (TranslucentCloudMeta4.x > 0.5);
     if (cloudsOn && fgCloudBlend < 0.001 && rayDir.y > 0.0) {
         vec2 cloudUv = clamp(uv + TranslucentCloudMeta4.zw, vec2(0.0), vec2(1.0));
@@ -840,8 +849,10 @@ void evalAerialPerspectiveTranslucent(
         return;
     }
     float eyeSky = clamp(TranslucentRenderSize4.w, 0.0, 1.0);
-    float apGate = evalOverworldApGate(clamp(skyLightNorm, 0.0, 1.0), eyeSky, dist);
-    if (apGate > 0.001 && eyeSky < 0.85) {
+    float surfSky = clamp(skyLightNorm, 0.0, 1.0);
+    float surfWorldY = TranslucentCamTime4.y + camRelPos.y;
+    float apGate = evalOverworldApGate(surfSky, eyeSky, dist, surfWorldY);
+    if (apGate > 0.001 && (eyeSky < 0.85 || surfSky < 0.35)) {
         vec3 rayDir = camRelPos / max(dist, 1e-4);
         apGate *= evalTranslucentVoxelPathSkyOpen(rayDir, dist);
     }
@@ -898,8 +909,12 @@ float evalDistanceHorizonFade(vec2 uv, float dist, int froxelZ, int dimMode, int
     float farFade = precomputedOwFarFade;
     if (farFade < 0.0) {
         float eyeSky = clamp(TranslucentRenderSize4.w, 0.0, 1.0);
-        float skyBorderGate = evalOverworldBorderGate(clamp(skyLightNorm, 0.0, 1.0), eyeSky);
-        if (skyBorderGate > 0.001 && eyeSky < 0.85) {
+        float surfSky = clamp(skyLightNorm, 0.0, 1.0);
+        float surfWorldY = TranslucentCamTime4.y + camRelPos.y;
+        float camAboveCloudGate = smoothstep(0.75, 0.92, eyeSky) * smoothstep(175.0, 192.0, TranslucentCloudMeta4.y);
+        float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, surfWorldY));
+        float skyBorderGate = max(evalOverworldBorderGate(surfSky, eyeSky, surfWorldY), aboveCloudBorderGate);
+        if (skyBorderGate > 0.001 && (eyeSky < 0.85 || surfSky < 0.35)) {
             skyBorderGate *= evalTranslucentVoxelPathSkyOpen(rayDir, dist);
         }
         farFade = evalOverworldBorderFogTrans(camRelPos, rayDir, fogEnd, TranslucentRainRipple4.x, skyBorderGate);
@@ -986,7 +1001,8 @@ void main() {
     float fgT = 1.0;
     float fgHitM = surfDist;
     vec3 fgRgb = vec3(0.0);
-    float cloudCaveGate = evalOverworldBorderGate(skyLight, eyeSkyLight);
+    float camAboveCloudGate = smoothstep(0.75, 0.92, eyeSkyLight) * smoothstep(175.0, 192.0, TranslucentCloudMeta4.y);
+    float cloudCaveGate = max(evalOverworldBorderGate(skyLight, eyeSkyLight, worldPos.y), camAboveCloudGate);
     if (TranslucentCloudMeta4.x > 0.5 && cloudCaveGate > 0.001 && dimMode == 0 && fogMode == 0 && !isUnderwater
             && surfDist > 4.0 && max(TranslucentCloudMeta4.y, worldPos.y) > 175.0) {
         vec2 cloudUv = clamp(uv + TranslucentCloudMeta4.zw, vec2(0.0), vec2(1.0));
@@ -1013,9 +1029,10 @@ void main() {
             float renderDistBlocks = (TranslucentEnvMeta4.w > 16.0) ? TranslucentEnvMeta4.w : 256.0;
             float fogEnd = max(renderDistBlocks - 8.0, 32.0);
             float skyFogDist = min(320.0, renderDistBlocks);
-            float skyBorderGate = evalOverworldBorderGate(skyLight, eyeSkyLight);
+            float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, worldPos.y));
+            float skyBorderGate = max(evalOverworldBorderGate(skyLight, eyeSkyLight, worldPos.y), aboveCloudBorderGate);
             vec3 rayDir = camRelPos / max(surfDist, 1e-4);
-            if (skyBorderGate > 0.001 && eyeSkyLight < 0.85) {
+            if (skyBorderGate > 0.001 && (eyeSkyLight < 0.85 || skyLight < 0.35)) {
                 skyBorderGate *= evalTranslucentVoxelPathSkyOpen(rayDir, surfDist);
             }
             float farFade = evalOverworldBorderFogTrans(camRelPos, rayDir, fogEnd, TranslucentRainRipple4.x, skyBorderGate);
@@ -1142,9 +1159,10 @@ void main() {
         float renderDistBlocks = (TranslucentEnvMeta4.w > 16.0) ? TranslucentEnvMeta4.w : 256.0;
         float fogEnd = max(renderDistBlocks - 8.0, 32.0);
         float skyFogDist = min(320.0, renderDistBlocks);
-        float skyBorderGate = evalOverworldBorderGate(skyLight, eyeSkyLight);
+        float aboveCloudBorderGate = camAboveCloudGate * (1.0 - smoothstep(168.0, 185.0, worldPos.y));
+        float skyBorderGate = max(evalOverworldBorderGate(skyLight, eyeSkyLight, worldPos.y), aboveCloudBorderGate);
         vec3 owRayDir = camRelPos / max(surfDist, 1e-4);
-        if (skyBorderGate > 0.001 && eyeSkyLight < 0.85) {
+        if (skyBorderGate > 0.001 && (eyeSkyLight < 0.85 || skyLight < 0.35)) {
             skyBorderGate *= evalTranslucentVoxelPathSkyOpen(owRayDir, surfDist);
         }
         cachedOwFarFade = evalOverworldBorderFogTrans(camRelPos, owRayDir, fogEnd, TranslucentRainRipple4.x, skyBorderGate);

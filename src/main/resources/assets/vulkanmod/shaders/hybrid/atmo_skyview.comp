@@ -78,13 +78,20 @@ void main() {
     float horizR = sqrt(max(1.0 - effY * effY, 0.0));
     vec3 horizDir = (rdXZLen > 1e-6) ? vec3(rd.x / rdXZLen, 0.0, rd.z / rdXZLen) : vec3(1.0, 0.0, 0.0);
     vec3 rdAtmo = normalize(horizDir * horizR + vec3(0.0, effY, 0.0));
-    float tMax = max(atmoRaySphereNearest(ro, rdAtmo, ATMO_TOP_RADIUS_KM), 0.0);
+    float tTop = max(atmoRaySphereNearest(ro, rdAtmo, ATMO_TOP_RADIUS_KM), 0.0);
+    float downSin = max(-rd.y, 0.0);
+    float downBlend = smoothstep(0.0, 0.22, downSin);
+    float downChordKm = min(tTop, 18.0 / (downSin + 0.16));
+    float tMax = (downBlend > 1e-5 && tTop > 1.0)
+        ? (1.0 / mix(1.0 / tTop, 1.0 / max(downChordKm, 1.0), downBlend))
+        : tTop;
 
     // Overcast horizon parity with atmo_aerial_lut.comp (leaves clear overhead sky untouched).
     float cloudCover = clamp(params.weatherGlobal.z, 0.0, 1.0);
     bool cloudsOn = (params.atmoFlagsAndFrame.y & 1) != 0;
+    float belowOvercastDeck = 1.0 - smoothstep(210.0, 340.0, params.camWorldPosAndTime.y);
     float overcastBlock = cloudsOn
-        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0)
+        ? clamp(rain * 0.80 + thunder * 0.40 + smoothstep(0.76, 0.99, cloudCover) * 0.55, 0.0, 1.0) * belowOvercastDeck
         : 0.0;
     float horizOvercastGate = 1.0 - smoothstep(0.02, 0.14, rd.y);
     float directCloudVis = mix(1.0, mix(1.0, 0.25, overcastBlock), horizOvercastGate);
@@ -109,6 +116,11 @@ void main() {
     vec4 transLo = vec4(1.0);
     vec4 transHi = vec4(1.0);
 
+    vec4 sunSpecLo = ATMO_SUN_SPEC_LO * sunScale;
+    vec4 sunSpecHi = ATMO_SUN_SPEC_HI * sunScale;
+    vec4 moonSpecLo = ATMO_MOON_SPEC_LO * moonScale;
+    vec4 moonSpecHi = ATMO_MOON_SPEC_HI * moonScale;
+
     if (tMax > 0.0) {
         // Full-energy unified Mie Cornette-Shanks phase & depolarized Rayleigh phase on true rd.
         float mieG = mix(0.76, 0.82, rain);
@@ -123,11 +135,6 @@ void main() {
         // Adaptive quadratic step count driven by effective atmospheric elevation.
         int steps = int(round(mix(36.0, 20.0, smoothstep(0.0, 0.85, effY))));
         float invSteps = 1.0 / float(steps);
-
-        vec4 sunSpecLo = ATMO_SUN_SPEC_LO * sunScale;
-        vec4 sunSpecHi = ATMO_SUN_SPEC_HI * sunScale;
-        vec4 moonSpecLo = ATMO_MOON_SPEC_LO * moonScale;
-        vec4 moonSpecHi = ATMO_MOON_SPEC_HI * moonScale;
 
         for (int i = 0; i < steps; ++i) {
             float u0 = float(i) * invSteps;
@@ -203,8 +210,50 @@ void main() {
         }
     }
 
-    // Calm Earth-shadowed lower hemisphere.
-    float nadirCalm = mix(1.0, 0.50, smoothstep(0.0, 0.50, -rd.y));
+    if (downBlend > 1e-4) {
+        vec3 rawGround = clamp(params.groundAlbedoAndPlanetH.rgb, vec3(0.04), vec3(0.85));
+        float gLum = dot(rawGround, vec3(0.2126, 0.7152, 0.0722));
+        vec3 distEarthAlb = mix(rawGround, vec3(gLum), 0.65) * 0.42;
+        AtmoSpec8 albSpec = atmoRgbToSpec8(distEarthAlb);
+
+        float rGround = ATMO_BOTTOM_RADIUS_KM + 0.002;
+        vec3 eSkyRgb = vec3(0.0);
+        if (evalSun) {
+            eSkyRgb += sunScale * atmoSampleSkyIrradiance(skyIrradianceLUT, rGround, sunDir.y);
+        }
+        if (evalMoon) {
+            eSkyRgb += moonScale * atmoSampleSkyIrradiance(skyIrradianceLUT, rGround, moonDir.y);
+        }
+        eSkyRgb *= mix(1.0, 0.45, overcastBlock);
+        // Divide by ATMO_SPEC_UNIT_RGB before lifting Rec.709 irradiance to 8-band spectral
+        // so atmoSpec8ToRgb round-trips neutral grey without +32% R/B warm bias.
+        AtmoSpec8 skyIrrSpec = atmoRgbToSpec8(max(eSkyRgb, vec3(0.0)) / ATMO_SPEC_UNIT_RGB);
+
+        vec4 dirLo = vec4(0.0);
+        vec4 dirHi = vec4(0.0);
+        if (evalSun && sunDir.y > 0.0) {
+            vec4 tSLo, tSHi;
+            atmoSampleTransSpec8(transSpecLo, transSpecHi, rGround, sunDir.y, tSLo, tSHi);
+            float gS = sunDir.y * directCloudVis;
+            dirLo += sunSpecLo * tSLo * gS;
+            dirHi += sunSpecHi * tSHi * gS;
+        }
+        if (evalMoon && moonDir.y > 0.0) {
+            vec4 tMLo, tMHi;
+            atmoSampleTransSpec8(transSpecLo, transSpecHi, rGround, moonDir.y, tMLo, tMHi);
+            float gM = moonDir.y * directCloudVis;
+            dirLo += moonSpecLo * tMLo * gM;
+            dirHi += moonSpecHi * tMHi * gM;
+        }
+
+        vec4 gRadLo = albSpec.lo * ATMO_INV_PI * (skyIrrSpec.lo + dirLo);
+        vec4 gRadHi = albSpec.hi * ATMO_INV_PI * (skyIrrSpec.hi + dirHi);
+        skyLo += gRadLo * transLo * downBlend;
+        skyHi += gRadHi * transHi * downBlend;
+    }
+
+    // Mild nadir horizon occlusion on the lower hemisphere.
+    float nadirCalm = mix(1.0, 0.80, smoothstep(0.15, 0.75, downSin));
     skyLo *= nadirCalm;
     skyHi *= nadirCalm;
 
