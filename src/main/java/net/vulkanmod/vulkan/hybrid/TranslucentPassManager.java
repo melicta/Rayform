@@ -20,6 +20,7 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.PipelineConfig;
@@ -64,8 +65,9 @@ public class TranslucentPassManager {
     private float cloudShadowHalfExtent = 0.0f;
     private boolean cloudShadowActive = false;
     private final float[] envFogRgbScratch = new float[3];
-    private final VulkanImage[] sampledBarrierBatch = new VulkanImage[14];
+    private final VulkanImage[] sampledBarrierBatch = new VulkanImage[16];
     private FrameLightingContext frameContext;
+    private VulkanImage hizDepth;
 
     private int width;
     private int height;
@@ -77,10 +79,13 @@ public class TranslucentPassManager {
     private StorageBufferDescriptor sectionMetaDesc;
     private StorageBufferDescriptor rippleGridDesc;
     private StorageBufferDescriptor dynLightsDesc;
+    private StorageBufferDescriptor sharcKeysDesc;
+    private StorageBufferDescriptor sharcResolvedDesc;
     private AccelerationStructureDescriptor tlasDesc;
     private boolean pipelineRtEnabled = false;
     private boolean pipelinePosFetchEnabled = false;
     private boolean pipelineDualSrcEnabled = false;
+    private boolean pipelineInt64AtomicsEnabled = false;
     private long translucentAtlasSampler = 0L;
     private int cachedAtlasMaxLod = -1;
     private boolean cachedAtlasAnisotropy = false;
@@ -89,6 +94,14 @@ public class TranslucentPassManager {
 
     public void setFrameContext(FrameLightingContext ctx) {
         this.frameContext = ctx;
+    }
+
+    /**
+     * Supplies the 7-mip min-depth Hi-Z pyramid from {@code RtSpecularManager} for hierarchical
+     * water/glass SSR (pass {@code null} when specular / Hi-Z is inactive).
+     */
+    public void setHizDepth(VulkanImage hizDepth) {
+        this.hizDepth = hizDepth;
     }
 
     public static void registerUniforms() {
@@ -144,6 +157,7 @@ public class TranslucentPassManager {
                         .addUniform("mat4", "CloudShadowVP")
                         .addUniform("vec4", "CloudShadowBounds")
                         .addUniform("vec4", "TranslucentCloudMeta4")
+                        .addUniform("vec4", "TranslucentTlasAnchor4")
                         .build())
                 .addUB(PipelineConfigs.TERRAIN_UB2)
                 .setPushConstants(PipelineConfigs.TERRAIN_PC)
@@ -158,11 +172,13 @@ public class TranslucentPassManager {
                 .addImageDescriptor(13, "usampler3D", "VoxelOccupancy", 8)
                 .addImageDescriptor(14, "sampler2D", "BlockFogHalf", 9)
                 .addImageDescriptor(15, "sampler3D", "VoxelAlbedoEmit", 10)
+                .addImageDescriptor(16, "sampler2D", "uMaterialAtlas", 16)
                 .addImageDescriptor(20, "sampler2D", "SkyCloudEnvLUT", 11)
                 .addImageDescriptor(21, "sampler3D", "AerialPerspectiveLUT", 12)
                 .addImageDescriptor(22, "sampler2D", "BeerShadowMap", 13)
                 .addImageDescriptor(24, "sampler2D", "CloudResolved", 14)
                 .addImageDescriptor(25, "sampler2D", "CloudMeta", 15)
+                .addImageDescriptor(28, "sampler2D", "HizDepth", 17)
                 .build();
 
         this.lightsDesc = new StorageBufferDescriptor(9, "EmissiveLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -171,9 +187,11 @@ public class TranslucentPassManager {
         this.dynLightsDesc = new StorageBufferDescriptor(23, "DynamicLightsBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
         boolean useRt = HybridConfig.isRtActive();
         boolean usePosFetch = useRt && HybridConfig.useRtPositionFetch();
+        boolean useInt64Atomics = useRt && DeviceManager.shaderBufferInt64AtomicsEnabled;
         this.pipelineRtEnabled = useRt;
         this.pipelinePosFetchEnabled = usePosFetch;
         this.pipelineDualSrcEnabled = useDualSrc;
+        this.pipelineInt64AtomicsEnabled = useInt64Atomics;
         String dualSrcDefine = useDualSrc ? "1" : "0";
         List<AccelerationStructureDescriptor> asList = null;
         Map<String, String> defines;
@@ -181,20 +199,30 @@ public class TranslucentPassManager {
         if (useRt) {
             this.tlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT);
             this.sectionMetaDesc = new StorageBufferDescriptor(18, "RtSectionMetaBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+            this.sharcKeysDesc = new StorageBufferDescriptor(26, "SharcKeysBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
+            this.sharcResolvedDesc = new StorageBufferDescriptor(27, "SharcResolvedBuf", VK_SHADER_STAGE_FRAGMENT_BIT);
             asList = List.of(this.tlasDesc);
             defines = Map.of(
                     "HYBRID_USE_RT", "1",
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
-                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine
+                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
+                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
             );
-            ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc, this.rippleGridDesc, this.dynLightsDesc};
+            ssbos = new StorageBufferDescriptor[]{
+                    this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc,
+                    this.rippleGridDesc, this.dynLightsDesc,
+                    this.sharcKeysDesc, this.sharcResolvedDesc
+            };
         } else {
             this.tlasDesc = null;
             this.sectionMetaDesc = null;
+            this.sharcKeysDesc = null;
+            this.sharcResolvedDesc = null;
             defines = Map.of(
                     "HYBRID_USE_RT", "0",
                     "HYBRID_RT_POSITION_FETCH", "0",
-                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine
+                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
+                    "HYBRID_SHARC_INT64_ATOMICS", "0"
             );
             ssbos = new StorageBufferDescriptor[]{this.lightsDesc, this.lightGridDesc, this.rippleGridDesc, this.dynLightsDesc};
         }
@@ -221,9 +249,11 @@ public class TranslucentPassManager {
         boolean wantRt = HybridConfig.isRtActive();
         boolean wantPosFetch = wantRt && HybridConfig.useRtPositionFetch();
         boolean wantDualSrc = DeviceManager.dualSrcBlendSupported;
+        boolean wantInt64Atomics = wantRt && DeviceManager.shaderBufferInt64AtomicsEnabled;
         if (this.pipelineRtEnabled != wantRt
                 || this.pipelinePosFetchEnabled != wantPosFetch
-                || this.pipelineDualSrcEnabled != wantDualSrc) {
+                || this.pipelineDualSrcEnabled != wantDualSrc
+                || this.pipelineInt64AtomicsEnabled != wantInt64Atomics) {
             this.translucentPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentPipeline);
             createPipeline();
         }
@@ -287,6 +317,49 @@ public class TranslucentPassManager {
             float jitterUvX,
             float jitterUvY
     ) {
+        render(cmd, frameIndex, gbuffer, hdrColor, froxelAccum, blockFogHalf, blockFogVolume,
+                blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
+                voxelWorld, shadowMap, giManager, lightGrid, rtManager, null,
+                modelView, projection, camX, camY, camZ, timeSec, eyeSkyLight,
+                rippleGridBuf, rippleGridActive, rainLevel, atmosphereManager, beerShadowMap,
+                dynLightsBuf, cloudResolved, cloudMeta, cloudsEnabled, jitterUvX, jitterUvY);
+    }
+
+    public void render(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            VulkanImage hdrColor,
+            VulkanImage froxelAccum,
+            VulkanImage blockFogHalf,
+            VulkanImage blockFogVolume,
+            float blockFogAnchorX,
+            float blockFogAnchorY,
+            float blockFogAnchorZ,
+            boolean blockFogVolumeActive,
+            VoxelWorldManager voxelWorld,
+            ShadowMap shadowMap,
+            GiManager giManager,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            Matrix4f modelView,
+            Matrix4f projection,
+            double camX, double camY, double camZ,
+            float timeSec,
+            float eyeSkyLight,
+            StorageBuffer rippleGridBuf,
+            boolean rippleGridActive,
+            float rainLevel,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf,
+            VulkanImage cloudResolved,
+            VulkanImage cloudMeta,
+            boolean cloudsEnabled,
+            float jitterUvX,
+            float jitterUvY
+    ) {
         if (this.translucentPipeline == null || hdrColor == null || gbuffer == null) {
             return;
         }
@@ -303,7 +376,7 @@ public class TranslucentPassManager {
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
         boolean effectiveRippleActive = rippleGridActive && (rippleGridBuf != null);
         boolean effectiveCloudsEnabled = cloudsEnabled && (cloudResolved != null) && (cloudMeta != null);
-        updateUniformBuffers(shadowMap, hasColoredShadow, rtManager, camX, camY, camZ, timeSec, eyeSkyLight,
+        updateUniformBuffers(shadowMap, hasColoredShadow, rtManager, sharcCache, camX, camY, camZ, timeSec, eyeSkyLight,
                 blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
                 effectiveRippleActive, rainLevel, effectiveCloudsEnabled, jitterUvX, jitterUvY);
 
@@ -338,7 +411,7 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, giManager, lightGrid, rtManager, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
+                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, giManager, lightGrid, rtManager, sharcCache, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
                 drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
@@ -375,6 +448,7 @@ public class TranslucentPassManager {
             GiManager giManager,
             LightGridManager lightGrid,
             RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
             StorageBuffer rippleGridBuf,
             StorageBuffer dynLightsBuf,
             AtmosphereManager atmosphereManager,
@@ -396,6 +470,12 @@ public class TranslucentPassManager {
         if (this.sectionMetaDesc != null) {
             var metaBuf = rtManager != null ? rtManager.getSectionVertexMetaBuffer(frameIndex) : null;
             this.sectionMetaDesc.setBuffer(metaBuf != null ? metaBuf : SharedDummyResources.getZeroBuffer());
+        }
+        if (this.sharcKeysDesc != null && this.sharcResolvedDesc != null) {
+            StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
+            StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
+            this.sharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : SharedDummyResources.getZeroBuffer());
+            this.sharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : SharedDummyResources.getZeroBuffer());
         }
 
         Minecraft mc = Minecraft.getInstance();
@@ -449,6 +529,12 @@ public class TranslucentPassManager {
         VTextureSelector.bindTexture(13, bsm);
         VTextureSelector.bindTexture(14, cloudResolved != null ? cloudResolved : SharedDummyResources.getWhite2D());
         VTextureSelector.bindTexture(15, cloudMeta != null ? cloudMeta : SharedDummyResources.getBlack2D());
+        VTextureSelector.bindTexture(16, LabPbrAtlasLoader.getMaterialAtlasImage());
+        VulkanImage resolvedHiz = (this.hizDepth != null
+                && this.hizDepth.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                ? this.hizDepth
+                : SharedDummyResources.getWhite2D();
+        VTextureSelector.bindTexture(17, resolvedHiz);
     }
 
     private void drawTranslucentGeometry(
@@ -570,6 +656,10 @@ public class TranslucentPassManager {
                 : (atmosphereManager != null ? atmosphereManager.getDummyWhiteBsm() : null);
         batch[12] = cloudResolved;
         batch[13] = cloudMeta;
+        batch[14] = LabPbrAtlasLoader.getMaterialAtlasImage();
+        batch[15] = (this.hizDepth != null && this.hizDepth.getCurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED)
+                ? this.hizDepth
+                : null;
 
         VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(batch.length + 2, stack);
         int count = 0;
@@ -598,11 +688,19 @@ public class TranslucentPassManager {
             );
         }
 
-        count = VulkanImage.appendTransition(
-                barriers, count, hdrOpaqueBg,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+        // T5-T2: hdrOpaqueBg is completely overwritten by vkCmdCopyImage; discard stale contents via UNDEFINED.
+        int bgCur = hdrOpaqueBg.getCurrentLayout();
+        long bgSrcStage = (bgCur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VulkanImage.srcStageForLayout(bgCur);
+        long bgSrcAccess = VulkanImage.srcAccessForLayout(bgCur);
+        VulkanImage.fillBarrier2(
+                barriers.get(count++), hdrOpaqueBg,
+                bgSrcStage, bgSrcAccess,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
         );
+        hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
         VulkanImage.flushImageBarriers(stack, cmd, barriers, count);
     }
@@ -685,6 +783,7 @@ public class TranslucentPassManager {
 
     private void updateUniformBuffers(
             ShadowMap shadowMap, boolean hasColoredGlass, RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
             double camX, double camY, double camZ, float timeSec, float eyeSkyLight,
             float blockFogAnchorX, float blockFogAnchorY, float blockFogAnchorZ, boolean blockFogVolumeActive,
             boolean rippleGridActive, float rainLevel,
@@ -798,6 +897,15 @@ public class TranslucentPassManager {
                 (float) camY,
                 jitterUvX,
                 jitterUvY);
+        float anchorX = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (float) Math.floor(rtManager.getTlasAnchorX()) : 0.0f;
+        float anchorY = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (float) Math.floor(rtManager.getTlasAnchorY()) : 0.0f;
+        float anchorZ = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (float) Math.floor(rtManager.getTlasAnchorZ()) : 0.0f;
+        float sharcFrameId = sharcCache != null ? (float) (sharcCache.getFrameCounter() & 0xFFFFFF) : 0.0f;
+        HybridUniformBank.putVec4(HybridUniformBank.getTranslucentTlasAnchor4(),
+                anchorX, anchorY, anchorZ, sharcFrameId);
     }
 
     private void freeTargets() {
@@ -808,6 +916,7 @@ public class TranslucentPassManager {
     }
 
     public void cleanUp() {
+        this.hizDepth = null;
         if (this.translucentPipeline != null) {
             this.translucentPipeline.cleanUp();
             this.translucentPipeline = null;

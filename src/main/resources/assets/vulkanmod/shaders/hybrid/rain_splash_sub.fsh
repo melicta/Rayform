@@ -95,7 +95,8 @@ void main() {
     vec3 col;
     vec3 localGlass = vec3(0.95, 0.98, 1.0);
 
-    const vec3 WATER_SIGMA_T = vec3(0.42, 0.09, 0.035);
+    // Aligned with translucent_water_optics.glsl (Jerlov II / coastal water optical extinction).
+    const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
     if (!isUnderwater) {
         // Viewed from ABOVE water: Snell transmission + unified Beer-Lambert water absorption.
         float cosSurf = clamp(-viewDir.y, 0.0, 1.0);

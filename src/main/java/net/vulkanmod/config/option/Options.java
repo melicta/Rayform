@@ -740,7 +740,7 @@ public abstract class Options {
                 () -> HybridConfig.RT_SPECULAR_ENABLED)
                 .setTooltip(v -> Component.translatable("vulkanmod.options.hybrid.rtSpecular.tooltip"))
                 .setImpact(PerformanceImpact.MEDIUM)
-                .setActivationFn(() -> rtCapable && rtModeOption.getNewValue() != HybridConfig.RtMode.OFF);
+                .setActivationFn(() -> DeviceManager.hybridSupported);
 
         var rtRainPuddlesOption = new SwitchOption(
                 Component.translatable("vulkanmod.options.hybrid.rtRainPuddles"),

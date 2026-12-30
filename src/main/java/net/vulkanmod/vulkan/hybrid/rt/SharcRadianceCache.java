@@ -4,6 +4,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.vulkanmod.render.engine.VkGpuTexture;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.EnvironmentState;
 import net.vulkanmod.vulkan.hybrid.FrameLightingContext;
@@ -50,16 +51,17 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public final class SharcRadianceCache {
 
-    public static final int CAPACITY = 262144; // 1 << 18 (mask 0x3FFFF)
+    public static final int CAPACITY = 524288; // 1 << 19 (mask 0x7FFFF)
     public static final int PROBE_GRID = 64;   // 64x64 = 4,096 probes/frame (dispatch 8x8x1)
     public static final int RESOLVE_LOCAL_SIZE = 256;
+    public static final int BARRIER_BUFFER_COUNT = 3;
 
-    // 2 mat4 (128) + 5 vec4 (80) + 3 ivec4 (48) = 256 bytes (exact lockstep with HYBRID_SHARC_PARAMS_FIELDS)
-    public static final int PARAMS_BYTES = 256;
+    // 2 mat4 (128) + 5 vec4 (80) + 4 ivec4 (64) = 272 bytes (exact lockstep with HYBRID_SHARC_PARAMS_FIELDS)
+    public static final int PARAMS_BYTES = 272;
 
-    private static final long KEYS_BYTES = (long) CAPACITY * 8L;      // 2 MB
-    private static final long ACCUM_BYTES = (long) CAPACITY * 16L;    // 4 MB
-    private static final long RESOLVED_BYTES = (long) CAPACITY * 16L; // 4 MB
+    private static final long KEYS_BYTES = (long) CAPACITY * 8L;      // 4 MB
+    private static final long ACCUM_BYTES = (long) CAPACITY * 16L;    // 8 MB
+    private static final long RESOLVED_BYTES = (long) CAPACITY * 16L; // 8 MB
 
     private StorageBuffer keysBuffer;
     private StorageBuffer accumBuffer;
@@ -87,6 +89,7 @@ public final class SharcRadianceCache {
     private ImageDescriptor uSkyCloudEnvDesc;
     private ImageDescriptor uBeerShadowDesc;
     private StorageBufferDescriptor uAtmoParamsDesc;
+    private StorageBufferDescriptor uDynLightsDesc;
 
     private ComputePipeline resolvePipeline;
     private StorageBufferDescriptor rParamsDesc;
@@ -96,6 +99,7 @@ public final class SharcRadianceCache {
 
     private boolean active = false;
     private boolean pipelinesPosFetch = false;
+    private boolean pipelinesInt64Atomics = false;
     private boolean hasAnchor = false;
     private double prevAnchorX = 0.0;
     private double prevAnchorY = 0.0;
@@ -138,6 +142,7 @@ public final class SharcRadianceCache {
         this.uSkyCloudEnvDesc = new ImageDescriptor(14, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.uBeerShadowDesc = new ImageDescriptor(15, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.uAtmoParamsDesc = new StorageBufferDescriptor(16, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uDynLightsDesc = new StorageBufferDescriptor(17, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "SharcParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rKeysDesc = new StorageBufferDescriptor(1, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -166,13 +171,16 @@ public final class SharcRadianceCache {
         this.resolvePipeline = HybridResourceUtil.cleanUpPipeline(this.resolvePipeline);
 
         boolean usePosFetch = HybridConfig.useRtPositionFetch();
+        boolean useInt64Atomics = DeviceManager.shaderBufferInt64AtomicsEnabled;
         this.pipelinesPosFetch = usePosFetch;
+        this.pipelinesInt64Atomics = useInt64Atomics;
 
         this.updatePipeline = ComputePipeline.builder("sharc_update")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/sharc_update.comp")
                 .setShaderDefines(Map.of(
                         "HYBRID_USE_RT", "1",
-                        "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0"
+                        "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
+                        "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
                 ))
                 .addStorageBuffer(this.uParamsDesc)
                 .addStorageBuffer(this.uLightsDesc)
@@ -191,10 +199,14 @@ public final class SharcRadianceCache {
                 .addImageDescriptor(this.uSkyCloudEnvDesc)
                 .addImageDescriptor(this.uBeerShadowDesc)
                 .addStorageBuffer(this.uAtmoParamsDesc)
+                .addStorageBuffer(this.uDynLightsDesc)
                 .build();
 
         this.resolvePipeline = ComputePipeline.builder("sharc_resolve")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/sharc_resolve.comp")
+                .setShaderDefines(Map.of(
+                        "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
+                ))
                 .addStorageBuffer(this.rParamsDesc)
                 .addStorageBuffer(this.rKeysDesc)
                 .addStorageBuffer(this.rAccumDesc)
@@ -248,7 +260,8 @@ public final class SharcRadianceCache {
             return;
         }
         boolean wantPosFetch = HybridConfig.useRtPositionFetch();
-        if (this.pipelinesPosFetch != wantPosFetch) {
+        boolean wantInt64Atomics = DeviceManager.shaderBufferInt64AtomicsEnabled;
+        if (this.pipelinesPosFetch != wantPosFetch || this.pipelinesInt64Atomics != wantInt64Atomics) {
             buildPipelines();
             resetHistory();
         }
@@ -262,14 +275,24 @@ public final class SharcRadianceCache {
     }
 
     public void updateAnchor(double anchorX, double anchorY, double anchorZ) {
-        if (!this.hasAnchor
-                || anchorX != this.prevAnchorX
-                || anchorY != this.prevAnchorY
-                || anchorZ != this.prevAnchorZ) {
+        if (!this.hasAnchor) {
             this.prevAnchorX = anchorX;
             this.prevAnchorY = anchorY;
             this.prevAnchorZ = anchorZ;
             this.hasAnchor = true;
+            this.pendingClear = true;
+            this.hasHistory = false;
+            return;
+        }
+        double dx = anchorX - this.prevAnchorX;
+        double dy = anchorY - this.prevAnchorY;
+        double dz = anchorZ - this.prevAnchorZ;
+        this.prevAnchorX = anchorX;
+        this.prevAnchorY = anchorY;
+        this.prevAnchorZ = anchorZ;
+        // World-locked 6-face keys survive normal 64-block TLAS anchor shifts without wiping the table.
+        // Wipe only on teleports > 256 blocks (dimension changes & explicit clears handled separately).
+        if (dx * dx + dy * dy + dz * dz > 256.0 * 256.0) {
             this.pendingClear = true;
             this.hasHistory = false;
         }
@@ -285,7 +308,7 @@ public final class SharcRadianceCache {
         if (clearActive) {
             try (MemoryStack stack = stackPush()) {
                 recordBufferBarriers(stack, cmd,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
                         VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
                         VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
                         VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
@@ -336,6 +359,20 @@ public final class SharcRadianceCache {
         Vector3f sunColor = shadowMap.getSunColor();
         int rtFlags = rtManager != null ? rtManager.getRtFlags() : 0;
         int packedMeta = (dimMode & 0xFF) | ((this.hasHistory ? 1 : 0) << 8);
+        int anchorBlockX = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorX()) : 0;
+        int anchorBlockY = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorY()) : 0;
+        int anchorBlockZ = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorZ()) : 0;
+        // Advance frame ID once at prepareParams so SharcParams, GiParams, SpecularParams,
+        // TranslucentUB, and RainParams all observe the exact same currFrameId for this frame.
+        this.frameCounter = (this.frameCounter + 1) & 0xFFFFFF;
+        if (this.frameCounter == 0) {
+            this.frameCounter = 1;
+        }
+        int effectiveRtRadius = (rtManager != null) ? rtManager.getEffectiveRtRadius() : HybridConfig.RT_RADIUS_CHUNKS;
+        float tlasRadius = (float) ((effectiveRtRadius + 1) * 16);
 
         this.paramWriter.reset(paramsBuf)
                 // offset 0: invCurrMVP
@@ -346,12 +383,12 @@ public final class SharcRadianceCache {
                 .putVec4(sunDir.x, sunDir.y, sunDir.z, shadowMap.getRawSunElevation())
                 // offset 144: sunColorAndIntensity
                 .putVec4(sunColor.x, sunColor.y, sunColor.z, shadowMap.getSunIntensity())
-                // offset 160: voxelCamOffset (w = 0)
+                // offset 160: voxelCamOffset (w = tlasRadius blocks for cave-safe sky miss guard)
                 .putVec4(
                         (float) (camX - voxelWorld.getOriginBlockX()),
                         (float) (camY - voxelWorld.getOriginBlockY()),
                         (float) (camZ - voxelWorld.getOriginBlockZ()),
-                        0.0f)
+                        tlasRadius)
                 // offset 176: lightGridCamOffset (w = activeLightCount)
                 .putVec4(
                         (float) (camX - lightGrid.getGridOriginBlockX()),
@@ -378,6 +415,8 @@ public final class SharcRadianceCache {
                         packedMeta)
                 // offset 240: renderSize (.xy = renderSize, .zw = ivec2(64, 64))
                 .putIVec4(Math.max(1, renderW), Math.max(1, renderH), PROBE_GRID, PROBE_GRID)
+                // offset 256: tlasAnchorBlock (.xyz = world block coords of TLAS anchor, .w = sharcFrameId)
+                .putIVec4(anchorBlockX, anchorBlockY, anchorBlockZ, this.frameCounter)
                 .finish(PARAMS_BYTES);
 
         return true;
@@ -407,6 +446,23 @@ public final class SharcRadianceCache {
             VulkanImage skyCloudEnvLUT,
             AtmosphereManager atmosphereManager,
             VulkanImage beerShadowMap
+    ) {
+        dispatchUpdate(cmd, frameIndex, gbuffer, shadowMap, voxelWorld, lightGrid, rtManager,
+                skyCloudEnvLUT, atmosphereManager, beerShadowMap, null);
+    }
+
+    public void dispatchUpdate(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VoxelWorldManager voxelWorld,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            VulkanImage skyCloudEnvLUT,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            StorageBuffer dynLightsBuf
     ) {
         if (!isActive() || this.updatePipeline == null || this.paramsBuffers == null
                 || gbuffer == null || shadowMap == null || voxelWorld == null || lightGrid == null) {
@@ -445,6 +501,7 @@ public final class SharcRadianceCache {
         this.uSkyCloudEnvDesc.setImage(skyCloudEnvLUT != null ? skyCloudEnvLUT : SharedDummyResources.getBlack2D());
         this.uBeerShadowDesc.setImage(bsmImg);
         this.uAtmoParamsDesc.setBuffer(atmoBuf);
+        this.uDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
 
         this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID / 8, PROBE_GRID / 8, 1);
     }
@@ -477,7 +534,32 @@ public final class SharcRadianceCache {
 
         this.resolvePipeline.dispatch(cmd, frameIndex, HybridResourceUtil.divUp(CAPACITY, RESOLVE_LOCAL_SIZE), 1, 1);
         this.hasHistory = true;
-        this.frameCounter++;
+    }
+
+    /**
+     * Populates 3 targeted {@code VkBufferMemoryBarrier2KHR} entries for {@code keysBuffer},
+     * {@code accumBuffer}, and {@code resolvedBuffer} starting at {@code offset}.
+     * Returns the updated offset ({@code offset + 3}, or {@code offset} if inactive).
+     */
+    public int fillBufferBarriers(
+            VkBufferMemoryBarrier2KHR.Buffer barriers,
+            int offset,
+            long srcStage,
+            long srcAccess,
+            long dstStage,
+            long dstAccess
+    ) {
+        if (!isActive() || this.keysBuffer == null || this.accumBuffer == null || this.resolvedBuffer == null) {
+            return offset;
+        }
+        fillBufferBarrier(barriers.get(offset), this.keysBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        fillBufferBarrier(barriers.get(offset + 1), this.accumBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        fillBufferBarrier(barriers.get(offset + 2), this.resolvedBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        return offset + 3;
+    }
+
+    public int getFrameCounter() {
+        return this.frameCounter;
     }
 
     public void recordResolveToReadBarrier(MemoryStack stack, VkCommandBuffer cmd) {

@@ -163,9 +163,10 @@ bool Fsr3Backend::initUnlocked(const Fsr3InitConfig &config) {
     ffx::CreateContextDescUpscale create{};
     create.maxRenderSize = {config.renderWidth, config.renderHeight};
     create.maxUpscaleSize = {config.displayWidth, config.displayHeight};
+    // Pre-exposure is supplied directly from PostProcessManager::getLastAdaptedExposure() via
+    // desc.preExposure, so omit FFX_UPSCALE_ENABLE_AUTO_EXPOSURE to avoid a duplicate SPD pass.
     create.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE
-                   | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
-                   | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+                   | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
     create.fpMessage = &fsrMessageCallback;
 
     ffx::Context ctx = nullptr;
@@ -267,6 +268,12 @@ bool Fsr3Backend::dispatch(const UpscaleDispatchParams &params) {
                                      params.renderWidth, params.renderHeight,
                                      FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
                                      FFX_API_RESOURCE_USAGE_READ_ONLY);
+    }
+    if (params.transCompImage != VK_NULL_HANDLE && params.transCompFormat != VK_FORMAT_UNDEFINED) {
+        desc.transparencyAndComposition = makeResource(params.transCompImage, params.transCompFormat,
+                                                       params.renderWidth, params.renderHeight,
+                                                       FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ,
+                                                       FFX_API_RESOURCE_USAGE_READ_ONLY);
     }
 
     desc.jitterOffset = {params.jitterX, params.jitterY};

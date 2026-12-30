@@ -1,6 +1,8 @@
 package net.vulkanmod.render.vertex;
 
 import com.mojang.blaze3d.vertex.VertexFormat;
+import net.minecraft.client.renderer.ItemBlockRenderTypes;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.block.AbstractCauldronBlock;
@@ -351,6 +353,13 @@ public class TerrainBuilder {
             } else if (isPolishedBlock(block, descId)) {
                 materialId = HybridConfig.MAT_SPECULAR;
                 lightEmission = HybridConfig.SPEC_SUBTYPE_POLISHED;
+            } else if (blockState.canOcclude()
+                    && ItemBlockRenderTypes.getChunkRenderType(blockState) == ChunkSectionLayer.CUTOUT) {
+                // Transient opaque-cutout marker (0x00) for full-cube CUTOUT blocks (e.g. grass_block).
+                // DrawBuffers.upload() strips 0x00 -> MAT_SOLID (0x01) before GPU upload while
+                // routing the quad into Geom 0 (VK_GEOMETRY_OPAQUE_BIT_KHR) of the 2-geometry CUTOUT BLAS.
+                // terrain_gbuffer*.fsh also remaps materialId == 0u -> MAT_SOLID as a safety fallback.
+                materialId = 0;
             } else {
                 materialId = HybridConfig.MAT_SOLID;
             }

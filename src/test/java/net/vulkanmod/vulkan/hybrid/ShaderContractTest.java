@@ -6,6 +6,7 @@ import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import net.minecraft.resources.Identifier;
 import net.vulkanmod.vulkan.device.DeviceManager;
+import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
@@ -126,7 +127,22 @@ class ShaderContractTest {
                     kind = SpirvCompiler.ShaderKind.FRAGMENT_SHADER;
                 }
                 String src = Files.readString(file);
-                if (src.contains("HYBRID_USE_RT")) {
+                if (src.contains("SVGF_STREAM") && src.contains("ATROUS_STEP")) {
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0", "ATROUS_STEP", "1"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0", "ATROUS_STEP", "2"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "1"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "2"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "4"));
+                    compiled += 5;
+                } else if (src.contains("SVGF_STREAM")) {
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1"));
+                    compiled += 2;
+                } else if (src.contains("HYBRID_COMPOSITE_WET")) {
+                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_COMPOSITE_WET", "0"));
+                    compileAndAssertValid(name, src, kind, Map.of("HYBRID_COMPOSITE_WET", "1"));
+                    compiled += 2;
+                } else if (src.contains("HYBRID_USE_RT")) {
                     compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "0"));
                     compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "0"));
                     compiled += 2;
@@ -134,9 +150,27 @@ class ShaderContractTest {
                         compileAndAssertValid(name, src, kind, Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1"));
                         compiled++;
                     }
+                    if (src.contains("HYBRID_SHARC_INT64_ATOMICS")) {
+                        compileAndAssertValid(
+                                name, src, kind,
+                                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1", "HYBRID_SHARC_INT64_ATOMICS", "1")
+                        );
+                        compiled++;
+                    }
+                    if (src.contains("HYBRID_RT_FULL_SUN")) {
+                        compileAndAssertValid(
+                                name, src, kind,
+                                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1", "HYBRID_RT_FULL_SUN", "1")
+                        );
+                        compiled++;
+                    }
                 } else {
                     compileAndAssertValid(name, src, kind, null);
                     compiled++;
+                    if (src.contains("HYBRID_SHARC_INT64_ATOMICS")) {
+                        compileAndAssertValid(name, src, kind, Map.of("HYBRID_SHARC_INT64_ATOMICS", "1"));
+                        compiled++;
+                    }
                 }
             }
         }
@@ -500,12 +534,18 @@ class ShaderContractTest {
 
         List<String> shaders = List.of(
                 "rt_specular_half.comp",
+                "spec_ssr_half.comp",
+                "spec_rt_trace_shade.comp",
                 "specular_denoise.comp",
                 "sharc_update.comp",
                 "sharc_resolve.comp",
                 "hiz_build_p1.comp",
                 "hiz_build_p2.comp",
-                "spec_tile_classify.comp"
+                "spec_tile_classify.comp",
+                "ref_pathtracer.comp",
+                "regir_cell_update.comp",
+                "direct_sun_rt.comp",
+                "sigma_sun_denoise.comp"
         );
         for (String name : shaders) {
             Path path = HYBRID_SHADERS_DIR.resolve(name);
@@ -525,7 +565,7 @@ class ShaderContractTest {
             );
         }
 
-        for (String name : List.of("rt_specular_half.comp", "specular_denoise.comp")) {
+        for (String name : List.of("rt_specular_half.comp", "spec_ssr_half.comp", "spec_rt_trace_shade.comp", "specular_denoise.comp", "direct_sun_rt.comp", "sigma_sun_denoise.comp")) {
             String src = Files.readString(HYBRID_SHADERS_DIR.resolve(name));
             int sanitizeIdx = src.indexOf("sanitizeRgb(");
             int lastStoreIdx = src.lastIndexOf("imageStore(");
@@ -533,13 +573,28 @@ class ShaderContractTest {
             assertTrue(lastStoreIdx >= 0, name + " must call imageStore");
             assertTrue(sanitizeIdx < lastStoreIdx, name + " must sanitize RGB before imageStore");
         }
+
+        // Wave 0C contracts: 524288 world-locked 6-face SHaRC & rain RT moved out of rain_streak.vsh into rain_sim.comp
+        assertEquals(524288, SharcRadianceCache.CAPACITY, "SharcRadianceCache.CAPACITY must be 524288");
+        String rainStreakSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("rain_streak.vsh")));
+        assertFalse(rainStreakSrc.contains("GL_EXT_ray_query"),
+                "rain_streak.vsh must not trace ray queries in vertex shader (moved to rain_sim.comp)");
+        assertFalse(rainStreakSrc.contains("accelerationStructureEXT"),
+                "rain_streak.vsh must not bind TLAS in vertex shader");
+        String sharcCommonSrc = stripGlslComments(Files.readString(HYBRID_INCLUDES_DIR.resolve("sharc_common.glsl")));
+        assertTrue(sharcCommonSrc.contains("sharcComputeWorldKey"),
+                "sharc_common.glsl must define world-locked key helper sharcComputeWorldKey");
+        assertTrue(sharcCommonSrc.contains("encodeFace6"),
+                "sharc_common.glsl must encode 6-face normals via encodeFace6");
+        assertTrue(sharcCommonSrc.contains("HYBRID_SHARC_INT64_ATOMICS"),
+                "sharc_common.glsl must gate 64-bit atomic CAS behind HYBRID_SHARC_INT64_ATOMICS");
     }
 
     @Test
     void reblurDualHistoryMomentsUseRgba16fContracts() throws IOException {
         String svgfTempSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("svgf_temporal.comp")));
-        assertTrue(svgfTempSrc.contains("layout (binding = 12, rgba16f) uniform writeonly image2D outMomentsCurr"),
-                "svgf_temporal.comp must store ReBLUR dual-history moments in RGBA16F");
+        assertTrue(svgfTempSrc.contains("layout (binding = 11, rgba16f) uniform writeonly image2D outMomentsCurr"),
+                "svgf_temporal.comp must store ReBLUR dual-history moments in RGBA16F at binding 11");
         assertFalse(svgfTempSrc.contains("maxAllowedLum"),
                 "svgf_temporal.comp must never clamp current radiance down to stale history");
 
@@ -591,7 +646,8 @@ class ShaderContractTest {
                 Map.entry("HYBRID_SHARC_PARAMS_FIELDS", SharcRadianceCache.PARAMS_BYTES),
                 Map.entry("HYBRID_RAIN_PARAMS_FIELDS", RainParticleManager.PARAMS_BYTES),
                 Map.entry("HYBRID_ATMOSPHERE_PARAMS_FIELDS", AtmosphereManager.PARAMS_BYTES),
-                Map.entry("HYBRID_WEATHER_PARAMS_FIELDS", WeatherSimulationManager.PARAMS_BYTES)
+                Map.entry("HYBRID_WEATHER_PARAMS_FIELDS", WeatherSimulationManager.PARAMS_BYTES),
+                Map.entry("HYBRID_REGIR_PARAMS_FIELDS", LightGridManager.REGIR_PARAMS_BYTES)
         );
 
         for (Map.Entry<String, Integer> entry : expected.entrySet()) {
@@ -612,6 +668,12 @@ class ShaderContractTest {
                 "gi_prefilter.comp must include hybrid/params.glsl");
         assertTrue(prefilterSrc.contains("HYBRID_GI_PREFILTER_PARAMS_FIELDS"),
                 "gi_prefilter.comp must use HYBRID_GI_PREFILTER_PARAMS_FIELDS");
+
+        String regirSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("regir_cell_update.comp")));
+        assertTrue(regirSrc.contains("#include \"hybrid/params.glsl\""),
+                "regir_cell_update.comp must include hybrid/params.glsl");
+        assertTrue(regirSrc.contains("HYBRID_REGIR_PARAMS_FIELDS"),
+                "regir_cell_update.comp must use HYBRID_REGIR_PARAMS_FIELDS");
     }
 
     @Test
@@ -703,6 +765,10 @@ class ShaderContractTest {
         assertEquals(ShadowMap.FAR_RESOLUTION, parseGlslIntConst(src, "SHADOW_FAR_RES"),
                 "constants.glsl SHADOW_FAR_RES must match ShadowMap.FAR_RESOLUTION");
 
+        assertEquals(0, parseGlslIntConst(src, "GBUF_MAT_SKY"),
+                "constants.glsl GBUF_MAT_SKY must be 0u (clear value vec4(0.0) decodes cleanly as sky)");
+        assertEquals(14, parseGlslIntConst(src, "GBUF_MAT_PARTICLE"),
+                "constants.glsl GBUF_MAT_PARTICLE must be 14u (disjoint from GBUF_MAT_SKY == 0u)");
         assertEquals(HybridConfig.MAT_SOLID, parseGlslIntConst(src, "GBUF_MAT_SOLID"));
         assertEquals(HybridConfig.MAT_LEAVES, parseGlslIntConst(src, "GBUF_MAT_LEAVES"));
         assertEquals(HybridConfig.MAT_WATER, parseGlslIntConst(src, "GBUF_MAT_WATER"));
@@ -779,6 +845,153 @@ class ShaderContractTest {
                 Pattern.compile("\\.addUniform\\(\\s*\"vec2\"\\s*,\\s*\"TextureSize\"\\s*\\)").matcher(pcSrc).find(),
                 "PipelineConfigs.java must not declare .addUniform(\"vec2\", \"TextureSize\")"
         );
+    }
+
+    @Test
+    void wave1aGNormalMatUnorm16AndMaterialAtlasContractsAreValid() throws IOException {
+        assertEquals(
+                org.lwjgl.vulkan.VK10.VK_FORMAT_R16G16B16A16_UNORM,
+                MrtGbuffer.NORMAL_MAT_FORMAT,
+                "MrtGbuffer.NORMAL_MAT_FORMAT must be VK_FORMAT_R16G16B16A16_UNORM for bit-exact UNORM16 gNormalMat"
+        );
+
+        String commonSrc = stripGlslComments(Files.readString(HYBRID_INCLUDES_DIR.resolve("common.glsl")));
+        for (String helper : List.of(
+                "octEncode(", "octDecode(",
+                "packGNormalMatUnorm16(", "unpackGNormalMatUnorm16(",
+                "unpackGNormalMatValid(", "unpackGNormalMatNormal(",
+                "unpackGNormalMatId(", "unpackGNormalMatSky(", "unpackGNormalMatPbr("
+        )) {
+            assertTrue(commonSrc.contains(helper), "common.glsl must define " + helper);
+        }
+
+        String specCommonSrc = stripGlslComments(Files.readString(HYBRID_INCLUDES_DIR.resolve("specular_common.glsl")));
+        assertTrue(specCommonSrc.contains("evalLabPbrF0Metallic("),
+                "specular_common.glsl must define evalLabPbrF0Metallic for LabPBR 1.3 metals 230..255");
+        assertTrue(specCommonSrc.contains("evalSpecularMaterialPbrWet("),
+                "specular_common.glsl must define evalSpecularMaterialPbrWet");
+
+        String specDenoiseSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("specular_denoise.comp")));
+        assertTrue(specDenoiseSrc.contains("shared uvec2 sNormMat["),
+                "specular_denoise.comp must store gNormalMat in shared uvec2 via packUnorm2x16 (never f16vec4)");
+        assertFalse(specDenoiseSrc.contains("shared f16vec4 sNormMat["),
+                "specular_denoise.comp must not store UNORM16 gNormalMat in f16vec4 SMEM");
+
+        // Block uMaterialAtlas binding lockstep
+        for (String terrainShader : List.of("terrain_gbuffer.fsh", "terrain_gbuffer_solid.fsh", "terrain_translucent.fsh")) {
+            String tSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve(terrainShader)));
+            assertTrue(tSrc.contains("uniform sampler2D uMaterialAtlas;"),
+                    terrainShader + " must bind uniform sampler2D uMaterialAtlas;");
+        }
+        String pcSrc = stripGlslComments(Files.readString(Path.of("src/main/java/net/vulkanmod/render/shader/PipelineConfigs.java")));
+        assertTrue(pcSrc.contains("\"uMaterialAtlas\""), "PipelineConfigs.java must bind uMaterialAtlas on terrain G-buffer pipelines");
+
+        // Zero stale length(nm.rgb) sky checks or matId == 0u particle checks on gNormalMat readers
+        Pattern staleLenNm = Pattern.compile("\\blength\\s*\\(\\s*[A-Za-z0-9_]*[Nn]m[A-Za-z0-9_]*\\.rgb\\s*\\)");
+        Pattern staleMatZero = Pattern.compile("\\b(?:matId|currMatId|myMatId|mId|gMatId|candMatId|nbMatId|prevMatId)\\s*[!=]=\\s*0u\\b");
+        List<String> gbufReaders = List.of(
+                "direct_lighting.comp", "restir_di_temporal.comp", "diffuse_gi_dda.comp",
+                "gi_prefilter.comp", "sharc_update.comp", "spec_tile_classify.comp",
+                "rt_specular_half.comp", "specular_denoise.comp", "svgf_temporal.comp",
+                "svgf_atrous.comp", "volumetric_composite.comp", "extract_reactive.comp",
+                "gbuffer_debug.fsh"
+        );
+        for (String name : gbufReaders) {
+            String s = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve(name)));
+            assertFalse(staleLenNm.matcher(s).find(), name + " must not use stale length(*nm.rgb) sky checks on UNORM16 gNormalMat");
+            assertFalse(staleMatZero.matcher(s).find(), name + " must use GBUF_MAT_SKY / GBUF_MAT_PARTICLE instead of raw == 0u / != 0u");
+        }
+
+        // LabPbrAtlasLoader Jensen's inequality fix & hardcoded metals 230..237
+        int[] halfSmoothHalfRough = new int[4];
+        halfSmoothHalfRough[0] = (255 << 24) | (0 << 16) | (231 << 8) | 15;   // smooth=0 -> linRough=1.0, Gold (231)
+        halfSmoothHalfRough[1] = (255 << 24) | (0 << 16) | (231 << 8) | 15;
+        halfSmoothHalfRough[2] = (255 << 24) | (255 << 16) | (231 << 8) | 15; // smooth=1 -> linRough=0.0, Gold (231)
+        halfSmoothHalfRough[3] = (255 << 24) | (255 << 16) | (231 << 8) | 15;
+        LabPbrAtlasLoader.LabPbrSpriteData mixed = LabPbrAtlasLoader.decodeSpecularPixels(halfSmoothHalfRough, 2, 2);
+        assertEquals(0.5f, mixed.avgLinearRoughness(), 1e-5f,
+                "avgLinearRoughness() must compute E[(1 - s)^2] = 0.50 (not biased (1 - E[s])^2 = 0.25)");
+        assertEquals(231, mixed.dominantMetalId, "LabPBR 1.3 Gold (231) must be recorded as dominantMetalId");
+        assertNotNull(LabPbrAtlasLoader.getLabPbrHardcodedMetalF0(231), "Gold (231) must expose hardcoded spectral F0");
+
+        // SpriteEmissiveAnalyzer.decomposeEmitMask16 disjoint maximal-rect coverage
+        List<SpriteEmissiveAnalyzer.SubRect> rects = SpriteEmissiveAnalyzer.decomposeEmitMask16((short) 0x0660); // central 2x2
+        assertEquals(1, rects.size(), "Central 2x2 emitMask16 (0x0660) must decompose into 1 maximal sub-rect");
+        assertEquals(0.25f, rects.get(0).uMin, 1e-5f);
+        assertEquals(0.25f, rects.get(0).vMin, 1e-5f);
+        assertEquals(0.75f, rects.get(0).uMax, 1e-5f);
+        assertEquals(0.75f, rects.get(0).vMax, 1e-5f);
+        assertEquals(0.25f, rects.get(0).areaFraction, 1e-5f);
+    }
+
+    @Test
+    void wave1cSplitSvgfStbnAndUnifiedTileClassifyContracts() throws IOException {
+        // 1. 128x128x64 3D STBN generator + common helper + consumer wiring
+        Path stbnInit = HYBRID_SHADERS_DIR.resolve("stbn_init.comp");
+        assertTrue(Files.isRegularFile(stbnInit), "Missing shader: " + stbnInit);
+        String stbnInitSrc = stripGlslComments(Files.readString(stbnInit));
+        assertTrue(stbnInitSrc.contains("image3D outStbn3D"), "stbn_init.comp must write outStbn3D");
+        assertEquals(128, StbnManager.DIM_XY, "StbnManager.DIM_XY must be 128");
+        assertEquals(64, StbnManager.DIM_Z, "StbnManager.DIM_Z must be 64");
+
+        String commonSrc = stripGlslComments(Files.readString(HYBRID_INCLUDES_DIR.resolve("common.glsl")));
+        assertTrue(commonSrc.contains("sampleStbn4("), "common.glsl must define sampleStbn4(sampler3D, ivec2, uint)");
+
+        for (String stbnConsumer : List.of(
+                "diffuse_gi_dda.comp", "froxel_inject.comp", "cloud_raymarch.comp",
+                "direct_lighting.comp", "restir_di_temporal.comp", "rt_specular_half.comp"
+        )) {
+            String s = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve(stbnConsumer)));
+            assertTrue(s.contains("sampleStbn4("), stbnConsumer + " must sample 3D STBN via sampleStbn4(");
+        }
+
+        // 2. GI (8,4,1) workgroup + pure XOR Owen-Sobol + no pre-SVGF kneeStart clamp + prevGiMoments adaptive SPP
+        String giSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("diffuse_gi_dda.comp")));
+        assertTrue(giSrc.contains("local_size_x = 8, local_size_y = 4, local_size_z = 1"),
+                "diffuse_gi_dda.comp must use (8, 4, 1) single-warp workgroup");
+        assertFalse(giSrc.contains("bnShift"),
+                "diffuse_gi_dda.comp must use pure integer XOR Owen-scrambling instead of float Cranley-Patterson bnShift");
+        assertFalse(giSrc.contains("kneeStart"),
+                "diffuse_gi_dda.comp must not apply biased pre-SVGF kneeStart clamp");
+        assertTrue(giSrc.contains("prevGiMoments"),
+                "diffuse_gi_dda.comp must read prevGiMoments for adaptive 1/2-SPP allocation");
+        assertTrue(giSrc.contains("subgroupBallot"),
+                "diffuse_gi_dda.comp must coordinate 2-SPP warp work via subgroupBallot");
+
+        // 3. Split SVGF: Full-Res ReLAX Direct (SVGF_STREAM=0) + Half-Res ReBLUR GI (SVGF_STREAM=1)
+        String svgfTempSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("svgf_temporal.comp")));
+        assertTrue(svgfTempSrc.contains("SVGF_STREAM"), "svgf_temporal.comp must specialize on SVGF_STREAM");
+        assertTrue(svgfTempSrc.contains("planeErr") && svgfTempSrc.contains("planeThresh"),
+                "svgf_temporal.comp must perform point-to-plane disocclusion");
+        assertFalse(svgfTempSrc.contains("-1.0hf"), "svgf_temporal.comp must enforce strict foliage normal check (not -1.0)");
+
+        String svgfAtrousSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("svgf_atrous.comp")));
+        assertTrue(svgfAtrousSrc.contains("SVGF_STREAM"), "svgf_atrous.comp must specialize on SVGF_STREAM");
+        assertTrue(svgfAtrousSrc.contains("shared uint sGeom[TILE_SIZE]") && svgfAtrousSrc.contains("const int TILE_SIZE = 384;"),
+                "svgf_atrous.comp ATROUS_STEP==4 must pack normal+mat+dist into shared uint sGeom[384] (4,608 B/WG)");
+        assertTrue(svgfAtrousSrc.contains("inMoments"), "svgf_atrous.comp must read inMoments for histLen-adaptive filtering");
+
+        // 4. All 3 Split SVGF consumers read both denoisedDirect and denoisedGiHalf
+        String compSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("volumetric_composite.comp")));
+        assertTrue(compSrc.contains("denoisedDirect") && compSrc.contains("denoisedGiHalf")
+                && compSrc.contains("jointBilateralUpsampleGi("),
+                "volumetric_composite.comp must read denoisedDirect and joint-bilateral upsample denoisedGiHalf");
+
+        String specSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("rt_specular_half.comp")));
+        assertTrue(specSrc.contains("denoisedDirect") && specSrc.contains("denoisedGiHalf"),
+                "rt_specular_half.comp must combine denoisedDirect + denoisedGiHalf on SSR hits");
+
+        String dbgSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("gbuffer_debug.fsh")));
+        assertTrue(dbgSrc.contains("GDenoisedLight") && dbgSrc.contains("GDenoisedGi"),
+                "gbuffer_debug.fsh must combine GDenoisedLight + GDenoisedGi");
+
+        // 5. Pre-WinA 1b Unified tile_classify -> cloud_raymarch cave skip
+        String tileSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("spec_tile_classify.comp")));
+        assertTrue(tileSrc.contains("atomicOr(sTileExtraFlags, 4u)"),
+                "spec_tile_classify.comp must publish TILE_FLAG_CLOUD_VISIBLE (bit 2 = 4u)");
+        String cloudSrc = stripGlslComments(Files.readString(HYBRID_SHADERS_DIR.resolve("cloud_raymarch.comp")));
+        assertTrue(cloudSrc.contains("tileFlags.flags") && cloudSrc.contains("4u"),
+                "cloud_raymarch.comp must skip enclosed cave tiles via Pre-WinA 1b tileFlags bit 2");
     }
 
     private static int parseGlslIntConst(String glslSource, String constName) {

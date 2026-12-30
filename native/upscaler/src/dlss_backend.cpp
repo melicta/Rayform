@@ -42,7 +42,6 @@ constexpr unsigned int kNodeMask = 0x1u;
 
 std::mutex g_dlssLifecycleMutex;
 std::unordered_map<VkDevice, uint32_t> g_ngxDeviceRefCounts;
-std::unordered_map<const NVSDK_NGX_Parameter *, float> g_lastSharpnessByParams;
 
 template <typename Fn>
 auto runOnLargeStack(Fn &&fn) -> decltype(fn()) {
@@ -704,7 +703,6 @@ bool DlssBackend::createDlssFeatureOnCurrentStack(
     std::ostringstream oss;
     oss << "NGX DLSS SR (preset=" << presetName_ << ", code=" << presetCode_ << ")";
     providerInfo_ = oss.str();
-    g_lastSharpnessByParams.erase(ngxParams_);
     return true;
 }
 
@@ -754,13 +752,11 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
         params.outImage, params.outView, params.outFormat,
         params.displayWidth, params.displayHeight, VK_IMAGE_ASPECT_COLOR_BIT, true);
 
-    const float sharpness = std::isfinite(params.sharpness) ? params.sharpness : 0.0f;
     const float preExposure = std::isfinite(params.preExposure) ? params.preExposure : 1.0f;
     const float frameTimeMs = std::isfinite(params.frameTimeMs) ? params.frameTimeMs : 16.67f;
     NVSDK_NGX_VK_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = &colorRes;
     eval.Feature.pInOutput = &outRes;
-    eval.Feature.InSharpness = sharpness;
     eval.pInDepth = &depthRes;
     eval.pInMotionVectors = &mvRes;
     NVSDK_NGX_Resource_VK biasRes{};
@@ -780,11 +776,6 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
     eval.InMVScaleY = params.mvScaleY;
     eval.InPreExposure = preExposure;
     eval.InFrameTimeDeltaInMsec = frameTimeMs;
-    auto sharpIt = g_lastSharpnessByParams.find(ngxParams_);
-    if (sharpIt == g_lastSharpnessByParams.end() || sharpIt->second != sharpness) {
-        ngxParams_->Set(NVSDK_NGX_Parameter_Sharpness, sharpness);
-        g_lastSharpnessByParams[ngxParams_] = sharpness;
-    }
 
     NVSDK_NGX_Result res = NGX_VULKAN_EVALUATE_DLSS_EXT(params.commandBuffer, dlssHandle_, ngxParams_, &eval);
     if (NVSDK_NGX_FAILED(res)) {
@@ -806,7 +797,6 @@ void DlssBackend::destroyOnCurrentStack() {
         dlssHandle_ = nullptr;
     }
     if (ngxParams_ != nullptr) {
-        g_lastSharpnessByParams.erase(ngxParams_);
         NVSDK_NGX_VULKAN_DestroyParameters(ngxParams_);
         ngxParams_ = nullptr;
     }

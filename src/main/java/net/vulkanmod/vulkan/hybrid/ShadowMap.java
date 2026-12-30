@@ -92,6 +92,7 @@ public class ShadowMap {
     private final Vector3f shadowSunDir = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
     private boolean shadowSunInitialized = false;
     private boolean shadowSunStepped = true;
+    private boolean shadowElevSignFlipped = false;
     private float prevShadowRawElevSign = 1.0f;
     private double anchorX, anchorY, anchorZ;
     private boolean hasAnchor = false;
@@ -100,6 +101,45 @@ public class ShadowMap {
     private boolean farInitialized = false;
     private boolean farActive = false;
     private int farFrameCounter = 0;
+    private boolean farSunDirty = true;
+    private boolean farElevSignDirty = false;
+    private int lastFarRenderFrame = -32;
+    private long farRenderedVoxelChangeGen = Long.MIN_VALUE;
+    private long farLastSeenVoxelChangeGen = Long.MIN_VALUE;
+    private int farVoxelStableFrames = 0;
+    private SectionGrid farRenderedSectionGrid = null;
+    private int farRenderedLevelMinY = Integer.MIN_VALUE;
+    private int farRenderedRenderDistance = -1;
+    private boolean farRenderedExtended = false;
+
+    // Pre-allocated far-CSM visible section cache reused across intra-section frames
+    // (backed by areaQueues / activeAreas; zero per-frame allocations).
+    private boolean farCacheValid = false;
+    private int farCacheCamSecX = Integer.MIN_VALUE;
+    private int farCacheCamSecY = Integer.MIN_VALUE;
+    private int farCacheCamSecZ = Integer.MIN_VALUE;
+    private int farCacheLevelMinY = Integer.MIN_VALUE;
+    private int farCacheRenderDistance = -1;
+    private int farCacheGridWidth = -1;
+    private int farCacheGridHeight = -1;
+    private boolean farCacheExtended = false;
+    private SectionGrid farCacheSectionGrid = null;
+    private long farCacheVoxelChangeGen = Long.MIN_VALUE;
+
+    // Static-frame Near CSM render skip tracking (RT:HYB only, where entities use RT rays)
+    private boolean nearRenderedValid = false;
+    private double nearRenderedCamX = Double.NaN;
+    private double nearRenderedCamY = Double.NaN;
+    private double nearRenderedCamZ = Double.NaN;
+    private double nearRenderedAnchorX = Double.NaN;
+    private double nearRenderedAnchorY = Double.NaN;
+    private double nearRenderedAnchorZ = Double.NaN;
+    private int nearRenderedResolution = -1;
+    private SectionGrid nearRenderedSectionGrid = null;
+    private int nearRenderedLevelMinY = Integer.MIN_VALUE;
+    private int nearRenderedRenderDistance = -1;
+    private boolean nearRenderedCollectColored = false;
+    private long nearRenderedVoxelChangeGen = Long.MIN_VALUE;
     private final Vector3f sunColor = new Vector3f(1.0f, 0.95f, 0.88f);
     private float rawSunElevation = 0.9f;
     private float sunIntensity = 3.0f;
@@ -157,7 +197,7 @@ public class ShadowMap {
     private long lastProxyDataPtr = 0L;
 
     public void init() {
-        this.resolution = Math.clamp(HybridConfig.SHADOW_RESOLUTION, 1024, 8192);
+        this.resolution = Math.clamp(HybridConfig.resolveEffectiveShadowResolution(), 1024, 8192);
         boolean skipNear = HybridConfig.skipNearShadowMap();
         boolean skipFar = HybridConfig.skipFarShadowMap();
         boolean skipColored = HybridConfig.skipColoredShadowMap();
@@ -284,6 +324,10 @@ public class ShadowMap {
             this.lastProxyCount = 0;
             this.lastProxyDataPtr = 0L;
             clearNearCache();
+            clearFarCache();
+            invalidateNearRendered();
+            this.farInitialized = false;
+            this.farSunDirty = true;
             clearShadowImagesIfNeeded(!this.clearedForNoSky);
             this.clearedForNoSky = true;
             return;
@@ -309,6 +353,9 @@ public class ShadowMap {
             this.lastProxyDataPtr = 0L;
             if (this.sunIntensity <= 0.001f) {
                 this.farInitialized = false;
+                this.farSunDirty = true;
+                clearFarCache();
+                invalidateNearRendered();
             }
             clearShadowImagesIfNeeded(false);
             return;
@@ -323,19 +370,90 @@ public class ShadowMap {
         if (this.bakedSkipColored) {
             this.hasColoredGlassInRange = false;
         }
-        boolean refreshFar = !this.bakedSkipFar
-                && this.farDepthImage != null
-                && (!this.farInitialized
-                    || this.shadowSunStepped
-                    || (this.farFrameCounter & 3) == 0
-                    || this.farCamOffset.lengthSquared() > 64.0f
-                    || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+
+        int camSecX = Mth.floor(camX) >> 4;
+        int camSecY = Mth.floor(camY) >> 4;
+        int camSecZ = Mth.floor(camZ) >> 4;
+        int curRenderDist = worldRenderer.getRenderDistance();
+        long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
+        if (curVoxelChangeGen == this.farLastSeenVoxelChangeGen) {
+            if (this.farVoxelStableFrames < 32) {
+                this.farVoxelStableFrames++;
+            }
+        } else {
+            this.farLastSeenVoxelChangeGen = curVoxelChangeGen;
+            this.farVoxelStableFrames = 0;
+        }
+        boolean rtConeSun = rtActive && HybridConfig.isRtConeSunActive();
+        boolean extendedFar = rtActive && (HybridConfig.FAR_SHADOWS_IN_RT || rtConeSun);
+        Minecraft mc = Minecraft.getInstance();
+        int effectiveRenderDist = (curRenderDist > 0)
+                ? curRenderDist
+                : ((mc != null && mc.options != null) ? mc.options.getEffectiveRenderDistance() : 16);
+        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        int effectiveRtRadius = (hwr != null && hwr.getRtAccelerationManager() != null)
+                ? hwr.getRtAccelerationManager().getEffectiveRtRadius()
+                : HybridConfig.RT_RADIUS_CHUNKS;
+        boolean farCoveredByRt = rtActive
+                && this.bakedSkipNear
+                && HybridConfig.isFarShadowCoveredByRt(effectiveRenderDist, effectiveRtRadius);
+
+        if (this.shadowSunStepped) {
+            this.farSunDirty = true;
+        }
+        if (this.shadowElevSignFlipped) {
+            this.farElevSignDirty = true;
+        }
+
+        boolean clearFarForCoverageSkip = false;
+        boolean refreshFar;
+        if (farCoveredByRt) {
+            if (this.farActive) {
+                clearFarForCoverageSkip = true;
+            }
+            this.farActive = false;
+            this.farCamOffset.zero();
+            this.farInitialized = false;
+            this.farSunDirty = true;
+            refreshFar = false;
+        } else {
+            boolean farMandatory = !this.farInitialized
+                    || this.farElevSignDirty
+                    || (this.farDepthImage != null && this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED)
+                    || this.farRenderedSectionGrid != sectionGrid
+                    || this.farRenderedLevelMinY != levelMinY
+                    || this.farRenderedRenderDistance != curRenderDist
+                    || this.farRenderedExtended != extendedFar
+                    || this.farCamOffset.lengthSquared() > 4096.0f;
+            boolean farOnlyRtSun = rtConeSun || (rtActive && this.bakedSkipNear);
+            float farCamMoveThresholdSq = farOnlyRtSun ? 576.0f : 64.0f; // 24m in RT Cone-Sun vs 8m in legacy CSM
+            boolean farVoxelDirty = curVoxelChangeGen != this.farRenderedVoxelChangeGen
+                    && (!farOnlyRtSun || this.farVoxelStableFrames >= 16);
+            boolean farDirty = this.farSunDirty
+                    || this.farCamOffset.lengthSquared() > farCamMoveThresholdSq
+                    || farVoxelDirty;
+            int farCooldownFrames = farOnlyRtSun ? 32 : 4;
+            boolean farCooldownReady = (this.farFrameCounter - this.lastFarRenderFrame) >= farCooldownFrames;
+            refreshFar = !this.bakedSkipFar
+                    && this.farDepthImage != null
+                    && (farMandatory || (farDirty && farCooldownReady));
+        }
         this.farFrameCounter++;
+
+        // Idle frame with Near CSM skipped and no Far CSM refresh: skip profiler bracket cleanly (0.00 ms).
+        if (!refreshFar && this.bakedSkipNear) {
+            invalidateNearRendered();
+            this.lastProxyCount = 0;
+            this.lastProxyDataPtr = 0L;
+            this.hasColoredGlassInRange = false;
+            this.prevHasColoredGlass = false;
+            clearShadowImagesIfNeeded(false, clearFarForCoverageSkip);
+            return;
+        }
 
         Renderer renderer = Renderer.getInstance();
         VkCommandBuffer cmd = Renderer.getCommandBuffer();
         int frameIndex = Renderer.getCurrentFrame();
-        Minecraft mc = Minecraft.getInstance();
 
         renderer.endRenderPass(cmd);
         renderer.setActiveTargetSignature(RenderTargetKind.SHADOW_MAP);
@@ -343,9 +461,9 @@ public class ShadowMap {
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
         Renderer.pushDebugSection("Hybrid_ShadowMap");
         try {
-            // Cascade 1 (Far, amortized 2048^2; up to +-256m in CSM, up to +-512m when optional RT Far CSM is enabled)
+            // Cascade 1 (Far, dirty-gated 2048^2 with >=4f cooldown during movement; up to +-256m in CSM,
+            // up to +-512m when optional RT Far CSM is enabled)
             if (refreshFar) {
-                boolean extendedFar = rtActive && HybridConfig.FAR_SHADOWS_IN_RT;
                 float maxFarDist = extendedFar ? FAR_DISTANCE_EXTENDED : FAR_DISTANCE;
                 float minFarDist = extendedFar ? FAR_DISTANCE : 96.0f;
                 float renderDistBlocks = (mc != null && mc.options != null)
@@ -363,9 +481,38 @@ public class ShadowMap {
                 this.farInitialized = true;
                 this.farActive = true;
 
-                gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, camX, camY, camZ,
-                        farDist, farZNear, farZFar, this.farShadowView, this.farShadowVP, false,
-                        false, 0.0f, 0.0f, 0.0f, false, 0.0f);
+                boolean farCacheHit = this.farCacheValid
+                        && !this.farSunDirty
+                        && sectionGrid == this.farCacheSectionGrid
+                        && camSecX == this.farCacheCamSecX
+                        && camSecY == this.farCacheCamSecY
+                        && camSecZ == this.farCacheCamSecZ
+                        && levelMinY == this.farCacheLevelMinY
+                        && curRenderDist == this.farCacheRenderDistance
+                        && sectionGrid.getGridWidth() == this.farCacheGridWidth
+                        && sectionGrid.getGridHeight() == this.farCacheGridHeight
+                        && extendedFar == this.farCacheExtended
+                        && curVoxelChangeGen == this.farCacheVoxelChangeGen;
+                if (!farCacheHit) {
+                    clearFarCache();
+                    double refCamX = (camSecX << 4) + 8.0;
+                    double refCamY = (camSecY << 4) + 8.0;
+                    double refCamZ = (camSecZ << 4) + 8.0;
+                    gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, refCamX, refCamY, refCamZ,
+                            farDist, farZNear, farZFar, this.farShadowView, this.farShadowVP, false,
+                            false, 0.0f, 0.0f, 0.0f, false, 16.0f);
+                    this.farCacheSectionGrid = sectionGrid;
+                    this.farCacheCamSecX = camSecX;
+                    this.farCacheCamSecY = camSecY;
+                    this.farCacheCamSecZ = camSecZ;
+                    this.farCacheLevelMinY = levelMinY;
+                    this.farCacheRenderDistance = curRenderDist;
+                    this.farCacheGridWidth = sectionGrid.getGridWidth();
+                    this.farCacheGridHeight = sectionGrid.getGridHeight();
+                    this.farCacheExtended = extendedFar;
+                    this.farCacheVoxelChangeGen = curVoxelChangeGen;
+                    this.farCacheValid = true;
+                }
                 this.farShadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
@@ -382,11 +529,19 @@ public class ShadowMap {
                     }
                     transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
                 }
-                clearAreaQueues();
+                this.farSunDirty = false;
+                this.farElevSignDirty = false;
+                this.lastFarRenderFrame = this.farFrameCounter - 1;
+                this.farRenderedVoxelChangeGen = curVoxelChangeGen;
+                this.farRenderedSectionGrid = sectionGrid;
+                this.farRenderedLevelMinY = levelMinY;
+                this.farRenderedRenderDistance = curRenderDist;
+                this.farRenderedExtended = extendedFar;
                 this.shadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
             }
 
             if (this.bakedSkipNear) {
+                invalidateNearRendered();
                 this.lastProxyCount = 0;
                 this.lastProxyDataPtr = 0L;
                 this.hasColoredGlassInRange = false;
@@ -424,16 +579,11 @@ public class ShadowMap {
                     }
                 }
             } else {
-                // Cascade 0 (Near, every frame, 2048^2/4096^2, +-64m)
+                // Cascade 0 (Near, 2048^2/4096^2, +-64m; skipped on stationary RT:HYB frames when bit-identical)
                 // Keep cullBehindCamera = false because irc_update.comp, diffuse_gi_dda.comp, and
                 // rt_specular_half.comp sample Near CSM behind the camera for secondary GI/reflection shadows.
                 // When RT is active, skip entity proxy draws into Near CSM because direct_lighting.comp
                 // traces hardware RT_MASK_ENTITY sun rays against 0-lag post-GBUFFER articulated OBBs.
-                int camSecX = Mth.floor(camX) >> 4;
-                int camSecY = Mth.floor(camY) >> 4;
-                int camSecZ = Mth.floor(camZ) >> 4;
-                int curRenderDist = worldRenderer.getRenderDistance();
-                long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
                 boolean collectColored = !this.bakedSkipColored;
                 boolean nearCacheHit = this.nearCacheValid
                         && !this.shadowSunStepped
@@ -451,14 +601,14 @@ public class ShadowMap {
                     this.hasColoredGlassInRange = this.nearCacheHasColoredGlass;
                 } else {
                     clearNearCache();
-                    // Cull around section center with +/-8m intra-section margin so camera movement
-                    // anywhere inside (camSecX, camSecY, camSecZ) never misses border shadow casters.
+                    // Cull around section center with +/-16m margin so camera movement anywhere inside
+                    // (camSecX, camSecY, camSecZ) plus worst-case actualCam->refCam offset never pops border casters.
                     double refCamX = (camSecX << 4) + 8.0;
                     double refCamY = (camSecY << 4) + 8.0;
                     double refCamZ = (camSecZ << 4) + 8.0;
                     gatherVisibleSectionsForFrustum(sectionGrid, levelMinY, refCamX, refCamY, refCamZ,
                             DISTANCE, SHADOW_Z_NEAR, SHADOW_Z_FAR, this.shadowView, this.shadowVP, collectColored,
-                            false, 0.0f, 0.0f, 0.0f, true, 8.0f);
+                            false, 0.0f, 0.0f, 0.0f, true, 16.0f);
                     this.nearCacheSectionGrid = sectionGrid;
                     this.nearCacheCamSecX = camSecX;
                     this.nearCacheCamSecY = camSecY;
@@ -472,53 +622,58 @@ public class ShadowMap {
                     this.nearCacheHasColoredGlass = this.hasColoredGlassInRange;
                     this.nearCacheValid = true;
                 }
-                int proxyCount = 0;
-                if (!rtActive && proxyCollector != null) {
-                    StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
-                    if (proxyBuf != null) {
-                        proxyCount = proxyCollector.writeCsmProxies(
-                                this.shadowVP, camX, camY, camZ, proxyBuf.getDataPtr(), MAX_PROXIES);
-                    }
+
+                if (this.bakedSkipColored) {
+                    this.hasColoredGlassInRange = false;
                 }
-                StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
-                this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
-                this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
+                boolean hasColoredShadowChange = !this.coloredClearedOnce
+                        || (this.coloredShadowImage != null
+                            && this.coloredShadowImage.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                        || (!this.bakedSkipColored && (this.hasColoredGlassInRange != this.prevHasColoredGlass));
+                boolean canSkipNearRender = rtActive
+                        && this.nearRenderedValid
+                        && nearCacheHit
+                        && !this.shadowSunStepped
+                        && this.depthImage != null
+                        && this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                        && camX == this.nearRenderedCamX
+                        && camY == this.nearRenderedCamY
+                        && camZ == this.nearRenderedCamZ
+                        && this.anchorX == this.nearRenderedAnchorX
+                        && this.anchorY == this.nearRenderedAnchorY
+                        && this.anchorZ == this.nearRenderedAnchorZ
+                        && this.resolution == this.nearRenderedResolution
+                        && sectionGrid == this.nearRenderedSectionGrid
+                        && levelMinY == this.nearRenderedLevelMinY
+                        && curRenderDist == this.nearRenderedRenderDistance
+                        && collectColored == this.nearRenderedCollectColored
+                        && curVoxelChangeGen == this.nearRenderedVoxelChangeGen
+                        && !hasColoredShadowChange;
 
-                try (MemoryStack stack = stackPush()) {
-                    boolean prevDyn = renderer.isDynamicRenderingActive();
-                    beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
-                    try {
-                        drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex),
-                                this.nearActiveAreas, this.nearActiveAreaCount, this.nearAreaQueues);
-                        if (!rtActive && proxyCount > 0) {
-                            drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
-                        }
-                    } finally {
-                        try {
-                            vkCmdEndRenderingKHR(cmd);
-                        } finally {
-                            renderer.setDynamicRenderingActive(prevDyn);
+                if (canSkipNearRender) {
+                    this.lastProxyCount = 0;
+                    this.lastProxyDataPtr = 0L;
+                } else {
+                    int proxyCount = 0;
+                    if (!rtActive && proxyCollector != null) {
+                        StorageBuffer proxyBuf = getProxyBuffer(frameIndex);
+                        if (proxyBuf != null) {
+                            proxyCount = proxyCollector.writeCsmProxies(
+                                    this.shadowVP, camX, camY, camZ, proxyBuf.getDataPtr(), MAX_PROXIES);
                         }
                     }
-                    transitionDepthToShaderRead(cmd, stack, this.depthImage);
+                    StorageBuffer lastProxyBuf = (proxyCount > 0) ? getProxyBuffer(frameIndex) : null;
+                    this.lastProxyCount = (lastProxyBuf != null) ? proxyCount : 0;
+                    this.lastProxyDataPtr = (lastProxyBuf != null) ? lastProxyBuf.getDataPtr() : 0L;
 
-                    if (this.bakedSkipColored) {
-                        this.hasColoredGlassInRange = false;
-                    }
-                    boolean needColoredClear = this.bakedSkipColored
-                            ? (!this.coloredClearedOnce
-                                || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED))
-                            : (this.hasColoredGlassInRange
-                                || this.prevHasColoredGlass
-                                || !this.coloredClearedOnce
-                                || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED));
-                    if (needColoredClear && this.coloredShadowImage != null) {
-                        prevDyn = renderer.isDynamicRenderingActive();
-                        beginColoredDynamicRendering(cmd, stack);
+                    try (MemoryStack stack = stackPush()) {
+                        boolean prevDyn = renderer.isDynamicRenderingActive();
+                        beginDepthDynamicRendering(cmd, stack, this.depthImage, this.depthImage.width);
                         try {
-                            if (!this.bakedSkipColored && this.hasColoredGlassInRange) {
-                                drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ,
-                                        this.nearActiveAreas, this.nearActiveAreaCount, this.nearColoredAreaQueues);
+                            drawShadowGeometry(renderer, cmd, camX, camY, camZ, getIndirectBuffer(frameIndex),
+                                    this.nearActiveAreas, this.nearActiveAreaCount, this.nearAreaQueues);
+                            if (!rtActive && proxyCount > 0) {
+                                drawShadowProxies(renderer, cmd, frameIndex, proxyCount);
                             }
                         } finally {
                             try {
@@ -527,17 +682,55 @@ public class ShadowMap {
                                 renderer.setDynamicRenderingActive(prevDyn);
                             }
                         }
-                        transitionColoredToShaderRead(cmd, stack);
-                        this.coloredClearedOnce = true;
+                        transitionDepthToShaderRead(cmd, stack, this.depthImage);
+
+                        boolean needColoredClear = this.bakedSkipColored
+                                ? (!this.coloredClearedOnce
+                                    || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED))
+                                : (this.hasColoredGlassInRange
+                                    || this.prevHasColoredGlass
+                                    || !this.coloredClearedOnce
+                                    || (this.coloredShadowImage != null && this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED));
+                        if (needColoredClear && this.coloredShadowImage != null) {
+                            prevDyn = renderer.isDynamicRenderingActive();
+                            beginColoredDynamicRendering(cmd, stack);
+                            try {
+                                if (!this.bakedSkipColored && this.hasColoredGlassInRange) {
+                                    drawColoredShadowGeometry(renderer, cmd, camX, camY, camZ,
+                                            this.nearActiveAreas, this.nearActiveAreaCount, this.nearColoredAreaQueues);
+                                }
+                            } finally {
+                                try {
+                                    vkCmdEndRenderingKHR(cmd);
+                                } finally {
+                                    renderer.setDynamicRenderingActive(prevDyn);
+                                }
+                            }
+                            transitionColoredToShaderRead(cmd, stack);
+                            this.coloredClearedOnce = true;
+                        }
+                        this.prevHasColoredGlass = !this.bakedSkipColored && this.hasColoredGlassInRange;
                     }
-                    this.prevHasColoredGlass = !this.bakedSkipColored && this.hasColoredGlassInRange;
+
+                    this.nearRenderedCamX = camX;
+                    this.nearRenderedCamY = camY;
+                    this.nearRenderedCamZ = camZ;
+                    this.nearRenderedAnchorX = this.anchorX;
+                    this.nearRenderedAnchorY = this.anchorY;
+                    this.nearRenderedAnchorZ = this.anchorZ;
+                    this.nearRenderedResolution = this.resolution;
+                    this.nearRenderedSectionGrid = sectionGrid;
+                    this.nearRenderedLevelMinY = levelMinY;
+                    this.nearRenderedRenderDistance = curRenderDist;
+                    this.nearRenderedCollectColored = collectColored;
+                    this.nearRenderedVoxelChangeGen = curVoxelChangeGen;
+                    this.nearRenderedValid = true;
                 }
             }
         } finally {
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.SHADOW_MAP);
             renderer.setActiveTargetSignature(RenderTargetKind.SWAPCHAIN);
-            clearAreaQueues();
         }
     }
 
@@ -546,10 +739,21 @@ public class ShadowMap {
         this.lastMatrixUpdateNs = 0L;
         this.shadowSunInitialized = false;
         this.shadowSunStepped = true;
+        this.shadowElevSignFlipped = false;
         this.hasAnchor = false;
         this.farInitialized = false;
         this.farActive = false;
         this.farFrameCounter = 0;
+        this.farSunDirty = true;
+        this.farElevSignDirty = false;
+        this.lastFarRenderFrame = -32;
+        this.farRenderedVoxelChangeGen = Long.MIN_VALUE;
+        this.farLastSeenVoxelChangeGen = Long.MIN_VALUE;
+        this.farVoxelStableFrames = 0;
+        this.farRenderedSectionGrid = null;
+        this.farRenderedLevelMinY = Integer.MIN_VALUE;
+        this.farRenderedRenderDistance = -1;
+        this.farRenderedExtended = false;
         this.farCamOffset.zero();
         this.coloredClearedOnce = false;
         this.prevHasColoredGlass = false;
@@ -559,13 +763,19 @@ public class ShadowMap {
         this.lastProxyCount = 0;
         this.lastProxyDataPtr = 0L;
         clearNearCache();
+        clearFarCache();
+        invalidateNearRendered();
     }
 
     private void clearShadowImagesIfNeeded(boolean forceDepthClear) {
+        clearShadowImagesIfNeeded(forceDepthClear, forceDepthClear);
+    }
+
+    private void clearShadowImagesIfNeeded(boolean forceNearDepthClear, boolean forceFarDepthClear) {
         boolean needDepthClear = this.depthImage != null
-                && (forceDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+                && (forceNearDepthClear || this.depthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         boolean needFarDepthClear = this.farDepthImage != null
-                && (forceDepthClear || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
+                && (forceFarDepthClear || this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         boolean needColorClear = this.coloredShadowImage != null
                 && (!this.coloredClearedOnce || this.coloredShadowImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED);
         if (!needDepthClear && !needFarDepthClear && !needColorClear) {
@@ -658,8 +868,9 @@ public class ShadowMap {
         // Quantize shadow-map sun direction in ~0.14 deg steps while keeping sky sunDirection smooth,
         // so light-space texel snapping stays mathematically rock-solid between steps.
         float elevSign = this.celestialState.isMoonActive() ? -1.0f : 1.0f;
+        this.shadowElevSignFlipped = this.shadowSunInitialized && elevSign != this.prevShadowRawElevSign;
         this.shadowSunStepped = !this.shadowSunInitialized
-                || elevSign != this.prevShadowRawElevSign
+                || this.shadowElevSignFlipped
                 || this.shadowSunDir.dot(this.sunDirection) < SHADOW_SUN_STEP_COS;
         if (this.shadowSunStepped) {
             this.shadowSunDir.set(this.sunDirection);
@@ -678,6 +889,9 @@ public class ShadowMap {
             this.anchorZ = Math.floor(camZ / 64.0) * 64.0;
             this.hasAnchor = true;
             this.farInitialized = false;
+            this.farSunDirty = true;
+            clearFarCache();
+            invalidateNearRendered();
         }
 
         buildSnappedOrthoMatrix(this.shadowSunDir, camX, camY, camZ, DISTANCE, this.resolution, SHADOW_Z_NEAR, SHADOW_Z_FAR,
@@ -979,6 +1193,19 @@ public class ShadowMap {
         this.activeAreas[this.activeAreaCount++] = area;
     }
 
+    private void clearFarCache() {
+        clearAreaQueues();
+        this.farCacheValid = false;
+        this.farCacheSectionGrid = null;
+        this.farCacheVoxelChangeGen = Long.MIN_VALUE;
+    }
+
+    private void invalidateNearRendered() {
+        this.nearRenderedValid = false;
+        this.nearRenderedSectionGrid = null;
+        this.nearRenderedVoxelChangeGen = Long.MIN_VALUE;
+    }
+
     private void clearAreaQueues() {
         for (int i = 0; i < this.activeAreaCount; i++) {
             ChunkArea area = this.activeAreas[i];
@@ -1135,32 +1362,53 @@ public class ShadowMap {
                 }
                 UBO sectionData = activePipeline.getUBO(2);
                 sectionData.setUseGlobalBuffer(false);
+                var pipelineUbos = activePipeline.getBuffers();
+                boolean uploadedLayerUBOs = false;
+                try {
+                    for (int i = 0; i < areaCount; i++) {
+                        ChunkArea area = areas[i];
+                        if (area == null || area.index >= queues.length) {
+                            continue;
+                        }
+                        DrawBuffers drawBuffers = area.getDrawBuffers();
+                        if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(renderType)) {
+                            continue;
+                        }
 
-                for (int i = 0; i < areaCount; i++) {
-                    ChunkArea area = areas[i];
-                    if (area == null || area.index >= queues.length) {
-                        continue;
-                    }
-                    DrawBuffers drawBuffers = area.getDrawBuffers();
-                    if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(renderType)) {
-                        continue;
-                    }
+                        StaticQueue<RenderSection> queue = queues[area.index];
+                        if (queue == null || queue.size() == 0) {
+                            continue;
+                        }
 
-                    StaticQueue<RenderSection> queue = queues[area.index];
-                    if (queue == null || queue.size() == 0) {
-                        continue;
+                        drawBuffers.bindBuffersForShadow(
+                                cmd, activePipeline, renderType,
+                                sectionData,
+                                camX, camY, camZ
+                        );
+                        renderer.uploadAndBindUBOs(activePipeline);
+                        if (!uploadedLayerUBOs) {
+                            uploadedLayerUBOs = true;
+                            for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                                UBO ub = pipelineUbos.get(u);
+                                if (ub.useGlobalBuffer()) {
+                                    ub.setUpdate(false);
+                                }
+                            }
+                        }
+                        drawBuffers.buildShadowBatchesIndirect(
+                                indirectBuffer, queue, renderType, maxAutoIndexCount,
+                                cullBackFacing, this.shadowSunDir.x, this.shadowSunDir.y, this.shadowSunDir.z
+                        );
                     }
-
-                    drawBuffers.bindBuffersForShadow(
-                            cmd, activePipeline, renderType,
-                            sectionData,
-                            camX, camY, camZ
-                    );
-                    renderer.uploadAndBindUBOs(activePipeline);
-                    drawBuffers.buildShadowBatchesIndirect(
-                            indirectBuffer, queue, renderType, maxAutoIndexCount,
-                            cullBackFacing, this.shadowSunDir.x, this.shadowSunDir.y, this.shadowSunDir.z
-                    );
+                } finally {
+                    if (uploadedLayerUBOs) {
+                        for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                            UBO ub = pipelineUbos.get(u);
+                            if (ub.useGlobalBuffer()) {
+                                ub.setUpdate(true);
+                            }
+                        }
+                    }
                 }
             }
             indirectBuffer.submitUploads();
@@ -1290,27 +1538,48 @@ public class ShadowMap {
 
             UBO sectionData = this.coloredShadowPipeline.getUBO(2);
             sectionData.setUseGlobalBuffer(false);
-
-            for (int i = 0; i < areaCount; i++) {
-                ChunkArea area = areas[i];
-                if (area == null || area.index >= coloredQueues.length) {
-                    continue;
+            var pipelineUbos = this.coloredShadowPipeline.getBuffers();
+            boolean uploadedLayerUBOs = false;
+            try {
+                for (int i = 0; i < areaCount; i++) {
+                    ChunkArea area = areas[i];
+                    if (area == null || area.index >= coloredQueues.length) {
+                        continue;
+                    }
+                    StaticQueue<RenderSection> queue = coloredQueues[area.index];
+                    if (queue == null || queue.size() == 0) {
+                        continue;
+                    }
+                    DrawBuffers drawBuffers = area.getDrawBuffers();
+                    if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                        continue;
+                    }
+                    drawBuffers.bindBuffersForShadow(
+                            cmd, this.coloredShadowPipeline, TerrainRenderType.TRANSLUCENT,
+                            sectionData,
+                            camX, camY, camZ
+                    );
+                    renderer.uploadAndBindUBOs(this.coloredShadowPipeline);
+                    if (!uploadedLayerUBOs) {
+                        uploadedLayerUBOs = true;
+                        for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                            UBO ub = pipelineUbos.get(u);
+                            if (ub.useGlobalBuffer()) {
+                                ub.setUpdate(false);
+                            }
+                        }
+                    }
+                    drawBuffers.buildShadowBatchesDirect(queue, TerrainRenderType.TRANSLUCENT);
                 }
-                StaticQueue<RenderSection> queue = coloredQueues[area.index];
-                if (queue == null || queue.size() == 0) {
-                    continue;
+            } finally {
+                if (uploadedLayerUBOs) {
+                    for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                        UBO ub = pipelineUbos.get(u);
+                        if (ub.useGlobalBuffer()) {
+                            ub.setUpdate(true);
+                        }
+                    }
                 }
-                DrawBuffers drawBuffers = area.getDrawBuffers();
-                if (!drawBuffers.isAllocated() || !drawBuffers.hasRenderType(TerrainRenderType.TRANSLUCENT)) {
-                    continue;
-                }
-                drawBuffers.bindBuffersForShadow(
-                        cmd, this.coloredShadowPipeline, TerrainRenderType.TRANSLUCENT,
-                        sectionData,
-                        camX, camY, camZ
-                );
-                renderer.uploadAndBindUBOs(this.coloredShadowPipeline);
-                drawBuffers.buildShadowBatchesDirect(queue, TerrainRenderType.TRANSLUCENT);
             }
 
             VRenderSystem.setModelOffset(0.0f, 0.0f, 0.0f);
@@ -1502,27 +1771,33 @@ public class ShadowMap {
             this.coloredShadowImage.free();
             this.coloredShadowImage = null;
         }
-        clearAreaQueues();
+        clearFarCache();
         clearNearCache();
+        invalidateNearRendered();
     }
 
     public void syncResourcesForRtMode() {
+        int wantRes = Math.clamp(HybridConfig.resolveEffectiveShadowResolution(), 1024, 8192);
+        boolean resChanged = (wantRes != this.resolution);
         boolean wantSkipNear = HybridConfig.skipNearShadowMap();
         boolean wantSkipFar = HybridConfig.skipFarShadowMap();
         boolean wantSkipColored = HybridConfig.skipColoredShadowMap();
         if (this.shadowPipeline == null) {
+            this.resolution = wantRes;
             this.bakedSkipNear = wantSkipNear;
             this.bakedSkipFar = wantSkipFar;
             this.bakedSkipColored = wantSkipColored;
             return;
         }
-        if (wantSkipNear == this.bakedSkipNear
+        if (!resChanged
+                && wantSkipNear == this.bakedSkipNear
                 && wantSkipFar == this.bakedSkipFar
                 && wantSkipColored == this.bakedSkipColored) {
             return;
         }
 
-        if (wantSkipNear != this.bakedSkipNear || this.depthImage == null) {
+        this.resolution = wantRes;
+        if (resChanged || wantSkipNear != this.bakedSkipNear || this.depthImage == null) {
             if (this.depthImage != null) {
                 this.depthImage.free();
                 this.depthImage = null;
@@ -1650,6 +1925,10 @@ public class ShadowMap {
     }
 
     public boolean isFarCascadeActive() {
+        return this.farActive;
+    }
+
+    public boolean hasFarCascade() {
         return this.farActive;
     }
 

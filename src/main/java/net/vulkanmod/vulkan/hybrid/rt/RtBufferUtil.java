@@ -42,6 +42,7 @@ public final class RtBufferUtil {
     public static final int RT_FLAG_USE_OMM = 1 << 3;
     public static final int RT_FLAG_FULL_SUN = 1 << 4;
     public static final int RT_FLAG_SHARC_ACTIVE = 1 << 5;
+    public static final int RT_FLAG_SIGMA_SUN = 1 << 7;
 
     private RtBufferUtil() {}
 

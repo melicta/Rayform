@@ -154,6 +154,34 @@ public class AtmosphereManager {
     private boolean dirtyTransAndMs = true;
     private boolean activeThisFrame = false;
 
+    // Dirty-gated cadence tracking for per-frame skyViewLUT (192x108) and skyCloudEnvLUT (64x64)
+    private boolean skyViewInitialized = false;
+    private boolean envOctInitialized = false;
+    private boolean pendingSkyViewDirty = true;
+    private boolean pendingEnvOctDirty = true;
+    private int skyViewSkipCount = 0;
+    private int envOctSkipCount = 0;
+    private float lastSkyViewAltKm = -1.0f;
+    private final Vector3f lastSkyViewSunDir = new Vector3f(0.0f, 1.0f, 0.0f);
+    private final Vector3f lastSkyViewMoonDir = new Vector3f(0.0f, -1.0f, 0.0f);
+    private float lastSkyViewRain = -1.0f;
+    private float lastSkyViewThunder = -1.0f;
+    private float lastSkyViewCloudCover = -1.0f;
+    private float lastSkyViewTurbidity = -1.0f;
+    private int lastSkyViewFlags = Integer.MIN_VALUE;
+    private float pendingSkyViewAltKm = 0.2f;
+    private final Vector3f pendingSkyViewSunDir = new Vector3f(0.0f, 1.0f, 0.0f);
+    private final Vector3f pendingSkyViewMoonDir = new Vector3f(0.0f, -1.0f, 0.0f);
+    private float pendingSkyViewThunder = 0.0f;
+    private float pendingSkyViewCloudCover = 0.0f;
+    private int pendingSkyViewFlags = 0;
+    private double lastEnvCamX = Double.NaN;
+    private double lastEnvCamY = Double.NaN;
+    private double lastEnvCamZ = Double.NaN;
+    private double pendingEnvCamX = 0.0;
+    private double pendingEnvCamY = 0.0;
+    private double pendingEnvCamZ = 0.0;
+
     private float lastBuiltTurbidity = -1.0f;
     private float lastBuiltRain = -1.0f;
     private float lastGroundR = -1.0f;
@@ -357,6 +385,12 @@ public class AtmosphereManager {
 
     public void resetHistory() {
         this.dirtyTransAndMs = true;
+        this.skyViewInitialized = false;
+        this.envOctInitialized = false;
+        this.pendingSkyViewDirty = true;
+        this.pendingEnvOctDirty = true;
+        this.skyViewSkipCount = 0;
+        this.envOctSkipCount = 0;
         this.frameCounter = 0;
     }
 
@@ -395,6 +429,21 @@ public class AtmosphereManager {
         this.dummyZeroCovCleared = false;
         this.dirtyTransAndMs = true;
         this.activeThisFrame = false;
+        this.skyViewInitialized = false;
+        this.envOctInitialized = false;
+        this.pendingSkyViewDirty = true;
+        this.pendingEnvOctDirty = true;
+        this.skyViewSkipCount = 0;
+        this.envOctSkipCount = 0;
+        this.lastSkyViewAltKm = -1.0f;
+        this.lastSkyViewRain = -1.0f;
+        this.lastSkyViewThunder = -1.0f;
+        this.lastSkyViewCloudCover = -1.0f;
+        this.lastSkyViewTurbidity = -1.0f;
+        this.lastSkyViewFlags = Integer.MIN_VALUE;
+        this.lastEnvCamX = Double.NaN;
+        this.lastEnvCamY = Double.NaN;
+        this.lastEnvCamZ = Double.NaN;
         this.lastBuiltTurbidity = -1.0f;
         this.lastBuiltRain = -1.0f;
         this.lastGroundR = -1.0f;
@@ -631,6 +680,8 @@ public class AtmosphereManager {
                 try (MemoryStack stack = stackPush()) {
                     if (!this.lutsInitialized) {
                         this.dirtyTransAndMs = true;
+                        this.pendingSkyViewDirty = true;
+                        this.pendingEnvOctDirty = true;
                         dispatchPreWindowA(stack, cmd, frameIndex);
                         this.write1[0] = this.aerialPerspectiveLUT;
                         VulkanImage.batchTransitionToCompute(stack, cmd, null, this.write1);
@@ -651,6 +702,40 @@ public class AtmosphereManager {
                 || Math.abs(groundB - this.lastGroundB) > GROUND_ALBEDO_REBUILD_EPS) {
             this.dirtyTransAndMs = true;
         }
+
+        this.pendingSkyViewAltKm = camAltitudeKm;
+        this.pendingSkyViewSunDir.set(sunDir);
+        this.pendingSkyViewMoonDir.set(moonDir);
+        this.pendingSkyViewThunder = thunder;
+        this.pendingSkyViewCloudCover = cloudCover;
+        this.pendingSkyViewFlags = atmoFlags;
+        this.pendingEnvCamX = camX;
+        this.pendingEnvCamY = camY;
+        this.pendingEnvCamZ = camZ;
+
+        boolean auroraActive = (sunElev < -0.10f && snowW > 0.01f);
+        boolean skyViewDirty = !this.skyViewInitialized
+                || this.dirtyTransAndMs
+                || Math.abs(camAltitudeKm - this.lastSkyViewAltKm) > 0.005f
+                || sunDir.dot(this.lastSkyViewSunDir) < 0.999995f
+                || moonDir.dot(this.lastSkyViewMoonDir) < 0.999995f
+                || Math.abs(rain - this.lastSkyViewRain) > 0.005f
+                || Math.abs(thunder - this.lastSkyViewThunder) > 0.005f
+                || Math.abs(cloudCover - this.lastSkyViewCloudCover) > 0.01f
+                || Math.abs(turbidity - this.lastSkyViewTurbidity) > 0.01f
+                || atmoFlags != this.lastSkyViewFlags
+                || (auroraActive && this.skyViewSkipCount >= 1)
+                || this.skyViewSkipCount >= 3;
+        this.pendingSkyViewDirty = skyViewDirty;
+
+        boolean envCamMoved = !Double.isFinite(this.lastEnvCamX)
+                || Math.abs(camX - this.lastEnvCamX) > 4.0
+                || Math.abs(camY - this.lastEnvCamY) > 2.0
+                || Math.abs(camZ - this.lastEnvCamZ) > 4.0;
+        this.pendingEnvOctDirty = !this.envOctInitialized
+                || skyViewDirty
+                || envCamMoved
+                || this.envOctSkipCount >= 1;
 
         this.activeThisFrame = true;
         return true;
@@ -777,11 +862,17 @@ public class AtmosphereManager {
 
             this.lutsInitialized = true;
             this.dirtyTransAndMs = false;
+            this.pendingSkyViewDirty = true;
             this.lastBuiltTurbidity = this.pendingTurbidity;
             this.lastBuiltRain = this.pendingRain;
             this.lastGroundR = this.pendingGroundR;
             this.lastGroundG = this.pendingGroundG;
             this.lastGroundB = this.pendingGroundB;
+        }
+
+        if (!this.pendingSkyViewDirty && this.skyViewInitialized) {
+            this.skyViewSkipCount++;
+            return;
         }
 
         this.read6[0] = this.transSpecLo;
@@ -806,6 +897,18 @@ public class AtmosphereManager {
 
         this.read1[0] = this.skyViewLUT;
         VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.read1);
+
+        this.skyViewInitialized = true;
+        this.pendingSkyViewDirty = false;
+        this.skyViewSkipCount = 0;
+        this.lastSkyViewAltKm = this.pendingSkyViewAltKm;
+        this.lastSkyViewSunDir.set(this.pendingSkyViewSunDir);
+        this.lastSkyViewMoonDir.set(this.pendingSkyViewMoonDir);
+        this.lastSkyViewRain = this.pendingRain;
+        this.lastSkyViewThunder = this.pendingSkyViewThunder;
+        this.lastSkyViewCloudCover = this.pendingSkyViewCloudCover;
+        this.lastSkyViewTurbidity = this.pendingTurbidity;
+        this.lastSkyViewFlags = this.pendingSkyViewFlags;
     }
 
     /**
@@ -824,6 +927,10 @@ public class AtmosphereManager {
     ) {
         StorageBuffer paramsBuf = this.paramsBuffers != null ? this.paramsBuffers.get(frameIndex) : null;
         if (paramsBuf == null || !isReady()) {
+            return;
+        }
+        if (!this.pendingEnvOctDirty && this.envOctInitialized) {
+            this.envOctSkipCount++;
             return;
         }
 
@@ -856,6 +963,13 @@ public class AtmosphereManager {
         this.envOctPipeline.dispatch(cmd, frameIndex,
                 HybridResourceUtil.divUp(ENV_OCT_W, 8),
                 HybridResourceUtil.divUp(ENV_OCT_H, 8), 1);
+
+        this.envOctInitialized = true;
+        this.pendingEnvOctDirty = false;
+        this.envOctSkipCount = 0;
+        this.lastEnvCamX = this.pendingEnvCamX;
+        this.lastEnvCamY = this.pendingEnvCamY;
+        this.lastEnvCamZ = this.pendingEnvCamZ;
     }
 
     /**

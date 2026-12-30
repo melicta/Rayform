@@ -15,6 +15,8 @@ import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.vulkan.VkBufferCopy;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
@@ -42,14 +44,33 @@ public class VoxelWorldManager {
 
     private static final int MAX_BATCH_SECTIONS = 128;
     private static final int MAX_DATA_UPLOADS_PER_FRAME = 16;
+    private static final int MAX_DATA_UPLOADS_FAST_MOTION = 16;
+    private static final int MAX_DATA_UPLOADS_ORIGIN_MOVED = 24;
+    private static final int MAX_PAYLOAD_UPLOADS = Math.max(
+            MAX_DATA_UPLOADS_ORIGIN_MOVED,
+            Math.max(MAX_DATA_UPLOADS_PER_FRAME, MAX_DATA_UPLOADS_FAST_MOTION)
+    );
+    private static final double FAST_MOTION_STEP_SQ = 0.04; // > 0.2 blocks/frame (~12+ b/s @ 60 FPS)
     private static final int ORIGIN_HYSTERESIS_BLOCKS = 16;
-
     private static final long REVISION_UNCOMPILED = -1L;
     private static final long REVISION_OUT_OF_WORLD = 0L;
+
+    // 128x128 vertical solid-ceiling occupancy bitfield (4x32 = 128 Y bits/column = 256 KiB).
+    // Matches volumetric_composite.comp solid vtype mask 0x132u (vtypes 1, 4, 5, 8).
+    private static final int SKY_COLUMN_WORDS_PER_COL = 4;
+    private static final int SKY_COLUMN_BAND_COUNT = WINDOW_SECTIONS;
+    private static final int SKY_COLUMN_INTS_PER_BAND = 16 * VOLUME_DIM * SKY_COLUMN_WORDS_PER_COL;
+    private static final int SKY_COLUMN_INTS = VOLUME_DIM * VOLUME_DIM * SKY_COLUMN_WORDS_PER_COL;
+    private static final long SKY_COLUMN_BYTES = (long) SKY_COLUMN_INTS * Integer.BYTES;
+    private static final int SOLID_CEILING_VTYPE_MASK = 0x132;
+
+    public static final int FLAG_CAM_AIR_SKY_OPEN = 0x200;
+    public static final int FLAG_CAM_OVERBURDEN_GE6 = 0x400;
 
     private VulkanImage voxelOccupancy;
     private VulkanImage voxelAlbedoEmit;
     private VulkanImage voxelSupermask;
+    private StorageBuffer skyColumnGpuBuffer;
 
     private ComputePipeline uploadPipeline;
     private ComputePipeline supermaskPipeline;
@@ -65,6 +86,9 @@ public class VoxelWorldManager {
     private StorageBuffer[] uploadHeaderBuffers;
     private StorageBuffer[] uploadPayloadBuffers;
     private IntBuffer[] uploadPayloadViews;
+    private StorageBuffer[] skyColumnStagingBuffers;
+    private IntBuffer[] skyColumnStagingViews;
+    private final int[] cpuSkyColumnMask = new int[SKY_COLUMN_INTS];
 
     private final int[] slotWorldSecX = new int[TOTAL_SLOTS];
     private final int[] slotWorldSecY = new int[TOTAL_SLOTS];
@@ -93,6 +117,19 @@ public class VoxelWorldManager {
     private int lastGridHalfWidth = -1;
     private int lastCamSecX = Integer.MIN_VALUE;
     private int lastCamSecZ = Integer.MIN_VALUE;
+    private int lastSortCamSecX = Integer.MIN_VALUE;
+    private int lastSortCamSecY = Integer.MIN_VALUE;
+    private int lastSortCamSecZ = Integer.MIN_VALUE;
+    private int lastSortOriginSecX = Integer.MIN_VALUE;
+    private int lastSortOriginSecY = Integer.MIN_VALUE;
+    private int lastSortOriginSecZ = Integer.MIN_VALUE;
+    private double lastCamX = 0.0;
+    private double lastCamY = 0.0;
+    private double lastCamZ = 0.0;
+    private boolean hasLastCamPos = false;
+    private int dirtySkyBandMask = 0;
+    private final int[] skyCopyRunStartBand = new int[4];
+    private final int[] skyCopyRunEndBand = new int[4];
     private int lastBatchCount = 0;
     private int lastDataUploads = 0;
 
@@ -120,6 +157,9 @@ public class VoxelWorldManager {
                 .setLinearFiltering(false)
                 .setClamp(false)
                 .createVulkanImage();
+
+        this.skyColumnGpuBuffer = new StorageBuffer(
+                "Hybrid VoxelSkyColumns", SKY_COLUMN_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
 
         this.uploadHeaderDesc = new StorageBufferDescriptor(0, "UploadBatchBuffer", VK_SHADER_STAGE_COMPUTE_BIT);
         this.uploadPayloadDesc = new StorageBufferDescriptor(1, "UploadPayloadBuffer", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -161,15 +201,20 @@ public class VoxelWorldManager {
 
     private void allocateStagingBuffers(int framesNum) {
         long headerBytes = (long) MAX_BATCH_SECTIONS * 4L * Integer.BYTES;
-        int payloadInts = MAX_DATA_UPLOADS_PER_FRAME * VoxelSectionData.VOXELS_PER_SECTION * 2;
+        int payloadInts = MAX_PAYLOAD_UPLOADS * VoxelSectionData.VOXELS_PER_SECTION * 2;
         long payloadBytes = (long) payloadInts * Integer.BYTES;
         this.uploadHeaderBuffers = new StorageBuffer[framesNum];
         this.uploadPayloadBuffers = new StorageBuffer[framesNum];
         this.uploadPayloadViews = new IntBuffer[framesNum];
+        this.skyColumnStagingBuffers = new StorageBuffer[framesNum];
+        this.skyColumnStagingViews = new IntBuffer[framesNum];
         for (int i = 0; i < framesNum; i++) {
             this.uploadHeaderBuffers[i] = new StorageBuffer("Hybrid VoxelHeader_" + i, headerBytes, MemoryTypes.HOST_MEM);
             this.uploadPayloadBuffers[i] = new StorageBuffer("Hybrid VoxelPayload_" + i, payloadBytes, MemoryTypes.HOST_MEM);
             this.uploadPayloadViews[i] = MemoryUtil.memIntBuffer(this.uploadPayloadBuffers[i].getDataPtr(), payloadInts);
+            this.skyColumnStagingBuffers[i] = new StorageBuffer(
+                    "Hybrid VoxelSkyColStaging_" + i, SKY_COLUMN_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryTypes.HOST_MEM);
+            this.skyColumnStagingViews[i] = MemoryUtil.memIntBuffer(this.skyColumnStagingBuffers[i].getDataPtr(), SKY_COLUMN_INTS);
         }
     }
 
@@ -183,6 +228,7 @@ public class VoxelWorldManager {
         Arrays.fill(this.slotWorldSecX, Integer.MIN_VALUE);
         Arrays.fill(this.slotWorldSecY, Integer.MIN_VALUE);
         Arrays.fill(this.slotWorldSecZ, Integer.MIN_VALUE);
+        Arrays.fill(this.cpuSkyColumnMask, 0);
         this.hasPrevOrigin = false;
         this.pendingVolumeClear = true;
         this.lastCheckedVoxelGen = Long.MIN_VALUE;
@@ -191,6 +237,14 @@ public class VoxelWorldManager {
         this.lastGridHalfWidth = -1;
         this.lastCamSecX = Integer.MIN_VALUE;
         this.lastCamSecZ = Integer.MIN_VALUE;
+        this.lastSortCamSecX = Integer.MIN_VALUE;
+        this.lastSortCamSecY = Integer.MIN_VALUE;
+        this.lastSortCamSecZ = Integer.MIN_VALUE;
+        this.lastSortOriginSecX = Integer.MIN_VALUE;
+        this.lastSortOriginSecY = Integer.MIN_VALUE;
+        this.lastSortOriginSecZ = Integer.MIN_VALUE;
+        this.hasLastCamPos = false;
+        this.dirtySkyBandMask = 0;
         this.lastBatchCount = 0;
         this.lastDataUploads = 0;
     }
@@ -216,6 +270,17 @@ public class VoxelWorldManager {
         int camBlockX = Mth.floor(camX);
         int camBlockY = Mth.floor(camY);
         int camBlockZ = Mth.floor(camZ);
+        double camStepSq = 0.0;
+        if (this.hasLastCamPos) {
+            double cdx = camX - this.lastCamX;
+            double cdy = camY - this.lastCamY;
+            double cdz = camZ - this.lastCamZ;
+            camStepSq = cdx * cdx + cdy * cdy + cdz * cdz;
+        }
+        this.lastCamX = camX;
+        this.lastCamY = camY;
+        this.lastCamZ = camZ;
+        this.hasLastCamPos = true;
 
         // Snap 128^3 window origin to 16-block section boundaries with +/-16 block hysteresis,
         // keeping >=48m margin in all directions and preventing border strafe-thrashing.
@@ -274,25 +339,45 @@ public class VoxelWorldManager {
             return;
         }
 
-        for (int i = 0; i < TOTAL_SLOTS; i++) {
-            int off = this.sortedSlotOffsets[i];
-            int dx = (this.originSecX + (off & 0xF)) - camSecX;
-            int dy = (this.originSecY + ((off >> 4) & 0xF)) - camSecY;
-            int dz = (this.originSecZ + ((off >> 8) & 0xF)) - camSecZ;
-            this.sortedSlotDistSq[i] = dx * dx + dy * dy + dz * dz;
-        }
-        for (int i = 1; i < TOTAL_SLOTS; i++) {
-            int keyDist = this.sortedSlotDistSq[i];
-            int keyOff = this.sortedSlotOffsets[i];
-            int j = i - 1;
-            while (j >= 0 && this.sortedSlotDistSq[j] > keyDist) {
-                this.sortedSlotDistSq[j + 1] = this.sortedSlotDistSq[j];
-                this.sortedSlotOffsets[j + 1] = this.sortedSlotOffsets[j];
-                j--;
+        // S5: Skip the 512-slot insertion sort unless camSec or originSec actually changed.
+        if (camSecX != this.lastSortCamSecX
+                || camSecY != this.lastSortCamSecY
+                || camSecZ != this.lastSortCamSecZ
+                || this.originSecX != this.lastSortOriginSecX
+                || this.originSecY != this.lastSortOriginSecY
+                || this.originSecZ != this.lastSortOriginSecZ) {
+            for (int i = 0; i < TOTAL_SLOTS; i++) {
+                int off = this.sortedSlotOffsets[i];
+                int dx = (this.originSecX + (off & 0xF)) - camSecX;
+                int dy = (this.originSecY + ((off >> 4) & 0xF)) - camSecY;
+                int dz = (this.originSecZ + ((off >> 8) & 0xF)) - camSecZ;
+                this.sortedSlotDistSq[i] = dx * dx + dy * dy + dz * dz;
             }
-            this.sortedSlotDistSq[j + 1] = keyDist;
-            this.sortedSlotOffsets[j + 1] = keyOff;
+            for (int i = 1; i < TOTAL_SLOTS; i++) {
+                int keyDist = this.sortedSlotDistSq[i];
+                int keyOff = this.sortedSlotOffsets[i];
+                int j = i - 1;
+                while (j >= 0 && this.sortedSlotDistSq[j] > keyDist) {
+                    this.sortedSlotDistSq[j + 1] = this.sortedSlotDistSq[j];
+                    this.sortedSlotOffsets[j + 1] = this.sortedSlotOffsets[j];
+                    j--;
+                }
+                this.sortedSlotDistSq[j + 1] = keyDist;
+                this.sortedSlotOffsets[j + 1] = keyOff;
+            }
+            this.lastSortCamSecX = camSecX;
+            this.lastSortCamSecY = camSecY;
+            this.lastSortCamSecZ = camSecZ;
+            this.lastSortOriginSecX = this.originSecX;
+            this.lastSortOriginSecY = this.originSecY;
+            this.lastSortOriginSecZ = this.originSecZ;
         }
+
+        int maxDataUploads = originMoved
+                ? MAX_DATA_UPLOADS_ORIGIN_MOVED
+                : (camStepSq > FAST_MOTION_STEP_SQ
+                    ? MAX_DATA_UPLOADS_FAST_MOTION
+                    : MAX_DATA_UPLOADS_PER_FRAME);
 
         StorageBuffer headerBuf = this.uploadHeaderBuffers[frameIndex];
         StorageBuffer payloadBuf = this.uploadPayloadBuffers[frameIndex];
@@ -334,6 +419,7 @@ public class VoxelWorldManager {
             if (section == null) {
                 if (!sameCoords || this.slotRevision[slot] != REVISION_OUT_OF_WORLD) {
                     writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    clearSectionSkyColumns(sx, sy, sz);
                     setSlotState(slot, sx, sy, sz, REVISION_OUT_OF_WORLD);
                 }
                 continue;
@@ -343,6 +429,7 @@ public class VoxelWorldManager {
             if (vox == null) {
                 if (!sameCoords || this.slotRevision[slot] != REVISION_UNCOMPILED) {
                     writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    clearSectionSkyColumns(sx, sy, sz);
                     setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
                 }
                 continue;
@@ -351,8 +438,9 @@ public class VoxelWorldManager {
             if (!sameCoords || this.slotRevision[slot] != vox.revision) {
                 if (!vox.nonEmpty) {
                     writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                    clearSectionSkyColumns(sx, sy, sz);
                     setSlotState(slot, sx, sy, sz, vox.revision);
-                } else if (dataUploads < MAX_DATA_UPLOADS_PER_FRAME) {
+                } else if (dataUploads < maxDataUploads) {
                     int[] aabbData = vox.aabbData;
                     payloadView.position(payloadIntOffset);
                     payloadView.put(vox.voxelData, 0, VoxelSectionData.VOXELS_PER_SECTION);
@@ -366,12 +454,14 @@ public class VoxelWorldManager {
                         payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION;
                     }
                     writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, headerOffset);
+                    updateSectionSkyColumns(sx, sy, sz, vox.voxelData);
                     setSlotState(slot, sx, sy, sz, vox.revision);
                     dataUploads++;
                 } else {
                     deferredWork = true;
                     if (!sameCoords && batchCount < MAX_BATCH_SECTIONS) {
                         writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                        clearSectionSkyColumns(sx, sy, sz);
                         setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
                     }
                 }
@@ -420,6 +510,85 @@ public class VoxelWorldManager {
             this.postSupermaskReadBatch[0] = this.voxelAlbedoEmit;
             this.postSupermaskReadBatch[1] = this.voxelSupermask;
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.postSupermaskReadBatch);
+
+            if (this.dirtySkyBandMask != 0
+                    && this.skyColumnGpuBuffer != null
+                    && this.skyColumnStagingBuffers != null
+                    && frameIndex < this.skyColumnStagingBuffers.length) {
+                // S5: Coalesce dirty 16-row Z-bands (32 KiB each) into contiguous sub-range copies
+                // instead of unconditionally uploading all 256 KiB when 1 section updates.
+                int mask = this.dirtySkyBandMask;
+                this.dirtySkyBandMask = 0;
+                int runCount = 0;
+                int band = 0;
+                while (band < SKY_COLUMN_BAND_COUNT) {
+                    if ((mask & (1 << band)) == 0) {
+                        band++;
+                        continue;
+                    }
+                    int startBand = band;
+                    while (band < SKY_COLUMN_BAND_COUNT && (mask & (1 << band)) != 0) {
+                        band++;
+                    }
+                    this.skyCopyRunStartBand[runCount] = startBand;
+                    this.skyCopyRunEndBand[runCount] = band - 1;
+                    runCount++;
+                }
+
+                if (runCount > 0) {
+                    IntBuffer colDst = this.skyColumnStagingViews[frameIndex];
+                    long barrierStartBytes = (long) this.skyCopyRunStartBand[0] * SKY_COLUMN_INTS_PER_BAND * Integer.BYTES;
+                    long barrierEndBytes = (long) (this.skyCopyRunEndBand[runCount - 1] + 1) * SKY_COLUMN_INTS_PER_BAND * Integer.BYTES;
+                    long barrierSize = barrierEndBytes - barrierStartBytes;
+
+                    VkBufferMemoryBarrier2.Buffer preCopy = VkBufferMemoryBarrier2.calloc(1, stack);
+                    preCopy.get(0)
+                            .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                            .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                            .dstStageMask(VK_PIPELINE_STAGE_2_COPY_BIT_KHR)
+                            .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .buffer(this.skyColumnGpuBuffer.getId())
+                            .offset(barrierStartBytes)
+                            .size(barrierSize);
+                    VkDependencyInfo depPre = VkDependencyInfo.calloc(stack);
+                    depPre.sType$Default();
+                    depPre.pBufferMemoryBarriers(preCopy);
+                    vkCmdPipelineBarrier2KHR(cmd, depPre);
+
+                    VkBufferCopy.Buffer copyRegions = VkBufferCopy.calloc(runCount, stack);
+                    for (int r = 0; r < runCount; r++) {
+                        int startInt = this.skyCopyRunStartBand[r] * SKY_COLUMN_INTS_PER_BAND;
+                        int intCount = (this.skyCopyRunEndBand[r] - this.skyCopyRunStartBand[r] + 1) * SKY_COLUMN_INTS_PER_BAND;
+                        colDst.clear();
+                        colDst.position(startInt);
+                        colDst.put(this.cpuSkyColumnMask, startInt, intCount);
+                        long offBytes = (long) startInt * Integer.BYTES;
+                        long lenBytes = (long) intCount * Integer.BYTES;
+                        copyRegions.get(r).srcOffset(offBytes).dstOffset(offBytes).size(lenBytes);
+                    }
+                    vkCmdCopyBuffer(cmd, this.skyColumnStagingBuffers[frameIndex].getId(), this.skyColumnGpuBuffer.getId(), copyRegions);
+
+                    VkBufferMemoryBarrier2.Buffer postCopy = VkBufferMemoryBarrier2.calloc(1, stack);
+                    postCopy.get(0)
+                            .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                            .srcStageMask(VK_PIPELINE_STAGE_2_COPY_BIT_KHR)
+                            .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                            .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .buffer(this.skyColumnGpuBuffer.getId())
+                            .offset(barrierStartBytes)
+                            .size(barrierSize);
+                    VkDependencyInfo depPost = VkDependencyInfo.calloc(stack);
+                    depPost.sType$Default();
+                    depPost.pBufferMemoryBarriers(postCopy);
+                    vkCmdPipelineBarrier2KHR(cmd, depPost);
+                }
+            }
             this.initializedLayouts = true;
         }
 
@@ -428,6 +597,8 @@ public class VoxelWorldManager {
     }
 
     private void clearInitialVolumes(VkCommandBuffer cmd) {
+        Arrays.fill(this.cpuSkyColumnMask, 0);
+        this.dirtySkyBandMask = 0;
         try (MemoryStack stack = stackPush()) {
             VkImageMemoryBarrier2.Buffer preBarriers = VkImageMemoryBarrier2.calloc(3, stack);
             fillTransferDstBarrier(preBarriers.get(0), this.voxelOccupancy);
@@ -437,6 +608,21 @@ public class VoxelWorldManager {
             VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
             depInfo.sType$Default();
             depInfo.pImageMemoryBarriers(preBarriers);
+            if (this.skyColumnGpuBuffer != null) {
+                VkBufferMemoryBarrier2.Buffer preBuf = VkBufferMemoryBarrier2.calloc(1, stack);
+                preBuf.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.skyColumnGpuBuffer.getId())
+                        .offset(0L)
+                        .size(SKY_COLUMN_BYTES);
+                depInfo.pBufferMemoryBarriers(preBuf);
+            }
             vkCmdPipelineBarrier2KHR(cmd, depInfo);
 
             VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack);
@@ -454,6 +640,9 @@ public class VoxelWorldManager {
             VkClearColorValue clearFloat = VkClearColorValue.calloc(stack);
             clearFloat.float32().put(0, 0.0f).put(1, 0.0f).put(2, 0.0f).put(3, 0.0f);
             vkCmdClearColorImage(cmd, this.voxelAlbedoEmit.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearFloat, range);
+            if (this.skyColumnGpuBuffer != null) {
+                vkCmdFillBuffer(cmd, this.skyColumnGpuBuffer.getId(), 0L, SKY_COLUMN_BYTES, 0);
+            }
 
             VkImageMemoryBarrier2.Buffer postBarriers = VkImageMemoryBarrier2.calloc(3, stack);
             fillTransferDstToShaderReadBarrier(postBarriers.get(0), this.voxelOccupancy);
@@ -461,6 +650,23 @@ public class VoxelWorldManager {
             fillTransferDstToShaderReadBarrier(postBarriers.get(2), this.voxelSupermask);
 
             depInfo.pImageMemoryBarriers(postBarriers);
+            if (this.skyColumnGpuBuffer != null) {
+                VkBufferMemoryBarrier2.Buffer postBuf = VkBufferMemoryBarrier2.calloc(1, stack);
+                postBuf.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_CLEAR_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.skyColumnGpuBuffer.getId())
+                        .offset(0L)
+                        .size(SKY_COLUMN_BYTES);
+                depInfo.pBufferMemoryBarriers(postBuf);
+            } else {
+                depInfo.pBufferMemoryBarriers(null);
+            }
             vkCmdPipelineBarrier2KHR(cmd, depInfo);
 
             this.initializedLayouts = true;
@@ -548,6 +754,15 @@ public class VoxelWorldManager {
             this.uploadPayloadBuffers = null;
         }
         this.uploadPayloadViews = null;
+        if (this.skyColumnStagingBuffers != null) {
+            for (StorageBuffer buf : this.skyColumnStagingBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.skyColumnStagingBuffers = null;
+        }
+        this.skyColumnStagingViews = null;
     }
 
     public void cleanUp() {
@@ -560,6 +775,11 @@ public class VoxelWorldManager {
             this.supermaskPipeline = null;
         }
         freeStagingBuffers();
+        if (this.skyColumnGpuBuffer != null) {
+            this.skyColumnGpuBuffer.scheduleFree();
+            this.skyColumnGpuBuffer = null;
+        }
+        Arrays.fill(this.cpuSkyColumnMask, 0);
         if (this.voxelOccupancy != null) {
             this.voxelOccupancy.free();
             this.voxelOccupancy = null;
@@ -581,8 +801,150 @@ public class VoxelWorldManager {
         this.lastGridHalfWidth = -1;
         this.lastCamSecX = Integer.MIN_VALUE;
         this.lastCamSecZ = Integer.MIN_VALUE;
+        this.lastSortCamSecX = Integer.MIN_VALUE;
+        this.lastSortCamSecY = Integer.MIN_VALUE;
+        this.lastSortCamSecZ = Integer.MIN_VALUE;
+        this.lastSortOriginSecX = Integer.MIN_VALUE;
+        this.lastSortOriginSecY = Integer.MIN_VALUE;
+        this.lastSortOriginSecZ = Integer.MIN_VALUE;
+        this.hasLastCamPos = false;
+        this.dirtySkyBandMask = 0;
         this.lastBatchCount = 0;
         this.lastDataUploads = 0;
+    }
+
+    private void clearSectionSkyColumns(int sx, int sy, int sz) {
+        int txBase = (sx & 7) << 4;
+        int tzBase = (sz & 7) << 4;
+        int wordIdx = (sy & 7) >> 1;
+        int clearMask = ~(0xFFFF << ((sy & 1) << 4));
+        boolean changed = false;
+        for (int lz = 0; lz < 16; lz++) {
+            int rowBase = ((tzBase + lz) << 7) + txBase;
+            for (int lx = 0; lx < 16; lx++) {
+                int idx = ((rowBase + lx) << 2) | wordIdx;
+                int prev = this.cpuSkyColumnMask[idx];
+                int next = prev & clearMask;
+                if (next != prev) {
+                    this.cpuSkyColumnMask[idx] = next;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            this.dirtySkyBandMask |= (1 << (sz & 7));
+        }
+    }
+
+    private void updateSectionSkyColumns(int sx, int sy, int sz, int[] voxelData) {
+        if (voxelData == null) {
+            clearSectionSkyColumns(sx, sy, sz);
+            return;
+        }
+        int txBase = (sx & 7) << 4;
+        int tzBase = (sz & 7) << 4;
+        int wordIdx = (sy & 7) >> 1;
+        int bitShift = (sy & 1) << 4;
+        int clearMask = ~(0xFFFF << bitShift);
+        boolean changed = false;
+        for (int lz = 0; lz < 16; lz++) {
+            int rowBase = ((tzBase + lz) << 7) + txBase;
+            int zOff = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int bits16 = 0;
+                int colOff = zOff | lx;
+                for (int ly = 0; ly < 16; ly++) {
+                    int packed = voxelData[(ly << 8) | colOff];
+                    if (packed != 0 && ((SOLID_CEILING_VTYPE_MASK & (1 << (packed >>> 28))) != 0)) {
+                        bits16 |= (1 << ly);
+                    }
+                }
+                int idx = ((rowBase + lx) << 2) | wordIdx;
+                int prev = this.cpuSkyColumnMask[idx];
+                int next = (prev & clearMask) | (bits16 << bitShift);
+                if (next != prev) {
+                    this.cpuSkyColumnMask[idx] = next;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            this.dirtySkyBandMask |= (1 << (sz & 7));
+        }
+    }
+
+    private static int wordBitMask(int a, int b, int wBase) {
+        if (b < wBase || a > wBase + 31) {
+            return 0;
+        }
+        int lo = Math.max(a, wBase) - wBase;
+        int hi = Math.min(b, wBase + 31) - wBase;
+        int n = hi - lo + 1;
+        int m = (n >= 32) ? -1 : ((1 << n) - 1);
+        return m << lo;
+    }
+
+    private static int countBitsInRange128(int w0, int w1, int w2, int w3, int startBit, int count) {
+        int endExcl = startBit + count;
+        int b0 = Math.min(endExcl, 128) - 1;
+        int m0 = wordBitMask(startBit, b0, 0);
+        int m1 = wordBitMask(startBit, b0, 32);
+        int m2 = wordBitMask(startBit, b0, 64);
+        int m3 = wordBitMask(startBit, b0, 96);
+        if (endExcl > 128) {
+            int b1 = endExcl - 129;
+            m0 |= wordBitMask(0, b1, 0);
+            m1 |= wordBitMask(0, b1, 32);
+            m2 |= wordBitMask(0, b1, 64);
+            m3 |= wordBitMask(0, b1, 96);
+        }
+        return Integer.bitCount(w0 & m0)
+                + Integer.bitCount(w1 & m1)
+                + Integer.bitCount(w2 & m2)
+                + Integer.bitCount(w3 & m3);
+    }
+
+    /**
+     * Evaluates frame-constant camera-origin sky-open (bit 9) and solid overburden &gt;= 6 (bit 10)
+     * flags directly from the CPU sky-column bitfield in O(1), eliminating per-workgroup GPU stalls.
+     */
+    public int evaluateCameraSkyColumnFlags(double camX, double camY, double camZ) {
+        if (camY >= 320.0 || !this.hasPrevOrigin) {
+            return FLAG_CAM_AIR_SKY_OPEN;
+        }
+        int wx = Mth.floor(camX);
+        int wy0 = Mth.floor(camY);
+        int wz = Mth.floor(camZ);
+        int vx = wx - getOriginBlockX();
+        int vy0 = wy0 - getOriginBlockY();
+        int vz = wz - getOriginBlockZ();
+        if (vx < 0 || vx >= VOLUME_DIM || vy0 < 0 || vy0 >= VOLUME_DIM || vz < 0 || vz >= VOLUME_DIM) {
+            return FLAG_CAM_AIR_SKY_OPEN;
+        }
+        int maxDy = Math.min(56, (VOLUME_DIM - 1) - vy0);
+        if (maxDy <= 0) {
+            return FLAG_CAM_AIR_SKY_OPEN;
+        }
+        int tx = wx & 127;
+        int tz = wz & 127;
+        int tyStart = (wy0 + 1) & 127;
+        int baseIdx = ((tz << 7) | tx) << 2;
+        int solidCount = countBitsInRange128(
+                this.cpuSkyColumnMask[baseIdx],
+                this.cpuSkyColumnMask[baseIdx + 1],
+                this.cpuSkyColumnMask[baseIdx + 2],
+                this.cpuSkyColumnMask[baseIdx + 3],
+                tyStart,
+                maxDy
+        );
+        if (solidCount == 0) {
+            return FLAG_CAM_AIR_SKY_OPEN;
+        }
+        return (solidCount >= 6) ? FLAG_CAM_OVERBURDEN_GE6 : 0;
+    }
+
+    public StorageBuffer getSkyColumnBuffer() {
+        return this.skyColumnGpuBuffer;
     }
 
     public VulkanImage getVoxelOccupancy() {

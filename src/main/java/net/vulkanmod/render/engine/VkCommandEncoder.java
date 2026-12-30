@@ -93,6 +93,69 @@ public class VkCommandEncoder implements CommandEncoder {
     private final VkRenderPass[] renderPassPool = new VkRenderPass[RENDER_PASS_POOL_SIZE];
     private int renderPassPoolSize;
 
+    private static final class PendingReadback {
+        final long fence;
+        final Runnable callback;
+
+        PendingReadback(long fence, Runnable callback) {
+            this.fence = fence;
+            this.callback = callback;
+        }
+    }
+
+    private static final ArrayDeque<PendingReadback> PENDING_READBACKS = new ArrayDeque<>(4);
+
+    /**
+     * Non-blocking poll called once per frame on the render thread: completes any submitted
+     * off-frame texture-to-buffer readbacks whose fence has signaled and runs callbacks in FIFO
+     * order. Command buffer recycling is owned by {@link Synchronization#scheduleCbReset()} so
+     * {@code cb} and its binary semaphore are only reset after the frame that waited on it finishes.
+     */
+    public static void pollPendingReadbacks() {
+        if (PENDING_READBACKS.isEmpty()) {
+            return;
+        }
+        VkDevice vkDev = DeviceManager.vkDevice;
+        if (vkDev == null) {
+            return;
+        }
+        while (!PENDING_READBACKS.isEmpty()) {
+            PendingReadback head = PENDING_READBACKS.peekFirst();
+            int status = vkGetFenceStatus(vkDev, head.fence);
+            if (status == VK_NOT_READY) {
+                break;
+            }
+            PENDING_READBACKS.pollFirst();
+            if (status == VK_ERROR_DEVICE_LOST) {
+                Vulkan.handleDeviceLost("VkCommandEncoder.pollPendingReadbacks.vkGetFenceStatus", status);
+            }
+            if (head.callback != null) {
+                head.callback.run();
+            }
+        }
+    }
+
+    /**
+     * Synchronously drains all pending readbacks (called after {@link Vulkan#waitIdle()} during
+     * swapchain recreation or shutdown so no callback outlives the swapchain/device).
+     */
+    public static void drainPendingReadbacks() {
+        if (PENDING_READBACKS.isEmpty()) {
+            return;
+        }
+        VkDevice vkDev = DeviceManager.vkDevice;
+        while (!PENDING_READBACKS.isEmpty()) {
+            PendingReadback head = PENDING_READBACKS.pollFirst();
+            if (vkDev != null) {
+                int waitRes = vkWaitForFences(vkDev, head.fence, true, VUtil.UINT64_MAX);
+                Vulkan.checkFenceResult(waitRes, "VkCommandEncoder.drainPendingReadbacks.vkWaitForFences");
+            }
+            if (head.callback != null) {
+                head.callback.run();
+            }
+        }
+    }
+
     private int framebufferId = VkGlFramebuffer.genFramebufferId();
 
     protected VkCommandEncoder(VkGpuDevice glDevice) {
@@ -684,30 +747,123 @@ public class VkCommandEncoder implements CommandEncoder {
             } else if (gpuBuffer.isClosed()) {
                 throw new IllegalStateException("Destination buffer is closed");
             } else {
-                try (MemoryStack stack = MemoryStack.stackPush()) {
-                    CommandPool.CommandBuffer commandBuffer = DeviceManager.getGraphicsQueue().beginCommands();
-                    VkCommandBuffer vkCommandBuffer = commandBuffer.getHandle();
-                    VulkanImage image = vkGpuTexture.getVulkanImage();
-                    Buffer buffer = vkGpuBuffer.getBuffer();
+                VulkanImage image = vkGpuTexture.getVulkanImage();
+                Buffer buffer = vkGpuBuffer.getBuffer();
+                long copyBytes = (long) width * (long) height * (long) image.formatSize;
 
-                    int prevLayout = image.getCurrentLayout();
-                    image.transitionImageLayout(stack, vkCommandBuffer, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-                    ImageUtil.copyImageToBuffer(stack, vkCommandBuffer, buffer.getId(), image.getId(), mipLevel, width, height, xOffset, yOffset, dstOffset, width, height);
-
-                    if (prevLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
-                        image.transitionImageLayout(stack, vkCommandBuffer, prevLayout);
+                if (Renderer.isRecording()) {
+                    VkCommandBuffer cmd = Renderer.getCommandBuffer();
+                    Renderer.getInstance().endRenderPass(cmd);
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        recordCopyTextureToBufferSync2(stack, cmd, image, buffer, mipLevel, xOffset, yOffset, width, height, dstOffset, copyBytes);
                     }
+                    if (runnable != null) {
+                        MemoryManager.getInstance().addFrameOp(runnable);
+                    }
+                } else {
+                    try (MemoryStack stack = MemoryStack.stackPush()) {
+                        CommandPool.CommandBuffer commandBuffer = DeviceManager.getGraphicsQueue().beginCommands();
+                        VkCommandBuffer vkCommandBuffer = commandBuffer.getHandle();
 
-                    long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
-                    int waitRes = vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
-                    Vulkan.checkFenceResult(waitRes, "VkCommandEncoder.copyTextureToBuffer.vkWaitForFences");
+                        recordCopyTextureToBufferSync2(stack, vkCommandBuffer, image, buffer, mipLevel, xOffset, yOffset, width, height, dstOffset, copyBytes);
+
+                        // Signal both the command buffer's binary semaphore (registered with
+                        // Synchronization.addCommandBuffer(..., true) so the exact frame that
+                        // consumes the semaphore via submitFrame()/flushCmds() owns cb.reset()
+                        // after its fence completes) and its fence (polled non-blockingly via
+                        // pollPendingReadbacks() to fire the host callback immediately).
+                        long fence = commandBuffer.submitCommands(stack, DeviceManager.getGraphicsQueue().vkQueue(), true);
+                        Synchronization.INSTANCE.addCommandBuffer(commandBuffer, true);
+                        PENDING_READBACKS.addLast(new PendingReadback(fence, runnable));
+                    }
                 }
-
-                MemoryManager.getInstance().addFrameOp(runnable);
             }
         } else {
             throw new IllegalArgumentException("Invalid mipLevel " + mipLevel + ", must be >= 0 and < " + gpuTexture.getMipLevels());
         }
+    }
+
+    private static void recordCopyTextureToBufferSync2(
+            MemoryStack stack,
+            VkCommandBuffer cmd,
+            VulkanImage image,
+            Buffer buffer,
+            int mipLevel,
+            int xOffset,
+            int yOffset,
+            int width,
+            int height,
+            long dstOffset,
+            long copyBytes
+    ) {
+        int prevLayout = image.getCurrentLayout();
+        long preSrcStage;
+        long preSrcAccess;
+        if (prevLayout == KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+            preSrcStage = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR
+                    | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
+            preSrcAccess = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+                    | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+                    | VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
+        } else {
+            preSrcStage = VulkanImage.srcStageForLayout(prevLayout);
+            preSrcAccess = VulkanImage.srcAccessForLayout(prevLayout);
+        }
+
+        image.transitionLayout2(
+                stack, cmd,
+                preSrcStage, preSrcAccess,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                prevLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+        );
+
+        ImageUtil.copyImageToBuffer(
+                stack, cmd, buffer.getId(), image.getId(),
+                mipLevel, width, height, xOffset, yOffset, dstOffset, width, height
+        );
+
+        VkBufferMemoryBarrier2KHR.Buffer bufBarrier = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+        bufBarrier.get(0)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_HOST_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_HOST_READ_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(buffer.getId())
+                .offset(dstOffset)
+                .size(copyBytes > 0L ? copyBytes : VK_WHOLE_SIZE);
+
+        VkImageMemoryBarrier2KHR.Buffer imgBarrier = null;
+        if (prevLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+            long postDstStage;
+            long postDstAccess;
+            if (prevLayout == KHRSwapchain.VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {
+                postDstStage = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT_KHR;
+                postDstAccess = 0L;
+            } else {
+                postDstStage = dstStageForRestoredLayout(prevLayout);
+                postDstAccess = dstAccessForRestoredLayout(prevLayout);
+            }
+            imgBarrier = VkImageMemoryBarrier2KHR.calloc(1, stack);
+            VulkanImage.fillBarrier2(
+                    imgBarrier.get(0), image,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR,
+                    postDstStage, postDstAccess,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prevLayout
+            );
+            image.setCurrentLayout(prevLayout);
+        }
+
+        VkDependencyInfoKHR postDep = VkDependencyInfoKHR.calloc(stack)
+                .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                .pBufferMemoryBarriers(bufBarrier);
+        if (imgBarrier != null) {
+            postDep.pImageMemoryBarriers(imgBarrier);
+        }
+        vkCmdPipelineBarrier2KHR(cmd, postDep);
     }
 
     @Override

@@ -22,8 +22,6 @@ import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import org.lwjgl.vulkan.VkExtent2D;
 
-import java.util.Locale;
-
 /**
  * Throttled telemetry view-model for {@link PerfHudOverlay}.
  *
@@ -47,6 +45,7 @@ public final class MetricsSnapshot {
 
     public static final String[] CPU_SHORT_LABELS = {
             "Fence",
+            "Pacing",
             "Acquire",
             "Uploads",
             "Tick/Cull",
@@ -116,6 +115,7 @@ public final class MetricsSnapshot {
     public int voxelBatch;
     public int voxelUploads;
     public int shadowRes;
+    public boolean shadowFarActive;
     public float adaptedExposure;
     public float avgLum;
     public String chunkStatsSummary = "";
@@ -162,6 +162,7 @@ public final class MetricsSnapshot {
     private long lastRefreshNs = 0L;
     private PerfHudMode lastMode = null;
     private boolean lastHybridEnabled = false;
+    private final StringBuilder fmtBuf = new StringBuilder(128);
 
     public MetricsSnapshot() {
         for (int i = 0; i < PASS_COUNT; i++) {
@@ -303,7 +304,10 @@ public final class MetricsSnapshot {
             }
 
             ShadowMap sm = hwr.getShadowMap();
-            this.shadowRes = (sm != null) ? sm.getResolution() : HybridConfig.SHADOW_RESOLUTION;
+            this.shadowFarActive = (sm != null && sm.hasFarCascade());
+            this.shadowRes = HybridConfig.skipNearShadowMap()
+                    ? 0
+                    : ((sm != null) ? sm.getResolution() : HybridConfig.SHADOW_RESOLUTION);
 
             PostProcessManager ppm = hwr.getPostProcessManager();
             if (ppm != null) {
@@ -331,6 +335,7 @@ public final class MetricsSnapshot {
             this.voxelBatch = 0;
             this.voxelUploads = 0;
             this.shadowRes = 0;
+            this.shadowFarActive = false;
             this.adaptedExposure = 0.0f;
             this.avgLum = 0.0f;
         }
@@ -491,9 +496,9 @@ public final class MetricsSnapshot {
                 this.maxActivePassMs = e.avgMs;
             }
             this.passLabels[i] = e.label;
-            this.passMsTexts[i] = String.format(Locale.ROOT, "%.2fms", e.avgMs);
+            this.passMsTexts[i] = formatFixed2Ms(e.avgMs);
             this.passShortMsTexts[i] = formatMsCompact(e.avgMs);
-            this.passPctTexts[i] = String.format(Locale.ROOT, "%2.0f%%", e.pctOfTotal);
+            this.passPctTexts[i] = formatPct2(e.pctOfTotal);
 
             if (!e.nested && stdCount < maxStd) {
                 this.standardTopPassIndices[stdCount++] = i;
@@ -510,6 +515,7 @@ public final class MetricsSnapshot {
 
     private void rebuildFormattedStrings() {
         FrameMetricsRing.SummaryStats s = this.summary;
+        StringBuilder sb = this.fmtBuf;
 
         // Status accent & FPS color
         if (s.sampleCount == 0 || s.avgFps <= 0.0f) {
@@ -534,13 +540,21 @@ public final class MetricsSnapshot {
             int low1 = Math.round(s.onePercentLowFps);
             int low01 = Math.round(s.pointOnePercentLowFps);
 
-            this.fpsMainText = roundedFps + " FPS";
-            this.compactSubText = String.format(Locale.ROOT, "%.1fms  1%%:%d", s.avgFrameMs, low1);
-            this.fpsSubText = String.format(
-                    Locale.ROOT,
-                    "%.1fms \u00B1%.1f  1%%:%d  0.1%%:%d",
-                    s.avgFrameMs, s.jitterSigmaMs, low1, low01
-            );
+            sb.setLength(0);
+            sb.append(roundedFps).append(" FPS");
+            this.fpsMainText = sb.toString();
+
+            sb.setLength(0);
+            appendFixed1(sb, s.avgFrameMs);
+            sb.append("ms  1%:").append(low1);
+            this.compactSubText = sb.toString();
+
+            sb.setLength(0);
+            appendFixed1(sb, s.avgFrameMs);
+            sb.append("ms \u00B1");
+            appendFixed1(sb, s.jitterSigmaMs);
+            sb.append("  1%:").append(low1).append("  0.1%:").append(low01);
+            this.fpsSubText = sb.toString();
         }
 
         // Bottleneck badge
@@ -568,50 +582,57 @@ public final class MetricsSnapshot {
             this.modeBadge = "[PT]";
             this.modeBadgeColor = COLOR_CYAN;
             String shortUp = shortenUpscalerInfo(this.upscalerInfo);
+            sb.setLength(0);
             if (this.renderWidth > 0 && this.displayWidth > 0) {
                 if (this.renderWidth != this.displayWidth || this.renderHeight != this.displayHeight) {
-                    this.headerDetailText = String.format(
-                            Locale.ROOT,
-                            "%dx%d->%dx%d  %s  RT:%s",
-                            this.renderWidth, this.renderHeight,
-                            this.displayWidth, this.displayHeight,
-                            shortUp, this.rtModeLabel
-                    );
+                    sb.append(this.renderWidth).append('x').append(this.renderHeight)
+                            .append("->").append(this.displayWidth).append('x').append(this.displayHeight)
+                            .append("  ").append(shortUp).append("  RT:").append(this.rtModeLabel);
                 } else {
-                    this.headerDetailText = String.format(
-                            Locale.ROOT,
-                            "%dx%d  %s  RT:%s",
-                            this.displayWidth, this.displayHeight,
-                            shortUp, this.rtModeLabel
-                    );
+                    sb.append(this.displayWidth).append('x').append(this.displayHeight)
+                            .append("  ").append(shortUp).append("  RT:").append(this.rtModeLabel);
                 }
             } else {
-                this.headerDetailText = shortUp + "  RT:" + this.rtModeLabel;
+                sb.append(shortUp).append("  RT:").append(this.rtModeLabel);
             }
+            this.headerDetailText = sb.toString();
         } else {
             this.modeBadge = "[RASTER]";
             this.modeBadgeColor = COLOR_SLATE;
             if (this.displayWidth > 0 && this.displayHeight > 0) {
-                this.headerDetailText = String.format(
-                        Locale.ROOT,
-                        "%dx%d  Native%s",
-                        this.displayWidth, this.displayHeight,
-                        this.vsyncEnabled ? "  VSync" : ""
-                );
+                sb.setLength(0);
+                sb.append(this.displayWidth).append('x').append(this.displayHeight).append("  Native");
+                if (this.vsyncEnabled) {
+                    sb.append("  VSync");
+                }
+                this.headerDetailText = sb.toString();
             } else {
                 this.headerDetailText = this.vsyncEnabled ? "Native  VSync" : "Native";
             }
         }
 
         // Graph scale label
-        this.graphMaxLabel = String.format(Locale.ROOT, "%.1fms", s.yAxisMaxMs);
+        sb.setLength(0);
+        appendFixed1(sb, s.yAxisMaxMs);
+        sb.append("ms");
+        this.graphMaxLabel = sb.toString();
 
         // GPU total & overlap note
         if (this.gpuProfilerSupported && s.gpuSampleCount > 0) {
-            this.gpuTotalLabel = String.format(Locale.ROOT, "GPU %.2fms", s.avgGpuMs);
+            sb.setLength(0);
+            sb.append("GPU ");
+            appendFixed2(sb, s.avgGpuMs);
+            sb.append("ms");
+            this.gpuTotalLabel = sb.toString();
             if (this.gpuPassSumMs > s.avgGpuMs * 1.03f && s.avgGpuMs > 0.1f) {
                 float ratio = this.gpuPassSumMs / s.avgGpuMs;
-                this.gpuOverlapNote = String.format(Locale.ROOT, "(sum %.1fms / %.2fx)", this.gpuPassSumMs, ratio);
+                sb.setLength(0);
+                sb.append("(sum ");
+                appendFixed1(sb, this.gpuPassSumMs);
+                sb.append("ms / ");
+                appendFixed2(sb, ratio);
+                sb.append("x)");
+                this.gpuOverlapNote = sb.toString();
             } else {
                 this.gpuOverlapNote = "";
             }
@@ -621,8 +642,14 @@ public final class MetricsSnapshot {
         }
 
         // CPU summary label (for Detailed CPU section header)
-        float waitMs = s.avgFenceWaitMs + s.avgAcquireMs;
-        this.cpuSummaryLabel = String.format(Locale.ROOT, "Act %.1fms  Wait %.1fms", s.avgCpuActiveMs, waitMs);
+        float waitMs = s.avgFenceWaitMs + s.avgPacingMs + s.avgAcquireMs;
+        sb.setLength(0);
+        sb.append("Act ");
+        appendFixed1(sb, s.avgCpuActiveMs);
+        sb.append("ms  Wait ");
+        appendFixed1(sb, waitMs);
+        sb.append("ms");
+        this.cpuSummaryLabel = sb.toString();
 
         // VRAM formatting & bar color
         int vramBudget = (this.vram.budgetMB > 0) ? this.vram.budgetMB : this.vram.heapTotalMB;
@@ -631,12 +658,31 @@ public final class MetricsSnapshot {
             float usedGb = this.vram.usageMB / 1024.0f;
             float budgetGb = vramBudget / 1024.0f;
             this.vramFraction = Math.max(0.0f, Math.min(1.0f, (float) this.vram.usageMB / vramBudget));
-            this.vramLineText = String.format(Locale.ROOT, "VRAM %.1f/%.1f GB (%s)", usedGb, budgetGb, vramTag);
-            this.vramShortText = String.format(Locale.ROOT, "VRAM %.1f/%.1fG (%s)", usedGb, budgetGb, vramTag);
+
+            sb.setLength(0);
+            sb.append("VRAM ");
+            appendFixed1(sb, usedGb);
+            sb.append('/');
+            appendFixed1(sb, budgetGb);
+            sb.append(" GB (").append(vramTag).append(')');
+            this.vramLineText = sb.toString();
+
+            sb.setLength(0);
+            sb.append("VRAM ");
+            appendFixed1(sb, usedGb);
+            sb.append('/');
+            appendFixed1(sb, budgetGb);
+            sb.append("G (").append(vramTag).append(')');
+            this.vramShortText = sb.toString();
         } else {
             this.vramFraction = 0.0f;
-            this.vramLineText = String.format(Locale.ROOT, "VRAM %d MB (%s)", this.vram.usageMB, vramTag);
-            this.vramShortText = String.format(Locale.ROOT, "VRAM %dM (%s)", this.vram.usageMB, vramTag);
+            sb.setLength(0);
+            sb.append("VRAM ").append(this.vram.usageMB).append(" MB (").append(vramTag).append(')');
+            this.vramLineText = sb.toString();
+
+            sb.setLength(0);
+            sb.append("VRAM ").append(this.vram.usageMB).append("M (").append(vramTag).append(')');
+            this.vramShortText = sb.toString();
         }
         if (this.vramFraction > 0.92f) {
             this.vramBarColor = COLOR_BAD;
@@ -651,7 +697,13 @@ public final class MetricsSnapshot {
             float usedGb = this.heapUsedMB / 1024.0f;
             float maxGb = this.heapMaxMB / 1024.0f;
             this.heapFraction = Math.max(0.0f, Math.min(1.0f, (float) this.heapUsedMB / this.heapMaxMB));
-            this.heapLineText = String.format(Locale.ROOT, "Heap %.1f/%.1f GB", usedGb, maxGb);
+            sb.setLength(0);
+            sb.append("Heap ");
+            appendFixed1(sb, usedGb);
+            sb.append('/');
+            appendFixed1(sb, maxGb);
+            sb.append(" GB");
+            this.heapLineText = sb.toString();
         } else {
             this.heapFraction = 0.0f;
             this.heapLineText = "Heap --";
@@ -665,22 +717,24 @@ public final class MetricsSnapshot {
         }
 
         // Compact bottom strip
-        String vramCompact = (vramBudget > 0)
-                ? String.format(Locale.ROOT, "%.1f/%.1fG", this.vram.usageMB / 1024.0f, vramBudget / 1024.0f)
-                : (this.vram.usageMB + "M");
+        sb.setLength(0);
         if (this.gpuProfilerSupported && s.gpuSampleCount > 0) {
-            this.compactBottomText = String.format(
-                    Locale.ROOT,
-                    "GPU %.1fms | CPU %.1fms | VRAM %s",
-                    s.avgGpuMs, s.avgCpuActiveMs, vramCompact
-            );
-        } else {
-            this.compactBottomText = String.format(
-                    Locale.ROOT,
-                    "CPU %.1fms | VRAM %s",
-                    s.avgCpuActiveMs, vramCompact
-            );
+            sb.append("GPU ");
+            appendFixed1(sb, s.avgGpuMs);
+            sb.append("ms | ");
         }
+        sb.append("CPU ");
+        appendFixed1(sb, s.avgCpuActiveMs);
+        sb.append("ms | VRAM ");
+        if (vramBudget > 0) {
+            appendFixed1(sb, this.vram.usageMB / 1024.0f);
+            sb.append('/');
+            appendFixed1(sb, vramBudget / 1024.0f);
+            sb.append('G');
+        } else {
+            sb.append(this.vram.usageMB).append('M');
+        }
+        this.compactBottomText = sb.toString();
 
         // Histogram bucket labels + percentages
         int totalSamples = s.sampleCount;
@@ -688,57 +742,71 @@ public final class MetricsSnapshot {
             int pct = (totalSamples > 0)
                     ? Math.round((s.histogramBuckets[b] * 100.0f) / totalSamples)
                     : 0;
-            this.histBucketTexts[b] = HIST_BUCKET_LABELS[b] + " " + pct + "%";
+            sb.setLength(0);
+            sb.append(HIST_BUCKET_LABELS[b]).append(' ').append(pct).append('%');
+            this.histBucketTexts[b] = sb.toString();
         }
 
         // Scene & Engine lines
         String builders = this.builderStatsSummary.isEmpty() ? "--" : this.builderStatsSummary;
         if (this.hybridEnabled) {
-            this.sceneLine1 = String.format(
-                    Locale.ROOT,
-                    "Sec %d  BLAS %d TLAS %d  Lgt %d  Cld %s",
-                    this.visibleSections, this.activeBlas, this.tlasInstances,
-                    this.activeLights, this.cloudQualityLabel
-            );
-            this.sceneLine2 = String.format(
-                    Locale.ROOT,
-                    "Sec %d  BLAS %d TLAS %d  Lgt %d  Shd %d  Cld %s",
-                    this.visibleSections, this.activeBlas, this.tlasInstances,
-                    this.activeLights, this.shadowRes, this.cloudQualityLabel
-            );
-            this.engineLine1 = String.format(
-                    Locale.ROOT,
-                    "VB %d/%d IB %d/%d Frag %dM (%dA) | %s",
-                    this.chunkMem.vbUsedMB, this.chunkMem.vbSizeMB,
-                    this.chunkMem.ibUsedMB, this.chunkMem.ibSizeMB,
-                    this.chunkMem.fragMB, this.chunkMem.allocatedAreas,
-                    builders
-            );
-            this.engineLine2 = String.format(
-                    Locale.ROOT,
-                    "Dyn %d Cap %d OBB %d Fwd %d | Vox %d/%d | Exp %.2f L %.2f",
-                    this.dynamicLights, this.dynamicCapsules, this.entityObbs, this.forwardDraws,
-                    this.voxelBatch, this.voxelUploads,
-                    this.adaptedExposure, this.avgLum
-            );
+            sb.setLength(0);
+            sb.append("Sec ").append(this.visibleSections)
+                    .append("  BLAS ").append(this.activeBlas)
+                    .append(" TLAS ").append(this.tlasInstances)
+                    .append("  Lgt ").append(this.activeLights)
+                    .append("  Cld ").append(this.cloudQualityLabel);
+            this.sceneLine1 = sb.toString();
+
+            sb.setLength(0);
+            sb.append("Sec ").append(this.visibleSections)
+                    .append("  BLAS ").append(this.activeBlas)
+                    .append(" TLAS ").append(this.tlasInstances)
+                    .append("  Lgt ").append(this.activeLights)
+                    .append("  Shd ");
+            if (this.shadowRes > 0) {
+                sb.append(this.shadowRes);
+            } else if (this.shadowFarActive) {
+                sb.append("FAR");
+            } else {
+                sb.append("OFF");
+            }
+            sb.append("  Cld ").append(this.cloudQualityLabel);
+            this.sceneLine2 = sb.toString();
+
+            sb.setLength(0);
+            sb.append("VB ").append(this.chunkMem.vbUsedMB).append('/').append(this.chunkMem.vbSizeMB)
+                    .append(" IB ").append(this.chunkMem.ibUsedMB).append('/').append(this.chunkMem.ibSizeMB)
+                    .append(" Frag ").append(this.chunkMem.fragMB).append("M (")
+                    .append(this.chunkMem.allocatedAreas).append("A) | ").append(builders);
+            this.engineLine1 = sb.toString();
+
+            sb.setLength(0);
+            sb.append("Dyn ").append(this.dynamicLights)
+                    .append(" Cap ").append(this.dynamicCapsules)
+                    .append(" OBB ").append(this.entityObbs)
+                    .append(" Fwd ").append(this.forwardDraws)
+                    .append(" | Vox ").append(this.voxelBatch).append('/').append(this.voxelUploads)
+                    .append(" | Exp ");
+            appendFixed2(sb, this.adaptedExposure);
+            sb.append(" L ");
+            appendFixed2(sb, this.avgLum);
+            this.engineLine2 = sb.toString();
         } else {
-            this.sceneLine1 = String.format(
-                    Locale.ROOT,
-                    "Sec %d  VB %d/%dM IB %d/%dM  %s",
-                    this.visibleSections,
-                    this.chunkMem.vbUsedMB, this.chunkMem.vbSizeMB,
-                    this.chunkMem.ibUsedMB, this.chunkMem.ibSizeMB,
-                    builders
-            );
+            sb.setLength(0);
+            sb.append("Sec ").append(this.visibleSections)
+                    .append("  VB ").append(this.chunkMem.vbUsedMB).append('/').append(this.chunkMem.vbSizeMB)
+                    .append("M IB ").append(this.chunkMem.ibUsedMB).append('/').append(this.chunkMem.ibSizeMB)
+                    .append("M  ").append(builders);
+            this.sceneLine1 = sb.toString();
             this.sceneLine2 = this.sceneLine1;
-            this.engineLine1 = String.format(
-                    Locale.ROOT,
-                    "VB %d/%d IB %d/%d Frag %dM (%dA) | %s",
-                    this.chunkMem.vbUsedMB, this.chunkMem.vbSizeMB,
-                    this.chunkMem.ibUsedMB, this.chunkMem.ibSizeMB,
-                    this.chunkMem.fragMB, this.chunkMem.allocatedAreas,
-                    builders
-            );
+
+            sb.setLength(0);
+            sb.append("VB ").append(this.chunkMem.vbUsedMB).append('/').append(this.chunkMem.vbSizeMB)
+                    .append(" IB ").append(this.chunkMem.ibUsedMB).append('/').append(this.chunkMem.ibSizeMB)
+                    .append(" Frag ").append(this.chunkMem.fragMB).append("M (")
+                    .append(this.chunkMem.allocatedAreas).append("A) | ").append(builders);
+            this.engineLine1 = sb.toString();
             this.engineLine2 = "";
         }
 
@@ -769,9 +837,9 @@ public final class MetricsSnapshot {
     public static FrameMetricsRing.GpuPassGroup groupForPass(GpuPassProfiler.Pass pass) {
         return switch (pass) {
             case SHADOW_MAP -> FrameMetricsRing.GpuPassGroup.SHADOW;
-            case GBUFFER, TRANSLUCENT -> FrameMetricsRing.GpuPassGroup.GEOMETRY;
+            case GBUFFER, TRANSLUCENT, FORWARD_ENTITY, HAND_PASS -> FrameMetricsRing.GpuPassGroup.GEOMETRY;
             case VOXEL_UPLOAD, LIGHT_GRID, RT_AS_BUILD, TLAS_BUILD -> FrameMetricsRing.GpuPassGroup.WORLD_RT_AS;
-            case ATMO_LUTS, DIRECT_LIGHT, WINDOW_A, WINDOW_B -> FrameMetricsRing.GpuPassGroup.DIRECT_ATMO;
+            case ATMO_LUTS, DIRECT_LIGHT, WINDOW_A, WINDOW_B, SIGMA_SUN -> FrameMetricsRing.GpuPassGroup.DIRECT_ATMO;
             case DIFFUSE_GI, SVGF_DENOISE -> FrameMetricsRing.GpuPassGroup.GI_SVGF;
             case RT_SPECULAR -> FrameMetricsRing.GpuPassGroup.RT_SPECULAR;
             case CLOUDS_FOG, CLOUD_MARCH, CLOUD_RESOLVE, RAIN_SIM, RAIN_RENDER -> FrameMetricsRing.GpuPassGroup.VOL_RAIN;
@@ -785,6 +853,7 @@ public final class MetricsSnapshot {
             case DIRECT_LIGHT -> "Direct+WinA/B";
             case WINDOW_A -> "Window A";
             case WINDOW_B -> "Window B";
+            case SIGMA_SUN -> "SIGMA Sun";
             case DIFFUSE_GI -> "Diffuse GI";
             case SVGF_DENOISE -> "SVGF Denoise";
             case RT_SPECULAR -> "RT Specular";
@@ -796,6 +865,8 @@ public final class MetricsSnapshot {
             case CLOUD_MARCH -> "Cloud March";
             case CLOUD_RESOLVE -> "Cloud Res";
             case TRANSLUCENT -> "Translucent";
+            case FORWARD_ENTITY -> "Fwd Entity";
+            case HAND_PASS -> "Hand Pass";
             case TLAS_BUILD -> "TLAS Build";
             case RT_AS_BUILD -> "RT AS Build";
             case ATMO_LUTS -> "Atmo LUTs";
@@ -843,11 +914,67 @@ public final class MetricsSnapshot {
         };
     }
 
-    private static String formatMsCompact(float ms) {
+    private String formatMsCompact(float ms) {
+        StringBuilder sb = this.fmtBuf;
+        sb.setLength(0);
         if (ms >= 10.0f) {
-            return String.format(Locale.ROOT, "%.1fms", ms);
+            appendFixed1(sb, ms);
+        } else {
+            appendFixed2(sb, ms);
         }
-        return String.format(Locale.ROOT, "%.2fms", ms);
+        sb.append("ms");
+        return sb.toString();
+    }
+
+    private String formatFixed2Ms(float ms) {
+        StringBuilder sb = this.fmtBuf;
+        sb.setLength(0);
+        appendFixed2(sb, ms);
+        sb.append("ms");
+        return sb.toString();
+    }
+
+    private String formatPct2(float pct) {
+        int rounded = Float.isFinite(pct) ? Math.round(pct) : 0;
+        StringBuilder sb = this.fmtBuf;
+        sb.setLength(0);
+        if (rounded >= 0 && rounded < 10) {
+            sb.append(' ');
+        }
+        sb.append(rounded).append('%');
+        return sb.toString();
+    }
+
+    private static void appendFixed1(StringBuilder sb, float v) {
+        if (!Float.isFinite(v)) {
+            sb.append("0.0");
+            return;
+        }
+        long tenths = Math.round(v * 10.0);
+        if (tenths < 0L) {
+            sb.append('-');
+            tenths = -tenths;
+        }
+        sb.append(tenths / 10L).append('.').append(tenths % 10L);
+    }
+
+    private static void appendFixed2(StringBuilder sb, float v) {
+        if (!Float.isFinite(v)) {
+            sb.append("0.00");
+            return;
+        }
+        long hundredths = Math.round(v * 100.0);
+        if (hundredths < 0L) {
+            sb.append('-');
+            hundredths = -hundredths;
+        }
+        long whole = hundredths / 100L;
+        long frac = hundredths % 100L;
+        sb.append(whole).append('.');
+        if (frac < 10L) {
+            sb.append('0');
+        }
+        sb.append(frac);
     }
 
     private static String truncate(String s, int maxLen) {

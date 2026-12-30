@@ -24,10 +24,16 @@ public class UploadManager {
         INSTANCE = new UploadManager();
     }
 
+    private static final int MAX_TRACKED_WRITE_RANGES = 512;
+
     TransferQueue queue = DeviceManager.getTransferQueue();
     CommandPool.CommandBuffer commandBuffer;
 
     LongOpenHashSet dstBuffers = new LongOpenHashSet();
+    private final long[] writeBufIds = new long[MAX_TRACKED_WRITE_RANGES];
+    private final long[] writeStarts = new long[MAX_TRACKED_WRITE_RANGES];
+    private final long[] writeEnds = new long[MAX_TRACKED_WRITE_RANGES];
+    private int writeRangeCount = 0;
 
     // Optional Vulkan 1.2 timeline semaphore registered by SectionBlasPool while async-compute BLAS
     // builds are active. Every upload batch signals it with a monotonically increasing value so the
@@ -55,11 +61,14 @@ public class UploadManager {
 
     /**
      * Flushes recorded-but-unsubmitted uploads so an imminent async-compute BLAS batch can GPU-wait on
-     * them via the timeline. Fence-tracked for the graphics side ({@code Renderer.endFrame()} already
-     * calls {@code waitFences()} before submitting the frame).
+     * them via the timeline. When {@link #rtUploadTimeline} is registered, promotes the batch to signal
+     * both the command buffer's binary semaphore (graphics queue GPU-waits at
+     * {@code Renderer.getUploadWaitDstStageMask()}) and the timeline semaphore (async compute queue
+     * GPU-waits at ACCELERATION_STRUCTURE_BUILD) with zero CPU {@code vkWaitForFences()} stall.
+     * Falls back to fence-tracked submission when no upload timeline is registered.
      */
     public void flushForAsyncCompute() {
-        submitUploadsInternal(false, false);
+        submitUploadsInternal(false, true);
     }
 
     public boolean hasPendingUploads() {
@@ -85,6 +94,7 @@ public class UploadManager {
 
         this.commandBuffer = null;
         this.dstBuffers.clear();
+        this.writeRangeCount = 0;
     }
 
     /**
@@ -109,6 +119,33 @@ public class UploadManager {
         return this.rtUploadTimelineValue;
     }
 
+    private boolean overlapsTrackedWrite(long bufId, long start, long end) {
+        if (!this.dstBuffers.contains(bufId)) {
+            return false;
+        }
+        for (int i = 0; i < this.writeRangeCount; i++) {
+            if (this.writeBufIds[i] == bufId && start < this.writeEnds[i] && end > this.writeStarts[i]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void recordTrackedWrite(long bufId, long start, long end) {
+        this.dstBuffers.add(bufId);
+        if (this.writeRangeCount > 0) {
+            int last = this.writeRangeCount - 1;
+            if (this.writeBufIds[last] == bufId && this.writeEnds[last] == start) {
+                this.writeEnds[last] = end;
+                return;
+            }
+        }
+        this.writeBufIds[this.writeRangeCount] = bufId;
+        this.writeStarts[this.writeRangeCount] = start;
+        this.writeEnds[this.writeRangeCount] = end;
+        this.writeRangeCount++;
+    }
+
     public void recordUpload(Buffer buffer, long dstOffset, long bufferSize, ByteBuffer src) {
         if (bufferSize < 0 || bufferSize > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Upload bufferSize out of range: " + bufferSize);
@@ -120,7 +157,11 @@ public class UploadManager {
         beginCommands();
         VkCommandBuffer commandBuffer = this.commandBuffer.getHandle();
 
-        if (!this.dstBuffers.add(buffer.getId())) {
+        long bufId = buffer.getId();
+        long dstEnd = dstOffset + bufferSize;
+        boolean needWawBarrier = (bufferSize > 0L)
+                && (this.writeRangeCount >= MAX_TRACKED_WRITE_RANGES || overlapsTrackedWrite(bufId, dstOffset, dstEnd));
+        if (needWawBarrier) {
             try (MemoryStack stack = MemoryStack.stackPush()) {
                 VkMemoryBarrier.Buffer barrier = VkMemoryBarrier.calloc(1, stack);
                 barrier.sType$Default();
@@ -136,10 +177,13 @@ public class UploadManager {
             }
 
             this.dstBuffers.clear();
-            this.dstBuffers.add(buffer.getId());
+            this.writeRangeCount = 0;
         }
 
-        TransferQueue.uploadBufferCmd(commandBuffer, stagingBuffer.getId(), stagingBuffer.getOffset(), buffer.getId(), dstOffset, bufferSize);
+        TransferQueue.uploadBufferCmd(commandBuffer, stagingBuffer.getId(), stagingBuffer.getOffset(), bufId, dstOffset, bufferSize);
+        if (bufferSize > 0L) {
+            recordTrackedWrite(bufId, dstOffset, dstEnd);
+        }
     }
 
     public void copyBuffer(Buffer src, Buffer dst) {
@@ -151,7 +195,10 @@ public class UploadManager {
 
         VkCommandBuffer commandBuffer = this.commandBuffer.getHandle();
 
-        boolean dstNeedsWawBarrier = !this.dstBuffers.add(dst.getId());
+        long dstId = dst.getId();
+        long dstEnd = dstOffset + size;
+        boolean dstNeedsWawBarrier = (size > 0L)
+                && (this.writeRangeCount >= MAX_TRACKED_WRITE_RANGES || overlapsTrackedWrite(dstId, dstOffset, dstEnd));
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             VkMemoryBarrier.Buffer memoryBarriers = null;
@@ -182,10 +229,13 @@ public class UploadManager {
 
         if (dstNeedsWawBarrier) {
             this.dstBuffers.clear();
-            this.dstBuffers.add(dst.getId());
+            this.writeRangeCount = 0;
         }
 
-        TransferQueue.uploadBufferCmd(commandBuffer, src.getId(), srcOffset, dst.getId(), dstOffset, size);
+        TransferQueue.uploadBufferCmd(commandBuffer, src.getId(), srcOffset, dstId, dstOffset, size);
+        if (size > 0L) {
+            recordTrackedWrite(dstId, dstOffset, dstEnd);
+        }
     }
 
     public void syncUploads() {

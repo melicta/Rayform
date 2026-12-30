@@ -28,6 +28,24 @@ public class Synchronization {
 
     private final LongArrayList semaphores = new LongArrayList();
     private final ObjectArrayList<CommandPool.CommandBuffer> semaphoreCbs = new ObjectArrayList<>();
+    private final ObjectArrayList<CbResetBatch> freeResetBatches = new ObjectArrayList<>(4);
+
+    private final class CbResetBatch implements Runnable {
+        final ObjectArrayList<CommandPool.CommandBuffer> cbs = new ObjectArrayList<>(4);
+
+        @Override
+        public void run() {
+            for (int i = 0, n = this.cbs.size(); i < n; i++) {
+                this.cbs.get(i).reset();
+            }
+            this.cbs.clear();
+            recycleResetBatch(this);
+        }
+    }
+
+    private synchronized void recycleResetBatch(CbResetBatch batch) {
+        this.freeResetBatches.add(batch);
+    }
 
     Synchronization(int allocSize) {
         this.fences = MemoryUtil.memAllocLong(allocSize);
@@ -91,16 +109,28 @@ public class Synchronization {
     }
 
     public void scheduleCbReset() {
-        if (this.semaphoreCbs.isEmpty()) {
-            return;
+        CbResetBatch batch;
+        synchronized (this) {
+            if (this.semaphoreCbs.isEmpty()) {
+                return;
+            }
+            batch = this.freeResetBatches.isEmpty()
+                    ? new CbResetBatch()
+                    : this.freeResetBatches.pop();
+            for (int i = 0, n = this.semaphoreCbs.size(); i < n; i++) {
+                batch.cbs.add(this.semaphoreCbs.get(i));
+            }
+            this.semaphoreCbs.clear();
         }
-        final var frameSemaphoreCbs = this.semaphoreCbs.clone();
-        MemoryManager.getInstance().addFrameOp(
-                () -> {
-                    frameSemaphoreCbs.forEach(CommandPool.CommandBuffer::reset);
-                }
-        );
+        MemoryManager.getInstance().addFrameOp(batch);
+    }
 
+    /** Clears pending wait semaphores & resets semaphore CBs after {@link Vulkan#waitIdle()}. */
+    public synchronized void clearAfterDeviceIdle() {
+        this.semaphores.clear();
+        for (int i = 0, n = this.semaphoreCbs.size(); i < n; i++) {
+            this.semaphoreCbs.get(i).reset();
+        }
         this.semaphoreCbs.clear();
     }
 

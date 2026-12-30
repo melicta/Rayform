@@ -50,6 +50,7 @@ public class PipelineConfigs {
                                                                  .addUB(TERRAIN_UB2)
                                                                  .setPushConstants(TERRAIN_PC)
                                                                  .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                                                                 .addImageDescriptor(4, "sampler2D", "uMaterialAtlas", 16)
                                                                  .build();
 
     public static final PipelineConfig TERRAIN_GBUFFER_SOLID = PipelineConfig.builder()
@@ -60,6 +61,7 @@ public class PipelineConfigs {
                                                                  .addUB(TERRAIN_UB2)
                                                                  .setPushConstants(TERRAIN_PC)
                                                                  .addImageDescriptor(3, "sampler2D", "Sampler0", 0)
+                                                                 .addImageDescriptor(4, "sampler2D", "uMaterialAtlas", 16)
                                                                  .build();
 
     public static final PipelineConfig TERRAIN = PipelineConfig.builder()

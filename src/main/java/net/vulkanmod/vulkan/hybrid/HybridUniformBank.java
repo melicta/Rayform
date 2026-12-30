@@ -52,7 +52,7 @@ public final class HybridUniformBank {
     // ShadowMap uniform (1 live buffer; dead sunDirectionBuffer removed)
     private static MappedBuffer shadowVP;
 
-    // TranslucentPassManager uniforms (11 buffers)
+    // TranslucentPassManager uniforms (12 buffers)
     private static MappedBuffer translucentSunDir4;
     private static MappedBuffer translucentCamTime4;
     private static MappedBuffer translucentRenderSize4;
@@ -64,6 +64,7 @@ public final class HybridUniformBank {
     private static MappedBuffer cloudShadowVP;
     private static MappedBuffer cloudShadowBounds;
     private static MappedBuffer translucentCloudMeta4;
+    private static MappedBuffer translucentTlasAnchor4;
 
     private HybridUniformBank() {
     }
@@ -113,6 +114,7 @@ public final class HybridUniformBank {
         cloudShadowBounds = allocZeroed(4 * Float.BYTES);
         translucentCloudMeta4 = allocZeroed(4 * Float.BYTES);
         putVec4(translucentCloudMeta4, 0.0f, 64.0f, 0.0f, 0.0f);
+        translucentTlasAnchor4 = allocZeroed(4 * Float.BYTES);
 
         allocated = true;
     }
@@ -164,6 +166,7 @@ public final class HybridUniformBank {
         Uniforms.mat4f_uniformMap.put("CloudShadowVP", HybridUniformBank::getCloudShadowVP);
         Uniforms.vec4f_uniformMap.put("CloudShadowBounds", HybridUniformBank::getCloudShadowBounds);
         Uniforms.vec4f_uniformMap.put("TranslucentCloudMeta4", HybridUniformBank::getTranslucentCloudMeta4);
+        Uniforms.vec4f_uniformMap.put("TranslucentTlasAnchor4", HybridUniformBank::getTranslucentTlasAnchor4);
     }
 
     /** Frees all 37 off-heap uniform buffers. Subsequent accesses lazily re-allocate if needed. */
@@ -211,6 +214,7 @@ public final class HybridUniformBank {
         cloudShadowVP = freeBuffer(cloudShadowVP);
         cloudShadowBounds = freeBuffer(cloudShadowBounds);
         translucentCloudMeta4 = freeBuffer(translucentCloudMeta4);
+        translucentTlasAnchor4 = freeBuffer(translucentTlasAnchor4);
     }
 
     public static boolean isAllocated() {
@@ -429,5 +433,10 @@ public final class HybridUniformBank {
     public static MappedBuffer getTranslucentCloudMeta4() {
         if (!allocated) ensureAllocated();
         return translucentCloudMeta4;
+    }
+
+    public static MappedBuffer getTranslucentTlasAnchor4() {
+        if (!allocated) ensureAllocated();
+        return translucentTlasAnchor4;
     }
 }

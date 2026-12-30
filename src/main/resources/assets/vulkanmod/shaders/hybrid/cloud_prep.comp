@@ -8,6 +8,10 @@
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout (push_constant) uniform PrepPC {
+    ivec4 pc; // x = bsmMode (0=full, 1=2x2 amortized), y = bsmPhase (0..3), z = covMode (0=full, 1=2-row amortized), w = covPhase (0..1)
+};
+
 layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
     HYBRID_VOLUMETRIC_PARAMS_FIELDS
 } vol;
@@ -42,19 +46,20 @@ void main() {
     memoryBarrierShared();
     barrier();
 
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int dimMode = atmo.atmoFlagsAndFrame.x;
     int atmoFlags = atmo.atmoFlagsAndFrame.y;
     int wFlags = weather.weatherFlagsAndFrame.x;
     float midBankAmt = float(weather.weatherFlagsAndFrame.w & 255) * (1.0 / 255.0);
     vec2 camCloudXZ = weather.camCloudPosAndScale.xz;
 
-    // Task A: Cumulus local coverage map (150 km warped domain, r16f)
+    // Task A: Cumulus local coverage map (150 km warped domain, r16f; full or 2-frame row-interleaved)
     ivec2 covSize = imageSize(outCoverageMap);
-    if (px.x < covSize.x && px.y < covSize.y) {
+    ivec2 covPx = (pc.z != 0) ? ivec2(gid.x, gid.y * 2 + (pc.w & 1)) : gid;
+    if (covPx.x < covSize.x && covPx.y < covSize.y) {
         float cov = 0.0;
         if (dimMode == 0 && (atmoFlags & 1) != 0 && (wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3) {
-            vec2 covUv = (vec2(px) + 0.5) / vec2(covSize);
+            vec2 covUv = (vec2(covPx) + 0.5) / vec2(covSize);
             vec2 p = covUv * 2.0 - 1.0;
             float rp = length(p);
             if (rp < 1.05) {
@@ -65,11 +70,12 @@ void main() {
                 cov *= (1.0 - smoothstep(0.96, 1.05, rp));
             }
         }
-        imageStore(outCoverageMap, px, vec4(sanitizeFloatMax(cov, 1.0), 0.0, 0.0, 1.0));
+        imageStore(outCoverageMap, covPx, vec4(sanitizeFloatMax(cov, 1.0), 0.0, 0.0, 1.0));
     }
 
-    // Task B: Warped Beer Shadow Map (rgba8: .r=Cu, .g=Ac, .b=Ci, .a=totalT)
+    // Task B: Warped Beer Shadow Map (rgba8: .r=Cu, .g=Ac, .b=Ci, .a=totalT; full or 4-frame 2x2 interleaved)
     ivec2 bsmSize = imageSize(outBeerShadowMap);
+    ivec2 px = (pc.x != 0) ? (gid * 2 + ivec2(pc.y & 1, (pc.y >> 1) & 1)) : gid;
     if (px.x >= bsmSize.x || px.y >= bsmSize.y) {
         return;
     }
@@ -154,8 +160,9 @@ void main() {
                 ? normalize(weather.windL0AndL1XZ.xy)
                 : vec2(0.8660254, 0.5);
 
+            vec2 cuPreBaseXZ = pCuMid.xz - windL0Dir * (240.0 * 0.44);
             CumulusShadowPrecomp cuPre = evalCumulusShadowCoveragePrecomp(
-                pCuMid.xz - windL0Dir * (240.0 * 0.44), camCloudXZ, weather.advectL0AndL1XZ.xy,
+                cuPreBaseXZ, camCloudXZ, weather.advectL0AndL1XZ.xy,
                 weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
             );
 
@@ -172,7 +179,7 @@ void main() {
             float scatterLobeCu = mix(0.28, 0.10, stormAmt);
 
             // 4 stratified 3D-Worley-matched cumulus slices (0.20..0.82) along the sun ray with smooth
-            // bell-shaped height weighting (reusing precomputed pCuMid / cuPre at si == 1, sf == 0.44).
+            // bell-shaped height weighting, reusing cuPre's low-freq 69-250 km domain warp across all 4 slices.
             const float SLICE_FRAC[4] = float[4](0.20, 0.44, 0.64, 0.82);
             const float SLICE_W[4]    = float[4](0.23, 0.33, 0.26, 0.18);
             float avgD3D = 0.0;
@@ -189,12 +196,10 @@ void main() {
                     }
                 }
                 if (hitSlice) {
-                    float covS = (si == 1)
-                        ? evalCumulusShadowCoverageTap(cuPre, vec2(0.0), cloudNoise2D)
-                        : evalCumulusLocalCoverage(
-                            pSlice.xz - windL0Dir * (240.0 * sf),
-                            camCloudXZ, weather.advectL0AndL1XZ.xy, weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
-                        );
+                    vec2 sliceOffsetXZ = (si == 1)
+                        ? vec2(0.0)
+                        : ((pSlice.xz - windL0Dir * (240.0 * sf)) - cuPreBaseXZ);
+                    float covS = evalCumulusShadowCoverageTap(cuPre, sliceOffsetXZ, cloudNoise2D);
                     float dS = evalCumulusSliceDensity3D(
                         covS, sf, pSlice.xz, camCloudXZ, weather.advectL0AndL1XZ.xy,
                         weather.l0CoverageAndBlend, weather.l0DetailAndSharp,

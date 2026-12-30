@@ -11,7 +11,7 @@ const uint DYN_LIGHT_FLAG_ENTITY_EMITTER = 2u;
 
 struct DynamicLight {
     vec4 posCamRelAndRadius; // xyz = cam-rel pos, w = effective radius (10..18 blocks)
-    vec4 colorAndPower;      // rgb = linear RGB, w = calibrated luminous power (emission * 0.25)
+    vec4 colorAndPower;      // rgb = linear RGB, w = calibrated luminous power (emission * 0.14)
     vec4 fogAndFlags;        // x = fogStrength, y = fogRadius, z = shadowPriority, w = flags
 };
 

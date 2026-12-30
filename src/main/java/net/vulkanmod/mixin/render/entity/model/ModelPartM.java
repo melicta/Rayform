@@ -50,22 +50,30 @@ public abstract class ModelPartM {
         int argbColor = color;
         EntityPartProxyCollector proxyCollector = null;
         int partSlot = ModelPartMotionTracker.SLOT_NONE;
+        int matchedProxyEntityIdx = EntityPartProxyCollector.MATCH_ENTITY_UNRESOLVED;
         if (HybridConfig.ENABLED && !this.cubes.isEmpty()) {
             Renderer renderer = Renderer.getInstance();
             if (renderer != null && renderer.isHybridWorldPassActive()) {
                 HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
                 if (hybrid != null) {
                     proxyCollector = hybrid.getEntityPartProxyCollector();
+                    CubeModel firstCube = ((ModelPartCubeMixed) (this.cubes.get(0))).getCubeModel();
+                    int matchedEntityId = ModelPartMotionTracker.ENTITY_ID_NONE;
                     if (useFastFormat) {
                         if (this.hybridPartId == 0) {
                             this.hybridPartId = HYBRID_PART_ID_GEN.getAndIncrement();
                         }
-                        CubeModel firstCube = ((ModelPartCubeMixed) (this.cubes.get(0))).getCubeModel();
                         float lcx = (firstCube.minX + firstCube.maxX) * (0.5f / 16.0f);
                         float lcy = (firstCube.minY + firstCube.maxY) * (0.5f / 16.0f);
                         float lcz = (firstCube.minZ + firstCube.maxZ) * (0.5f / 16.0f);
-                        partSlot = hybrid.getModelPartMotionTracker().recordPartPose(
+                        ModelPartMotionTracker motionTracker = hybrid.getModelPartMotionTracker();
+                        partSlot = motionTracker.recordPartPose(
                                 this.hybridPartId, matrix4f, lcx, lcy, lcz);
+                        matchedEntityId = motionTracker.getLastMatchedEntityId();
+                    }
+                    if (proxyCollector != null) {
+                        matchedProxyEntityIdx = proxyCollector.matchEntityForModelPart(
+                                matrix4f, firstCube, matchedEntityId);
                     }
                 }
             }
@@ -78,7 +86,7 @@ public abstract class ModelPartM {
                 ModelPartCubeMixed cubeMixed = (ModelPartCubeMixed)(cube);
                 CubeModel cubeModel = cubeMixed.getCubeModel();
                 if (proxyCollector != null) {
-                    proxyCollector.recordModelPartCube(matrix4f, cubeModel, argbColor);
+                    proxyCollector.recordModelPartCube(matrix4f, cubeModel, argbColor, matchedProxyEntityIdx);
                 }
 
                 CubeModel.Polygon[] polygons = cubeModel.getPolygons();
@@ -110,7 +118,7 @@ public abstract class ModelPartM {
                 ModelPartCubeMixed cubeMixed = (ModelPartCubeMixed)(cube);
                 CubeModel cubeModel = cubeMixed.getCubeModel();
                 if (proxyCollector != null) {
-                    proxyCollector.recordModelPartCube(matrix4f, cubeModel, argbColor);
+                    proxyCollector.recordModelPartCube(matrix4f, cubeModel, argbColor, matchedProxyEntityIdx);
                 }
 
                 CubeModel.Polygon[] polygons = cubeModel.getPolygons();

@@ -1,0 +1,1028 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#endif
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
+#if !defined(HYBRID_RT_FULL_SUN)
+#define HYBRID_RT_FULL_SUN 0
+#endif
+layout (binding = 16) uniform accelerationStructureEXT tlas;
+#define RT_META_BINDING 17
+#define SHARC_KEYS_BINDING 19
+#define SHARC_RESOLVED_BINDING 20
+#endif
+
+#include "hybrid/rt_common.glsl"
+#include "hybrid/rt_hit_fetch.glsl"
+#include "hybrid/sharc_common.glsl"
+#include "hybrid/common.glsl"
+#include "hybrid/atmosphere_physical.glsl"
+#include "hybrid/voxel_geom.glsl"
+#include "hybrid/light_common.glsl"
+#include "hybrid/clouds_common.glsl"
+#include "hybrid/params.glsl"
+#define HYBRID_DYN_LIGHTS_BINDING 11
+#include "hybrid/entity_lighting.glsl"
+
+// P3-A Pass 1: Half-Res ReSTIR GI Initial Candidate Sampling ((8,4,1) single-warp Turing tiling).
+// Traces 1 cosine-weighted hemisphere RT ray/pixel with Two-Sided Veach MIS (w_BSDF = 0 for
+// NEE-covered bounce-1 static emitters), World-Locked 6-Face SHaRC multi-bounce radiance,
+// warp-coherent 1/8 2nd-bounce corridor deepening, and strict 0% cave_leak sky guards.
+
+layout (local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+const uint GI_FLAG_VALID       = 1u;
+const uint GI_FLAG_IS_SKY      = 2u;
+const uint GI_FLAG_CAVE_LOCKED = 4u;
+const uint GI_FLAG_REUSED      = 8u;
+const uint GI_FLAG_BACKLIT     = 16u;
+const uint GI_FLAG_SKIPPED     = 32u; // G1 whole-warp converged tile skip sentinel (zero collision with BACKLIT=16u)
+const uint GI_SKY_DIST_SENTINEL = 0x7BFFu;
+
+// Exact 32 B/pixel std430 ReSTIR GI Reservoir (shared with gi_restir_temporal & gi_restir_spatial).
+struct GiReservoir {
+    vec3  hitPos;        // camera-relative visible sample point (or unit sky rayDir if bit1=isSky) (12 B)
+    uint  octNorm16_M16; // low 16b = oct8x8 sample normal, high 16b = M (clamped <= 20) (4 B)
+    uint  rad_R9G9B9E5;  // outgoing radiance L_o at hitPos packed in RGB9E5 (4 B)
+    float W;             // unbiased contribution weight (4 B)
+    uint  flags_age;     // bit0=valid, bit1=isSky, bit2=caveLocked, bit3=reused, bit4=backlit, bit5=skipped, bits8..15=age, bits16..31=surfRayDist16 (4 B)
+    float hitDist;       // distance to hitPos (4 B)
+};
+
+layout (binding = 0, std430) readonly buffer GiParams {
+    HYBRID_GI_PARAMS_FIELDS
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+layout (binding = 3) uniform sampler2D gDepth;
+layout (binding = 4) uniform sampler2D gNormalMat;
+layout (binding = 5) uniform sampler2D shadowMap;
+layout (binding = 6) uniform usampler3D voxelOccupancy;
+layout (binding = 7) uniform sampler3D voxelAlbedoEmit;
+layout (binding = 8) uniform sampler2D skyCloudEnvLUT;
+layout (binding = 9) uniform sampler2D beerShadowMap;
+layout (binding = 10, std430) readonly buffer AtmosphereParams {
+    HYBRID_ATMOSPHERE_PARAMS_FIELDS
+} atmo;
+layout (binding = 12) uniform sampler2D skyIrradianceLUT;
+layout (binding = 13) uniform sampler3D stbnTex;
+layout (binding = 14) uniform sampler2D prevGiMoments;
+
+layout (binding = 15, std430) writeonly buffer OutGiResBuf {
+    GiReservoir outRes[];
+};
+
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+layout (binding = 18) uniform sampler2D blockAtlas;
+layout (push_constant) uniform GiGlassPC {
+    vec4 glassSphere; // xyz = TLAS-space center, w = radius (<0 unbounded, 0 none, >0 tight sphere)
+} pc;
+#endif
+layout (binding = 21) uniform sampler3D inIrc;
+layout (binding = 22) uniform sampler2D gMotion;
+
+// 8x8 octahedral unit normal packed into low 16 bits [0..254] so 127 maps exact 0.0 on cardinal axes.
+uint packOct8x8(vec3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    vec3 nn = (l1 > 1e-6) ? (n / l1) : vec3(0.0, 1.0, 0.0);
+    vec2 p = nn.xy;
+    if (nn.z < 0.0) {
+        p = octWrap(p);
+    }
+    uint ox = uint(clamp(round(p.x * 127.0 + 127.0), 0.0, 254.0));
+    uint oy = uint(clamp(round(p.y * 127.0 + 127.0), 0.0, 254.0));
+    return ox | (oy << 8u);
+}
+
+uint packSurfRayDist16(float d) {
+    return packHalf2x16(vec2(clamp(sanitizeFloat(d), 0.0, 60000.0), 0.0)) & 0xFFFFu;
+}
+
+void storeEmptyReservoir(uint idx, uint surfDist16) {
+    GiReservoir r;
+    r.hitPos = vec3(0.0);
+    r.octNorm16_M16 = 0u;
+    r.rad_R9G9B9E5 = 0u;
+    r.W = 0.0;
+    r.flags_age = surfDist16 << 16u;
+    r.hitDist = 0.0;
+    outRes[idx] = r;
+}
+
+int getDimMode() {
+    return int(floor(params.worldPhase.w + 0.001));
+}
+
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+
+void buildOrthonormalBasis(vec3 n, out vec3 t, out vec3 b) {
+    float s = n.z >= 0.0 ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bx = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bx, -s * n.x);
+    b = vec3(bx, s + n.y * n.y * a, -n.y);
+}
+
+vec3 sampleCosineHemisphere(vec3 n, float u1, float u2) {
+    float r = sqrt(u1);
+    float phi = 6.2831853 * u2;
+    vec3 t, b;
+    buildOrthonormalBasis(n, t, b);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// Burley (2020) hash-based Owen scrambling + 2D Sobol QMC sequence (pure uint ALU).
+uint laineKarrasPerm(uint x, uint seed) {
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+
+uint owenScramble(uint x, uint seed) {
+    return bitfieldReverse(laineKarrasPerm(bitfieldReverse(x), seed));
+}
+
+uint sobolDim1(uint idx) {
+    uint res = 0u;
+    for (uint v = 0x80000000u; idx != 0u; idx >>= 1u, v ^= v >> 1u) {
+        if ((idx & 1u) != 0u) {
+            res ^= v;
+        }
+    }
+    return res;
+}
+
+vec3 sampleIrcAirOnly(vec3 sampleWin, ivec3 originMod) {
+    // Solid voxels store vec4(0.0) in inIrc and air voxels store vec4(rad, 1.0),
+    // so hardware trilinear filtering + alpha normalization discards solid corners in 1 fetch.
+    vec3 clamped = clamp(sampleWin, vec3(0.5), vec3(127.5));
+    vec3 ircUV = (clamped + vec3(originMod)) / 128.0;
+    vec4 ircVal = texture(inIrc, ircUV);
+    return (ircVal.a > 0.02) ? (ircVal.rgb / ircVal.a) : vec3(0.0);
+}
+
+vec3 softClampGiRadiance(vec3 rad) {
+    vec3 safe = sanitizeRgb(rad, B10G11R11_MAX_SAFE);
+    float e = max(dot(safe, vec3(0.2126, 0.7152, 0.0722)), max(safe.r, max(safe.g, safe.b)) * 0.5);
+    if (e > 8.0) {
+        // Gentle C1 high-end compression: 100% linear below 8.0, softly compressed to cap 16.0.
+        float excess = e - 8.0;
+        float compressed = 8.0 + (8.0 * excess) / (8.0 + excess);
+        safe *= (compressed / e);
+    }
+    return sanitizeRgb(safe, 16.0);
+}
+
+void queryLightGridCell(vec3 camRelPos, out uint outCellBase, out uint outCount) {
+    outCellBase = 0u;
+    outCount = 0u;
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return;
+    }
+    ivec3 relCell = ivec3(floor((camRelPos + params.lightGridCamOffset.xyz) * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return;
+    }
+    ivec3 toroidalCell = ivec3(
+        (params.lightGridOriginCell.x + relCell.x) & 63,
+        (params.lightGridOriginCell.y + relCell.y) & 31,
+        (params.lightGridOriginCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    outCellBase = cellFlat * 16u;
+    outCount = min(cells[outCellBase], 15u);
+}
+
+// Exact Two-Sided Veach MIS coverage test: returns true iff the hit emissive voxel is present
+// in the primary shading point's LightGrid cell (covered by ReSTIR DI NEE with w_NEE = 1.0).
+bool isEmitterCoveredByOriginCell(vec3 hitWin, vec3 surfN, float hitDist, uint originCellBase, uint originCellCount) {
+    if (originCellCount == 0u || hitDist > 32.0) {
+        return false;
+    }
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return false;
+    }
+    ivec3 hitVoxel = ivec3(floor(hitWin - surfN * 0.08));
+    ivec3 hitVoxelNear = ivec3(floor(hitWin - surfN * 0.02));
+    vec3 gridToVox = params.voxelCamOffset.xyz - params.lightGridCamOffset.xyz;
+    for (uint k = 0u; k < originCellCount; ++k) {
+        uint lightIdx = cells[originCellBase + 1u + k];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        vec4 pr = lights[lightIdx].posAndRadius;
+        if (hitDist > pr.w) {
+            continue;
+        }
+        vec3 lNorm = lights[lightIdx].normalAndArea.xyz;
+        vec3 lWin = pr.xyz + gridToVox - lNorm * 0.04;
+        ivec3 lVox = ivec3(floor(lWin));
+        if (lVox == hitVoxel || lVox == hitVoxelNear) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool rayIntersectsGlassSphere(vec3 originTlas, vec3 dir, float tMin, float tMax, vec4 glassSphere) {
+    if (glassSphere.w < 0.0) {
+        return true;
+    }
+    if (glassSphere.w <= 0.0) {
+        return false;
+    }
+    vec3 oc = originTlas - glassSphere.xyz;
+    float r = glassSphere.w;
+    float r2 = r * r;
+    if (dot(oc, oc) <= r2) {
+        return true;
+    }
+    float tClosest = clamp(-dot(oc, dir), tMin, tMax);
+    vec3 pClosest = oc + dir * tClosest;
+    return dot(pClosest, pClosest) <= r2;
+}
+
+bool rtIsSecondaryCutoutOccluded3(
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint solidMask,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod
+) {
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return false;
+    }
+    uint mask = solidMask | RT_MASK_LEAVES;
+    vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
+    float tCur = tMin;
+    for (int iter = 0; iter < 3; ++iter) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+            mask, originTlas, tCur, dir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            return false;
+        }
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if (sbtOffset != 1u) {
+            return true;
+        }
+        vec3 hitWin = originWin + dir * (hitT + 0.001);
+        if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+            ivec3 vCoord = ivec3(floor(hitWin));
+            uint vtype = texelFetch(voxelOccupancy, (vCoord + voxelOriginMod) & 127, 0).r >> 28u;
+            if (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u) {
+                return true;
+            }
+            if (vtype == 0u || vtype == 3u) {
+                vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
+                if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
+                    uint backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (backType == 1u || backType == 4u || backType == 5u || backType == 8u) {
+                        return true;
+                    }
+                }
+            }
+            if (vtype == 0u) {
+                tCur = hitT + 0.004;
+            } else {
+                vec3 nextPlane = vec3(vCoord) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+                float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+                float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+                tCur = hitT + 0.001 + max(min(tx, min(ty, tz)), 0.0) + 0.001;
+            }
+        } else {
+            return rtIsOccludedOpaque(originTlas, dir, hitT + 0.001, tMax, solidMask);
+        }
+        if (tCur >= tMax) {
+            return false;
+        }
+    }
+    return true;
+}
+
+vec3 traceWinVisibilityRt(vec3 startWin, vec3 lightPosWin, uint patchFlags) {
+    vec3 delta = lightPosWin - startWin;
+    float totalDist = length(delta);
+    if (totalDist <= 0.20) {
+        return vec3(1.0);
+    }
+    vec3 rayDir = delta / totalDist;
+    bool isAreaPatch = isEmissiveAreaPatch(patchFlags);
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) == 0u) {
+        return vec3(1.0);
+    }
+    float tMax = isAreaPatch
+            ? rtClipTMaxToAreaSample(totalDist, true)
+            : rtClipTMaxToTargetVoxel(startWin, rayDir, lightPosWin, totalDist - 0.05);
+    if (tMax <= 0.002) {
+        return vec3(1.0);
+    }
+    vec3 startCamRel = startWin - params.voxelCamOffset.xyz;
+    vec3 originTlas = startCamRel + params.tlasCamOffset.xyz;
+    if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u
+            && rayIntersectsGlassSphere(originTlas, rayDir, 0.002, tMax, pc.glassSphere)) {
+        return rtTraceVisibilityTuring(
+            voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, 0.002, tMax,
+            rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+    }
+    return rtIsSecondaryCutoutOccluded3(
+        originTlas, rayDir, 0.002, tMax, RT_MASK_SOLID | RT_MASK_ENTITY,
+        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? vec3(0.0) : vec3(1.0);
+}
+
+vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint rng) {
+    int totalLights = int(params.lightGridCamOffset.w + 0.5);
+    if (totalLights <= 0) {
+        return vec3(0.0);
+    }
+    vec3 posGridLocal = winPos - params.voxelCamOffset.xyz + params.lightGridCamOffset.xyz;
+    ivec3 relCell = ivec3(floor(posGridLocal * 0.5));
+    if (any(lessThan(relCell, ivec3(0))) || any(greaterThanEqual(relCell, ivec3(64, 32, 64)))) {
+        return vec3(0.0);
+    }
+    ivec3 toroidalCell = ivec3(
+        (params.lightGridOriginCell.x + relCell.x) & 63,
+        (params.lightGridOriginCell.y + relCell.y) & 31,
+        (params.lightGridOriginCell.z + relCell.z) & 63
+    );
+    uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
+    uint cellBase = cellFlat * 16u;
+    uint count = min(cells[cellBase], 15u);
+    if (count == 0u) {
+        return vec3(0.0);
+    }
+
+    vec3 selRad = vec3(0.0);
+    vec3 selPosWin = vec3(0.0);
+    uint selFlags = EMISSIVE_FLAG_OMNI_SMALL;
+    float selW = 0.0;
+    float wSum = 0.0;
+    // Cap bounce-1 LightGrid checks at 4 (stratified without replacement above 4, scaled by count/4 -> unbiased).
+    uint checks = min(count, 4u);
+    uint startSlot = (count <= 4u) ? 0u : min(uint(nextRand(rng) * float(count)), count - 1u);
+    for (uint i = 0u; i < checks; ++i) {
+        uint slot = (count <= 4u) ? i : ((startSlot + (i * count) / checks) % count);
+        uint lightIdx = cells[cellBase + 1u + slot];
+        if (int(lightIdx) >= totalLights) {
+            continue;
+        }
+        EmissiveLight l = lights[lightIdx];
+        vec3 lSampleGrid = sampleEmissivePatchPoint(l, vec2(nextRand(rng), nextRand(rng)));
+        vec3 lPosCamRel = lSampleGrid - params.lightGridCamOffset.xyz;
+        vec3 toL = lPosCamRel - camRelPos;
+        float dist2 = dot(toL, toL);
+        float radius = l.posAndRadius.w;
+        if (dist2 > radius * radius) {
+            continue;
+        }
+        float dist = sqrt(max(dist2, 1e-4));
+        vec3 L = toL / dist;
+        float ndotl = max(dot(hitNormal, L), 0.0);
+        if (ndotl <= 0.0) {
+            continue;
+        }
+        uint lFlags = getEmissiveLightFlags(l);
+        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, lFlags, -L);
+        if (dirW <= 0.001) {
+            continue;
+        }
+        vec3 contrib = evalEmissivePatchRadiance(
+                l.colorAndPower.rgb, l.colorAndPower.w, l.normalAndArea.w,
+                dist2, radius, dirW, ndotl);
+        float w = max(dot(contrib, vec3(0.2126, 0.7152, 0.0722)), max(contrib.r, max(contrib.g, contrib.b)) * 0.25);
+        if (w <= 1e-4) {
+            continue;
+        }
+        wSum += w;
+        if (nextRand(rng) * wSum < w) {
+            selRad = contrib;
+            selPosWin = lPosCamRel + params.voxelCamOffset.xyz;
+            selFlags = lFlags;
+            selW = w;
+        }
+    }
+    if (selW <= 0.0 || wSum <= 0.02) {
+        return vec3(0.0);
+    }
+    float energyScale = float(count) / float(checks);
+    float risScale = min((wSum / max(selW, 1e-4)) * energyScale, 6.0);
+    vec3 vis = traceWinVisibilityRt(winPos + hitNormal * 0.01, selPosWin, selFlags);
+    return selRad * (risScale * vis);
+}
+
+vec3 evalDynamicLightsSecondaryShadowed(
+    vec3 hitCamRel,
+    vec3 surfN,
+    uint matId,
+    uint maxLights,
+    inout uint rng
+) {
+    uint cnt = min(dynLights.meta.x, min(maxLights, 32u));
+    if (cnt == 0u) {
+        return vec3(0.0);
+    }
+    vec3 selCand = vec3(0.0);
+    vec3 selPos = vec3(0.0);
+    float selW = 0.0;
+    float wSum = 0.0;
+    uint selFlags = 0u;
+    uint candCount = 0u;
+    for (uint i = 0u; i < cnt; ++i) {
+        DynamicLight dl = dynLights.lights[i];
+        vec3 toL = dl.posCamRelAndRadius.xyz - hitCamRel;
+        float dist2 = dot(toL, toL);
+        float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
+        if (atten <= 0.0) {
+            continue;
+        }
+        vec3 L = toL * inversesqrt(max(dist2, 1e-6));
+        float ndotl = evalDynamicLightNdotL(surfN, L, matId);
+        if (ndotl <= 0.0) {
+            continue;
+        }
+        vec3 cand = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
+        float candLum = max(dot(cand, vec3(0.2126, 0.7152, 0.0722)), max(cand.r, max(cand.g, cand.b)) * 0.25);
+        if (candLum <= 0.002) {
+            continue;
+        }
+        wSum += candLum;
+        if (candCount == 0u || nextRand(rng) * wSum < candLum) {
+            selCand = cand;
+            selPos = dl.posCamRelAndRadius.xyz;
+            selW = candLum;
+            selFlags = uint(dl.fogAndFlags.w + 0.5);
+        }
+        candCount++;
+    }
+    if (candCount == 0u || selW <= 0.0) {
+        return vec3(0.0);
+    }
+    float risScale = (candCount == 1u) ? 1.0 : min(wSum / max(selW, 1e-6), 8.0);
+    vec3 delta = selPos - hitCamRel;
+    float dist = length(delta);
+    if (dist <= 0.25) {
+        return selCand * risScale;
+    }
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & RT_FLAG_ACTIVE) == 0u) {
+        return vec3(0.0);
+    }
+    bool skipEnt = (selFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
+    vec3 origTlas = hitCamRel + surfN * 0.06 + params.tlasCamOffset.xyz;
+    vec3 rtDelta = (selPos + params.tlasCamOffset.xyz) - origTlas;
+    float rtDist = length(rtDelta);
+    float tMax = rtDist - (skipEnt ? 0.15 : 0.35);
+    if (tMax > 0.02) {
+        uint occMask = RT_MASK_SOLID | RT_MASK_LEAVES
+                | ((!skipEnt && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
+        if (rtIsOccludedOpaque(origTlas, rtDelta / max(rtDist, 1e-4), 0.02, tMax, occMask)) {
+            return vec3(0.0);
+        }
+    }
+    return selCand * risScale;
+}
+
+float evalDistantSourceSunVis(
+    vec3 originTlas, vec3 rayDir, float hitT, vec3 surfN,
+    vec3 hitCamRel, vec3 primaryN, vec3 sunDir,
+    float skyLight, float tlasRadius
+) {
+    if (length(hitCamRel.xz) < tlasRadius - 16.0) {
+        return rtIsOccludedOpaque(
+            originTlas + rayDir * hitT + surfN * 0.12, sunDir,
+            0.05, 96.0, RT_MASK_SOLID) ? 0.0 : 1.0;
+    }
+    if (skyLight <= 0.01) {
+        return 0.0;
+    }
+    return (dot(primaryN, sunDir) <= 0.0) ? 0.0 : min(0.25, skyLight * 0.35);
+}
+
+// Strict 0% cave_leak sky miss evaluation; outIsTrueSky is true ONLY when open unroofed Overworld sky is visible.
+vec3 computeSkyGi(
+    vec3 camRelPos, vec3 N, vec3 rayDir, vec3 endWin,
+    bool rtMiss, float tlasExitDist, float skyLight, float rtTmax,
+    out bool outIsTrueSky
+) {
+    outIsTrueSky = false;
+    int dimMode = getDimMode();
+    if (dimMode == 1) {
+        return vec3(0.055, 0.018, 0.012);
+    }
+    if (dimMode == 2) {
+        return vec3(0.030, 0.024, 0.050);
+    }
+    vec3 sky = textureLod(skyCloudEnvLUT, atmoOctEncodeHemi(rayDir), 0.0).rgb;
+    const vec3 caveFloor = vec3(0.004);
+
+    float tlasRadius = max(params.worldPhase.x, 64.0);
+    float outsideBlend = smoothstep(tlasRadius - 32.0, tlasRadius, max(length(camRelPos.xz), tlasExitDist));
+    if (outsideBlend > 0.001) {
+        if (skyLight <= 0.01) {
+            return caveFloor;
+        }
+        vec3 openSky = (rayDir.y > 0.02)
+                ? sky
+                : mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
+        vec3 occludedSky = max(
+                caveFloor,
+                sky * mix(0.28, 0.85, clamp(N.y * 0.5 + 0.5, 0.0, 1.0))
+                    * smoothstep(-0.05, 0.35, rayDir.y)
+                    * clamp(skyLight, 0.0, 1.0));
+        outIsTrueSky = (skyLight > 0.15 && rayDir.y > 0.02);
+        return mix(openSky, occludedSky, outsideBlend);
+    }
+
+    if (skyLight >= 0.85 && rayDir.y > 0.02) {
+        outIsTrueSky = true;
+        return sky;
+    }
+
+    if (rtMiss) {
+        float tlasCheckLim = max(tlasRadius - 16.0, 64.0);
+        vec3 endCamRel = endWin - params.voxelCamOffset.xyz;
+        bool endInsideTlas = (length(endCamRel.xz) < tlasCheckLim);
+        if (skyLight <= 0.02) {
+            if (!endInsideTlas) {
+                return caveFloor;
+            }
+            bool endRoofed = rtIsOccludedOpaque(
+                endCamRel + params.tlasCamOffset.xyz,
+                vec3(0.0, 1.0, 0.0), 0.1, 128.0, RT_MASK_SOLID | RT_MASK_ENTITY);
+            if (endRoofed) {
+                return caveFloor;
+            }
+            if (rayDir.y > 0.02) {
+                outIsTrueSky = true;
+                return sky;
+            }
+            return max(caveFloor, sky * (0.28 + 0.72 * smoothstep(-0.25, 0.05, rayDir.y)));
+        }
+        if (skyLight < 0.5 && rtTmax <= 128.0) {
+            if (endInsideTlas) {
+                bool endRoofed = rtIsOccludedOpaque(
+                    endCamRel + params.tlasCamOffset.xyz,
+                    vec3(0.0, 1.0, 0.0), 0.1, 128.0, RT_MASK_SOLID | RT_MASK_ENTITY);
+                if (endRoofed) {
+                    return caveFloor;
+                }
+            } else {
+                return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
+            }
+        }
+        if (rayDir.y > 0.02) {
+            outIsTrueSky = true;
+            return sky;
+        }
+        return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
+    }
+    return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
+}
+
+#endif // HYBRID_USE_RT
+
+void main() {
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = params.renderAndGiSize.zw;
+    bool inBounds = (giPx.x < giSize.x && giPx.y < giSize.y);
+    uint flatIdx = inBounds ? (uint(giPx.y) * uint(giSize.x) + uint(giPx.x)) : 0u;
+
+    ivec2 renderSize = params.renderAndGiSize.xy;
+    int frameCounter = params.voxelOriginMod.w;
+    ivec2 subOff = ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
+    ivec2 fullPx = inBounds ? clamp(giPx * 2 + subOff, ivec2(0), renderSize - 1) : ivec2(0);
+
+    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    vec4 nm = vec4(0.0);
+    uint matId = GBUF_MAT_SKY;
+    bool isValidGeo = inBounds && (depth < 0.999999);
+    if (isValidGeo) {
+        nm = texelFetch(gNormalMat, fullPx, 0);
+        matId = unpackGNormalMatId(nm);
+        isValidGeo = (matId != GBUF_MAT_SKY && matId != GBUF_MAT_PARTICLE);
+    }
+
+    // (8,4,1) single-warp pure-sky early-out before ray work.
+    if (!subgroupAny(isValidGeo)) {
+        if (inBounds) {
+            storeEmptyReservoir(flatIdx, GI_SKY_DIST_SENTINEL);
+        }
+        return;
+    }
+
+    // G1: Tile-Coherent Whole-Warp (8,4,1) Adaptive ReSTIR GI early-out (0% warp divergence on Turing).
+    // Temporal checkerboard skips 1/2 of fully-converged static tiles per frame; any disocclusion,
+    // motion >= 0.50 px, variance/lag spike, entity (maxHist <= 14), or lightLayout/sun/cut change
+    // forces 1/1 full rate across the entire 32-thread warp.
+    bool forceFullRate = (params.worldPhase.y > 0.5);
+    uint tileParity = (gl_WorkGroupID.x ^ gl_WorkGroupID.y ^ uint(frameCounter)) & 1u;
+    if (!forceFullRate && tileParity == 1u) {
+        bool hasPrevMoments = (textureSize(prevGiMoments, 0).x > 1);
+        bool laneConverged = true;
+        if (isValidGeo) {
+            if (!hasPrevMoments) {
+                laneConverged = false;
+            } else {
+                vec4 mom = texelFetch(prevGiMoments, giPx, 0);
+                float mainM1 = mom.x;
+                float fastM1 = mom.y;
+                float sigma = mom.z;
+                float histLen = mom.w;
+                float stdErr = sigma * inversesqrt(max(histLen, 1.0));
+                vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
+                float motionPx = length(motion * vec2(renderSize));
+                laneConverged = !any(isnan(mom)) && !any(isinf(mom))
+                        && (histLen >= 12.0)
+                        && (stdErr <= max(mainM1, 0.05) * 0.25)
+                        && (abs(fastM1 - mainM1) <= mainM1 * 0.20 + 0.02)
+                        && (motionPx < 0.12);
+            }
+        }
+        if (subgroupAll(laneConverged)) {
+            if (inBounds) {
+                if (!isValidGeo) {
+                    storeEmptyReservoir(flatIdx, GI_SKY_DIST_SENTINEL);
+                } else {
+                    vec2 skipUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+                    vec3 skipCamRel = reconstructCamRelPos(params.invCurrMVP, skipUV, depth);
+                    vec3 skipEyeRel = extractEyeCamRel(params.invCurrMVP);
+                    uint skipSurfDist16 = packSurfRayDist16(length(skipCamRel - skipEyeRel));
+                    bool sealedCave = (getDimMode() == 0 && unpackGNormalMatSky(nm) <= 0.02);
+                    GiReservoir skipRes;
+                    skipRes.hitPos = vec3(0.0);
+                    skipRes.octNorm16_M16 = 0u;
+                    skipRes.rad_R9G9B9E5 = 0u;
+                    skipRes.W = 0.0;
+                    skipRes.flags_age = GI_FLAG_SKIPPED
+                            | (sealedCave ? GI_FLAG_CAVE_LOCKED : 0u)
+                            | (skipSurfDist16 << 16u);
+                    skipRes.hitDist = 0.0;
+                    outRes[flatIdx] = skipRes;
+                }
+            }
+            return;
+        }
+    }
+
+    if (!inBounds) {
+        return;
+    }
+    if (!isValidGeo) {
+        storeEmptyReservoir(flatIdx, GI_SKY_DIST_SENTINEL);
+        return;
+    }
+
+    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, fullUV, depth);
+    vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
+    float surfRayDist = length(camRelPos - eyeCamRel);
+    uint surfDist16 = packSurfRayDist16(surfRayDist);
+
+#if !(defined(HYBRID_USE_RT) && HYBRID_USE_RT)
+    storeEmptyReservoir(flatIdx, surfDist16);
+    return;
+#else
+    vec3 N = unpackGNormalMatNormal(nm);
+    float skyLight = unpackGNormalMatSky(nm);
+    float camDist = length(camRelPos);
+    int dimMode = getDimMode();
+    bool caveLocked = (dimMode == 0 && skyLight <= 0.02);
+
+    // Pure integer XOR Owen-scrambling seeded by static spatial STBN (slice 0) + pixelSeed.
+    vec4 stbn0 = sampleStbn4(stbnTex, giPx, 0u);
+    vec4 stbnT = sampleStbn4(stbnTex, giPx, uint(frameCounter));
+    uint pixelSeed = hashUint(uint(giPx.x) * 3571u ^ uint(giPx.y) * 8191u);
+    uint stbnSeedIdx = hashUint((uint(round(stbn0.b * 255.0)) << 8u) | uint(round(stbn0.a * 255.0)));
+    uint stbnSeedX = hashUint(uint(round(stbn0.r * 255.0)) * 0x01010101u ^ 0x85ebca6bu);
+    uint stbnSeedY = hashUint(uint(round(stbn0.g * 255.0)) * 0x01010101u ^ 0xc2b2ae35u);
+    uint rng = hashUint(pixelSeed ^ uint(round(stbnT.a * 65535.0)) ^ (uint(frameCounter) * 14293u) ^ 0x9e3779b9u);
+
+    uint sobolIdx = owenScramble(uint(frameCounter) & 255u, pixelSeed ^ stbnSeedIdx) & 255u;
+    float u1 = float(owenScramble(bitfieldReverse(sobolIdx), pixelSeed ^ stbnSeedX) >> 8u) * (1.0 / 16777216.0);
+    float u2 = float(owenScramble(sobolDim1(sobolIdx), pixelSeed ^ stbnSeedY) >> 8u) * (1.0 / 16777216.0);
+
+    bool isBacklitFoliageRay = ((matId == 2u) || (matId == 5u && abs(N.y) < 0.75)) && stbnT.b < 0.14;
+    vec3 sampleN = isBacklitFoliageRay ? -N : N;
+    vec3 rayDir = sampleCosineHemisphere(sampleN, u1, u2);
+    // Floor cosTheta at 0.05 so grazing rays never inject extreme W fireflies into ReSTIR GI spatial shifts.
+    float cosTheta = max(dot(sampleN, rayDir), 0.05);
+    float initW = min(3.14159265 / cosTheta, 12.0);
+
+    uint originCellBase;
+    uint originCellCount;
+    queryLightGridCell(camRelPos, originCellBase, originCellCount);
+
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    vec3 rayTint = vec3(1.0);
+    bool hasSun = (dimMode == 0 && params.sunColorAndIntensity.w > 0.001);
+    vec3 sunDir = hasSun ? normalize(params.sunDirAndElev.xyz) : vec3(0.0, 1.0, 0.0);
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    float tlasRadius = max(params.worldPhase.x, 64.0);
+    float camHorizDist = length(camRelPos.xz);
+
+    // Output reservoir fields
+    vec3 outHitPos = rayDir;
+    vec3 outHitN = -rayDir;
+    vec3 outRad = vec3(0.0);
+    float outHitDist = 10000.0;
+    bool outIsSky = false;
+
+    if ((rtFlags & RT_FLAG_ACTIVE) == 0u || camHorizDist >= tlasRadius) {
+        bool isTrueSky = false;
+        outRad = computeSkyGi(
+                camRelPos, N, rayDir, vec3(0.0),
+                camHorizDist >= tlasRadius, camHorizDist, skyLight, 0.0, isTrueSky);
+        outIsSky = isTrueSky && !caveLocked;
+        if (!outIsSky) {
+            outHitPos = camRelPos + rayDir * 32.0;
+            outHitDist = 32.0;
+        }
+    } else {
+        vec3 toCam = -camRelPos / max(camDist, 1e-4);
+        float camPull = clamp(0.015 + camDist * 0.0004 + (camDist * camDist) * 1.6e-6, 0.015, 0.35);
+        float rtNBias = isEntityMat(matId) ? max(0.04, camDist * 0.002) : max(0.025, camDist * 0.0015);
+        float rtTMin = isEntityMat(matId) ? 0.05 : 0.001;
+        float originBias = max(0.06, camDist * 0.0025);
+        vec3 rtOriginCamRel = isBacklitFoliageRay
+                ? (camRelPos - N * originBias)
+                : (camRelPos + N * rtNBias + toCam * camPull);
+        vec3 originTlas = rtOriginCamRel + params.tlasCamOffset.xyz;
+        float rtTmax = min((camDist < 64.0) ? 128.0 : 96.0, max(tlasRadius, 64.0));
+        bool distantSource = (camDist > 96.0);
+
+        RtHitInfo hit;
+        // G4: Tighten bounce-1 non-opaque alpha-test gate to camDist < 8m so farther hits use fast opaque RT.
+        bool didHitRt = (camDist < 8.0)
+                ? rtTraceDetailedAlphaTestedNear(
+                        voxelOccupancy, originTlas, rayDir, rtTMin, rtTmax,
+                        RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, blockAtlas, 8.0,
+                        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, hit)
+                : rtTraceDetailedOpaque(originTlas, rayDir, rtTMin, rtTmax,
+                        RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
+
+        float glassTMax = didHitRt ? hit.hitT : rtTmax;
+        if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u && camDist < 36.0
+                && rayIntersectsGlassSphere(originTlas, rayDir, rtTMin, glassTMax, pc.glassSphere)) {
+            rayTint *= rtEvalColoredGlassTransmittance(
+                voxelOccupancy, voxelAlbedoEmit, originTlas, rayDir, rtTMin, glassTMax,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.82, 2, 1);
+        }
+
+        if (!didHitRt) {
+            vec3 endWin = rtOriginCamRel + rayDir * min(rtTmax * 0.95, 64.0) + params.voxelCamOffset.xyz;
+            float rtExitHoriz = length((rtOriginCamRel + rayDir * rtTmax).xz);
+            bool isTrueSky = false;
+            outRad = computeSkyGi(camRelPos, N, rayDir, endWin, true, rtExitHoriz, skyLight, rtTmax, isTrueSky) * rayTint;
+            outIsSky = isTrueSky;
+            if (!outIsSky) {
+                float dCap = min(rtTmax, 32.0);
+                outHitPos = rtOriginCamRel + rayDir * dCap;
+                outHitDist = dCap;
+            }
+        } else {
+            vec3 hitCamRel = rtOriginCamRel + rayDir * hit.hitT;
+            vec3 hitWin = hitCamRel + params.voxelCamOffset.xyz;
+            vec3 surfN = hit.normal;
+            bool insideVoxelWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
+            bool isEntity = rtIsEntityHit(hit.customIndex);
+            bool isCutoutLayer = (!isEntity && hit.layer == 1u);
+
+            vec3 hitAlbedo = vec3(0.28, 0.32, 0.36);
+            float hitEmitNorm = 0.0;
+            float entEmitScale = 0.0;
+            uint hitOcc = 0u;
+            uint hitDynMatId = 1u;
+
+            if (isEntity) {
+                bool entGlossy;
+                rtUnpackEntityPart(hit.customIndex, hitAlbedo, entEmitScale, entGlossy);
+                hitDynMatId = 8u;
+            } else if (insideVoxelWin) {
+                vec3 sampleBlockWin = clamp(hitWin - surfN * 0.08, vec3(0.0), vec3(127.999));
+                ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
+                hitOcc = texelFetch(voxelOccupancy, hitTexCoord, 0).r;
+                vec4 ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
+                if (ae.r + ae.g + ae.b + ae.a < 1e-4) {
+                    vec3 fbAlb;
+                    float fbEmit;
+                    uint fbMat;
+                    if (rtSampleDistantSurface(hit, blockAtlas, fbAlb, fbEmit, fbMat)) {
+                        ae = vec4(fbAlb, fbEmit);
+                    }
+                } else {
+                    ae.rgb = srgbToLinear(ae.rgb);
+                }
+                hitAlbedo = ae.rgb;
+                hitEmitNorm = ae.a;
+                hitDynMatId = isCutoutLayer ? 2u : 1u;
+            } else {
+                rtSampleDistantSurface(hit, blockAtlas, hitAlbedo, hitEmitNorm, hitDynMatId);
+            }
+
+            vec3 hitPosTlas = originTlas + rayDir * hit.hitT;
+            vec3 directSun = vec3(0.0);
+            if (hasSun) {
+                float ndotl = isCutoutLayer
+                        ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
+                        : max(dot(surfN, sunDir), 0.0);
+                if (ndotl > 0.0) {
+                    float vis;
+                    if (distantSource) {
+                        vis = evalDistantSourceSunVis(originTlas, rayDir, hit.hitT, surfN, hitCamRel, N, sunDir, skyLight, tlasRadius);
+                    } else if (insideVoxelWin) {
+#if HYBRID_RT_FULL_SUN
+                        // G4: Shorten bounce-1 RT sun shadow ray tMax (384m -> 96m) to cut far TLAS BVH traversal.
+                        vis = rtIsSolidOrOpaqueCutoutOccluded(
+                            voxelOccupancy, hitPosTlas + surfN * 0.06, sunDir,
+                            isEntity ? 0.02 : 0.005, 96.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+                            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod) ? 0.0 : 1.0;
+#else
+                        vis = isPointLitInShadowMap(shadowMap, params.shadowVP, dimMode, params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
+#endif
+                    } else {
+                        vis = rtIsOccludedOpaque(
+                            hitPosTlas + surfN * 0.10, sunDir, 0.01, 96.0,
+                            RT_MASK_SOLID | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                    }
+                    if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
+                        vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
+                    }
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                }
+            }
+
+            vec3 blockLight = vec3(0.0);
+            if (!distantSource) {
+                if (insideVoxelWin) {
+                    blockLight = evalLightGridDirect(hitWin + surfN * 0.05, surfN, hitCamRel, rng);
+                }
+                blockLight += evalDynamicLightsSecondaryShadowed(hitCamRel, surfN, hitDynMatId, 8u, rng) * 0.75;
+            }
+
+            vec3 indirectAmb;
+            bool sharcActive = (rtFlags & RT_FLAG_SHARC_ACTIVE) != 0u;
+            vec3 dimFloor = (dimMode == 1) ? vec3(0.055, 0.018, 0.012)
+                          : ((dimMode == 2) ? vec3(0.030, 0.024, 0.050) : vec3(0.004));
+            if (insideVoxelWin) {
+                // Query world-locked SHaRC BEFORE 3D IRC: skip voxelOccupancy + inIrc fetches when converged.
+                bool hasSharc = false;
+                vec3 sharcRad = vec3(0.0);
+                float sharcConf = 0.0;
+                if (sharcActive) {
+                    vec2 sharcJitter = vec2(nextRand(rng) - 0.5, nextRand(rng) - 0.5);
+                    hasSharc = sharcQueryJittered(
+                            params.tlasAnchorBlock.xyz, hitPosTlas, surfN, length(hitCamRel),
+                            uint(params.tlasAnchorBlock.w), sharcJitter, sharcRad, sharcConf);
+                }
+                if (hasSharc && sharcConf >= 3.0) {
+                    indirectAmb = max(sharcRad, dimFloor);
+                } else {
+                    // Continuous leak-free 3D IRC baseline (STAB-5b leaf/crease fallback) blended with
+                    // normal-biased tangent-jittered SHaRC so dark rooms never drop to pitch-black on misses.
+                    vec3 sampleWin = clamp(hitWin + surfN * 0.65, vec3(0.5), vec3(127.5));
+                    vec3 ircBounce;
+                    if (isEntity) {
+                        ircBounce = sampleIrcAirOnly(sampleWin, originMod);
+                    } else {
+                        uint sampleVtype = texelFetch(voxelOccupancy, (ivec3(floor(sampleWin)) + originMod) & 127, 0).r >> 28u;
+                        if (sampleVtype == 1u || sampleVtype == 2u || sampleVtype == 4u) {
+                            sampleWin = clamp(hitWin - rayDir * 0.25, vec3(0.5), vec3(127.5));
+                        }
+                        ircBounce = sampleIrcAirOnly(sampleWin, originMod);
+                        if (dot(ircBounce, vec3(1.0)) <= 1e-6 && sampleVtype != 1u && sampleVtype != 2u && sampleVtype != 4u) {
+                            ircBounce = sampleIrcAirOnly(clamp(hitWin - rayDir * 0.25, vec3(0.5), vec3(127.5)), originMod);
+                        }
+                    }
+                    if (dot(ircBounce, vec3(1.0)) <= 1e-6) {
+                        ircBounce = dimFloor;
+                    }
+                    if (hasSharc) {
+                        ircBounce = mix(ircBounce, sharcRad, clamp(sharcConf * (1.0 / 3.0), 0.0, 1.0));
+                    }
+                    indirectAmb = ircBounce;
+                }
+            } else {
+                if (dimMode == 1) {
+                    indirectAmb = vec3(0.055, 0.018, 0.012);
+                } else if (dimMode == 2) {
+                    indirectAmb = vec3(0.030, 0.024, 0.050);
+                } else if (isEntity) {
+                    indirectAmb = vec3(0.004);
+                } else {
+                    bool distRoofed = false;
+                    if (skyLight <= 0.01) {
+                        if (distantSource) {
+                            distRoofed = true;
+                        } else {
+                            float roofCosT = mix(0.35, 1.0, nextRand(rng));
+                            float roofSinT = sqrt(max(1.0 - roofCosT * roofCosT, 0.0));
+                            float roofPhi = 6.2831853 * nextRand(rng);
+                            vec3 roofDir = vec3(cos(roofPhi) * roofSinT, roofCosT, sin(roofPhi) * roofSinT);
+                            distRoofed = rtIsOccludedOpaque(
+                                    hitPosTlas + surfN * 0.10, roofDir, 0.02, 128.0,
+                                    RT_MASK_SOLID | RT_MASK_ENTITY);
+                        }
+                    }
+                    float distSkyScale = distantSource ? clamp(skyLight * 1.15, 0.0, 1.0) : 1.0;
+                    if (distRoofed) {
+                        indirectAmb = vec3(0.004);
+                    } else {
+                        float sunScaleGi = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+                        float moonPhaseGi = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+                        float nightWGi = 1.0 - smoothstep(-0.14, -0.01, atmo.visualSunDirAndElev.w);
+                        float moonScaleGi = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)) * (0.04 + 0.96 * moonPhaseGi) * nightWGi;
+                        float hitRKm = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w + hitCamRel.y * 0.001, 0.002);
+                        vec3 eSkyHemi = sunScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, hitRKm, atmo.visualSunDirAndElev.w)
+                                      + moonScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, hitRKm, atmo.visualMoonDirAndPhase.y);
+                        bool cloudsOn = (atmo.atmoFlagsAndFrame.y & 1) != 0;
+                        float cloudDiffuse = cloudsOn ? mix(1.0, 0.45, clamp(atmo.weatherGlobal.x * 0.65 + atmo.weatherGlobal.y * 0.35, 0.0, 1.0)) : 1.0;
+                        float nyH = max(0.0, 0.5 + 0.5 * surfN.y);
+                        float hemiVis = nyH * sqrt(nyH) * 0.65;
+                        indirectAmb = max(vec3(0.004), (eSkyHemi * ATMO_INV_PI) * (cloudDiffuse * hemiVis * distSkyScale));
+                    }
+                }
+                if (!isEntity && sharcActive) {
+                    vec3 sharcRad;
+                    float sharcConf;
+                    vec2 sharcJitter = vec2(nextRand(rng) - 0.5, nextRand(rng) - 0.5);
+                    if (sharcQueryJittered(
+                            params.tlasAnchorBlock.xyz, hitPosTlas, surfN, length(hitCamRel),
+                            uint(params.tlasAnchorBlock.w), sharcJitter, sharcRad, sharcConf)) {
+                        indirectAmb = mix(indirectAmb, sharcRad, clamp((sharcConf - 2.0) * 0.15, 0.0, 0.85));
+                    }
+                }
+            }
+
+            // Exact Two-Sided Veach MIS against LightGrid top-15 (NEVER rely on regirCells):
+            // w_BSDF = 0.0 ONLY if the hit emitter is covered by the primary cell's LightGrid top-15,
+            // so overflow cells (>15 lights) never drop BSDF emitter hits.
+            vec3 emitGlow;
+            if (isEntity) {
+                emitGlow = hitAlbedo * entEmitScale;
+            } else if (hitEmitNorm > 0.001 && (!insideVoxelWin || isVoxelEmissiveFaceLit(hitOcc, surfN))) {
+                bool neeCovered = isEmitterCoveredByOriginCell(hitWin, surfN, hit.hitT, originCellBase, originCellCount);
+                emitGlow = neeCovered ? vec3(0.0) : (hitAlbedo * (hitEmitNorm * HYBRID_EMISSIVE_RADIANCE_SCALE));
+            } else {
+                emitGlow = vec3(0.0);
+            }
+
+            outRad = (bounceReflectance(hitAlbedo) * (directSun + blockLight + indirectAmb) + emitGlow) * rayTint;
+            outHitPos = hitCamRel;
+            outHitN = surfN;
+            outHitDist = hit.hitT;
+            outIsSky = false;
+        }
+    }
+
+    vec3 cleanRad = softClampGiRadiance(outRad);
+    float radLum = max(dot(cleanRad, vec3(0.2126, 0.7152, 0.0722)), max(cleanRad.r, max(cleanRad.g, cleanRad.b)) * 0.25);
+    bool sampleValid = (radLum > 1e-6);
+
+    // Always record M = 1 for every valid geometry pixel (even dark hits where W = 0) so
+    // downstream temporal/spatial MIS weights remain 100% unbiased across bright + dark rays.
+    GiReservoir res;
+    res.hitPos = outHitPos;
+    res.octNorm16_M16 = packOct8x8(outHitN) | (1u << 16u);
+    res.rad_R9G9B9E5 = sampleValid ? packR9G9B9E5(cleanRad) : 0u;
+    res.W = sampleValid ? clamp(sanitizeFloat(initW), 0.0, 12.0) : 0.0;
+    uint flags = (sampleValid ? GI_FLAG_VALID : 0u)
+               | (outIsSky ? GI_FLAG_IS_SKY : 0u)
+               | (caveLocked ? GI_FLAG_CAVE_LOCKED : 0u)
+               | (isBacklitFoliageRay ? GI_FLAG_BACKLIT : 0u);
+    res.flags_age = flags | (surfDist16 << 16u);
+    res.hitDist = outHitDist;
+    outRes[flatIdx] = res;
+#endif
+}

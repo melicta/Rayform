@@ -1,0 +1,107 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+
+// One-time startup generator for the shared 128x128x64 RGBA8_UNORM 3D Spatiotemporal Blue Noise
+// (STBN) texture (4.0 MiB, NEAREST, REPEAT):
+//   .rg = 2D spatiotemporal blue-noise vector
+//   .b  = independent scalar STBN channel 0
+//   .a  = independent scalar STBN channel 1
+// Uses a toroidal 3x3x3 anisotropic spatiotemporal Gaussian high-pass filter over 4 independent
+// i.i.d. N(0, 1) Gaussian fields loaded into a 10x10x6 shared-memory tile, normalized by the exact
+// analytical high-pass standard deviation and mapped via the normal CDF to exact Uniform [0, 1).
+
+layout (local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout (binding = 0, rgba8) uniform writeonly image3D outStbn3D;
+
+const int TILE_XY = 10;
+const int TILE_Z = 6;
+const int TILE_SLICE = TILE_XY * TILE_XY;
+const int TILE_TOTAL = TILE_SLICE * TILE_Z;
+
+shared vec4 sGauss[TILE_TOTAL];
+
+uint hash3d(ivec3 c, uint seed) {
+    uint h = uint(c.x) * 0x9E3779B9u ^ seed;
+    h = hashUint(h ^ (uint(c.y) * 0x85EBCA6Bu));
+    h = hashUint(h ^ (uint(c.z) * 0xC2B2AE35u));
+    return h;
+}
+
+vec2 boxMullerPair(ivec3 c, uint seed) {
+    uint h0 = hash3d(c, seed);
+    uint h1 = hashUint(h0 ^ 0x27D4EB2Du);
+    float u1 = max((float(h0 & 0x00FFFFFFu) + 0.5) * (1.0 / 16777216.0), 1e-6);
+    float u2 = float(h1 & 0x00FFFFFFu) * (6.28318530718 / 16777216.0);
+    float r = sqrt(-2.0 * log(u1));
+    return vec2(r * cos(u2), r * sin(u2));
+}
+
+vec4 sampleGauss4(ivec3 c) {
+    ivec3 w = c & ivec3(127, 127, 63);
+    vec2 rg = boxMullerPair(w, 0x9E3779B9u);
+    vec2 ba = boxMullerPair(w, 0x6C50B47Cu);
+    return vec4(rg, ba);
+}
+
+void main() {
+    ivec3 tileOrigin = ivec3(gl_WorkGroupID) * ivec3(8, 8, 4) - ivec3(1);
+    for (int idx = int(gl_LocalInvocationIndex); idx < TILE_TOTAL; idx += 256) {
+        int lz = idx / TILE_SLICE;
+        int rem = idx - lz * TILE_SLICE;
+        int ly = rem / TILE_XY;
+        int lx = rem - ly * TILE_XY;
+        sGauss[idx] = sampleGauss4(tileOrigin + ivec3(lx, ly, lz));
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec3 coord = ivec3(gl_GlobalInvocationID);
+    if (coord.x >= 128 || coord.y >= 128 || coord.z >= 64) {
+        return;
+    }
+
+    int cx = int(gl_LocalInvocationID.x) + 1;
+    int cy = int(gl_LocalInvocationID.y) + 1;
+    int cz = int(gl_LocalInvocationID.z) + 1;
+    int cIdx = (cz * TILE_XY + cy) * TILE_XY + cx;
+    vec4 g0 = sGauss[cIdx];
+
+    // 3x3x3 anisotropic spatiotemporal Gaussian kernel (sigma_xy = 1.05, sigma_t = 0.85).
+    // Exact analytical high-pass standard deviation: std_hp = sqrt(1 + sum(w^2) / sum(w)^2) = 1.02223132.
+    const float INV_TWO_SIGMA_XY2 = -1.0 / (2.0 * 1.05 * 1.05);
+    const float INV_TWO_SIGMA_T2  = -1.0 / (2.0 * 0.85 * 0.85);
+    const float INV_STD_HP = 0.97825216;
+
+    vec4 nbSum = vec4(0.0);
+    float wSum = 0.0;
+    for (int dz = -1; dz <= 1; ++dz) {
+        int zOff = (cz + dz) * TILE_SLICE;
+        float wt = exp(float(dz * dz) * INV_TWO_SIGMA_T2);
+        for (int dy = -1; dy <= 1; ++dy) {
+            int rowOff = zOff + (cy + dy) * TILE_XY + cx;
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) {
+                    continue;
+                }
+                float w = exp(float(dx * dx + dy * dy) * INV_TWO_SIGMA_XY2) * wt;
+                nbSum += sGauss[rowOff + dx] * w;
+                wSum += w;
+            }
+        }
+    }
+
+    vec4 hp = g0 - nbSum / max(wSum, 1e-6);
+    vec4 z = hp * INV_STD_HP;
+    // Exact normal CDF approximation Phi(z) -> Uniform [0, 1) marginal per channel.
+    vec4 u = clamp(0.5 + 0.5 * tanh(z * (0.79788456 + 0.03567741 * z * z)), vec4(0.0), vec4(1.0));
+
+    imageStore(outStbn3D, coord, vec4(
+        sanitizeFloatMax(u.r, 1.0),
+        sanitizeFloatMax(u.g, 1.0),
+        sanitizeFloatMax(u.b, 1.0),
+        sanitizeFloatMax(u.a, 1.0)
+    ));
+}

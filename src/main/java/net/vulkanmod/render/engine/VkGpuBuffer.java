@@ -53,11 +53,14 @@ public class VkGpuBuffer extends GpuBuffer {
             vkUsage |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
         }
 
-        boolean mappable = (usage & GpuBuffer.USAGE_MAP_READ) != 0 |
+        boolean mapRead = (usage & GpuBuffer.USAGE_MAP_READ) != 0;
+        boolean mappable = mapRead |
                            (usage & GpuBuffer.USAGE_MAP_WRITE) != 0 |
                            (usage & GpuBuffer.USAGE_HINT_CLIENT_STORAGE) != 0;
 
-        MemoryType memoryType =  mappable ? MemoryTypes.HOST_MEM : MemoryTypes.GPU_MEM;
+        MemoryType memoryType = mapRead
+                ? (MemoryTypes.HOST_CACHED_MEM != null ? MemoryTypes.HOST_CACHED_MEM : MemoryTypes.HOST_MEM)
+                : (mappable ? MemoryTypes.HOST_MEM : MemoryTypes.GPU_MEM);
 
         String label = supplier != null ? supplier.get() : null;
         this.buffer = new Buffer(label, vkUsage, memoryType);

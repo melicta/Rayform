@@ -10,22 +10,23 @@ layout (binding = 0, std430) readonly buffer ExposureParams {
     HYBRID_UPSCALER_PARAMS_FIELDS
 } params;
 
-// Bound to area-averaged linear bloomMip2 by PostProcessManager for full-frame coverage without point-tap aliasing.
-layout (binding = 1) uniform sampler2D inUpscaledHdr;
+// Bound to non-Karis RG16F linear/log2 luminance metering texture produced by bloom_downsample Pass 0
+// (.r = unweighted tile avg linear luminance [0..64], .g = unweighted tile avg log2 luminance [-13.29..6.0]).
+layout (binding = 1) uniform sampler2D inMetering;
 layout (binding = 2, std430) buffer ExposureState {
     vec4 state; // x = adaptedExposure, y = sceneLum, z = initialized, w = maxExp
 } exposureOut;
 
-shared float sLogLum[64];
+shared float sLog2Lum[64];
 shared float sLinLum[64];
 shared float sWeight[64];
-shared float sAnchorLog;
+shared float sAnchorLog2;
 
 void main() {
     uint idx = gl_LocalInvocationIndex;
     vec2 baseUV = vec2(gl_LocalInvocationID.xy) / 16.0;
-    // 4x2 sub-taps per thread -> 64x32 = 2048 bilinear taps across linear bloomMip2
-    // (100% overlapping area coverage of the entire display frame, zero point-tap pumping).
+    // 4x2 sub-taps per thread -> 64x32 = 2048 bilinear taps across the non-Karis RG16F metering map
+    // (100% overlapping area coverage of the entire display frame, zero Karis bias, fallback-safe at any size).
     const vec2 subOffsets[8] = vec2[8](
         vec2(0.125, 0.25) / 16.0,
         vec2(0.375, 0.25) / 16.0,
@@ -37,40 +38,35 @@ void main() {
         vec2(0.875, 0.75) / 16.0
     );
 
-    float tapLog[8];
+    float tapLog2[8];
     float tapW[8];
-    float logSum = 0.0;
+    float log2Sum = 0.0;
     float linSum = 0.0;
     float wLocal = 0.0;
     for (int s = 0; s < 8; ++s) {
         vec2 uv = baseUV + subOffsets[s];
-        vec3 hdr = texture(inUpscaledHdr, uv).rgb;
-        hdr = vec3(
-            isnan(hdr.r) || isinf(hdr.r) ? 0.0 : clamp(hdr.r, 0.0, 64.0),
-            isnan(hdr.g) || isinf(hdr.g) ? 0.0 : clamp(hdr.g, 0.0, 64.0),
-            isnan(hdr.b) || isinf(hdr.b) ? 0.0 : clamp(hdr.b, 0.0, 64.0)
-        );
-        float lum = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+        vec2 m = texture(inMetering, uv).rg;
+        float lum = (isnan(m.r) || isinf(m.r)) ? 0.0 : clamp(m.r, 0.0, 64.0);
+        float lg2 = (isnan(m.g) || isinf(m.g)) ? log2(max(lum, 1e-4)) : clamp(m.g, -13.287712, 6.0);
         float w = 1.0 - 0.35 * clamp(length(uv - 0.5) * 1.414, 0.0, 1.0);
-        float lg = log(max(lum, 0.002));
-        tapLog[s] = lg;
+        tapLog2[s] = lg2;
         tapW[s] = w;
-        logSum += lg * w;
-        linSum += min(lum, 16.0) * w;
+        log2Sum += lg2 * w;
+        linSum += lum * w;
         wLocal += w;
     }
 
-    float myLog = logSum * 0.125;
-    float myLin = linSum * 0.125;
-    float myW   = wLocal * 0.125;
+    float myLog2 = log2Sum * 0.125;
+    float myLin  = linSum * 0.125;
+    float myW    = wLocal * 0.125;
 
-    float sgLog = subgroupAdd(myLog);
-    float sgLin = subgroupAdd(myLin);
-    float sgW   = subgroupAdd(myW);
+    float sgLog2 = subgroupAdd(myLog2);
+    float sgLin  = subgroupAdd(myLin);
+    float sgW    = subgroupAdd(myW);
     if (subgroupElect() && gl_SubgroupID < 64u) {
-        sLogLum[gl_SubgroupID] = sgLog;
-        sLinLum[gl_SubgroupID] = sgLin;
-        sWeight[gl_SubgroupID] = sgW;
+        sLog2Lum[gl_SubgroupID] = sgLog2;
+        sLinLum[gl_SubgroupID]  = sgLin;
+        sWeight[gl_SubgroupID]  = sgW;
     }
     memoryBarrierShared();
     barrier();
@@ -79,69 +75,87 @@ void main() {
     float totalLin = 0.0;
     float wSum = 1e-4;
     if (idx == 0u) {
-        float totalLog = 0.0;
+        float totalLog2 = 0.0;
         float totalW = 0.0;
         for (uint i = 0u; i < numSubgroups; ++i) {
-            totalLog += sLogLum[i];
-            totalLin += sLinLum[i];
-            totalW   += sWeight[i];
+            totalLog2 += sLog2Lum[i];
+            totalLin  += sLinLum[i];
+            totalW    += sWeight[i];
         }
         wSum = max(totalW, 1e-4);
-        sAnchorLog = totalLog / wSum;
+        sAnchorLog2 = totalLog2 / wSum;
     }
     memoryBarrierShared();
     barrier();
 
-    float anchorLog = sAnchorLog;
-    float minLog = anchorLog - 4.158883; // -6.0 * ln(2)
-    float maxLog = anchorLog + 1.386294; // +2.0 * ln(2)
-    float clampedLogSum = 0.0;
+    float anchorLog2 = sAnchorLog2;
+    float minLog2 = anchorLog2 - 6.0; // -6.0 EV stops
+    float maxLog2 = anchorLog2 + 2.0; // +2.0 EV stops
+    float clampedLog2Sum = 0.0;
     for (int s = 0; s < 8; ++s) {
-        clampedLogSum += clamp(tapLog[s], minLog, maxLog) * tapW[s];
+        clampedLog2Sum += clamp(tapLog2[s], minLog2, maxLog2) * tapW[s];
     }
-    float sgClampedLog = subgroupAdd(clampedLogSum * 0.125);
+    float sgClampedLog2 = subgroupAdd(clampedLog2Sum * 0.125);
     if (subgroupElect() && gl_SubgroupID < 64u) {
-        sLogLum[gl_SubgroupID] = sgClampedLog;
+        sLog2Lum[gl_SubgroupID] = sgClampedLog2;
     }
     memoryBarrierShared();
     barrier();
 
     if (idx == 0u) {
-        float totalClampedLog = 0.0;
+        float totalClampedLog2 = 0.0;
         for (uint i = 0u; i < numSubgroups; ++i) {
-            totalClampedLog += sLogLum[i];
+            totalClampedLog2 += sLog2Lum[i];
         }
 
-        float geomAvgLum = exp(totalClampedLog / wSum);
+        float geomAvgLum = exp2(totalClampedLog2 / wSum);
         float arithAvgLum = totalLin / wSum;
         float sceneLum = mix(geomAvgLum, arithAvgLum, 0.25);
 
         int dimMode = params.swapchainFlags.z;
-        float maxExp = 2.35;
+        float eyeSkyLight = float((params.swapchainFlags.w >> 8) & 0xFF) * (1.0 / 255.0);
+        float maxExp = 16.0;
         float darkTarget = 0.95;
         if (dimMode == 1) {
-            maxExp = 1.65;
+            maxExp = 2.80;
             darkTarget = 1.15;
         } else if (dimMode == 2) {
-            maxExp = 1.80;
+            maxExp = 3.20;
             darkTarget = 1.25;
         }
+
+        // Strict sealed-cave guard (Overworld only):
+        // Prevents dark sealed caves from over-adapting toward daylight brightness while preserving
+        // full [0.04, 16.0] physical EV100 dynamic range for outdoor day/moonlit night.
+        float effMaxExp = maxExp;
+        if (dimMode == 0) {
+            float sealedSkyW = 1.0 - smoothstep(0.01, 0.10, eyeSkyLight);
+            float caveMaxExp = mix(2.25, 3.80, smoothstep(0.010, 0.045, arithAvgLum));
+            effMaxExp = mix(maxExp, caveMaxExp, sealedSkyW);
+        }
+
+        // Physical Krawczyk (2005) dim-surround key value: prevents dark caves and night scenes
+        // from being washed out to 18% daylight middle-gray while preserving full 0.18 key outdoors.
+        float keyValue = (dimMode == 0)
+                ? mix(0.042, 0.18, smoothstep(0.003, 0.085, sceneLum))
+                : mix(0.11, 0.18, smoothstep(0.005, 0.060, sceneLum));
+
         // Only suppress adaptation in truly pitch-black sealed underground voids (not moonlit/lit scenes)
         float darkFactor = smoothstep(0.0002, 0.0012, arithAvgLum);
-        // Physical EV100 / 18% middle-gray metering (allows down to 0.15 in bright sun/snow and up to maxExp at night)
-        float desired = clamp(0.18 / max(sceneLum, 0.015), 0.15, maxExp);
+        // Physical EV100 metering across [0.04, effMaxExp]
+        float desired = clamp(keyValue / max(sceneLum, 0.005), 0.04, effMaxExp);
         float targetExp = mix(darkTarget, desired, darkFactor);
 
         bool instant = (exposureOut.state.z < 0.5) || (params.exposureParams.y > 0.5);
         float alpha = instant ? 1.0 : clamp(params.exposureParams.w, 0.005, 1.0);
         float rawPrev = exposureOut.state.x;
         bool prevValid = (exposureOut.state.z >= 0.5) && !isnan(rawPrev) && !isinf(rawPrev);
-        float prevExp = prevValid ? clamp(rawPrev, 0.15, 2.35) : targetExp;
+        float prevExp = prevValid ? clamp(rawPrev, 0.04, 16.0) : targetExp;
         float newExp = mix(prevExp, targetExp, alpha);
         if (isnan(newExp) || isinf(newExp)) {
             newExp = targetExp;
         }
 
-        exposureOut.state = vec4(newExp, sceneLum, 1.0, maxExp);
+        exposureOut.state = vec4(newExp, sceneLum, 1.0, effMaxExp);
     }
 }

@@ -50,33 +50,37 @@
   - `UploadManager.submitUploads(!useRtAsyncBuild())` GPU semaphores; `StagingBuffers.rotateOverflow()` rotates 64 MiB buffers (no `flushCmds()`); `SwapChain` prefers `FIFO_RELAXED` on VSync; `SectionGraph.scheduleRebuilds()` (`16` sec/`1.8 ms`/f); `AreaBuffer` `+50%` (cap `16 MiB`); `VkCommandEncoder` 2-slot `VkRenderPass` pool; `PipelineState` `SCRATCH_STATE`.
   - `SectionBlasPool`: gates builds & `blasChangeGen` to `RT_RADIUS_CHUNKS+1`, `32 MiB` pages (VMA `preferredLargeHeapBlockSize`), batched compaction (`max(2,framesNum)`), `4096`-slot async destroy ring.
   - `TlasBuilder`: caches terrain prefix/slot; pads entity tails with **active degenerate** instances (`entityBoxBlasDevAddr`, `mask=0`, zero scale — never `ref==0`, which violates `MODE_UPDATE_KHR`).
-- **Zero-cost lighting & profiling:** Prefer BRDF/phase/reprojection/reservoir math fixes & resource reuse over new passes, full-res marches, extra A-Trous/Bloom, or `B10G11R11`→`RGBA16F`. Profile via `GpuPassProfiler` (`benchLogFrames=true`, **`22` passes / `44` queries/FIF** incl. `RT_AS_BUILD`, `TLAS_BUILD`, `ATMO_LUTS` [1a+1b], `WINDOW_A`, `WINDOW_B`, `RT_SPECULAR`, `CLOUD_MARCH`/`CLOUD_RESOLVE` [`profileAtmoDetail=true`], `RAIN_SIM`, `RAIN_RENDER`) or Perf HUD (`Alt+F9`/`Alt+Shift+F9`, 1-draw `GUI` `QUADS`, opt. `VK_EXT_memory_budget`).
+- **Zero-cost lighting & profiling:** Prefer BRDF/phase/reprojection/reservoir math fixes & resource reuse over new passes, full-res marches, extra A-Trous/Bloom, or `B10G11R11`→`RGBA16F`. Profile via `GpuPassProfiler` (`benchLogFrames=true`, **`24` passes / `48` queries/FIF** incl. `RT_AS_BUILD`, `TLAS_BUILD`, `ATMO_LUTS` [1a+1b], `WINDOW_A`, `WINDOW_B`, `RT_SPECULAR`, `CLOUD_MARCH`/`CLOUD_RESOLVE` [`profileAtmoDetail=true`], `FORWARD_ENTITY`, `HAND_PASS`, `RAIN_SIM`, `RAIN_RENDER`) or Perf HUD (`Alt+F9`/`Alt+Shift+F9`, 1-draw `GUI` `QUADS`, opt. `VK_EXT_memory_budget`).
 
 ## 3. Non-Negotiable Format, Alpha & Bit-Packing Contracts
 
 | Resource | Format | Critical Contract |
 | --- | --- | --- |
 | `gAlbedo` | `R8G8B8A8_UNORM` | `.rgb`=sRGB albedo×vcol; `.a`=alpha×fade |
-| `gNormalMat` | `R16G16B16A16_SFLOAT` `[0/1]` | Ping-ponged (disocclusion wake). `.rgb`=unit normal; `.a=float(matId)+clamp(skyLightNorm,0,1)*(15/16)` (`0`=particle, `1..15`, `8`=entity, `9`=`MAT_ENTITY_METAL`) |
+| `gNormalMat` | `R16G16B16A16_UNORM` `[0/1]` | Ping-ponged (`NEAREST`, bit-exact). `.rg`=Oct16+16 unit normal; `.b`=`r8\|(labPbrG<<8)`; `.a`=`matId4\|(sky6<<4)\|(porSss6<<10)` (`0`=sky/empty, `14`=`GBUF_MAT_PARTICLE`, `8`=entity, `9`=`MAT_ENTITY_METAL`) |
+| `uMaterialAtlas` | `R8G8B8A8_UNORM` (block atlas) | LabPBR 1.3 / vanilla synthesized block PBR (`R=roughness`, `G=F0/metal 0..255`, `B=porSss`, `A=emitMask16`), bound at `VTextureSelector` slot `16` |
+| `stbn3D` | `R8G8B8A8_UNORM` (`128×128×64`) | `StbnManager` (`4.0 MiB`, `stbn_init.comp`): `.rg`=2D vector STBN, `.ba`=scalar STBN |
 | `gMotion` | `R16G16_SFLOAT` | Unjittered `currUV-prevUV` (`prevUV=currUV-gMotion.xy`); `+STORAGE_BIT` for sky/cloud motion |
 | `gEmissive` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** (`.a=emissionStrength`) |
 | `uVoxelOccupancy` | `R32_UINT` (`128³`) | bits `28..31`=`vtype 0..8`; `0..23`=1/16 AABB (`5/6`) or `2×2×2` octant (`8=PARTIAL_OCTANT`); `vtype 3` bit `0`=water (`FULL_AABB\|1`, `isVoxelWaterOcc`) |
 | `uVoxelAlbedoEmit` | `R8G8B8A8_UNORM` (`128³`) | Linear RGB + `emission/15.0` (NOT `RGBA16F`) |
 | `uVoxelSupermask` | `R32_UINT` (`32³`) | bits `0..8`=present `vtype` (`bit0`=non-air≠`3`, `bit8`=`PARTIAL_OCTANT`); **`nonAirCount << 16u`** (NOT `<< 8u`) |
-| `EmissiveLightsBuf` | `64B` `EmissiveLight` | `EmissiveLightPatch` geometry-aware emitter patches (`MAX_EMISSIVE_LIGHTS=4096`) |
+| `EmissiveLightsBuf` | `64B` `EmissiveLight` | `EmissiveLightPatch` `emitMask16` sub-quad patches (`MAX_EMISSIVE_LIGHTS=16384`) + Two-Level `LightBvhBuf` + Pre-WinA 1b Compact 2-Cascade `RegirCellsBuf` (`10.0 MiB`) |
 | `DynamicLightsBuf`/`EntityCapsulesBuf` | Ring `HOST_MEM` (`1552`/`1040B`) | `DynamicEntityLightManager` (+ `RayformDynamicLightProvider` API, `EntityVisualTraits`): ≤`32` lights + `32` capsules; `PLAYER_HELD\|ENTITY_EMITTER` skip `RT_MASK_ENTITY` |
 | `HybridEntityCam` UBO | `11200B` (`<12KiB`) | Entity cam + `192` `ModelPartMotionTracker` (`253`=1st-f, `254`=static BE) + `MovingEntityTracker` (`32`) + `SelfLit`/`Metal` bitsets (`HybridUniformBank`) |
 | `SectionVertexMetaBuffer`/`TlasBuilder` | `16384` terrain / `512` OBBs | `INVALID_TERRAIN_CUSTOM_INDEX=0x007FFFFF` (≠`RT_ENTITY_INDEX_BIT=0x00800000`); `EntityPartProxyCollector` (`ModelPart.Cube`, 1st-person, offscreen mobs, `MASK_COLORED_GLASS` Slimes) |
 | `blockIrradiance`, `sunIrradiance`, `giDiffuseHalf`, `giPrefilteredHalf`, `blockFogVolume`, `bloomMip0..2/Up0..1` | `B10G11R11_UFLOAT_PACK32` | Unsigned — **always sanitize NaN/Inf/negatives & clamp `<=64512` (`B10G11R11_MAX_SAFE=64000`) before `imageStore`** |
-| `resState[0/1/Tmp]` | `R16G16B16A16_UINT` | **`Q8.8`** at `lightGridOriginBlock-64`, shifted via `prevLightGridOriginDelta` (NOT `RGBA32F`) |
-| `resStats[0/1/Tmp]` | `R32G32_UINT` | Packed ReSTIR DI stats |
+| `resState[0/1]` | `R16G16B16A16_UINT` | Unified static+dynamic `lightId` ReSTIR DI (`patchUV` + `R9G9B9E5` + Pairwise MIS; no `Tmp`) |
+| `resStats[0/1]` | `R32G32_UINT` | Packed ReSTIR DI stats |
+| `sigmaSunVis[0/1]` | `R16G16_SFLOAT` (`9.45 MiB`) | Split-overlap 1-SPP Cone-RT Sun (`direct_sun_rt.comp`, `0..320m`) + Stage-10 `sigma_sun_denoise.comp` (`.r=vis,.g=hitDist`) |
+| `restirGiReservoirs[0/1]` | `32B` SSBO (`19.8 MiB`) | Half-res ReSTIR GI (`gi_initial_sample` → `gi_restir_temporal` → `gi_restir_spatial` w/ mandatory RT validation ray) |
 | `distHistory[0/1]` | `R32_SFLOAT` | Camera distance history |
 | `ircVolume` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — solids `.a=0`; `sampleIrcAirOnly` divides by `.a` (no 1-blk leaks) |
 | `froxelRaw[0/1]`, `froxelAccum` | `R16G16B16A16_SFLOAT` | `128×64×64` (`FROXEL_NEAR=0.5`, `FROXEL_FAR=320.0`) |
 | `BlockFogManager.halfFog` | `R16G16B16A16_SFLOAT` | **MUST stay `RGBA16F`** — `.a=min(sceneDepth,32.0)` for `2×2` depth upsample |
-| `SvgfDenoiserManager.moments[0/1]` | `R16G16B16A16_SFLOAT` | ReBLUR dual-history `vec4(mainM1,fastM1,sigma,histLen)`. Single `svgf_atrous` (`{1,2,4}`; pass 3 5-tap `+`), 16B PC, bindings `0..3` |
-| `RtSpecularManager` (`specularMoments[0/1]`, `specularFiltered`) | `R16G16B16A16_SFLOAT`, `RGBA16F` | ReBLUR `vec4(fastLuma,sigma,histLen,filteredHitT)` + 2-pass lobe spatial filter (`specular_denoise.comp`) |
-| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a`=FSR3 reactive!** `volumetric_composite`=`0` (opaque & `8u/9u`); `TranslucentPassManager` dual-src blends `.a`; `ForwardEntityPassManager` (`sig==3`, `MAX`/alpha) preserves `.a`; `extract_reactive`=`R8_UNORM` (`0` entity, `0.35` silhouette, `0.85` wake) |
+| `SvgfDenoiserManager` | Direct `RGBA16F`/`B10G11R11` + Half-Res GI `RGBA16F` | Split SVGF: full-res ReLAX Direct (`SVGF_STREAM=0`, steps `{1,2}`) + half-res ReBLUR GI (`SVGF_STREAM=1`, steps `{1,2}` w/ ReSTIR GI or `{1,2,4}`; packed SMEM `4608B`) |
+| `RtSpecularManager` (`specularMoments[0/1]`, `specularFiltered`) | `R16G16B16A16_SFLOAT`, `RGBA16F` | Hybrid Semi-Wavefront (`spec_ssr_half` → `SpecMissRayQueue` → `spec_rt_trace_shade` w/ `prevHdrColor` 2-bounce & `MAT_WATER`) + ReBLUR `specular_denoise.comp` (`uvec2` SMEM) |
+| `hdrColor` | `R16G16B16A16_SFLOAT` | **`.a`=FSR3 reactive!** `volumetric_composite`=`0` (opaque & `8u/9u`); `TranslucentPassManager` dual-src blends `.a`; `ForwardEntityPassManager` (`sig==3`, `MAX`/alpha) preserves `.a`; `extract_reactive` writes `reactiveMask` + `transparencyCompMask` (`R8_UNORM`) |
 | `handDepth` | `D32_SFLOAT` | Native-res depth for 1st-person hand (`upscaledHdr+handDepth`, `sig==3`) |
 | `depthR32f` | `R32_SFLOAT` | Written by `volumetric_composite.comp` for FSR 3 |
 | `lunarMap2D` | `R8G8B8A8_UNORM` (`256²`) | One-time lunar albedo/normal (`atmo_lunar_init.comp`) |
@@ -91,13 +95,13 @@
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a)>>8)&0xFFu)/240.0,0,1)` (NOT `>>12&0xF`); `_hybridSkyLight` unused in primary FS |
 
 Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.finish`, `ShaderContractTest`):
-`DirectLightManager=512` (`cloudShadowVP`@`368`, `cloudShadowBounds`@`432`, `currJitteredVP`@`448`), `GiManager=352` (`PREFILTER=32`), `VolumetricManager=544`, `SvgfDenoiserManager=128`, `PostProcessManager`/`UpscalerManager=48` (`UPSCALER`), `RtSpecularManager=384` (`SPECULAR`), `SharcRadianceCache=256` (`SHARC`), `RainParticleManager=608` (`RAIN`), `AtmosphereManager=512` (`ATMOSPHERE`), `WeatherSimulationManager=256` (`WEATHER`) (`HYBRID_<NAME>_PARAMS_FIELDS`).
+`DirectLightManager=528` (`cloudShadowVP`@`368`, `cloudShadowBounds`@`432`, `currJitteredVP`@`448`, `entityShadowMask`@`512`), `LightGridManager.REGIR=64`, `GiManager=368` (`PREFILTER=32`, `RESTIR_GI=208`), `VolumetricManager=544`, `SvgfDenoiserManager=128`, `PostProcessManager`/`UpscalerManager=48` (`UPSCALER`), `RtSpecularManager=400` (`SPECULAR`), `SharcRadianceCache=272` (`SHARC`, `524288` slots, `atomic64` when enabled), `RainParticleManager=624` (`RAIN`), `AtmosphereManager=512` (`ATMOSPHERE`), `WeatherSimulationManager=256` (`WEATHER`), `ReferencePathTracer=352` (`HYBRID_<NAME>_PARAMS_FIELDS`).
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
 
 | Buffer | Offset | Field | Meaning |
 | --- | --- | --- | --- |
-| `DirectLightParams` (`512B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
+| `DirectLightParams` (`528B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
 | `DirectLightParams` | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
 | `DirectLightParams` | `256` | `prevLightGridOriginDelta` | `.xyz`=origin shift (`Q8.8` `resState`); `.w`(@`268`)=`(RT_RADIUS_CHUNKS+1)*16` TLAS radius |
 | `DirectLightParams` | `272` | `shadowVP_far` | Far CSM VP (`mat4`) |
@@ -106,6 +110,7 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 | `DirectLightParams` | `368` | `cloudShadowVP` | BSM ortho VP (`mat4`) |
 | `DirectLightParams` | `432` | `cloudShadowBounds` | `(bsmOriginX, bsmOriginZ, bsmHalfExtent, active)` |
 | `DirectLightParams` | `448` | `currJitteredVP` | Jittered VP for contact shadows (`mat4`) |
+| `DirectLightParams` | `512` | `entityShadowMask` | 64-bit (`8×8` near-CSM cell) opaque-entity occupancy mask (`uvec4`: `.xy`=lo/hi 32b) |
 | `AtmosphereParams` (`512B`) | `320`/`352` | `moonSunLightDirAndInt.w`/`moonRadianceAndEarth` | Phase factor (`.w`); un-phased lunar radiance (`.rgb`) |
 | `AtmosphereParams` | `416`/`432..495`/`496` | `cloudShadowBounds`/`lightning0..3`/`atmoFlagsAndFrame` | BSM bounds; 4-slot lightning; `ivec4(dimMode,atmoFlags,frame,apMaxDistBlocks)` (`max(96,round(rdBlocks*1.42))`) |
 | `WeatherParams` (`256B`) | `96`/`112`/`128`/`144`/`240` | `weatherAxesAndDay`/`l0CoverageAndBlend`/`l0DetailAndSharp`/`l0OpticsAndShadow`/`weatherFlagsAndFrame` | 3-axis weather+day; L0 cov/stratus; detail/edge; optics/shadow; flags/frame |
@@ -139,10 +144,10 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 - **Inverted-Y & Jitter:** `y=height, height=-height` → `ndc→uv=(ndc.x*0.5+0.5, 0.5-ndc.y*0.5)`. **Verified `+` jitter delta:** `prevUV = uv - motion + vec2(currJx-prevJx, currJy-prevJy)/vec2(size)` (`ndcJitter=(-2*jx/W,+2*jy/H)`).
 - **Infinite far plane (`GameRendererMixin`):** `@Redirect` overrides `getDepthFar()` only in `getProjectionMatrix`. `depth>=0.999999` is sky; reconstruct sky rays with `z=0.0`/`0.5` (**never `1.0`**→`NaN`). `Matrix4d` `invCurrMVP`; `reconstructCamRelPos` uses `1.0-depth`.
 - **2-Cascade `D16_UNORM` CSM (`ShadowMap`):** `SHADOW_RESOLUTION=2048` hybrid default (`4096` when `RT_MODE==OFF`), `2048²` far /4f (or `>64m`; `FAR_DISTANCE=256`/`512` `farShadowsInRt`), cond. `1024²` colored (skipped in RT). Near Z `-192..112` (**`SHADOW_Z_RANGE=304`**, NOT `256` — rescale bias in `direct_lighting`/`evalSunShadowFast`); far `-320..280`. Snap `outView.m32` to `D16` `(zFar-zNear)/65535`; `depthClamp` only on depth-only shadow pass (`SHADOW_MAP && colorFormats.length==0`). `shadowSampler`=`CLAMP_TO_EDGE`/`NEAREST`; `atlasCutoutSampler`=`REPEAT`. `SOLID`: `shadow_terrain_solid.vsh` + `disableCull()`; `CUTOUT`: backface-culled; 64-blk anchor (`>128m` hyst), `up=(0,0,1)`, `smoothDayTime` (`nanoTime()`), entities/BEs via `shadow_proxy.vsh`.
-- **Dimensions, Exposure & Cave Isolation (`EnvironmentState`):** Owns `DIM_*`/`FOG_*`/queries (not `ShadowMap`). MC `1.21.11` sets `has_skylight: true` on End — check `NETHER`/`hasCeiling()` & `END` **before** `hasSkyLight()`. Moon phase (`CelestialState`): `(int)(Math.floorDiv(dayTime,24000L)&7L)`. Physical EV100 metering (`0.18/max(sceneLum,0.015)` clamped `[0.15,maxExp]`): Overworld (`0`) `ambientIrr=0.005`, `maxExp=2.35`, **0% cave leaks** (`aerialPerspectiveLUT`/`skyCloudEnvLUT` behind cave guards); Nether (`1`, `maxExp=1.65`) & End (`2`, `maxExp=1.80`). Opt-in `SCENIC_TONEMAP=false` & `PHYSICAL_CELESTIAL_SCALE=true`.
+- **Dimensions, Exposure & Cave Isolation (`EnvironmentState`):** Owns `DIM_*`/`FOG_*`/queries (not `ShadowMap`). MC `1.21.11` sets `has_skylight: true` on End — check `NETHER`/`hasCeiling()` & `END` **before** `hasSkyLight()`. Moon phase (`CelestialState`): `(int)(Math.floorDiv(dayTime,24000L)&7L)`. Physical EV100 non-Karis metering (`bloomMetering RG16F`, clamped `[0.04, 16.0]` outdoors with sealed-cave cap `2.25` + Purkinje rod shift): Overworld (`0`) `ambientIrr=0.005`, **0% cave leaks** (`aerialPerspectiveLUT`/`skyCloudEnvLUT` behind cave guards); Nether (`1`, `maxExp=2.80`) & End (`2`, `maxExp=3.20`). Opt-in `SCENIC_TONEMAP=false` & `PHYSICAL_CELESTIAL_SCALE=true`.
 - **Voxel DDA & `LightGrid`:** `traceVoxelVisibility` skips `startVoxel`; `diffuse_gi_dda` starts at `t=0.06` (not `1.45`); `Blocks.LIGHT`=`vtype==3u`, `em>0`; 6-neighbor enclosed lava culled; `LightGridManager` distance-sorts `activeEmissiveSections`. LabPBR 1.3 (`LabPbrAtlasLoader`) + `SpriteEmissiveAnalyzer` auto-extract PBR/emissive maps.
 - **Vulkan / MRT / Descriptors / Lifecycle:**
-  - `maxFragmentDualSrcAttachments==1`: translucent binds 1 target (`hdrColor`), `VTextureSelector` `0..15`/`24` (premult alpha fallback when `!dualSrcBlendSupported`); blended MRT forces `writeExtraMrt=false` & `depthWriteEnable(false)`. Particles `_matId=0u`; `dFdx/dFdy` in `HybridEntityShaderPatcher` **MUST** precede `discard`.
+  - `maxFragmentDualSrcAttachments==1`: translucent binds 1 target (`hdrColor`), `VTextureSelector` `0..15`/`24` (premult alpha fallback when `!dualSrcBlendSupported`); blended MRT forces `writeExtraMrt=false` & `depthWriteEnable(false)`. Particles `_matId=14u` (`GBUF_MAT_PARTICLE`; `0u`=`GBUF_MAT_SKY`); `dFdx/dFdy` in `HybridEntityShaderPatcher` **MUST** precede `discard`.
   - `GuiRendererMixin` scales `indexCount*2/3` when `Mode!=TRIANGLES`: 2D HUD **MUST** use `RenderPipelines.GUI` (`QUADS`) or `GUI_TRIANGLES` (`TRIANGLES`); `drawString` needs non-zero ARGB alpha.
   - `DeviceManager.hybridSupported`: `shaderStorageImageExtendedFormats`+`shaderFloat16` (fallback `ENABLED=false`); opt. `dualSrcBlend`/`VK_EXT_memory_budget`.
   - Live toggle (`scheduleHybridToggle`→`applyPendingHybridToggle()` in `beginFrame()`, `recursion<=1`): frame boundary after `submitUploads()`/`waitFences()`/`waitIdle()`/`usedPipelines` reset; terrain format/`shouldWrapMrt()`/`useFormatKey` stay keyed on `hybridSupported`.

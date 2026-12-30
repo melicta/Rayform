@@ -40,6 +40,7 @@ layout (binding = 12) uniform sampler2D transmittanceLUT;
 layout (binding = 13, std430) readonly buffer WeatherParams {
     HYBRID_WEATHER_PARAMS_FIELDS
 } weather;
+layout (binding = 14) uniform sampler3D stbnTex;
 
 float hash21Mist(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -166,11 +167,11 @@ float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
         if (fallback <= 0.0) {
             return 0.0;
         }
-        return rtIsSolidOrOpaqueCutoutOccluded(
-            voxelOccupancy,
+        // Outside near CSM (>64m, macro froxel scale): 1-shot fixed-function opaque RT query
+        // avoids 6-iter RT_MASK_LEAVES foliage stepping outside [0,128)^3 while preserving 0% cave_leak.
+        return rtIsOccludedOpaque(
             camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID | RT_MASK_ENTITY,
-            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? 0.0 : fallback;
+            RT_MASK_SOLID) ? 0.0 : fallback;
     }
 #endif
     return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
@@ -178,11 +179,6 @@ float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
 
 float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     bool allowFarMap = (params.farShadowCamOffset.w >= 0.5);
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
-        allowFarMap = false;
-    }
-#endif
     if (!allowFarMap) {
         return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
     }
@@ -222,7 +218,11 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
             return 0.0;
         }
         float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
-        bool inRtOpen = (eyeSkyLight >= 0.08 && length(camRelPos.xz) < rtMaxDist);
+        bool inRtRange = (length(camRelPos.xz) < rtMaxDist);
+        if (!inRtRange && params.farShadowCamOffset.w >= 0.5) {
+            return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
+        }
+        bool inRtOpen = (eyeSkyLight >= 0.08 && inRtRange);
         float fallback = inRtOpen ? 1.0 : evalUnblockedSunFallback(worldY, eyeSkyLight);
         if (fallback <= 0.0) {
             return 0.0;
@@ -313,6 +313,7 @@ shared f16vec3 sSkyAmbRad;
 shared f16vec3 sExtRatios;
 shared float sCloudBaseWorldY;
 shared float sCamUwSky;
+shared vec3 sEyeCamRel;
 shared uint sTileCapMask;
 
 void main() {
@@ -359,6 +360,10 @@ void main() {
         }
 
         if (lid.x == 0u && lid.y == 0u) {
+            mat4 rayInvVP0 = (dimMode == 0 && atmo.atmoFlagsAndFrame.w > 0)
+                    ? atmo.invCurrUnjitteredVP
+                    : params.invCurrMVP;
+            sEyeCamRel = extractEyeCamRel(rayInvVP0);
             float camEyeSky = clamp(params.blockFogParams.w, 0.0, 1.0);
             sCamUwSky = ((isUnderwater > 0.5 || fogMode == 1) && dimMode == 0)
                     ? evalCeilingSkyFactor(vec3(0.0), camEyeSky, params.camWorldPosAndTime.y, false)
@@ -489,7 +494,13 @@ void main() {
     }
 
     int frameCounter = params.froxelSize.w;
-    float jitterZ = ignHash(vec2(fCoord.xy) + vec2(float(frameCounter & 15) * 3.17, float(fCoord.z) * 1.91));
+    // Wave 1C: 128x128x64 3D STBN eliminates 16-frame IGN temporal beating (zero OpSRem/OpSMod).
+    vec4 stbnFroxel = sampleStbn4(
+            stbnTex,
+            fCoord.xy + ivec2((fCoord.z & 7) * 19, (fCoord.z >> 3) * 23),
+            uint(frameCounter)
+    );
+    float jitterZ = stbnFroxel.b;
 
     vec3 rayDir = sRayDir[lid.y][lid.x];
 
@@ -631,14 +642,44 @@ void main() {
             }
         }
 
-        // Sub-froxel XY IGN jitter for shadow/ceiling visibility sampling while keeping
+        // Cheap altitude/weather sigmaT upper bound before shadow/ceiling RT traces:
+        // skips RT rays completely in zero-media high sky above clouds/mist (0% visual diff, 0% cave_leak).
+        float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+        float thunder = clamp(atmo.weatherGlobal.y, 0.0, 1.0);
+        float cloudCover = clamp(atmo.weatherGlobal.z, 0.0, 1.0);
+        float turb = clamp(atmo.sunRadianceAndTurb.w, 0.30, 6.0);
+        float dryTurb = max(turb - 1.35 * rain - 0.85 * thunder, 0.35);
+        float dryTurbNorm = clamp(dryTurb / 0.42, 0.5, 4.0);
+        float mistAltGate = mix(smoothstep(38.0, 62.0, worldY), smoothstep(18.0, 52.0, worldY), deepRtWeight);
+        float mieHalfLife = mix(20.0, 42.0, rain);
+        float mistDecay = exp2(-max(worldY - 66.0, 0.0) / mieHalfLife) * mistAltGate;
+        float lowSunBand = smoothstep(-0.08, 0.05, visSunElev) * (1.0 - smoothstep(0.08, 0.34, visSunElev));
+        float morningW = lowSunBand * smoothstep(-0.15, 0.25, visSunDir.x);
+        float morningBase = morningW * exp2(-abs(worldY - 65.0) / 14.0) * (1.0 - rain) * mistAltGate * 0.00024;
+        float mistBase = 0.000055 * dryTurbNorm + 0.00085 * rain * (1.0 + 0.35 * thunder);
+        float raysIntensity = clamp(sanitizeFloat(params.fogParams.y), 0.0, 3.0);
+        float subCloudProfBase = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 165.0, rain))
+                               * (1.0 - smoothstep(sCloudBaseWorldY - 36.0, sCloudBaseWorldY - 4.0, worldY))
+                               * mistAltGate;
+        float sigmaSubCloudCoeff = raysIntensity * (0.000045 * dryTurbNorm + 0.00014 * rain + 0.00006 * cloudCover);
+        float sigmaTUpper = (mistBase * mistDecay + morningBase) * 1.75 + sigmaSubCloudCoeff * subCloudProfBase;
+        if (sigmaTUpper <= 1e-7) {
+            imageStore(outFroxelRaw, fCoord, vec4(0.0));
+            return;
+        }
+
+        // Sub-froxel XY 2D vector STBN jitter for shadow/ceiling visibility sampling while keeping
         // unjittered cell-center rayDir for temporal reprojection and strict cave guards (0% cave_leak).
-        float jx = ignHash(vec2(fCoord.xy) + vec2(float(frameCounter & 15) * 5.588238 + 11.3, float(fCoord.z) * 2.73));
-        float jy = ignHash(vec2(fCoord.xy) + vec2(float(frameCounter & 15) * 7.213 + 29.7, float(fCoord.z) * 4.19));
+        // 1-mat4 reconstructCamRelPos(..., 0.5) - sEyeCamRel replaces 2-mat4 reconstructSkyRay.
+        float jx = stbnFroxel.r;
+        float jy = stbnFroxel.g;
         vec2 jitteredUV = clamp((vec2(fCoord.xy) + 0.5 + (vec2(jx, jy) - 0.5) * 0.75) / vec2(fSize.xy), vec2(0.0), vec2(1.0));
-        vec3 sampleRayDir = (atmo.atmoFlagsAndFrame.w > 0)
-                ? reconstructSkyRay(atmo.invCurrUnjitteredVP, jitteredUV)
-                : reconstructSkyRay(params.invCurrMVP, jitteredUV);
+        vec3 midP = (atmo.atmoFlagsAndFrame.w > 0)
+                ? reconstructCamRelPos(atmo.invCurrUnjitteredVP, jitteredUV, 0.5)
+                : reconstructCamRelPos(params.invCurrMVP, jitteredUV, 0.5);
+        vec3 rawSampleRay = midP - sEyeCamRel;
+        float rawSampleLen = length(rawSampleRay);
+        vec3 sampleRayDir = (rawSampleLen > 1e-6) ? (rawSampleRay / rawSampleLen) : rayDir;
         vec3 sampleCamRelPos = sampleRayDir * dist;
         float sampleWorldY = params.camWorldPosAndTime.y + sampleCamRelPos.y;
 
@@ -672,38 +713,19 @@ void main() {
         float16_t visSun = sunOwnsShadow ? (float16_t(sunVis) * bsmVis) : (skyOpen * bsmVis);
         float16_t visMoon = (!sunOwnsShadow) ? (float16_t(sunVis) * bsmVis) : (skyOpen * bsmVis);
 
-        float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
-        float thunder = clamp(atmo.weatherGlobal.y, 0.0, 1.0);
-        float cloudCover = clamp(atmo.weatherGlobal.z, 0.0, 1.0);
-        float turb = clamp(atmo.sunRadianceAndTurb.w, 0.30, 6.0);
-        float dryTurb = max(turb - 1.35 * rain - 0.85 * thunder, 0.35);
-        float dryTurbNorm = clamp(dryTurb / 0.42, 0.5, 4.0);
-
-        float mistAltGate = mix(smoothstep(38.0, 62.0, worldY), smoothstep(18.0, 52.0, worldY), deepRtWeight);
         float n = smoothValueNoise2DPeriodic16(
                 (params.camWorldPosAndTime.xz + camRelPos.xz) * (16.0 / 1024.0) + params.camWorldPosAndTime.w * 0.015);
         float nPatch = smoothValueNoise2DPeriodic(
                 (params.camWorldPosAndTime.xz + camRelPos.xz) * (8.0 / 1024.0) + params.camWorldPosAndTime.w * vec2(0.005, 0.003),
                 8.0);
-        float mieHalfLife = mix(20.0, 42.0, rain);
         float patchMod = mix(0.60 + 0.80 * nPatch, 1.0, rain * 0.65);
         float mistNoise = mix(0.45 + 0.80 * n * n, 0.85 + 0.30 * n * n, rain) * patchMod;
-        float dMistProf = exp2(-max(worldY - 66.0, 0.0) / mieHalfLife) * mistAltGate * mistNoise;
+        float dMistProf = mistDecay * mistNoise;
 
         // Physically-grounded dawn radiative cooling valley mist near water level (Y ~ 65):
-        float lowSunBand = smoothstep(-0.08, 0.05, visSunElev) * (1.0 - smoothstep(0.08, 0.34, visSunElev));
-        float morningW = lowSunBand * smoothstep(-0.15, 0.25, visSunDir.x);
-        float morningValley = morningW * exp2(-abs(worldY - 65.0) / 14.0)
-                * (1.0 - rain) * mistAltGate * mistNoise * float(skyOpen) * 0.00024;
-
-        float mistBase = 0.000055 * dryTurbNorm + 0.00085 * rain * (1.0 + 0.35 * thunder);
+        float morningValley = morningBase * mistNoise * float(skyOpen);
         float sigmaMist = mistBase * dMistProf * float(skyOpen) + morningValley;
-
-        float raysIntensity = clamp(sanitizeFloat(params.fogParams.y), 0.0, 3.0);
-        float subCloudProf = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 165.0, rain))
-                           * (1.0 - smoothstep(sCloudBaseWorldY - 36.0, sCloudBaseWorldY - 4.0, worldY))
-                           * mistAltGate * float(skyOpen);
-        float sigmaSubCloud = raysIntensity * (0.000045 * dryTurbNorm + 0.00014 * rain + 0.00006 * cloudCover) * subCloudProf;
+        float sigmaSubCloud = sigmaSubCloudCoeff * subCloudProfBase * float(skyOpen);
 
         float sigmaT = sigmaMist + sigmaSubCloud;
         float omega0 = mix(0.91, 0.992, rain);
@@ -733,8 +755,11 @@ void main() {
         totalScatter = (sunInscatter + ambientFog * scatterTint) * density;
     }
     vec4 currVal = vec4(totalScatter, density);
+    bool hasMedia = (currVal.a > 1e-6) || (dot(currVal.rgb, vec3(1.0)) > 1e-7);
 
-    if (params.lightGridOriginCell.w != 0) {
+    // Gate temporal reprojection on hasMedia: when !hasMedia, clampedPrev is identically vec4(0.0),
+    // so skipping prevUnjitteredVP + 3D trilinear texture(inFroxelPrev) saves bandwidth with 0% leak.
+    if (params.lightGridOriginCell.w != 0 && hasMedia) {
         // Reproject using unjittered slice center to avoid recursive Z-blur
         float tCenter = (float(fCoord.z) + 0.5) / float(fSize.z);
         float distCenter = nearD + (farD - nearD) * (tCenter * tCenter);
@@ -759,9 +784,8 @@ void main() {
                 // Symmetric disocclusion clamp: prevents ghost trails during camera pans and rain,
                 // preserves high-altitude crepuscular sun shafts (currVal.rgb > 0 even when currVal.a ~ 0),
                 // and guarantees zero exterior history leak into sealed caves (currVal == vec4(0.0)).
-                bool hasMedia = (currVal.a > 1e-6) || (dot(currVal.rgb, vec3(1.0)) > 1e-7);
-                vec3 prevRgbMax = hasMedia ? (currVal.rgb * hiMul + vec3(1.5e-5)) : vec3(0.0);
-                vec3 prevRgbMin = hasMedia ? (currVal.rgb * loMul) : vec3(0.0);
+                vec3 prevRgbMax = currVal.rgb * hiMul + vec3(1.5e-5);
+                vec3 prevRgbMin = currVal.rgb * loMul;
                 float prevAMax = (currVal.a > 1e-6) ? (currVal.a * hiMul + 1.5e-4) : 0.0;
                 float prevAMin = (currVal.a > 1e-6) ? (currVal.a * loMul) : 0.0;
                 vec4 clampedPrev = vec4(

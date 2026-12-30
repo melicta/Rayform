@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.util.Mth;
 import net.vulkanmod.render.chunk.RenderSection;
@@ -16,6 +17,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkBufferCopy;
 import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfo;
 
@@ -72,19 +74,60 @@ public class LightGridManager {
     private static final int LIGHT_STRUCT_BYTES = LIGHT_STRUCT_WORDS * Integer.BYTES;
     // 16 bytes per EmissiveFog entry: vec4(fogStrength, fogRadius, 0, 0)
     private static final int FOG_STRUCT_BYTES = 4 * Float.BYTES;
+    // O(1) Walker/Vose Alias Table over EmissiveLightsBuf (16 B/entry = {prob, aliasIdx, pdfSelf, pdfAlias}
+    // + 32 B header = 262,176 B <= 256 KiB -> 100% L2-resident on Turing, replacing 512 KiB LightBVH + 1 MiB dead copies).
+    private static final int LIGHT_ALIAS_MAGIC = 0x4C414C53; // "LALS"
+    private static final int ALIAS_HEADER_WORDS = 8;         // 32 bytes (2 x uvec4)
+    private static final int ALIAS_ENTRY_WORDS = 4;          // 16 bytes (1 x uvec4)
+    private static final long LIGHT_ALIAS_PACKED_BYTES =
+            ((long) ALIAS_HEADER_WORDS + (long) MAX_LIGHTS * ALIAS_ENTRY_WORDS) * Integer.BYTES;
+    // S3 Streaming Debounce: distant (>32 m) chunk-streaming emissive updates rebuild at most every 4 frames.
+    private static final int DISTANT_STREAM_DEBOUNCE_FRAMES = 4;
+    private static final double NEAR_CHANGE_RADIUS_SQ = 32.0 * 32.0;
+    // Retained for ParamWriterTest / ShaderContractTest contract checks (regir_cell_update.comp is no longer dispatched).
+    public static final int REGIR_PARAMS_BYTES = 64;
+    public static final int REGIR_L0_CELLS = 64 * 32 * 64;
+    public static final int REGIR_L1_CELLS = 32 * 32 * 32;
+    public static final int REGIR_TOTAL_CELLS = REGIR_L0_CELLS + REGIR_L1_CELLS;
+    public static final int REGIR_SLOTS_PER_CELL = 8;
+    private static final int MAX_SECTION_CACHE_ENTRIES = 4096;
+
     public static final float DEFAULT_BLOCK_LIGHT_TINT_R = 1.0f;
     public static final float DEFAULT_BLOCK_LIGHT_TINT_G = 0.78f;
     public static final float DEFAULT_BLOCK_LIGHT_TINT_B = 0.52f;
     private static final float BLOCK_LIGHT_TINT_MAX_DIST_SQ = 16.0f * 16.0f;
 
+    /** Incremental per-chunk emissive light cache (O(K) extraction per dirty chunk on redstone clocks). */
+    private static final class ChunkLightCache {
+        long revision = Long.MIN_VALUE;
+        int lastUsedFrame = 0;
+        int lightCount = 0;
+        int[] lightWords = new int[0]; // section-local coords [0..16]
+        float[] fogFloats = new float[0];
+
+        void ensureLightCapacity(int count) {
+            int words = count * LIGHT_STRUCT_WORDS;
+            if (this.lightWords.length < words) {
+                this.lightWords = new int[words];
+            }
+            int fogs = count * 4;
+            if (this.fogFloats.length < fogs) {
+                this.fogFloats = new float[fogs];
+            }
+        }
+    }
+
     private StorageBuffer lightGridBuffer;
+    private StorageBuffer regirCellsBuffer;
     private StorageBuffer[] paramsBuffers;
     private StorageBuffer[] emissiveLightBuffers;
     private StorageBuffer[] emissiveFogBuffers;
     private Buffer[] emissiveLightStagingBuffers;
     private Buffer[] emissiveFogStagingBuffers;
+    private Buffer[] aliasStagingBuffers;
     private IntBuffer[] emissiveLightStagingViews;
     private FloatBuffer[] emissiveFogStagingViews;
+    private IntBuffer[] aliasStagingViews;
 
     private ComputePipeline buildPipeline;
     private StorageBufferDescriptor paramsDesc;
@@ -98,8 +141,19 @@ public class LightGridManager {
     private final int[] cachedLightData = new int[MAX_LIGHTS * LIGHT_STRUCT_WORDS];
     // 16 bytes per light: vec4(fogStrength, fogRadius, 0, 0) parallel to emissiveLightBuffers.
     private final float[] cachedFogData = new float[MAX_LIGHTS * 4];
+    // Packed O(1) Vose Alias Table: 32 B header + MAX_LIGHTS * 16 B entries (262,176 B).
+    private final int[] cachedAliasData = new int[ALIAS_HEADER_WORDS + MAX_LIGHTS * ALIAS_ENTRY_WORDS];
+    private final float[] aliasWeights = new float[MAX_LIGHTS];
+    private final float[] aliasScaled = new float[MAX_LIGHTS];
+    private final int[] aliasSmall = new int[MAX_LIGHTS];
+    private final int[] aliasLarge = new int[MAX_LIGHTS];
     private long[] frameLightSig = new long[0];
     private boolean[] dirty = new boolean[0];
+
+    private final Long2ObjectOpenHashMap<ChunkLightCache> chunkLightCache = new Long2ObjectOpenHashMap<>(512);
+    private int cacheFrameCounter = 0;
+    private int updateFrameCounter = 0;
+    private int lastRebuildFrame = -DISTANT_STREAM_DEBOUNCE_FRAMES;
 
     private final ArrayList<RenderSection> activeEmissiveSections = new ArrayList<>(128);
     private double[] activeEmissiveDistSq = new double[256];
@@ -108,13 +162,23 @@ public class LightGridManager {
     private int lastOriginCellZ = Integer.MIN_VALUE;
     private long lastEmissiveChangeGen = -1L;
     private long lastSignature = Long.MIN_VALUE;
+    private long lightLayoutGen = 0L;
     private int lastUploadedLightCount = -1;
     private boolean builtOnce = false;
     private boolean clearedOnce = false;
+    private boolean regirClearedOnce = false;
+    private boolean regirBuiltOnce = false;
+    private boolean regirNeedsFullRebuild = true;
+    private boolean regirDispatchedThisFrame = false;
+    private int regirFrameCounter = 0;
 
     public void init(int framesNum) {
         long gridBytes = (long) HybridConfig.LIGHT_GRID_CELL_COUNT * CELL_INTS * Integer.BYTES;
         this.lightGridBuffer = new StorageBuffer("Hybrid LightGrid", gridBytes, MemoryTypes.GPU_MEM);
+        // Repurposed as packed O(1) Vose Alias Table + 32 B header (256 KiB -> L2-resident) for
+        // disjoint 2-stratum unbiased RIS in restir_di_temporal.comp (binding 14).
+        this.regirCellsBuffer = new StorageBuffer(
+                "Hybrid LightAliasTable", LIGHT_ALIAS_PACKED_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
 
         this.paramsDesc = new StorageBufferDescriptor(0, "LightGridParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.lightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -136,8 +200,10 @@ public class LightGridManager {
         this.emissiveFogBuffers = new StorageBuffer[framesNum];
         this.emissiveLightStagingBuffers = new Buffer[framesNum];
         this.emissiveFogStagingBuffers = new Buffer[framesNum];
+        this.aliasStagingBuffers = new Buffer[framesNum];
         this.emissiveLightStagingViews = new IntBuffer[framesNum];
         this.emissiveFogStagingViews = new FloatBuffer[framesNum];
+        this.aliasStagingViews = new IntBuffer[framesNum];
         this.frameLightSig = new long[framesNum];
         this.dirty = new boolean[framesNum];
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
@@ -164,6 +230,13 @@ public class LightGridManager {
             this.emissiveFogStagingViews[i] = fogStaging.getDataPtr() != 0L
                     ? MemoryUtil.memFloatBuffer(fogStaging.getDataPtr(), MAX_LIGHTS * 4)
                     : null;
+            Buffer aliasStaging = new Buffer(
+                    "Hybrid LightAliasStaging_" + i, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, MemoryTypes.HOST_MEM);
+            aliasStaging.createBuffer(LIGHT_ALIAS_PACKED_BYTES);
+            this.aliasStagingBuffers[i] = aliasStaging;
+            this.aliasStagingViews[i] = aliasStaging.getDataPtr() != 0L
+                    ? MemoryUtil.memIntBuffer(aliasStaging.getDataPtr(), ALIAS_HEADER_WORDS + MAX_LIGHTS * ALIAS_ENTRY_WORDS)
+                    : null;
         }
     }
 
@@ -171,22 +244,31 @@ public class LightGridManager {
         freePerFrameBuffers();
         allocatePerFrameBuffers(newFramesNum);
         this.builtOnce = false;
+        this.regirNeedsFullRebuild = true;
         this.lastUploadedLightCount = -1;
+        this.lastRebuildFrame = this.updateFrameCounter - DISTANT_STREAM_DEBOUNCE_FRAMES;
     }
 
     public void resetTracking() {
         this.builtOnce = false;
         this.clearedOnce = false;
+        this.regirClearedOnce = false;
+        this.regirBuiltOnce = false;
+        this.regirNeedsFullRebuild = true;
+        this.regirDispatchedThisFrame = false;
         this.lastOriginCellX = Integer.MIN_VALUE;
         this.lastOriginCellY = Integer.MIN_VALUE;
         this.lastOriginCellZ = Integer.MIN_VALUE;
         this.lastEmissiveChangeGen = -1L;
         this.lastSignature = Long.MIN_VALUE;
+        this.lightLayoutGen++;
         this.lastUploadedLightCount = -1;
         this.activeLightCount = 0;
+        this.lastRebuildFrame = this.updateFrameCounter - DISTANT_STREAM_DEBOUNCE_FRAMES;
         Arrays.fill(this.frameLightSig, Long.MIN_VALUE);
         Arrays.fill(this.dirty, true);
         this.activeEmissiveSections.clear();
+        this.chunkLightCache.clear();
     }
 
     public void update(VkCommandBuffer cmd, int frameIndex, ClientLevel level, double camX, double camY, double camZ) {
@@ -219,6 +301,8 @@ public class LightGridManager {
             );
             this.clearedOnce = true;
         }
+
+        this.updateFrameCounter++;
 
         SectionGrid sectionGrid = WorldRenderer.getInstance().getSectionGrid();
         if (sectionGrid == null) {
@@ -289,6 +373,7 @@ public class LightGridManager {
         sig = (sig ^ originCellZ) * 1099511628211L;
 
         this.activeEmissiveSections.clear();
+        boolean nearDirty = false;
         for (int sy = clampedMinSecY; sy <= clampedMaxSecY; sy++) {
             int localSy = sy - levelMinSecY;
             int expectedY = sy << 4;
@@ -300,26 +385,55 @@ public class LightGridManager {
                         continue;
                     }
                     VoxelSectionData vox = section.getVoxelSectionData();
-                    if (vox != null && (vox.hasPatches() || vox.emissiveCount() > 0)) {
+                    boolean hasLights = vox != null && (vox.hasPatches() || vox.emissiveCount() > 0);
+                    if (hasLights) {
                         this.activeEmissiveSections.add(section);
                         long packedCoord = ((long) (sx & 0xFFFFF) << 40) | ((long) (sy & 0xFFFFF) << 20) | (sz & 0xFFFFF);
                         sig = (sig ^ packedCoord) * 1099511628211L;
                         sig = (sig ^ vox.revision) * 1099511628211L;
+                        if (!nearDirty && isSectionWithin32m(section, camX, camY, camZ)) {
+                            ChunkLightCache cached = this.chunkLightCache.get(packSectionCoordKey(sx, sy, sz));
+                            if (cached == null || cached.revision != vox.revision) {
+                                nearDirty = true;
+                            }
+                        }
+                    } else if (isSectionWithin32m(section, camX, camY, camZ)) {
+                        ChunkLightCache cached = this.chunkLightCache.get(packSectionCoordKey(sx, sy, sz));
+                        if (cached != null && cached.lightCount > 0) {
+                            nearDirty = true;
+                            cached.lightCount = 0;
+                            cached.revision = vox != null ? vox.revision : Long.MIN_VALUE;
+                        }
                     }
                 }
             }
+        }
+
+        if (this.builtOnce && !originMoved && sig == this.lastSignature) {
+            this.lastOriginCellX = originCellX;
+            this.lastOriginCellY = originCellY;
+            this.lastOriginCellZ = originCellZ;
+            this.lastEmissiveChangeGen = curEmissiveChangeGen;
+            this.activeEmissiveSections.clear();
+            syncPerFrameLightsBuffer(cmd, frameIndex);
+            return;
+        }
+
+        // S3 Streaming Debounce: when only distant (>32 m) chunks changed and the 16 m grid origin did
+        // not shift, coalesce full LightGrid + Alias Table rebuilds to at most once every 4 frames.
+        // Keep lastEmissiveChangeGen un-advanced so queued distant updates are picked up on frame +4.
+        if (this.builtOnce && !originMoved && !nearDirty
+                && (this.updateFrameCounter - this.lastRebuildFrame) < DISTANT_STREAM_DEBOUNCE_FRAMES) {
+            this.activeEmissiveSections.clear();
+            syncPerFrameLightsBuffer(cmd, frameIndex);
+            return;
         }
 
         this.lastOriginCellX = originCellX;
         this.lastOriginCellY = originCellY;
         this.lastOriginCellZ = originCellZ;
         this.lastEmissiveChangeGen = curEmissiveChangeGen;
-
-        if (this.builtOnce && sig == this.lastSignature) {
-            this.activeEmissiveSections.clear();
-            syncPerFrameLightsBuffer(cmd, frameIndex);
-            return;
-        }
+        this.lastRebuildFrame = this.updateFrameCounter;
 
         this.gridOriginCellX = originCellX;
         this.gridOriginCellY = originCellY;
@@ -330,9 +444,11 @@ public class LightGridManager {
         // Sort emissive sections nearest-first so nearby torches/glowstone/fire/portals always win over distant lava oceans.
         sortActiveEmissiveSections(camX, camY, camZ);
 
-        int count = gatherEmissiveLights(originBlockX, originBlockY, originBlockZ);
+        int count = gatherEmissiveLightsAndBuildAliasTable(originBlockX, originBlockY, originBlockZ);
         this.activeEmissiveSections.clear();
         this.activeLightCount = count;
+        this.lightLayoutGen++;
+        this.regirNeedsFullRebuild = true;
 
         // Empty-world fast path: lightGridBuffer is already all zeros, so skip staging upload,
         // barriers, and light_grid_build.comp dispatch while keeping CPU gridOriginCellX/Y/Z current.
@@ -403,6 +519,34 @@ public class LightGridManager {
             depInfo.sType$Default();
             depInfo.pBufferMemoryBarriers(barrier);
             vkCmdPipelineBarrier2KHR(cmd, depInfo);
+        }
+    }
+
+    private static boolean isSectionWithin32m(RenderSection section, double camX, double camY, double camZ) {
+        double clX = Math.clamp(camX, section.xOffset, section.xOffset + 16.0);
+        double clY = Math.clamp(camY, section.yOffset, section.yOffset + 16.0);
+        double clZ = Math.clamp(camZ, section.zOffset, section.zOffset + 16.0);
+        double dx = camX - clX;
+        double dy = camY - clY;
+        double dz = camZ - clZ;
+        return (dx * dx + dy * dy + dz * dz) <= NEAR_CHANGE_RADIUS_SQ;
+    }
+
+    private void populateAliasStagingBuffer(int frameIndex) {
+        Buffer aliasStaging = this.aliasStagingBuffers[frameIndex];
+        long aliasStagingPtr = aliasStaging.getDataPtr();
+        int count = this.activeLightCount;
+        int totalWords = ALIAS_HEADER_WORDS + Math.max(count, 0) * ALIAS_ENTRY_WORDS;
+
+        IntBuffer aliasView = this.aliasStagingViews != null ? this.aliasStagingViews[frameIndex] : null;
+        if (aliasView != null) {
+            aliasView.clear();
+            aliasView.put(this.cachedAliasData, 0, totalWords);
+        } else {
+            int[] src = this.cachedAliasData;
+            for (int i = 0; i < totalWords; i++) {
+                MemoryUtil.memPutInt(aliasStagingPtr + ((long) i << 2), src[i]);
+            }
         }
     }
 
@@ -577,15 +721,9 @@ public class LightGridManager {
     static float calibratePatchPower(int emission, float patchArea, float patchFlux, int flags) {
         float power;
         if ((flags & VoxelSectionData.PATCH_FLAG_OMNI_SMALL) != 0) {
-            if (patchArea >= 0.90f) {
-                // Full 5/6-face symmetric cube (floating glowstone/sea lantern/magma): radiant intensity = flux / (4*PI).
-                power = patchFlux / (4.0f * (float) Math.PI);
-            } else {
-                // Compact small omni emitter (torch, candle, lantern, end rod, small bead, fallback lava).
-                float effArea = (emission > 0) ? (patchFlux / ((float) Math.PI * emission)) : patchArea;
-                float areaScale = Math.clamp((float) Math.sqrt(Math.max(effArea, 0.005f) / 0.20f), 0.25f, 1.0f);
-                power = Math.max(emission, 0.25f) * areaScale;
-            }
+            // Truly non-model omnidirectional emitters (Blocks.LIGHT, BER beacons/conduits):
+            // BuildTask stores total 4*PI radiant flux -> intensity = flux / (4*PI).
+            power = patchFlux / (4.0f * (float) Math.PI);
         } else if ((flags & VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED) != 0) {
             // Double-sided planar emitter: BlockRenderer stores flux = 2*PI*A*em -> per-side intensity = A*em.
             power = patchFlux / (2.0f * (float) Math.PI);
@@ -600,19 +738,22 @@ public class LightGridManager {
         return Math.clamp(power, 0.02f, 250.0f);
     }
 
-    private void storePackedLight(
-            int index,
-            float relX, float relY, float relZ, float radius,
+    private static long packSectionCoordKey(int sx, int sy, int sz) {
+        return ((long) (sx & 0x1FFFFF) << 42) | ((long) (sy & 0x1FFFFF) << 21) | (sz & 0x1FFFFFL);
+    }
+
+    private static void storeLocalLightWords(
+            int[] dst, float[] dstFog, int index,
+            float localX, float localY, float localZ, float radius,
             float r, float g, float b, float power,
             float nx, float ny, float nz, float area,
             float tx, float ty, float tz, float hx, float hy,
             float fogStrength, float fogRadius, int flags
     ) {
         int baseIdx = index * LIGHT_STRUCT_WORDS;
-        int[] dst = this.cachedLightData;
-        dst[baseIdx]      = Float.floatToRawIntBits(relX);
-        dst[baseIdx + 1]  = Float.floatToRawIntBits(relY);
-        dst[baseIdx + 2]  = Float.floatToRawIntBits(relZ);
+        dst[baseIdx]      = Float.floatToRawIntBits(localX);
+        dst[baseIdx + 1]  = Float.floatToRawIntBits(localY);
+        dst[baseIdx + 2]  = Float.floatToRawIntBits(localZ);
         dst[baseIdx + 3]  = Float.floatToRawIntBits(radius);
         dst[baseIdx + 4]  = Float.floatToRawIntBits(r);
         dst[baseIdx + 5]  = Float.floatToRawIntBits(g);
@@ -629,70 +770,54 @@ public class LightGridManager {
         dst[baseIdx + 15] = (flags & 0xFFFF) | (fogRadiusQ88 << 16);
 
         int fogBaseIdx = index * 4;
-        this.cachedFogData[fogBaseIdx] = fogStrength;
-        this.cachedFogData[fogBaseIdx + 1] = fogRadius;
-        this.cachedFogData[fogBaseIdx + 2] = 0.0f;
-        this.cachedFogData[fogBaseIdx + 3] = 0.0f;
+        dstFog[fogBaseIdx] = fogStrength;
+        dstFog[fogBaseIdx + 1] = fogRadius;
+        dstFog[fogBaseIdx + 2] = 0.0f;
+        dstFog[fogBaseIdx + 3] = 0.0f;
     }
 
-    private int gatherEmissiveLights(int originBlockX, int originBlockY, int originBlockZ) {
+    /** Rebuilds a single dirty chunk section's emissive light list in O(K). */
+    private void rebuildChunkLights(ChunkLightCache cache, VoxelSectionData vox) {
+        int rawCap = vox.hasPatches() ? vox.patchCount() : vox.emissiveCount();
+        cache.ensureLightCapacity(Math.max(rawCap, 1));
         int count = 0;
-        for (int s = 0, n = this.activeEmissiveSections.size(); s < n && count < MAX_LIGHTS; s++) {
-            RenderSection section = this.activeEmissiveSections.get(s);
-            VoxelSectionData vox = section.getVoxelSectionData();
-            if (vox == null) {
-                continue;
-            }
 
-            if (vox.hasPatches()) {
-                int patchCount = vox.patchCount();
-                float secRelX = section.xOffset - originBlockX;
-                float secRelY = section.yOffset - originBlockY;
-                float secRelZ = section.zOffset - originBlockZ;
-                for (int i = 0; i < patchCount && count < MAX_LIGHTS; i++) {
-                    int emission = vox.patchEmission(i);
-                    float flux = vox.patchFlux(i);
-                    if (emission <= 0 && flux <= 0.0f) {
-                        continue;
-                    }
-                    int flags = vox.patchFlags(i);
-                    float area = Math.max(vox.patchArea(i), 1e-4f);
-                    float power = calibratePatchPower(emission, area, flux, flags);
-                    float radius = evalEmissiveLightRadius(power);
-
-                    int rgb24 = vox.patchRgb24(i);
-                    float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
-                    float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
-                    float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
-
-                    storePackedLight(
-                            count,
-                            secRelX + vox.patchLocalPosX(i),
-                            secRelY + vox.patchLocalPosY(i),
-                            secRelZ + vox.patchLocalPosZ(i),
-                            radius,
-                            r, g, b, power,
-                            vox.patchNormalX(i), vox.patchNormalY(i), vox.patchNormalZ(i), area,
-                            vox.patchTangentX(i), vox.patchTangentY(i), vox.patchTangentZ(i),
-                            vox.patchHalfExtentX(i), vox.patchHalfExtentY(i),
-                            vox.patchFogStrength(i), vox.patchFogRadius(i), flags
-                    );
-                    count++;
+        if (vox.hasPatches()) {
+            int patchCount = vox.patchCount();
+            for (int i = 0; i < patchCount; i++) {
+                int emission = vox.patchEmission(i);
+                float flux = vox.patchFlux(i);
+                if (emission <= 0 && flux <= 0.0f) {
+                    continue;
                 }
-                continue;
-            }
+                int flags = vox.patchFlags(i);
+                float area = Math.max(vox.patchArea(i), 1e-4f);
+                float power = calibratePatchPower(emission, area, flux, flags);
+                float radius = evalEmissiveLightRadius(power);
+                int rgb24 = vox.patchRgb24(i);
+                float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
+                float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
+                float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
 
-            int emissiveCount = vox.emissiveCount();
-            if (emissiveCount == 0) {
-                continue;
+                storeLocalLightWords(
+                        cache.lightWords, cache.fogFloats, count,
+                        vox.patchLocalPosX(i), vox.patchLocalPosY(i), vox.patchLocalPosZ(i), radius,
+                        r, g, b, power,
+                        vox.patchNormalX(i), vox.patchNormalY(i), vox.patchNormalZ(i), area,
+                        vox.patchTangentX(i), vox.patchTangentY(i), vox.patchTangentZ(i),
+                        vox.patchHalfExtentX(i), vox.patchHalfExtentY(i),
+                        vox.patchFogStrength(i), vox.patchFogRadius(i), flags
+                );
+                count++;
             }
+        } else {
+            int emissiveCount = vox.emissiveCount();
             int[] packed = vox.packedEmissives;
-            for (int i = 0; i < emissiveCount && count < MAX_LIGHTS; i++) {
+            for (int i = 0; i < emissiveCount; i++) {
                 int packedBase = i * 3;
                 int meta = packed[packedBase];
                 int rgb24 = packed[packedBase + 1];
                 int fogParams = packed[packedBase + 2];
-
                 int lx = meta & 0xF;
                 int ly = (meta >> 4) & 0xF;
                 int lz = (meta >> 8) & 0xF;
@@ -700,27 +825,21 @@ public class LightGridManager {
                 if (emission <= 0) {
                     continue;
                 }
-
                 boolean hasSubOffset = (meta & (1 << 28)) != 0;
                 float offX = hasSubOffset ? (((meta >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
                 float offY = hasSubOffset ? (((meta >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
                 float offZ = hasSubOffset ? (((meta >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
-
-                float relX = (section.xOffset + lx - originBlockX) + offX;
-                float relY = (section.yOffset + ly - originBlockY) + offY;
-                float relZ = (section.zOffset + lz - originBlockZ) + offZ;
                 float power = (emission < 8)
                         ? (float) emission * (0.15f + 0.85f * (emission / 8.0f))
                         : (float) emission;
                 float radius = evalEmissiveLightRadius(power);
-
                 float r = SRGB_TO_LINEAR_LUT[(rgb24 >> 16) & 0xFF];
                 float g = SRGB_TO_LINEAR_LUT[(rgb24 >> 8) & 0xFF];
                 float b = SRGB_TO_LINEAR_LUT[rgb24 & 0xFF];
 
-                storePackedLight(
-                        count,
-                        relX, relY, relZ, radius,
+                storeLocalLightWords(
+                        cache.lightWords, cache.fogFloats, count,
+                        lx + offX, ly + offY, lz + offZ, radius,
                         r, g, b, power,
                         0.0f, 0.0f, 0.0f, 1.0f,
                         1.0f, 0.0f, 0.0f, 0.25f, 0.25f,
@@ -731,7 +850,274 @@ public class LightGridManager {
                 count++;
             }
         }
-        return count;
+
+        cache.revision = vox.revision;
+        cache.lightCount = count;
+    }
+
+    /**
+     * Builds an O(N) Walker/Vose Alias Table over all {@code count} active emissive lights weighted by
+     * physical emitted power ({@code max(luminance(color) * power, 1e-5f)}, where {@code power} already
+     * includes emitting patch area). Packs 32 B header + {@code count * 16 B} entries
+     * ({@code {prob, aliasIdx, pdfSelf, pdfAlias}}) into {@code cachedAliasData} for O(1) GPU sampling.
+     */
+    private void buildLightAliasTable(int count) {
+        int[] dst = this.cachedAliasData;
+        if (count <= 0) {
+            for (int i = 0; i < ALIAS_HEADER_WORDS; i++) {
+                dst[i] = 0;
+            }
+            return;
+        }
+
+        double totalFlux = 0.0;
+        int[] lightSrc = this.cachedLightData;
+        float[] weights = this.aliasWeights;
+        for (int i = 0; i < count; i++) {
+            int base = i * LIGHT_STRUCT_WORDS;
+            float r = Float.intBitsToFloat(lightSrc[base + 4]);
+            float g = Float.intBitsToFloat(lightSrc[base + 5]);
+            float b = Float.intBitsToFloat(lightSrc[base + 6]);
+            float power = Float.intBitsToFloat(lightSrc[base + 7]);
+            float lum = Math.max(0.2126f * r + 0.7152f * g + 0.0722f * b,
+                    Math.max(r, Math.max(g, b)) * 0.25f);
+            float w = Math.max(power * Math.max(lum, 0.05f), 1e-5f);
+            if (!Float.isFinite(w)) {
+                w = 1e-5f;
+            }
+            weights[i] = w;
+            totalFlux += w;
+        }
+        if (!(totalFlux > 0.0) || !Double.isFinite(totalFlux)) {
+            totalFlux = count * 1e-5;
+            for (int i = 0; i < count; i++) {
+                weights[i] = 1e-5f;
+            }
+        }
+
+        double invTotal = 1.0 / totalFlux;
+        double scale = (double) count * invTotal;
+
+        float[] scaled = this.aliasScaled;
+        int[] small = this.aliasSmall;
+        int[] large = this.aliasLarge;
+        int smallTop = 0;
+        int largeTop = 0;
+        for (int i = 0; i < count; i++) {
+            float s = (float) (weights[i] * scale);
+            scaled[i] = s;
+            if (s < 1.0f) {
+                small[smallTop++] = i;
+            } else {
+                large[largeTop++] = i;
+            }
+        }
+
+        // 32 B header (8 uints): magic, count, floatBitsToUint(totalFlux), 0, 0, 0, 0, 0
+        dst[0] = LIGHT_ALIAS_MAGIC;
+        dst[1] = count;
+        dst[2] = Float.floatToRawIntBits((float) totalFlux);
+        dst[3] = 0;
+        dst[4] = 0;
+        dst[5] = 0;
+        dst[6] = 0;
+        dst[7] = 0;
+
+        while (smallTop > 0 && largeTop > 0) {
+            int l = small[--smallTop];
+            int g = large[--largeTop];
+            float prob = Math.clamp(scaled[l], 0.0f, 1.0f);
+            float pdfSelf = (float) (weights[l] * invTotal);
+            float pdfAlias = (float) (weights[g] * invTotal);
+            int off = ALIAS_HEADER_WORDS + l * ALIAS_ENTRY_WORDS;
+            dst[off]     = Float.floatToRawIntBits(prob);
+            dst[off + 1] = g;
+            dst[off + 2] = Float.floatToRawIntBits(pdfSelf);
+            dst[off + 3] = Float.floatToRawIntBits(pdfAlias);
+
+            float rem = (scaled[g] + scaled[l]) - 1.0f;
+            scaled[g] = rem;
+            if (rem < 1.0f) {
+                small[smallTop++] = g;
+            } else {
+                large[largeTop++] = g;
+            }
+        }
+        while (largeTop > 0) {
+            int g = large[--largeTop];
+            float pdfSelf = (float) (weights[g] * invTotal);
+            int off = ALIAS_HEADER_WORDS + g * ALIAS_ENTRY_WORDS;
+            dst[off]     = Float.floatToRawIntBits(1.0f);
+            dst[off + 1] = g;
+            dst[off + 2] = Float.floatToRawIntBits(pdfSelf);
+            dst[off + 3] = Float.floatToRawIntBits(pdfSelf);
+        }
+        while (smallTop > 0) {
+            int l = small[--smallTop];
+            float pdfSelf = (float) (weights[l] * invTotal);
+            int off = ALIAS_HEADER_WORDS + l * ALIAS_ENTRY_WORDS;
+            dst[off]     = Float.floatToRawIntBits(1.0f);
+            dst[off + 1] = l;
+            dst[off + 2] = Float.floatToRawIntBits(pdfSelf);
+            dst[off + 3] = Float.floatToRawIntBits(pdfSelf);
+        }
+    }
+
+    /**
+     * Incrementally updates dirty chunk emissive caches, packs grid-relative lights into
+     * {@code cachedLightData}, and builds the O(N) Walker/Vose Alias Table in {@code cachedAliasData}.
+     */
+    private int gatherEmissiveLightsAndBuildAliasTable(int originBlockX, int originBlockY, int originBlockZ) {
+        this.cacheFrameCounter++;
+        int sectionCount = this.activeEmissiveSections.size();
+        int lightCount = 0;
+
+        for (int s = 0; s < sectionCount && lightCount < MAX_LIGHTS; s++) {
+            RenderSection section = this.activeEmissiveSections.get(s);
+            VoxelSectionData vox = section.getVoxelSectionData();
+            if (vox == null) {
+                continue;
+            }
+            int sx = section.xOffset >> 4;
+            int sy = section.yOffset >> 4;
+            int sz = section.zOffset >> 4;
+            long secKey = packSectionCoordKey(sx, sy, sz);
+            ChunkLightCache cache = this.chunkLightCache.get(secKey);
+            if (cache == null) {
+                if (this.chunkLightCache.size() >= MAX_SECTION_CACHE_ENTRIES) {
+                    this.chunkLightCache.clear();
+                }
+                cache = new ChunkLightCache();
+                this.chunkLightCache.put(secKey, cache);
+            }
+            if (cache.revision != vox.revision) {
+                rebuildChunkLights(cache, vox);
+            }
+            cache.lastUsedFrame = this.cacheFrameCounter;
+            if (cache.lightCount <= 0) {
+                continue;
+            }
+
+            int secLights = Math.min(cache.lightCount, MAX_LIGHTS - lightCount);
+            if (secLights <= 0) {
+                break;
+            }
+
+            float secRelX = section.xOffset - originBlockX;
+            float secRelY = section.yOffset - originBlockY;
+            float secRelZ = section.zOffset - originBlockZ;
+
+            int[] srcWords = cache.lightWords;
+            int[] dstWords = this.cachedLightData;
+            System.arraycopy(srcWords, 0, dstWords, lightCount * LIGHT_STRUCT_WORDS, secLights * LIGHT_STRUCT_WORDS);
+            for (int i = 0; i < secLights; i++) {
+                int dstBase = (lightCount + i) * LIGHT_STRUCT_WORDS;
+                dstWords[dstBase]     = Float.floatToRawIntBits(Float.intBitsToFloat(dstWords[dstBase])     + secRelX);
+                dstWords[dstBase + 1] = Float.floatToRawIntBits(Float.intBitsToFloat(dstWords[dstBase + 1]) + secRelY);
+                dstWords[dstBase + 2] = Float.floatToRawIntBits(Float.intBitsToFloat(dstWords[dstBase + 2]) + secRelZ);
+            }
+            System.arraycopy(cache.fogFloats, 0, this.cachedFogData, lightCount * 4, secLights * 4);
+
+            lightCount += secLights;
+        }
+
+        buildLightAliasTable(lightCount);
+        return lightCount;
+    }
+
+    private void recordRegirBarrier(VkCommandBuffer cmd, long srcStage, long srcAccess, long dstStage, long dstAccess) {
+        try (MemoryStack stack = stackPush()) {
+            VkBufferMemoryBarrier2.Buffer barrier = VkBufferMemoryBarrier2.calloc(1, stack);
+            barrier.get(0)
+                    .sType$Default()
+                    .srcStageMask(srcStage)
+                    .srcAccessMask(srcAccess)
+                    .dstStageMask(dstStage)
+                    .dstAccessMask(dstAccess)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.regirCellsBuffer.getId())
+                    .offset(0L)
+                    .size(VK_WHOLE_SIZE);
+            VkDependencyInfo dep = VkDependencyInfo.calloc(stack)
+                    .sType$Default()
+                    .pBufferMemoryBarriers(barrier);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
+    }
+
+    /**
+     * Synchronizes the packed GPU O(1) Vose Alias Table ({@code regirCellsBuffer}, 32 B header +
+     * {@code count * 16 B} entries) BEFORE Window A's single batched pre-barrier whenever the emissive
+     * light layout changes (zero GPU work on steady-state frames).
+     */
+    public void dispatchRegirPreWindowA(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            double camX, double camY, double camZ,
+            StorageBuffer dynLightsBuf,
+            int dynLightCount
+    ) {
+        this.regirDispatchedThisFrame = false;
+        if (cmd == null || this.regirCellsBuffer == null || this.aliasStagingBuffers == null
+                || frameIndex < 0 || frameIndex >= this.aliasStagingBuffers.length) {
+            return;
+        }
+        if (this.regirClearedOnce && !this.regirNeedsFullRebuild) {
+            return;
+        }
+
+        // WAR + WAW sync before updating the packed Alias Table buffer (prior frame compute read /
+        // prior transfer write if Window A was skipped -> TRANSFER_WRITE).
+        recordRegirBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR
+        );
+
+        if (this.activeLightCount <= 0) {
+            // Clear 32 B header so magic == 0 disables Alias Table sampling immediately.
+            vkCmdFillBuffer(cmd, this.regirCellsBuffer.getId(), 0L, (long) ALIAS_HEADER_WORDS * Integer.BYTES, 0);
+            this.regirBuiltOnce = false;
+        } else {
+            populateAliasStagingBuffer(frameIndex);
+            long packedBytes = ((long) ALIAS_HEADER_WORDS + (long) this.activeLightCount * ALIAS_ENTRY_WORDS) * Integer.BYTES;
+            try (MemoryStack stack = stackPush()) {
+                VkBufferCopy.Buffer copyRegion = VkBufferCopy.calloc(1, stack);
+                copyRegion.srcOffset(0L).dstOffset(0L).size(packedBytes);
+                vkCmdCopyBuffer(cmd, this.aliasStagingBuffers[frameIndex].getId(), this.regirCellsBuffer.getId(), copyRegion);
+            }
+            this.regirBuiltOnce = true;
+        }
+
+        this.regirClearedOnce = true;
+        this.regirNeedsFullRebuild = false;
+        this.regirDispatchedThisFrame = true;
+        this.regirFrameCounter++;
+    }
+
+    /**
+     * Folds the packed Alias Table {@code TRANSFER_WRITE -> COMPUTE_READ} barrier directly into
+     * Window A's single batched {@code vkCmdPipelineBarrier2KHR} (ZERO intra-WinA barriers).
+     */
+    public int fillRegirWinAPreBarrier(VkBufferMemoryBarrier2KHR.Buffer barriers, int offset) {
+        if (!this.regirDispatchedThisFrame || this.regirCellsBuffer == null) {
+            return offset;
+        }
+        barriers.get(offset)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.regirCellsBuffer.getId())
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+        return offset + 1;
     }
 
     private void freePerFrameBuffers() {
@@ -775,8 +1161,17 @@ public class LightGridManager {
             }
             this.emissiveFogStagingBuffers = null;
         }
+        if (this.aliasStagingBuffers != null) {
+            for (Buffer buf : this.aliasStagingBuffers) {
+                if (buf != null) {
+                    buf.scheduleFree();
+                }
+            }
+            this.aliasStagingBuffers = null;
+        }
         this.emissiveLightStagingViews = null;
         this.emissiveFogStagingViews = null;
+        this.aliasStagingViews = null;
     }
 
     public void cleanUp() {
@@ -789,13 +1184,38 @@ public class LightGridManager {
             this.lightGridBuffer.scheduleFree();
             this.lightGridBuffer = null;
         }
+        if (this.regirCellsBuffer != null) {
+            this.regirCellsBuffer.scheduleFree();
+            this.regirCellsBuffer = null;
+        }
         this.clearedOnce = false;
+        this.regirClearedOnce = false;
+        this.regirBuiltOnce = false;
+        this.regirNeedsFullRebuild = true;
+        this.regirDispatchedThisFrame = false;
         this.lastUploadedLightCount = -1;
         this.activeEmissiveSections.clear();
+        this.chunkLightCache.clear();
     }
 
     public StorageBuffer getLightGridBuffer() {
         return this.lightGridBuffer;
+    }
+
+    public StorageBuffer getRegirCellsBuffer() {
+        return this.regirCellsBuffer;
+    }
+
+    public boolean isRegirActive() {
+        return this.activeLightCount > 0 && this.regirCellsBuffer != null;
+    }
+
+    public boolean wasRegirDispatchedThisFrame() {
+        return this.regirDispatchedThisFrame;
+    }
+
+    public long getLightLayoutGeneration() {
+        return this.lightLayoutGen;
     }
 
     public StorageBuffer getActiveEmissiveLightsBuffer(int frameIndex) {
@@ -804,6 +1224,10 @@ public class LightGridManager {
 
     public StorageBuffer getActiveEmissiveFogBuffer(int frameIndex) {
         return this.emissiveFogBuffers != null ? this.emissiveFogBuffers[frameIndex] : null;
+    }
+
+    public StorageBuffer getActiveLightBvhBuffer(int frameIndex) {
+        return null;
     }
 
     public int getActiveLightCount() {

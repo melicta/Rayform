@@ -16,7 +16,10 @@ import net.minecraft.world.level.block.AbstractFurnaceBlock;
 import net.minecraft.world.level.block.BaseTorchBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CampfireBlock;
+import net.minecraft.world.level.block.EndRodBlock;
 import net.minecraft.world.level.block.IronBarsBlock;
+import net.minecraft.world.level.block.LanternBlock;
 import net.minecraft.world.level.block.SculkSensorBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -46,7 +49,7 @@ import org.joml.Vector3fc;
 
 public class BlockRenderer extends AbstractBlockRenderContext {
     private static final int MAX_RAW_EMISSIVE_QUADS = 32;
-    public static final int MAX_PATCHES_PER_BLOCK = 4;
+    public static final int MAX_PATCHES_PER_BLOCK = 6;
     private static final int CANDLE_FLAME_RGB24 = 0xFFC85C;
     private static final float QUANT_LSB = 1.0f / 2048.0f;
 
@@ -79,10 +82,32 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     private final SpriteEmissiveAnalyzer.SpriteEmitInfo[] qInfos =
             new SpriteEmissiveAnalyzer.SpriteEmitInfo[MAX_RAW_EMISSIVE_QUADS];
 
-    // Zero-GC scratch buffers for patch clustering (6 cardinal buckets + clipped quad corners)
+    // Zero-GC scratch buffers for patch clustering (6 cardinal buckets + clipped quad corners + disjoint sub-quads)
+    private static final int MAX_SUBQUAD_SLOTS = 12;
     private final float[] clipPts = new float[12]; // 4 clipped corners * xyz
+    private int subQuadCount = 0;
+    private final int[] subQuadBucket = new int[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadCx = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadCy = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadCz = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadNx = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadNy = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadNz = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMinX = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMinY = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMinZ = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMaxX = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMaxY = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadMaxZ = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadArea = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadEmitArea = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadLinR = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadLinG = new float[MAX_SUBQUAD_SLOTS];
+    private final float[] subQuadLinB = new float[MAX_SUBQUAD_SLOTS];
+    private final int[] subQuadEm = new int[MAX_SUBQUAD_SLOTS];
     private final int[] bucketCount = new int[6];
     private final float[] bucketAreaSum = new float[6];
+    private final float[] bucketGeomAreaSum = new float[6];
     private final float[] bucketEmitAreaSum = new float[6];
     private final float[] bucketNx = new float[6];
     private final float[] bucketNy = new float[6];
@@ -104,10 +129,10 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     private final float[] bucketWeightedCy = new float[6];
     private final float[] bucketWeightedCz = new float[6];
 
-    // Output scratch for up to 6 candidate patches before capping to MAX_PATCHES_PER_BLOCK (4)
-    private final float[] outPatchFloats = new float[6 * VoxelSectionData.PATCH_FLOAT_STRIDE];
-    private final int[] outPatchInts = new int[6 * VoxelSectionData.PATCH_INT_STRIDE];
-    private final int[] outOrder = new int[6];
+    // Output scratch for up to MAX_SUBQUAD_SLOTS candidate patches before capping to MAX_PATCHES_PER_BLOCK (6)
+    private final float[] outPatchFloats = new float[MAX_SUBQUAD_SLOTS * VoxelSectionData.PATCH_FLOAT_STRIDE];
+    private final int[] outPatchInts = new int[MAX_SUBQUAD_SLOTS * VoxelSectionData.PATCH_INT_STRIDE];
+    private final int[] outOrder = new int[MAX_SUBQUAD_SLOTS];
     private int lastBuiltPatchCount = 0;
     private int lastBuiltFaceMask6 = 0;
     private int lastBuiltMaxEmission = 0;
@@ -380,7 +405,6 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         boolean isFurnace = block instanceof AbstractFurnaceBlock && state.getValue(AbstractFurnaceBlock.LIT);
         int furnaceFacingOrd = isFurnace ? state.getValue(AbstractFurnaceBlock.FACING).ordinal() : -1;
         boolean isCandle = block instanceof AbstractCandleBlock;
-        boolean isTorch = block instanceof BaseTorchBlock;
 
         // Pass 1: Analyze sprites (lock-free cache hit) and determine block-wide contrast / explicit signals
         boolean anyExplicitQuad = false;
@@ -405,6 +429,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         for (int b = 0; b < 6; b++) {
             this.bucketCount[b] = 0;
             this.bucketAreaSum[b] = 0.0f;
+            this.bucketGeomAreaSum[b] = 0.0f;
             this.bucketEmitAreaSum[b] = 0.0f;
             this.bucketNx[b] = 0.0f;
             this.bucketNy[b] = 0.0f;
@@ -426,7 +451,10 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             this.bucketWeightedCz[b] = 0.0f;
         }
 
-        // Pass 2: Clip each emitting quad to its sprite's dominant emitting sub-rect UV & accumulate per face bucket
+        // Pass 2: Clip each emitting quad against exact emitMask16 decomposed SubRects (P2-A)
+        // so partially emissive sprites (lantern panels, furnace fronts, redstone ore, torch tips)
+        // generate exact emitting sub-quads instead of smeared full-face averages.
+        this.subQuadCount = 0;
         boolean anyPartialEmissive = false;
         for (int i = 0; i < rawCount; i++) {
             SpriteEmissiveAnalyzer.SpriteEmitInfo info = this.qInfos[i];
@@ -466,45 +494,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
                 continue;
             }
 
-            int pOff = i * 12;
-            int uvOff = i * 8;
-            if (!clipQuadToSpriteSubRect(pOff, uvOff, this.qSprites[i], info, this.clipPts)) {
-                continue;
-            }
-
-            // Compute clipped quad area & centroid from the 4 clipped 3D corners
-            float e1x = this.clipPts[3] - this.clipPts[0];
-            float e1y = this.clipPts[4] - this.clipPts[1];
-            float e1z = this.clipPts[5] - this.clipPts[2];
-            float e2x = this.clipPts[9] - this.clipPts[0];
-            float e2y = this.clipPts[10] - this.clipPts[1];
-            float e2z = this.clipPts[11] - this.clipPts[2];
-            float crx = e1y * e2z - e1z * e2y;
-            float cry = e1z * e2x - e1x * e2z;
-            float crz = e1x * e2y - e1y * e2x;
-            float area = (float) Math.sqrt(crx * crx + cry * cry + crz * crz);
-            if (!Float.isFinite(area) || area < 1e-5f) {
-                continue;
-            }
-
-            int nOff = i * 3;
-            float nx = this.qNorm[nOff];
-            float ny = this.qNorm[nOff + 1];
-            float nz = this.qNorm[nOff + 2];
-            float nLen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
-            if (nLen > 1e-5f) {
-                nx /= nLen;
-                ny /= nLen;
-                nz /= nLen;
-            } else {
-                nx = crx / area;
-                ny = cry / area;
-                nz = crz / area;
-            }
-
-            int bucket = quantizeNormalToBucket(nx, ny, nz);
-
-            // Compute linear emitting color: sprite exact linear RGB * vertex tint (or fallback to classifiedRgb24)
+            // Compute linear emitting color once per quad
             float linR, linG, linB;
             if (isCandle && !info.hasLabPbrEmissive) {
                 linR = SpriteEmissiveAnalyzer.srgb8ToLinear((CANDLE_FLAME_RGB24 >> 16) & 0xFF);
@@ -524,59 +514,185 @@ public class BlockRenderer extends AbstractBlockRenderContext {
                 linB = SpriteEmissiveAnalyzer.srgb8ToLinear(classifiedRgb24 & 0xFF);
             }
 
-            float cx = 0.25f * (this.clipPts[0] + this.clipPts[3] + this.clipPts[6] + this.clipPts[9]);
-            float cy = 0.25f * (this.clipPts[1] + this.clipPts[4] + this.clipPts[7] + this.clipPts[10]);
-            float cz = 0.25f * (this.clipPts[2] + this.clipPts[5] + this.clipPts[8] + this.clipPts[11]);
-
-            float quadEmitFill = 1.0f;
-            if (info.isPartialEmissive || info.hasLabPbrEmissive) {
+            boolean partial = info.isPartialEmissive || info.hasLabPbrEmissive;
+            if (partial) {
                 anyPartialEmissive = true;
-                float subRectFrac = Math.max((info.uMax - info.uMin) * (info.vMax - info.vMin), 1e-4f);
-                quadEmitFill = Math.clamp(info.emissiveCoverage / subRectFrac, 0.05f, 1.0f);
             }
 
-            this.bucketCount[bucket]++;
-            this.bucketAreaSum[bucket] += area;
-            this.bucketEmitAreaSum[bucket] += area * quadEmitFill;
-            this.bucketNx[bucket] += nx * area;
-            this.bucketNy[bucket] += ny * area;
-            this.bucketNz[bucket] += nz * area;
-            this.bucketLinR[bucket] += linR * area;
-            this.bucketLinG[bucket] += linG * area;
-            this.bucketLinB[bucket] += linB * area;
-            this.bucketEmSum[bucket] += quadEm * area;
-            if (quadEm > this.bucketMaxEm[bucket]) {
-                this.bucketMaxEm[bucket] = quadEm;
+            TextureAtlasSprite sprite = this.qSprites[i];
+            java.util.List<SpriteEmissiveAnalyzer.SubRect> subRects =
+                    (partial && sprite != null) ? info.decomposeSubRects() : java.util.Collections.emptyList();
+            int rectCount = subRects.isEmpty() ? 1 : subRects.size();
+            float totalMaskAreaFrac = 0.0f;
+            if (!subRects.isEmpty()) {
+                for (int r = 0; r < rectCount; r++) {
+                    SpriteEmissiveAnalyzer.SubRect sr = subRects.get(r);
+                    float u0 = Math.max(sr.uMin, info.uMin);
+                    float v0 = Math.max(sr.vMin, info.vMin);
+                    float u1 = Math.min(sr.uMax, info.uMax);
+                    float v1 = Math.min(sr.vMax, info.vMax);
+                    if (u1 > u0 + 1e-4f && v1 > v0 + 1e-4f) {
+                        totalMaskAreaFrac += (u1 - u0) * (v1 - v0);
+                    }
+                }
             }
-            if (explicitEm > 0 || info.hasLabPbrEmissive) {
-                this.bucketHasExplicit[bucket] = true;
+            float quadEmitFill = 1.0f;
+            if (partial) {
+                float refAreaFrac = (totalMaskAreaFrac > 1e-4f)
+                        ? totalMaskAreaFrac
+                        : Math.max((info.uMax - info.uMin) * (info.vMax - info.vMin), 1e-4f);
+                quadEmitFill = Math.clamp(info.emissiveCoverage / refAreaFrac, 0.05f, 1.0f);
             }
-            this.bucketWeightedCx[bucket] += cx * area;
-            this.bucketWeightedCy[bucket] += cy * area;
-            this.bucketWeightedCz[bucket] += cz * area;
 
-            for (int v = 0; v < 4; v++) {
-                float vx = this.clipPts[v * 3];
-                float vy = this.clipPts[v * 3 + 1];
-                float vz = this.clipPts[v * 3 + 2];
-                if (vx < this.bucketMinX[bucket]) this.bucketMinX[bucket] = vx;
-                if (vy < this.bucketMinY[bucket]) this.bucketMinY[bucket] = vy;
-                if (vz < this.bucketMinZ[bucket]) this.bucketMinZ[bucket] = vz;
-                if (vx > this.bucketMaxX[bucket]) this.bucketMaxX[bucket] = vx;
-                if (vy > this.bucketMaxY[bucket]) this.bucketMaxY[bucket] = vy;
-                if (vz > this.bucketMaxZ[bucket]) this.bucketMaxZ[bucket] = vz;
+            int pOff = i * 12;
+            int uvOff = i * 8;
+            int nOff = i * 3;
+            // Physical unclipped quad geometry area (prevents boosting tiny LEDs on full 1.0 m^2 machine panels)
+            float re1x = this.qPos[pOff + 3] - this.qPos[pOff];
+            float re1y = this.qPos[pOff + 4] - this.qPos[pOff + 1];
+            float re1z = this.qPos[pOff + 5] - this.qPos[pOff + 2];
+            float re2x = this.qPos[pOff + 9] - this.qPos[pOff];
+            float re2y = this.qPos[pOff + 10] - this.qPos[pOff + 1];
+            float re2z = this.qPos[pOff + 11] - this.qPos[pOff + 2];
+            float rcrx = re1y * re2z - re1z * re2y;
+            float rcry = re1z * re2x - re1x * re2z;
+            float rcrz = re1x * re2y - re1y * re2x;
+            float rawQuadArea = (float) Math.sqrt(rcrx * rcrx + rcry * rcry + rcrz * rcrz);
+            if (!Float.isFinite(rawQuadArea) || rawQuadArea < 1e-5f) {
+                rawQuadArea = 0.0f;
+            }
+            boolean rawQuadGeomCounted = false;
+            for (int r = 0; r < rectCount; r++) {
+                float rectU0, rectV0, rectU1, rectV1;
+                if (!subRects.isEmpty()) {
+                    SpriteEmissiveAnalyzer.SubRect sr = subRects.get(r);
+                    rectU0 = Math.max(sr.uMin, info.uMin);
+                    rectV0 = Math.max(sr.vMin, info.vMin);
+                    rectU1 = Math.min(sr.uMax, info.uMax);
+                    rectV1 = Math.min(sr.vMax, info.vMax);
+                    if (rectU1 <= rectU0 + 1e-4f || rectV1 <= rectV0 + 1e-4f) {
+                        continue;
+                    }
+                } else {
+                    rectU0 = info.uMin;
+                    rectV0 = info.vMin;
+                    rectU1 = info.uMax;
+                    rectV1 = info.vMax;
+                }
+
+                if (!clipQuadToUvBounds(pOff, uvOff, sprite, partial, rectU0, rectV0, rectU1, rectV1, this.clipPts)) {
+                    continue;
+                }
+
+                // Compute clipped sub-quad area & centroid from the 4 clipped 3D corners
+                float e1x = this.clipPts[3] - this.clipPts[0];
+                float e1y = this.clipPts[4] - this.clipPts[1];
+                float e1z = this.clipPts[5] - this.clipPts[2];
+                float e2x = this.clipPts[9] - this.clipPts[0];
+                float e2y = this.clipPts[10] - this.clipPts[1];
+                float e2z = this.clipPts[11] - this.clipPts[2];
+                float crx = e1y * e2z - e1z * e2y;
+                float cry = e1z * e2x - e1x * e2z;
+                float crz = e1x * e2y - e1y * e2x;
+                float area = (float) Math.sqrt(crx * crx + cry * cry + crz * crz);
+                if (!Float.isFinite(area) || area < 1e-5f) {
+                    continue;
+                }
+
+                float nx = this.qNorm[nOff];
+                float ny = this.qNorm[nOff + 1];
+                float nz = this.qNorm[nOff + 2];
+                float nLen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (nLen > 1e-5f) {
+                    nx /= nLen;
+                    ny /= nLen;
+                    nz /= nLen;
+                } else {
+                    nx = crx / area;
+                    ny = cry / area;
+                    nz = crz / area;
+                }
+
+                int bucket = quantizeNormalToBucket(nx, ny, nz);
+                float cx = 0.25f * (this.clipPts[0] + this.clipPts[3] + this.clipPts[6] + this.clipPts[9]);
+                float cy = 0.25f * (this.clipPts[1] + this.clipPts[4] + this.clipPts[7] + this.clipPts[10]);
+                float cz = 0.25f * (this.clipPts[2] + this.clipPts[5] + this.clipPts[8] + this.clipPts[11]);
+
+                float sMinX = Float.MAX_VALUE, sMinY = Float.MAX_VALUE, sMinZ = Float.MAX_VALUE;
+                float sMaxX = -Float.MAX_VALUE, sMaxY = -Float.MAX_VALUE, sMaxZ = -Float.MAX_VALUE;
+                for (int v = 0; v < 4; v++) {
+                    float vx = this.clipPts[v * 3];
+                    float vy = this.clipPts[v * 3 + 1];
+                    float vz = this.clipPts[v * 3 + 2];
+                    if (vx < sMinX) sMinX = vx;
+                    if (vy < sMinY) sMinY = vy;
+                    if (vz < sMinZ) sMinZ = vz;
+                    if (vx > sMaxX) sMaxX = vx;
+                    if (vy > sMaxY) sMaxY = vy;
+                    if (vz > sMaxZ) sMaxZ = vz;
+                    if (vx < this.bucketMinX[bucket]) this.bucketMinX[bucket] = vx;
+                    if (vy < this.bucketMinY[bucket]) this.bucketMinY[bucket] = vy;
+                    if (vz < this.bucketMinZ[bucket]) this.bucketMinZ[bucket] = vz;
+                    if (vx > this.bucketMaxX[bucket]) this.bucketMaxX[bucket] = vx;
+                    if (vy > this.bucketMaxY[bucket]) this.bucketMaxY[bucket] = vy;
+                    if (vz > this.bucketMaxZ[bucket]) this.bucketMaxZ[bucket] = vz;
+                }
+
+                this.bucketCount[bucket]++;
+                this.bucketAreaSum[bucket] += area;
+                if (!rawQuadGeomCounted) {
+                    this.bucketGeomAreaSum[bucket] += (rawQuadArea > 0.0f ? rawQuadArea : area);
+                    rawQuadGeomCounted = true;
+                }
+                this.bucketEmitAreaSum[bucket] += area * quadEmitFill;
+                this.bucketNx[bucket] += nx * area;
+                this.bucketNy[bucket] += ny * area;
+                this.bucketNz[bucket] += nz * area;
+                this.bucketLinR[bucket] += linR * area;
+                this.bucketLinG[bucket] += linG * area;
+                this.bucketLinB[bucket] += linB * area;
+                this.bucketEmSum[bucket] += quadEm * area;
+                if (quadEm > this.bucketMaxEm[bucket]) {
+                    this.bucketMaxEm[bucket] = quadEm;
+                }
+                if (explicitEm > 0 || info.hasLabPbrEmissive) {
+                    this.bucketHasExplicit[bucket] = true;
+                }
+                this.bucketWeightedCx[bucket] += cx * area;
+                this.bucketWeightedCy[bucket] += cy * area;
+                this.bucketWeightedCz[bucket] += cz * area;
+
+                // Record exact disjoint sub-quad candidate when decomposed into multiple sub-rects
+                if (rectCount > 1 && this.subQuadCount < MAX_SUBQUAD_SLOTS) {
+                    int sq = this.subQuadCount++;
+                    this.subQuadBucket[sq] = bucket;
+                    this.subQuadCx[sq] = cx;
+                    this.subQuadCy[sq] = cy;
+                    this.subQuadCz[sq] = cz;
+                    this.subQuadNx[sq] = nx;
+                    this.subQuadNy[sq] = ny;
+                    this.subQuadNz[sq] = nz;
+                    this.subQuadMinX[sq] = sMinX;
+                    this.subQuadMinY[sq] = sMinY;
+                    this.subQuadMinZ[sq] = sMinZ;
+                    this.subQuadMaxX[sq] = sMaxX;
+                    this.subQuadMaxY[sq] = sMaxY;
+                    this.subQuadMaxZ[sq] = sMaxZ;
+                    this.subQuadArea[sq] = area;
+                    this.subQuadEmitArea[sq] = area * quadEmitFill;
+                    this.subQuadLinR[sq] = linR;
+                    this.subQuadLinG[sq] = linG;
+                    this.subQuadLinB[sq] = linB;
+                    this.subQuadEm[sq] = quadEm;
+                }
             }
         }
 
-        // Count active buckets & compute 6-bit cardinal emissiveFaceMask + total block bounds
+        // Count active buckets & compute 6-bit cardinal emissiveFaceMask
         int activeBuckets = 0;
         int faceMask6 = 0;
         float totalArea = 0.0f;
         float totalEmitArea = 0.0f;
-        float allMinX = Float.MAX_VALUE, allMinY = Float.MAX_VALUE, allMinZ = Float.MAX_VALUE;
-        float allMaxX = -Float.MAX_VALUE, allMaxY = -Float.MAX_VALUE, allMaxZ = -Float.MAX_VALUE;
-        float allCx = 0.0f, allCy = 0.0f, allCz = 0.0f;
-        float allLinR = 0.0f, allLinG = 0.0f, allLinB = 0.0f;
         int allMaxEm = 0;
 
         for (int b = 0; b < 6; b++) {
@@ -587,21 +703,9 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             faceMask6 |= (1 << b);
             totalArea += this.bucketAreaSum[b];
             totalEmitArea += this.bucketEmitAreaSum[b];
-            allCx += this.bucketWeightedCx[b];
-            allCy += this.bucketWeightedCy[b];
-            allCz += this.bucketWeightedCz[b];
-            allLinR += this.bucketLinR[b];
-            allLinG += this.bucketLinG[b];
-            allLinB += this.bucketLinB[b];
             if (this.bucketMaxEm[b] > allMaxEm) {
                 allMaxEm = this.bucketMaxEm[b];
             }
-            if (this.bucketMinX[b] < allMinX) allMinX = this.bucketMinX[b];
-            if (this.bucketMinY[b] < allMinY) allMinY = this.bucketMinY[b];
-            if (this.bucketMinZ[b] < allMinZ) allMinZ = this.bucketMinZ[b];
-            if (this.bucketMaxX[b] > allMaxX) allMaxX = this.bucketMaxX[b];
-            if (this.bucketMaxY[b] > allMaxY) allMaxY = this.bucketMaxY[b];
-            if (this.bucketMaxZ[b] > allMaxZ) allMaxZ = this.bucketMaxZ[b];
         }
 
         if (activeBuckets == 0 || totalArea <= 1e-5f || allMaxEm <= 0) {
@@ -614,72 +718,66 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         this.lastBuiltEmissiveCoverage = Math.clamp(totalEmitArea / totalArea, 0.05f, 1.0f);
         int blockLocalIdx = (ly << 8) | (lz << 4) | lx;
 
-        float spanX = allMaxX - allMinX;
-        float spanY = allMaxY - allMinY;
-        float spanZ = allMaxZ - allMinZ;
-        float maxSpan = Math.max(spanX, Math.max(spanY, spanZ));
-
-        // Case A: Compact small/crossed omnidirectional emitter (torches, candles, lanterns, end rods, blossoms)
-        boolean isSmallOmni = isCandle || isTorch
-                || (!state.isSolidRender() && activeBuckets >= 3 && (totalArea < 0.45f || maxSpan < 0.48f));
-        // Case B: Symmetric 5- or 6-face exposed uniform full cube (or 4+ faces on a solid cube with at least
-        // one opposite face pair, e.g. wall-adjacent magma/glowstone, keeping emission smooth and radial).
-        boolean hasOppositeFacePair = ((faceMask6 & 0x03) == 0x03)
-                || ((faceMask6 & 0x0C) == 0x0C)
-                || ((faceMask6 & 0x30) == 0x30);
-        boolean isFullUniformCube = !isSmallOmni
-                && (activeBuckets >= 5 || (state.isSolidRender() && activeBuckets >= 4 && hasOppositeFacePair))
-                && areActiveBucketsUniformColor(allLinR / totalArea, allLinG / totalArea, allLinB / totalArea);
-
-        if (isSmallOmni || isFullUniformCube) {
-            float invA = 1.0f / totalArea;
-            float cx = Math.clamp(allCx * invA, 0.005f, 0.995f);
-            float cy = Math.clamp(allCy * invA, 0.005f, 0.995f);
-            float cz = Math.clamp(allCz * invA, 0.005f, 0.995f);
-            if (isCandle) {
-                // F-17: Lift flame center above the 6/16 (0.375) wax body to y ~= 0.44 while keeping exact multi-candle XZ centroid!
-                cy = Math.max(cy, 0.44f);
-            }
-            float hx = isFullUniformCube
-                    ? 0.50f
-                    : (isCandle ? 0.045f : Math.clamp(0.5f * Math.max(spanX, spanZ), 0.03f, 0.45f));
-            float hy = isFullUniformCube
-                    ? 0.50f
-                    : (isCandle ? 0.055f : Math.clamp(0.5f * spanY, 0.03f, 0.45f));
-            float effArea = isFullUniformCube
-                    ? totalEmitArea
-                    : Math.max(totalEmitArea, 4.0f * hx * hy * this.lastBuiltEmissiveCoverage);
-            float linR = allLinR * invA;
-            float linG = allLinG * invA;
-            float linB = allLinB * invA;
-            int rgb24 = calibrateLinearToRgb24(linR, linG, linB, classifiedRgb24, allMaxEm);
-            // Physical flux scales with coverage-weighted emitting area and emission level
-            float flux = (float) Math.PI * effArea * allMaxEm;
-            int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, allMaxEm, effArea);
-            writePatch(
-                    0,
-                    lx + cx, ly + cy, lz + cz,
-                    0.0f, 0.0f, 0.0f,
-                    1.0f, 0.0f, 0.0f,
-                    hx, hy,
-                    flux,
-                    VoxelSectionData.unpackFogStrength(fogParams),
-                    VoxelSectionData.unpackFogRadius(fogParams),
-                    rgb24,
-                    blockLocalIdx,
-                    allMaxEm,
-                    VoxelSectionData.PATCH_FLAG_OMNI_SMALL
-            );
-            this.outOrder[0] = 0;
-            this.lastBuiltPatchCount = 1;
-            this.lastBuiltDominantRgb24 = rgb24;
-            return 1;
-        }
-
-        // Case C: Oriented planar / double-sided patches clustered by quantized face normal (up to 4 per block)
+        // Emit oriented planar / double-sided patches for all model-quad emitters (including 4-6 face
+        // full cubes and lanterns; OMNI_SMALL is reserved strictly for non-model emitters in BuildTask).
+        // When a 1-2 face partial emitter (e.g. lit furnace front, machine panel) decomposed into multiple
+        // exact emitMask16 sub-quads, emit each disjoint sub-quad directly instead of averaging dark gaps.
         int consumedMask = 0;
         int built = 0;
-        for (int b = 0; b < 6; b++) {
+        boolean emitDisjointSubQuads = (activeBuckets <= 2 && this.subQuadCount > 1);
+        if (emitDisjointSubQuads) {
+            for (int sq = 0; sq < this.subQuadCount && built < MAX_SUBQUAD_SLOTS; sq++) {
+                int b = this.subQuadBucket[sq];
+                consumedMask |= (1 << b);
+                float cx = Math.clamp(this.subQuadCx[sq], 0.005f, 0.995f);
+                float cy = Math.clamp(this.subQuadCy[sq], 0.005f, 0.995f);
+                float cz = Math.clamp(this.subQuadCz[sq], 0.005f, 0.995f);
+                if (isCandle) {
+                    cy = Math.max(cy, 0.44f);
+                }
+                float nx = this.subQuadNx[sq], ny = this.subQuadNy[sq], nz = this.subQuadNz[sq];
+                float tx, ty, tz;
+                if (Math.abs(ny) < 0.9f) {
+                    tx = nz; ty = 0.0f; tz = -nx;
+                } else {
+                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                }
+                float tLen = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+                if (tLen > 1e-5f) { tx /= tLen; ty /= tLen; tz /= tLen; } else { tx = 1.0f; ty = 0.0f; tz = 0.0f; }
+                float bx = ny * tz - nz * ty;
+                float by = nz * tx - nx * tz;
+                float bz = nx * ty - ny * tx;
+                float extX = this.subQuadMaxX[sq] - this.subQuadMinX[sq];
+                float extY = this.subQuadMaxY[sq] - this.subQuadMinY[sq];
+                float extZ = this.subQuadMaxZ[sq] - this.subQuadMinZ[sq];
+                float hx = Math.clamp(0.5f * (Math.abs(tx) * extX + Math.abs(ty) * extY + Math.abs(tz) * extZ), 0.02f, 0.50f);
+                float hy = Math.clamp(0.5f * (Math.abs(bx) * extX + Math.abs(by) * extY + Math.abs(bz) * extZ), 0.02f, 0.50f);
+                float emitPatchArea = Math.max(this.subQuadEmitArea[sq], 1e-4f);
+                int maxEm = this.subQuadEm[sq];
+                float compactScale = resolveCompactEmitterFluxScale(
+                        block, maxEm, this.bucketGeomAreaSum[b], emitPatchArea);
+                float flux = (float) Math.PI * emitPatchArea * maxEm * compactScale;
+                int rgb24 = calibrateLinearToRgb24(this.subQuadLinR[sq], this.subQuadLinG[sq], this.subQuadLinB[sq], classifiedRgb24, maxEm);
+                int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, maxEm, emitPatchArea);
+                writePatch(
+                        built,
+                        lx + cx, ly + cy, lz + cz,
+                        nx, ny, nz,
+                        tx, ty, tz,
+                        hx, hy,
+                        flux,
+                        VoxelSectionData.unpackFogStrength(fogParams),
+                        VoxelSectionData.unpackFogRadius(fogParams),
+                        rgb24,
+                        blockLocalIdx,
+                        maxEm,
+                        VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED
+                );
+                this.outOrder[built] = built;
+                built++;
+            }
+        }
+        for (int b = 0; b < 6 && built < MAX_SUBQUAD_SLOTS; b++) {
             if ((consumedMask & (1 << b)) != 0 || this.bucketCount[b] <= 0 || this.bucketAreaSum[b] <= 1e-5f) {
                 continue;
             }
@@ -727,6 +825,10 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             float cx = Math.clamp(wCx * invA, 0.005f, 0.995f);
             float cy = Math.clamp(wCy * invA, 0.005f, 0.995f);
             float cz = Math.clamp(wCz * invA, 0.005f, 0.995f);
+            if (isCandle) {
+                // F-17: Lift candle flame patch above the 6/16 (0.375) wax body to avoid self-shadowing.
+                cy = Math.max(cy, 0.44f);
+            }
 
             float nx = this.bucketNx[b];
             float ny = this.bucketNy[b];
@@ -778,11 +880,15 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             float emitFill = Math.clamp(emitASum * invA, 0.05f, 1.0f);
             float emitPatchArea = patchArea * emitFill;
 
+            float bucketGeomArea = mergedDoubleSided
+                    ? 0.5f * (this.bucketGeomAreaSum[b] + this.bucketGeomAreaSum[opp])
+                    : this.bucketGeomAreaSum[b];
+            float compactScale = resolveCompactEmitterFluxScale(block, maxEm, bucketGeomArea, emitPatchArea);
             int flags = mergedDoubleSided
                     ? VoxelSectionData.PATCH_FLAG_DOUBLE_SIDED
                     : VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED;
             float hemiFactor = mergedDoubleSided ? (float) (2.0 * Math.PI) : (float) Math.PI;
-            float flux = hemiFactor * emitPatchArea * maxEm;
+            float flux = hemiFactor * emitPatchArea * maxEm * compactScale;
             int rgb24 = calibrateLinearToRgb24(lR * invA, lG * invA, lB * invA, classifiedRgb24, maxEm);
             int fogParams = VoxelBlockClassifier.resolvePatchFogParams(state, maxEm, emitPatchArea);
 
@@ -804,7 +910,7 @@ public class BlockRenderer extends AbstractBlockRenderContext {
             built++;
         }
 
-        // Sort descending by flux and cap at MAX_PATCHES_PER_BLOCK (4)
+        // Sort descending by flux and cap at MAX_PATCHES_PER_BLOCK (6)
         for (int i = 1; i < built; i++) {
             int keyIdx = this.outOrder[i];
             float keyFlux = this.outPatchFloats[keyIdx * VoxelSectionData.PATCH_FLOAT_STRIDE + 11];
@@ -824,20 +930,41 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         return finalCount;
     }
 
-    private boolean areActiveBucketsUniformColor(float meanR, float meanG, float meanB) {
-        for (int b = 0; b < 6; b++) {
-            float a = this.bucketAreaSum[b];
-            if (a <= 1e-5f) {
-                continue;
-            }
-            float dr = Math.abs(this.bucketLinR[b] / a - meanR);
-            float dg = Math.abs(this.bucketLinG[b] / a - meanG);
-            float db = Math.abs(this.bucketLinB[b] / a - meanB);
-            if (dr + dg + db > 0.20f) {
-                return false;
-            }
+    /**
+     * Physical small-area compensation for high-temperature compact fixtures (torches, candles,
+     * lanterns, end rods, campfires, lit furnaces) plus a geometry-gated universal fallback for
+     * modded compact lamps. Full 1.0 m^2 blocks (glowstone, sea lantern, redstone lamp, lava,
+     * shroomlight, jack o'lantern, and tiny LEDs on full 1.0 m^2 machine panels) and low-emission
+     * blocks (em < 8) remain strictly at 1.0f.
+     */
+    private static float resolveCompactEmitterFluxScale(
+            Block block,
+            int emission,
+            float bucketGeomArea,
+            float emitPatchArea
+    ) {
+        if (block instanceof BaseTorchBlock) {
+            return 14.0f;
         }
-        return true;
+        if (block instanceof AbstractCandleBlock) {
+            return 12.0f;
+        }
+        if (block instanceof LanternBlock) {
+            return 5.5f;
+        }
+        if (block instanceof EndRodBlock) {
+            return 3.5f;
+        }
+        if (block instanceof CampfireBlock) {
+            return 3.0f;
+        }
+        if (block instanceof AbstractFurnaceBlock) {
+            return 1.8f;
+        }
+        if (emission >= 8 && bucketGeomArea < 0.45f && emitPatchArea < 0.35f) {
+            return Math.clamp((float) Math.pow(0.45 / Math.max(emitPatchArea, 0.015), 0.65), 1.0f, 8.0f);
+        }
+        return 1.0f;
     }
 
     private void writePatch(
@@ -873,19 +1000,21 @@ public class BlockRenderer extends AbstractBlockRenderContext {
     }
 
     /**
-     * Clips a baked quad's 3D block-local corners against {@code info}'s sprite-local emitting
-     * sub-rect {@code [uMin, uMax] x [vMin, vMax]} via exact 2x2 UV-to-3D affine inversion.
+     * Clips a baked quad's 3D block-local corners against sprite-local emitting UV bounds
+     * {@code [rectU0, rectU1] x [rectV0, rectV1]} (from {@code SpriteEmissiveAnalyzer.decomposeEmitMask16})
+     * via exact 2x2 UV-to-3D affine inversion.
      *
      * @return {@code false} if the quad's UV range does not intersect the emitting sub-rect
      */
-    private boolean clipQuadToSpriteSubRect(
+    private boolean clipQuadToUvBounds(
             int pOff,
             int uvOff,
             TextureAtlasSprite sprite,
-            SpriteEmissiveAnalyzer.SpriteEmitInfo info,
+            boolean isPartial,
+            float rectU0, float rectV0, float rectU1, float rectV1,
             float[] outPts12
     ) {
-        if ((!info.isPartialEmissive && !info.hasLabPbrEmissive) || sprite == null) {
+        if (!isPartial || sprite == null) {
             System.arraycopy(this.qPos, pOff, outPts12, 0, 12);
             return true;
         }
@@ -915,10 +1044,10 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         float qVMin = Math.min(Math.min(lv0, lv1), Math.min(lv2, lv3));
         float qVMax = Math.max(Math.max(lv0, lv1), Math.max(lv2, lv3));
 
-        float cU0 = Math.max(qUMin, info.uMin);
-        float cU1 = Math.min(qUMax, info.uMax);
-        float cV0 = Math.max(qVMin, info.vMin);
-        float cV1 = Math.min(qVMax, info.vMax);
+        float cU0 = Math.max(qUMin, rectU0);
+        float cU1 = Math.min(qUMax, rectU1);
+        float cV0 = Math.max(qVMin, rectV0);
+        float cV1 = Math.min(qVMax, rectV1);
         if (cU1 <= cU0 + 1e-4f || cV1 <= cV0 + 1e-4f) {
             return false;
         }

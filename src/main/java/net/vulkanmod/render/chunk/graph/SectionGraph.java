@@ -24,8 +24,12 @@ import org.joml.FrustumIntersection;
 import java.util.List;
 
 public class SectionGraph {
-    private static final int MAX_REBUILDS_PER_FRAME = 16;
-    private static final long MAX_REBUILD_SCHEDULE_NS = 1_800_000L; // 1.8 ms
+    private static final int MAX_REBUILDS_PER_FRAME = 24;
+    private static final int MAX_REBUILDS_BACKLOG = 32;
+    private static final int MAX_REBUILDS_RAPID_ROTATION = 12;
+    private static final long MAX_REBUILD_SCHEDULE_NS = 1_500_000L; // 1.5 ms (combined <= 3.0 ms w/ TaskDispatcher)
+    private static final long MAX_REBUILD_SCHEDULE_RAPID_NS = 750_000L; // 0.75 ms during rapid camera pan
+    private static final float RAPID_ROTATION_DEG_PER_FRAME = 3.5f;
 
     Minecraft minecraft;
     private final Level level;
@@ -36,6 +40,10 @@ public class SectionGraph {
     private final ResettableQueue<RenderSection> sectionQueue = new ResettableQueue<>();
     private AreaSetQueue chunkAreaQueue;
     private short lastFrame = 0;
+    private float prevCameraYaw = 0.0f;
+    private float prevCameraPitch = 0.0f;
+    private boolean hasPrevCameraAngles = false;
+    private boolean rapidRotationThisFrame = false;
 
     private final ResettableQueue<RenderSection> blockEntitiesSections = new ResettableQueue<>();
     private final ResettableQueue<RenderSection> rebuildQueue = new ResettableQueue<>();
@@ -62,6 +70,18 @@ public class SectionGraph {
         ProfilerFiller mcProfiler = net.minecraft.util.profiling.Profiler.get();
 
         BlockPos blockpos = camera.blockPosition();
+        float camYaw = camera.yRot();
+        float camPitch = camera.xRot();
+        if (this.hasPrevCameraAngles) {
+            float dYaw = Math.abs(Mth.wrapDegrees(camYaw - this.prevCameraYaw));
+            float dPitch = Math.abs(camPitch - this.prevCameraPitch);
+            this.rapidRotationThisFrame = (dYaw + dPitch) > RAPID_ROTATION_DEG_PER_FRAME;
+        } else {
+            this.rapidRotationThisFrame = false;
+            this.hasPrevCameraAngles = true;
+        }
+        this.prevCameraYaw = camYaw;
+        this.prevCameraPitch = camPitch;
 
         mcProfiler.popPush("update");
 
@@ -202,16 +222,25 @@ public class SectionGraph {
     private void scheduleRebuilds() {
         int size = this.rebuildQueue.size();
         if (size == 0) {
+            if (this.taskDispatcher != null) {
+                this.taskDispatcher.noteRebuildScheduleCostNs(0L, this.rapidRotationThisFrame);
+            }
             return;
         }
 
         var cameraPos = WorldRenderer.getCameraPos();
-        long deadlineNs = System.nanoTime() + MAX_REBUILD_SCHEDULE_NS;
+        boolean throttle = this.rapidRotationThisFrame;
+        int maxRebuilds = throttle
+                ? MAX_REBUILDS_RAPID_ROTATION
+                : (size > 64 ? MAX_REBUILDS_BACKLOG : MAX_REBUILDS_PER_FRAME);
+        long budgetNs = throttle ? MAX_REBUILD_SCHEDULE_RAPID_NS : MAX_REBUILD_SCHEDULE_NS;
+        long startNs = System.nanoTime();
+        long deadlineNs = startNs + budgetNs;
         int scheduled = 0;
         boolean hasRemaining = false;
 
         for (int i = 0; i < size; i++) {
-            if (scheduled >= MAX_REBUILDS_PER_FRAME
+            if (scheduled >= maxRebuilds
                     || (scheduled > 0 && System.nanoTime() >= deadlineNs)) {
                 hasRemaining = true;
                 break;
@@ -224,6 +253,9 @@ public class SectionGraph {
             section.setNotDirty();
         }
         this.rebuildQueue.clear();
+        if (this.taskDispatcher != null) {
+            this.taskDispatcher.noteRebuildScheduleCostNs(System.nanoTime() - startNs, this.rapidRotationThisFrame);
+        }
 
         if (hasRemaining) {
             WorldRenderer.getInstance().scheduleGraphUpdate();

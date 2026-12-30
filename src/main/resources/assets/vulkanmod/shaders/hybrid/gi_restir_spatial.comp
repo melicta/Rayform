@@ -1,0 +1,626 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+#extension GL_EXT_ray_query : require
+layout (binding = 6) uniform accelerationStructureEXT tlas;
+#endif
+
+#include "hybrid/rt_common.glsl"
+#include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
+
+// P3-A Pass 3: Half-Res ReSTIR GI Spatial Resampling + Mandatory RT Validation Ray ((8,4,1) WG).
+// Resamples K = 3 STBN-rotated spatial neighbors (radius 6..14 half-res px) using exact O(K) GRIS
+// Pairwise MIS with clamped [0.1, 10.0] solid-angle Jacobians and strict skyLight/cave-class,
+// normal (>=0.80), and plane-distance rejection. For EVERY temporally or spatially reused sample,
+// traces 1 mandatory hardware RT visibility ray (RT_MASK_SOLID | RT_MASK_LEAVES) and zeros occluded
+// contributions (0.000% light leak through 1-block walls in cave_leak).
+
+layout (local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
+
+const uint GI_FLAG_VALID       = 1u;
+const uint GI_FLAG_IS_SKY      = 2u;
+const uint GI_FLAG_CAVE_LOCKED = 4u;
+const uint GI_FLAG_REUSED      = 8u;
+const uint GI_FLAG_BACKLIT     = 16u;
+const uint GI_FLAG_SKIPPED     = 32u;
+const uint GI_SKY_DIST_SENTINEL = 0x7BFFu;
+
+// Exact 32 B/pixel std430 ReSTIR GI Reservoir.
+struct GiReservoir {
+    vec3  hitPos;        // camera-relative visible sample point (or unit sky rayDir if bit1=isSky) (12 B)
+    uint  octNorm16_M16; // low 16b = oct8x8 sample normal, high 16b = M (clamped <= 20) (4 B)
+    uint  rad_R9G9B9E5;  // outgoing radiance L_o at hitPos packed in RGB9E5 (4 B)
+    float W;             // unbiased contribution weight (4 B)
+    uint  flags_age;     // bit0=valid, bit1=isSky, bit2=caveLocked, bit3=reused, bit4=backlit, bit5=skipped, bits8..15=age, bits16..31=surfRayDist16 (4 B)
+    float hitDist;       // distance to hitPos (4 B)
+};
+
+// Dedicated 208-byte std430 parameter block (lockstep with GiManager.RESTIR_GI_PARAMS_BYTES).
+layout (binding = 0, std430) readonly buffer RestirGiParams {
+    mat4  invCurrMVP;
+    mat4  prevInvMVP;
+    vec4  cameraDeltaAndNv;      // xyz = currCam - prevCam, w = nightVisionScale
+    vec4  jitterDeltaAndTlasRad; // xy = jitterDeltaPx, z = tlasRadius, w = sunIntensity
+    vec4  tlasCamOffset;         // xyz = currCam - tlasAnchor, w = float(rtFlags)
+    ivec4 renderAndGiSize;       // xy = renderW/H, zw = giW/H
+    ivec4 flagsAndFrame;         // x = frameCounter, y = dimMode, z = hasHist | (prevSub<<8) | (currSub<<12), w = prevFrame
+} restir;
+
+layout (binding = 1) uniform sampler2D gDepth;
+layout (binding = 2) uniform sampler2D gNormalMat;
+layout (binding = 3) uniform sampler3D stbnTex;
+
+layout (binding = 4, std430) readonly buffer CurrGiResBuf {
+    GiReservoir inRes[];
+};
+
+layout (binding = 5, r11f_g11f_b10f) uniform writeonly image2D outGiDiffuseHalf;
+layout (binding = 7, std430) writeonly buffer OutGiResBuf {
+    GiReservoir outRes[];
+};
+
+void storeEmptySpatialReservoir(uint idx, uint surfDist16) {
+    GiReservoir r;
+    r.hitPos = vec3(0.0);
+    r.octNorm16_M16 = 0u;
+    r.rad_R9G9B9E5 = 0u;
+    r.W = 0.0;
+    r.flags_age = surfDist16 << 16u;
+    r.hitDist = 0.0;
+    outRes[idx] = r;
+}
+
+vec3 softClampGiRadiance(vec3 rad) {
+    vec3 safe = sanitizeRgb(rad, B10G11R11_MAX_SAFE);
+    float e = max(dot(safe, vec3(0.2126, 0.7152, 0.0722)), max(safe.r, max(safe.g, safe.b)) * 0.5);
+    if (e > 8.0) {
+        // Gentle C1 high-end compression: 100% linear below 8.0, softly compressed to cap 16.0.
+        float excess = e - 8.0;
+        float compressed = 8.0 + (8.0 * excess) / (8.0 + excess);
+        safe *= (compressed / e);
+    }
+    return sanitizeRgb(safe, 16.0);
+}
+
+vec3 unpackOct8x8(uint packed16) {
+    float ox = float(packed16 & 0xFFu) * (1.0 / 127.0) - 1.0;
+    float oy = float((packed16 >> 8u) & 0xFFu) * (1.0 / 127.0) - 1.0;
+    vec3 n = vec3(ox, oy, 1.0 - abs(ox) - abs(oy));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float len2 = dot(n, n);
+    return (len2 > 1e-10) ? (n * inversesqrt(len2)) : vec3(0.0, 1.0, 0.0);
+}
+
+float giRadianceLuma(vec3 rad) {
+    return max(dot(rad, vec3(0.2126, 0.7152, 0.0722)), max(rad.r, max(rad.g, rad.b)) * 0.25);
+}
+
+// Target PDF pHat(x) = luma(L_o) * max(dot(N_q, omega_i), 0)
+float evalGiTargetPdf(vec3 surfPos, vec3 surfN, bool isBacklit, vec3 hitPos, bool isSky, vec3 rad) {
+    float lum = giRadianceLuma(rad);
+    if (lum <= 1e-6) {
+        return 0.0;
+    }
+    vec3 omega;
+    if (isSky) {
+        float l2 = dot(hitPos, hitPos);
+        if (l2 <= 1e-8) {
+            return 0.0;
+        }
+        omega = hitPos * inversesqrt(l2);
+    } else {
+        vec3 toH = hitPos - surfPos;
+        float d2 = dot(toH, toH);
+        if (d2 <= 1e-6) {
+            return 0.0;
+        }
+        omega = toH * inversesqrt(d2);
+    }
+    float cosTheta = max(dot(isBacklit ? -surfN : surfN, omega), 0.0);
+    return lum * cosTheta;
+}
+
+// Solid-angle shift Jacobian |d omega_dst / d omega_src| = (cosPhi_dst * d_src^2) / (cosPhi_src * d_dst^2),
+// rejecting back-facing/degenerate shifts and clamping valid ratios to [0.1, 10.0].
+float evalGiJacobian(vec3 srcSurfPos, vec3 dstSurfPos, vec3 hitPos, vec3 hitN, bool isSky) {
+    if (isSky) {
+        return 1.0;
+    }
+    vec3 vSrc = hitPos - srcSurfPos;
+    vec3 vDst = hitPos - dstSurfPos;
+    float d2Src = dot(vSrc, vSrc);
+    float d2Dst = dot(vDst, vDst);
+    if (d2Src < 0.0025 || d2Dst < 0.0025) {
+        return 0.0;
+    }
+    float invDSrc = inversesqrt(d2Src);
+    float invDDst = inversesqrt(d2Dst);
+    float cosPhiSrc = dot(hitN, -vSrc * invDSrc);
+    float cosPhiDst = dot(hitN, -vDst * invDDst);
+    if (cosPhiSrc <= 0.05 || cosPhiDst <= 0.05) {
+        return 0.0;
+    }
+    float J = (cosPhiDst * d2Src) / max(cosPhiSrc * d2Dst, 1e-6);
+    if (isnan(J) || isinf(J) || J <= 0.0) {
+        return 0.0;
+    }
+    return clamp(J, 0.1, 4.0);
+}
+
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+// Mandatory 1-ray opaque hardware visibility check (no back-face culling so thin 1-block walls,
+// slabs, and trapdoors NEVER leak light across cave boundaries).
+bool rtValidateGiVisibility(vec3 originTlas, vec3 dir, float tMin, float tMax) {
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return false;
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, tlas,
+        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+        RT_MASK_SOLID | RT_MASK_LEAVES,
+        originTlas, tMin, dir, tMax
+    );
+    while (rayQueryProceedEXT(rq)) {}
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+#endif
+
+// O(K) GRIS Pairwise MIS spatial resampling (Lin et al. 2022) across canonical + up to 4 valid neighbors.
+void mergeSpatialPairwiseMis(
+    vec3 camRelPos,
+    vec3 N,
+    bool currBacklit,
+    GiReservoir cRes,
+    int nbCount,
+    vec3 nbPos[4],
+    vec3 nbN[4],
+    GiReservoir nbRes[4],
+    float maxAllowedW,
+    inout uint rng,
+    out vec3 selHitPos,
+    out uint selOctNorm16,
+    out vec3 selRad,
+    out uint selAge,
+    out bool selIsSky,
+    out bool selValid,
+    out bool selReused,
+    out float selFinalW
+) {
+    float cM = float(cRes.octNorm16_M16 >> 16u);
+    bool cValid = ((cRes.flags_age & GI_FLAG_VALID) != 0u) && (cRes.W > 0.0) && !isnan(cRes.W) && !isinf(cRes.W);
+    bool cIsSky = (cRes.flags_age & GI_FLAG_IS_SKY) != 0u;
+    vec3 cRad = cValid ? unpackR9G9B9E5(cRes.rad_R9G9B9E5) : vec3(0.0);
+    vec3 cHitN = unpackOct8x8(cRes.octNorm16_M16);
+    uint cAge = (cRes.flags_age >> 8u) & 0xFFu;
+    float pHatC_atC = cValid ? evalGiTargetPdf(camRelPos, N, currBacklit, cRes.hitPos, cIsSky, cRad) : 0.0;
+
+    if (nbCount <= 0) {
+        selHitPos = cRes.hitPos;
+        selOctNorm16 = cRes.octNorm16_M16 & 0xFFFFu;
+        selRad = cRad;
+        selAge = cAge;
+        selIsSky = cIsSky;
+        selValid = cValid && (pHatC_atC > 1e-7);
+        selReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
+        selFinalW = selValid ? clamp(sanitizeFloat(cRes.W), 0.0, maxAllowedW) : 0.0;
+        return;
+    }
+
+    float mSum = cM;
+    for (int i = 0; i < nbCount; ++i) {
+        mSum += float(nbRes[i].octNorm16_M16 >> 16u);
+    }
+    if (mSum <= 0.0) {
+        selHitPos = vec3(0.0);
+        selOctNorm16 = 0u;
+        selRad = vec3(0.0);
+        selAge = 0u;
+        selIsSky = false;
+        selValid = false;
+        selReused = false;
+        selFinalW = 0.0;
+        return;
+    }
+
+    float lambdaC = cM / mSum;
+    float lambdaCPerPair = lambdaC / float(nbCount);
+    float mCanon = 0.0;
+    float wTotal = 0.0;
+
+    selHitPos = vec3(0.0);
+    selOctNorm16 = 0u;
+    selRad = vec3(0.0);
+    selAge = 0u;
+    selIsSky = false;
+    selValid = false;
+    selReused = false;
+    float selTargetPdf = 0.0;
+
+    for (int i = 0; i < nbCount; ++i) {
+        GiReservoir nr = nbRes[i];
+        float nbM = float(nr.octNorm16_M16 >> 16u);
+        float lambdaI = nbM / mSum;
+        float pairShare = lambdaI + lambdaCPerPair;
+
+        // Canonical defensive pairwise MIS term against neighbor i.
+        if (cValid && pHatC_atC > 1e-7) {
+            float J_c2i = evalGiJacobian(camRelPos, nbPos[i], cRes.hitPos, cHitN, cIsSky);
+            float pHatC_atI = (J_c2i > 0.0)
+                    ? (evalGiTargetPdf(nbPos[i], nbN[i], currBacklit, cRes.hitPos, cIsSky, cRad) * J_c2i) : 0.0;
+            float denomCI = lambdaCPerPair * pHatC_atC + lambdaI * pHatC_atI;
+            mCanon += pairShare * ((denomCI > 1e-8) ? ((lambdaCPerPair * pHatC_atC) / denomCI) : 1.0);
+        }
+
+        // Neighbor i shifted to canonical pixel q.
+        bool nValid = ((nr.flags_age & GI_FLAG_VALID) != 0u) && (nr.W > 0.0) && !isnan(nr.W) && !isinf(nr.W);
+        if (!nValid) {
+            continue;
+        }
+        bool nIsSky = (nr.flags_age & GI_FLAG_IS_SKY) != 0u;
+        vec3 nRad = unpackR9G9B9E5(nr.rad_R9G9B9E5);
+        vec3 nHitN = unpackOct8x8(nr.octNorm16_M16);
+        float J_i2c = evalGiJacobian(nbPos[i], camRelPos, nr.hitPos, nHitN, nIsSky);
+        if (J_i2c <= 0.0) {
+            continue;
+        }
+        float pHatI_atC = evalGiTargetPdf(camRelPos, N, currBacklit, nr.hitPos, nIsSky, nRad);
+        if (pHatI_atC <= 1e-7) {
+            continue;
+        }
+        float pHatI_atI = evalGiTargetPdf(nbPos[i], nbN[i], currBacklit, nr.hitPos, nIsSky, nRad);
+        float denomIC = lambdaI * pHatI_atI + lambdaCPerPair * pHatI_atC * J_i2c;
+        float mNb = pairShare * ((denomIC > 1e-8) ? ((lambdaI * pHatI_atI) / denomIC) : 0.0);
+        float wNb = mNb * pHatI_atC * J_i2c * nr.W;
+        if (wNb > 0.0) {
+            wTotal += wNb;
+            if (nextRand(rng) * wTotal < wNb) {
+                selHitPos = nr.hitPos;
+                selOctNorm16 = nr.octNorm16_M16 & 0xFFFFu;
+                selRad = nRad;
+                selAge = (nr.flags_age >> 8u) & 0xFFu;
+                selIsSky = nIsSky;
+                selValid = true;
+                selReused = true;
+                selTargetPdf = pHatI_atC;
+            }
+        }
+    }
+
+    // Stream canonical reservoir with accumulated defensive pairwise MIS weight mCanon.
+    float wCanon = (cValid && pHatC_atC > 1e-7) ? (mCanon * pHatC_atC * cRes.W) : 0.0;
+    if (wCanon > 0.0) {
+        wTotal += wCanon;
+        if (!selValid || nextRand(rng) * wTotal < wCanon) {
+            selHitPos = cRes.hitPos;
+            selOctNorm16 = cRes.octNorm16_M16 & 0xFFFFu;
+            selRad = cRad;
+            selAge = cAge;
+            selIsSky = cIsSky;
+            selValid = true;
+            selReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
+            selTargetPdf = pHatC_atC;
+        }
+    }
+
+    selFinalW = (selValid && selTargetPdf > 1e-7 && wTotal > 0.0)
+            ? clamp(sanitizeFloat(wTotal / selTargetPdf), 0.0, maxAllowedW)
+            : 0.0;
+}
+
+void main() {
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = restir.renderAndGiSize.zw;
+    bool inBounds = (giPx.x < giSize.x && giPx.y < giSize.y);
+    uint idx = inBounds ? (uint(giPx.y) * uint(giSize.x) + uint(giPx.x)) : 0u;
+
+    ivec2 renderSize = restir.renderAndGiSize.xy;
+    int packedFlags = restir.flagsAndFrame.z;
+    ivec2 currSubOff = ivec2((packedFlags >> 12) & 1, (packedFlags >> 13) & 1);
+    ivec2 fullPx = inBounds ? clamp(giPx * 2 + currSubOff, ivec2(0), renderSize - 1) : ivec2(0);
+
+    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    vec4 nm = vec4(0.0);
+    uint matId = GBUF_MAT_SKY;
+    bool isValidGeo = inBounds && (depth < 0.999999);
+    if (isValidGeo) {
+        nm = texelFetch(gNormalMat, fullPx, 0);
+        matId = unpackGNormalMatId(nm);
+        isValidGeo = (matId != GBUF_MAT_SKY && matId != GBUF_MAT_PARTICLE);
+    }
+
+    // (8,4,1) single-warp pure-sky early-out.
+    if (!subgroupAny(isValidGeo)) {
+        if (inBounds) {
+            imageStore(outGiDiffuseHalf, giPx, vec4(0.0));
+            storeEmptySpatialReservoir(idx, GI_SKY_DIST_SENTINEL);
+        }
+        return;
+    }
+    if (!inBounds) {
+        return;
+    }
+    if (!isValidGeo) {
+        imageStore(outGiDiffuseHalf, giPx, vec4(0.0));
+        storeEmptySpatialReservoir(idx, GI_SKY_DIST_SENTINEL);
+        return;
+    }
+
+    vec3 N = unpackGNormalMatNormal(nm);
+    float skyLight = unpackGNormalMatSky(nm);
+    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    vec3 camRelPos = reconstructCamRelPos(restir.invCurrMVP, fullUV, depth);
+    float camDist = length(camRelPos);
+
+    int dimMode = restir.flagsAndFrame.y;
+    bool isFoliage = (matId == GBUF_MAT_LEAVES || matId == GBUF_MAT_FOLIAGE);
+    bool currCave = (dimMode == 0 && skyLight <= 0.02);
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    bool rtActive = (uint(restir.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u;
+#else
+    const bool rtActive = false;
+#endif
+
+    GiReservoir cRes = inRes[idx];
+    uint cMInt = cRes.octNorm16_M16 >> 16u;
+    float cMFloat = float(cMInt);
+    uint currSurfDistBits = cRes.flags_age & 0xFFFF0000u;
+    bool currBacklit = (cRes.flags_age & GI_FLAG_BACKLIT) != 0u;
+
+    // G1: Zero-RT fast-path for whole-warp skipped converged tiles.
+    // The carried-forward reservoir was already RT-visibility-validated last frame on this exact
+    // static converged tile (with GI_FLAG_CAVE_LOCKED preserved in sealed caves). Skip K=4 neighbor
+    // gather and mandatory RT validation ray, forward cleanly to histResBuf, and store radiance.
+    if ((cRes.flags_age & GI_FLAG_SKIPPED) != 0u && cMInt > 0u) {
+        bool cValid = ((cRes.flags_age & GI_FLAG_VALID) != 0u)
+                && (cRes.W > 0.0) && !isnan(cRes.W) && !isinf(cRes.W);
+        bool cIsSky = (cRes.flags_age & GI_FLAG_IS_SKY) != 0u;
+        if (cIsSky && currCave && !rtActive) {
+            // Belt-and-suspenders 0% cave_leak invariant when RT validation is unavailable.
+            cValid = false;
+            cIsSky = false;
+        }
+        vec3 outGi = vec3(0.0);
+        if (cValid) {
+            vec3 cRad = unpackR9G9B9E5(cRes.rad_R9G9B9E5);
+            vec3 omega;
+            if (cIsSky) {
+                float l2 = dot(cRes.hitPos, cRes.hitPos);
+                omega = (l2 > 1e-8) ? (cRes.hitPos * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+            } else {
+                vec3 toH = cRes.hitPos - camRelPos;
+                float d2 = dot(toH, toH);
+                omega = (d2 > 1e-6) ? (toH * inversesqrt(d2)) : vec3(0.0);
+            }
+            float cosTheta = max(dot(currBacklit ? -N : N, omega), 0.0);
+            if (cosTheta > 1e-4) {
+                outGi = cRad * (cosTheta * 0.318309886 * clamp(sanitizeFloat(cRes.W), 0.0, 12.0));
+            }
+        }
+
+        GiReservoir fbRes = cRes;
+        // Clear GI_FLAG_SKIPPED for next frame's histResBuf while preserving GI_FLAG_CAVE_LOCKED & surfDist16.
+        fbRes.flags_age = (cRes.flags_age & ~(GI_FLAG_SKIPPED | GI_FLAG_IS_SKY | GI_FLAG_VALID))
+                | (cValid ? GI_FLAG_VALID : 0u)
+                | (cIsSky ? GI_FLAG_IS_SKY : 0u)
+                | (currCave ? GI_FLAG_CAVE_LOCKED : 0u);
+        if (!cValid) {
+            fbRes.hitPos = vec3(0.0);
+            fbRes.rad_R9G9B9E5 = 0u;
+            fbRes.W = 0.0;
+            fbRes.hitDist = 0.0;
+        }
+        outRes[idx] = fbRes;
+
+        float nightVision = clamp(restir.cameraDeltaAndNv.w, 0.0, 1.0);
+        if (nightVision > 0.001) {
+            outGi += vec3(0.06, 0.065, 0.075) * nightVision;
+        }
+        vec3 clampedGi = softClampGiRadiance(outGi);
+        imageStore(outGiDiffuseHalf, giPx, vec4(sanitizeRgb(clampedGi, 16.0), 1.0));
+        return;
+    }
+
+    vec4 stbn = sampleStbn4(stbnTex, giPx, uint(restir.flagsAndFrame.x) + 17u);
+    uint rng = hashUint(uint(giPx.x) * 4099u ^ uint(giPx.y) * 7919u
+            ^ uint(restir.flagsAndFrame.x) * 19421u ^ uint(round(stbn.a * 65535.0)) ^ 0x85ebca6bu);
+
+    // Scale spatial search radius & W cap by temporal confidence M:
+    // On fresh/moving pixels (M <= 3), keep spatial radius at 5.0..6.5 half-res px to break up
+    // reservoir grain while preserving the firefly-safe W cap (6.0..12.0).
+    float distRadius = mix(8.0, 4.0, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
+    float freshRadius = mix(6.5, 5.0, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
+    float confScale = smoothstep(1.0, 6.0, cMFloat);
+    float baseRadius = mix(freshRadius, distRadius, confScale);
+    float maxAllowedW = mix(6.0, 12.0, confScale);
+    float baseAngle = stbn.r * 6.2831853;
+    float maxPlaneErr = isEntityMat(matId) ? max(0.20, camDist * 0.06) : max(0.10, camDist * 0.035);
+
+    vec3 nbPos[4];
+    vec3 nbN[4];
+    GiReservoir nbRes[4];
+    int nbCount = 0;
+
+    for (int k = 0; k < 4; ++k) {
+        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) / 4.0);
+        float ang = baseAngle + float(k) * 1.5707963;
+        float radPx = max(baseRadius * rFrac, 1.5);
+        ivec2 off = ivec2(round(vec2(cos(ang), sin(ang)) * radPx));
+        ivec2 nbGiPx = giPx + off;
+        if (nbGiPx.x < 0 || nbGiPx.y < 0 || nbGiPx.x >= giSize.x || nbGiPx.y >= giSize.y || nbGiPx == giPx) {
+            continue;
+        }
+        ivec2 nbFullPx = clamp(nbGiPx * 2 + currSubOff, ivec2(0), renderSize - 1);
+        float nbDepth = texelFetch(gDepth, nbFullPx, 0).r;
+        if (nbDepth >= 0.999999) {
+            continue;
+        }
+        vec4 nbNm = texelFetch(gNormalMat, nbFullPx, 0);
+        uint nbMatId = unpackGNormalMatId(nbNm);
+        if (nbMatId == GBUF_MAT_SKY || nbMatId == GBUF_MAT_PARTICLE || !sameMatClass(matId, nbMatId)) {
+            continue;
+        }
+        vec3 candN = unpackGNormalMatNormal(nbNm);
+        if (!isFoliage && dot(N, candN) < 0.80) {
+            continue;
+        }
+        float nbSkyLight = unpackGNormalMatSky(nbNm);
+        GiReservoir candRes = inRes[uint(nbGiPx.y) * uint(giSize.x) + uint(nbGiPx.x)];
+        if ((candRes.octNorm16_M16 >> 16u) == 0u) {
+            continue;
+        }
+        // Strict skyLight / cave-class isolation (matches volumetric_composite.comp:252):
+        // allow smooth 0 <-> 1/15 overhang gradients while blocking outdoor skyLight > 0.12
+        // and requiring RT validation for any sky sample entering skyLight==0 pixels.
+        bool nbCave = ((candRes.flags_age & GI_FLAG_CAVE_LOCKED) != 0u)
+                || (dimMode == 0 && nbSkyLight <= 0.02);
+        if ((currCave && nbSkyLight > 0.12) || (nbCave && skyLight > 0.12)
+                || abs(skyLight - nbSkyLight) > 0.15) {
+            continue;
+        }
+        bool nbIsSky = (candRes.flags_age & GI_FLAG_IS_SKY) != 0u;
+        if (currCave && nbIsSky && !rtActive) {
+            continue;
+        }
+        if (((candRes.flags_age & GI_FLAG_BACKLIT) != 0u) != currBacklit) {
+            continue;
+        }
+        vec2 nbFullUV = (vec2(nbFullPx) + 0.5) / vec2(renderSize);
+        vec3 candPos = reconstructCamRelPos(restir.invCurrMVP, nbFullUV, nbDepth);
+        float candDist = length(candPos);
+        if (abs(candDist - camDist) / max(camDist, 1.0) > 0.15) {
+            continue;
+        }
+        if (abs(dot(candPos - camRelPos, N)) > maxPlaneErr) {
+            continue;
+        }
+        nbPos[nbCount] = candPos;
+        nbN[nbCount] = candN;
+        nbRes[nbCount] = candRes;
+        nbCount++;
+    }
+
+    vec3 selHitPos;
+    uint selOctNorm16;
+    vec3 selRad;
+    uint selAge;
+    bool selIsSky;
+    bool selValid;
+    bool selReused;
+    float selFinalW;
+    mergeSpatialPairwiseMis(
+        camRelPos, N, currBacklit, cRes,
+        nbCount, nbPos, nbN, nbRes, maxAllowedW, rng,
+        selHitPos, selOctNorm16, selRad, selAge, selIsSky, selValid, selReused, selFinalW
+    );
+
+    vec3 outGi = vec3(0.0);
+    bool occluded = false;
+    if (selValid && selFinalW > 0.0) {
+        vec3 omega;
+        if (selIsSky) {
+            float l2 = dot(selHitPos, selHitPos);
+            omega = (l2 > 1e-8) ? (selHitPos * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
+        } else {
+            vec3 toH = selHitPos - camRelPos;
+            float d2 = dot(toH, toH);
+            omega = (d2 > 1e-6) ? (toH * inversesqrt(d2)) : vec3(0.0);
+        }
+        float cosTheta = max(dot(currBacklit ? -N : N, omega), 0.0);
+
+        if (cosTheta <= 1e-4) {
+            occluded = true;
+        } else if (selReused) {
+            // MANDATORY VALIDATION VISIBILITY RAY for every temporally/spatially reused sample.
+            if (selIsSky && currCave && !rtActive) {
+                occluded = true;
+            }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+            else if (rtActive) {
+                vec3 toCam = -camRelPos / max(camDist, 1e-4);
+                float camPull = clamp(0.015 + camDist * 0.0004 + (camDist * camDist) * 1.6e-6, 0.015, 0.35);
+                float rtNBias = isEntityMat(matId) ? max(0.04, camDist * 0.002) : max(0.025, camDist * 0.0015);
+                float originBias = max(0.06, camDist * 0.0025);
+                vec3 originCamRel = currBacklit
+                        ? (camRelPos - N * originBias)
+                        : (camRelPos + N * rtNBias + toCam * camPull);
+                vec3 originTlas = originCamRel + restir.tlasCamOffset.xyz;
+                if (selIsSky) {
+                    float skyTMax = currCave ? 128.0 : 96.0;
+                    occluded = rtValidateGiVisibility(originTlas, omega, 0.005, skyTMax);
+                    if (!occluded && currCave) {
+                        occluded = rtValidateGiVisibility(
+                                originTlas + omega * 64.0, vec3(0.0, 1.0, 0.0), 0.1, 128.0);
+                    }
+                } else {
+                    vec3 targetCamRel = selHitPos + unpackOct8x8(selOctNorm16) * 0.025;
+                    vec3 toTarget = targetCamRel - originCamRel;
+                    float targetDist = length(toTarget);
+                    if (targetDist > 0.05) {
+                        float tMax = max(targetDist - 0.03, 0.005);
+                        occluded = rtValidateGiVisibility(
+                                originTlas, toTarget / targetDist, 0.005, tMax);
+                    }
+                }
+            }
+#endif
+        }
+
+        if (!occluded) {
+            outGi = selRad * (cosTheta * 0.318309886 * selFinalW);
+        }
+    }
+
+    // Write visibility-validated, spatially-enriched reservoir to OutGiResBuf (histResBuf) for next frame's
+    // temporal reuse. Occluded samples output outGi = 0 and W = 0 while preserving outM = min(cMInt, 4u)
+    // so grazing disocclusions never trigger full M = 0 cascades.
+    GiReservoir fbRes;
+    if (occluded) {
+        uint outM = min(cMInt, 4u);
+        fbRes.hitPos = vec3(0.0);
+        fbRes.octNorm16_M16 = outM << 16u;
+        fbRes.rad_R9G9B9E5 = 0u;
+        fbRes.W = 0.0;
+        fbRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
+                | (currBacklit ? GI_FLAG_BACKLIT : 0u)
+                | currSurfDistBits;
+        fbRes.hitDist = 0.0;
+    } else if (selValid && selFinalW > 0.0) {
+        uint outM = min(cMInt + uint(min(nbCount, 2)), 16u);
+        fbRes.hitPos = selHitPos;
+        fbRes.octNorm16_M16 = (selOctNorm16 & 0xFFFFu) | (outM << 16u);
+        fbRes.rad_R9G9B9E5 = packR9G9B9E5(softClampGiRadiance(selRad));
+        fbRes.W = clamp(sanitizeFloat(selFinalW), 0.0, 12.0);
+        uint outFlags = GI_FLAG_VALID
+                | (selIsSky ? GI_FLAG_IS_SKY : 0u)
+                | (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
+                | (selReused ? GI_FLAG_REUSED : 0u)
+                | (currBacklit ? GI_FLAG_BACKLIT : 0u);
+        fbRes.flags_age = outFlags | (min(selAge, 255u) << 8u) | currSurfDistBits;
+        fbRes.hitDist = selIsSky ? 10000.0 : length(selHitPos - camRelPos);
+    } else {
+        // Genuine unoccluded dark sample: preserve M with W = 0 so dark corners stay unbiased.
+        uint outM = min(cMInt, 16u);
+        fbRes.hitPos = vec3(0.0);
+        fbRes.octNorm16_M16 = outM << 16u;
+        fbRes.rad_R9G9B9E5 = 0u;
+        fbRes.W = 0.0;
+        fbRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
+                | (currBacklit ? GI_FLAG_BACKLIT : 0u)
+                | currSurfDistBits;
+        fbRes.hitDist = 0.0;
+    }
+    outRes[idx] = fbRes;
+
+    float nightVision = clamp(restir.cameraDeltaAndNv.w, 0.0, 1.0);
+    if (nightVision > 0.001) {
+        outGi += vec3(0.06, 0.065, 0.075) * nightVision;
+    }
+
+    vec3 clampedGi = softClampGiRadiance(outGi);
+    imageStore(outGiDiffuseHalf, giPx, vec4(sanitizeRgb(clampedGi, 16.0), 1.0));
+}

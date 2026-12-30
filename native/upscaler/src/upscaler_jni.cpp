@@ -557,7 +557,10 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
         jboolean reset,
         jlong reactiveImageHandle,
         jlong reactiveViewHandle,
-        jint reactiveFormat) {
+        jint reactiveFormat,
+        jlong transCompImageHandle,
+        jlong transCompViewHandle,
+        jint transCompFormat) {
     try {
         auto ctx = findContext(handle);
         if (!ctx) {
@@ -595,6 +598,9 @@ Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch(
         p.reactiveImage = reinterpret_cast<VkImage>(static_cast<uintptr_t>(reactiveImageHandle));
         p.reactiveView = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(reactiveViewHandle));
         p.reactiveFormat = static_cast<VkFormat>(reactiveFormat);
+        p.transCompImage = reinterpret_cast<VkImage>(static_cast<uintptr_t>(transCompImageHandle));
+        p.transCompView = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(transCompViewHandle));
+        p.transCompFormat = static_cast<VkFormat>(transCompFormat);
 
         if (p.commandBuffer == VK_NULL_HANDLE ||
             p.colorImage == VK_NULL_HANDLE || p.depthImage == VK_NULL_HANDLE ||

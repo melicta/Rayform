@@ -16,25 +16,51 @@ import static org.lwjgl.vulkan.VK10.*;
 public class MemoryTypes {
     public static MemoryType GPU_MEM;
     public static MemoryType HOST_MEM;
+    public static MemoryType HOST_CACHED_MEM;
 
     public static void createMemoryTypes() {
+        GPU_MEM = null;
+        HOST_MEM = null;
+        HOST_CACHED_MEM = null;
+
+        final int hostCoherentFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        final int hostCachedFlags = hostCoherentFlags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
         for (int i = 0; i < DeviceManager.memoryProperties().memoryTypeCount(); ++i) {
             VkMemoryType memoryType = DeviceManager.memoryProperties().memoryTypes(i);
             VkMemoryHeap heap = DeviceManager.memoryProperties().memoryHeaps(memoryType.heapIndex());
             int propertyFlags = memoryType.propertyFlags();
 
-            if (propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+            if (GPU_MEM == null && propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
                 GPU_MEM = new DeviceLocalMemory(memoryType, heap);
             }
 
-            if (propertyFlags == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            if (HOST_MEM == null && propertyFlags == hostCoherentFlags) {
                 HOST_MEM = new HostCoherentMemory(memoryType, heap);
+            }
+
+            if (HOST_CACHED_MEM == null && propertyFlags == hostCachedFlags) {
+                HOST_CACHED_MEM = new HostCachedMemory(memoryType, heap);
             }
         }
 
-        if (GPU_MEM != null && HOST_MEM != null)
+        if (HOST_CACHED_MEM == null) {
+            for (int i = 0; i < DeviceManager.memoryProperties().memoryTypeCount(); ++i) {
+                VkMemoryType memoryType = DeviceManager.memoryProperties().memoryTypes(i);
+                VkMemoryHeap heap = DeviceManager.memoryProperties().memoryHeaps(memoryType.heapIndex());
+                if ((memoryType.propertyFlags() & hostCachedFlags) == hostCachedFlags) {
+                    HOST_CACHED_MEM = new HostCachedMemory(memoryType, heap);
+                    break;
+                }
+            }
+        }
+
+        if (GPU_MEM != null && HOST_MEM != null) {
+            if (HOST_CACHED_MEM == null) {
+                HOST_CACHED_MEM = HOST_MEM;
+            }
             return;
+        }
 
         // Could not find 1 or more MemoryTypes, need to use fallback
         for (int i = 0; i < DeviceManager.memoryProperties().memoryTypeCount(); ++i) {
@@ -42,20 +68,29 @@ public class MemoryTypes {
             VkMemoryHeap heap = DeviceManager.memoryProperties().memoryHeaps(memoryType.heapIndex());
 
             // GPU mappable memory
-            if ((memoryType.propertyFlags() & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) == (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+            if (GPU_MEM == null && (memoryType.propertyFlags() & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) == (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
                 GPU_MEM = new DeviceMappableMemory(memoryType, heap);
             }
 
-            if ((memoryType.propertyFlags() & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            if (HOST_MEM == null && (memoryType.propertyFlags() & hostCoherentFlags) == hostCoherentFlags) {
                 HOST_MEM = new HostLocalFallbackMemory(memoryType, heap);
             }
 
-            if (GPU_MEM != null && HOST_MEM != null)
+            if (GPU_MEM != null && HOST_MEM != null) {
+                if (HOST_CACHED_MEM == null) {
+                    HOST_CACHED_MEM = HOST_MEM;
+                }
                 return;
+            }
         }
 
         // Could not find device memory, fallback to host memory
-        GPU_MEM = HOST_MEM;
+        if (GPU_MEM == null) {
+            GPU_MEM = HOST_MEM;
+        }
+        if (HOST_CACHED_MEM == null) {
+            HOST_CACHED_MEM = HOST_MEM;
+        }
     }
 
     public static class DeviceLocalMemory extends MemoryType {
@@ -132,6 +167,21 @@ public class MemoryTypes {
             MemoryManager.getInstance().createBuffer(buffer, size,
                     VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | buffer.usage,
                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        }
+
+    }
+
+    static class HostCachedMemory extends MappableMemory {
+
+        HostCachedMemory(VkMemoryType vkMemoryType, VkMemoryHeap vkMemoryHeap) {
+            super(Type.HOST_LOCAL, vkMemoryType, vkMemoryHeap);
+        }
+
+        @Override
+        public void createBuffer(Buffer buffer, long size) {
+            MemoryManager.getInstance().createBuffer(buffer, size,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | buffer.usage,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         }
 
     }

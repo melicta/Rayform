@@ -30,6 +30,30 @@ const float O3_32[32] = float[32](
     0.000441, 0.000354, 0.000286, 0.000227
 );
 
+// Precomputed 0.011487 * pow(550.0 / w, 4.10) at the 32 wavelengths (388.125 .. 736.875 nm).
+const float RAY_32[32] = float[32](
+    0.04796341, 0.04266110, 0.03806866, 0.03407533,
+    0.03058999, 0.02753723, 0.02485437, 0.02248905,
+    0.02039735, 0.01854225, 0.01689244, 0.01542132,
+    0.01410624, 0.01292780, 0.01186936, 0.01091659,
+    0.01005712, 0.00928023, 0.00857660, 0.00793812,
+    0.00735771, 0.00682916, 0.00634702, 0.00590650,
+    0.00550338, 0.00513392, 0.00479481, 0.00448312,
+    0.00419624, 0.00393184, 0.00368785, 0.00346241
+);
+
+// Precomputed log2(550.0 / w) so pow(550.0 / w, alpha) reduces to a single exp2(alpha * LOG2_RATIO_32[idx]).
+const float LOG2_RATIO_32[32] = float[32](
+     0.5029103,  0.4616876,  0.4216102,  0.3826160,
+     0.3446482,  0.3076540,  0.2715847,  0.2363953,
+     0.2020438,  0.1684912,  0.1357013,  0.1036401,
+     0.0722759,  0.0415791,  0.0115219, -0.0179219,
+    -0.0467768, -0.0750658, -0.1028108, -0.1300323,
+    -0.1567496, -0.1829812, -0.2087443, -0.2340553,
+    -0.2589300, -0.2833831, -0.3074285, -0.3310798,
+    -0.3543496, -0.3772500, -0.3997925, -0.4219883
+);
+
 // ASTM E-490 AM0 solar-weighted CIE 1931 2-deg -> Linear Rec.709 transmittance weights
 // (exact per-channel sum == vec3(1.0) so zero optical depth yields vec3(1.0)).
 const vec3 RGB_W32[32] = vec3[32](
@@ -120,15 +144,12 @@ void main() {
     float tBands[8];
     vec3 transRgb = vec3(0.0);
 
+    float mieCol = 4.40e-3 * turbidity * colM;
     for (int b = 0; b < 8; ++b) {
         float bandSum = 0.0;
         for (int k = 0; k < 4; ++k) {
             int idx = b * 4 + k;
-            float w = 388.125 + 11.25 * float(idx);
-            float ratio = 550.0 / w;
-            float rayI = 0.011487 * pow(ratio, 4.10);
-            float mieI = 4.40e-3 * turbidity * pow(ratio, alpha);
-            float tau = rayI * colR + mieI * colM + O3_32[idx] * colO;
+            float tau = RAY_32[idx] * colR + mieCol * exp2(alpha * LOG2_RATIO_32[idx]) + O3_32[idx] * colO;
             float tI = exp(-tau);
             bandSum += tI;
             transRgb += RGB_W32[idx] * tI;

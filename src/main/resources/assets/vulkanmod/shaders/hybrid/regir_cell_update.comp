@@ -1,0 +1,259 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
+#include "hybrid/params.glsl"
+#define HYBRID_DYN_LIGHTS_BINDING 4
+#include "hybrid/entity_lighting.glsl"
+
+// P2-A Pre-WinA 1b Compact 2-Cascade World-Space ReGIR Cell Update:
+//   - Cascade L0: 64x32x64 @ 2 m (131,072 cells covering 128x64x128 m around L0 origin)
+//   - Cascade L1: 32x32x32 @ 8 m (32,768 cells covering 256x256x256 m, +-128 m vertical)
+//   - 8 reservoirs/cell x 8 B = 64 B/cell -> 10.0 MiB total VRAM.
+// Traverses the Two-Level Light BVH (LightBvhBuf) via importance sampling in O(log N)
+// to populate unbiased world-space light reservoirs BEFORE Window A's single batched barrier.
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0, std430) readonly buffer RegirParams {
+    HYBRID_REGIR_PARAMS_FIELDS
+} params;
+
+layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+layout (binding = 2, std430) readonly buffer LightBvhBuf {
+    LightBvhNode bvhNodes[];
+};
+
+layout (binding = 3, std430) writeonly buffer RegirCellsBuf {
+    uvec2 regirCells[];
+};
+
+layout (binding = 5, std430) readonly buffer LightGridBuf {
+    uint cells[];
+};
+
+float evalBvhNodeImportance(LightBvhNode node, vec3 cellMin, vec3 cellMax, float cellHalf) {
+    float flux = node.bminAndFlux.w;
+    if (flux <= 1e-6) {
+        return 0.0;
+    }
+    vec3 bmin = node.bminAndFlux.xyz;
+    vec3 bmax = node.bmaxAndMeta.xyz;
+    // Minimum distance between the cell AABB and the node AABB (exact 0 when overlapping -> guaranteed positive support).
+    vec3 sep = max(max(bmin - cellMax, cellMin - bmax), vec3(0.0));
+    float d2 = dot(sep, sep);
+    // Conservative max emitter radius (32 m) + node half-diagonal safety bound.
+    float maxReach = 32.0 + 0.5 * length(bmax - bmin);
+    if (d2 > maxReach * maxReach) {
+        return 0.0;
+    }
+    float rRatio2 = clamp(d2 / max(maxReach * maxReach, 1.0), 0.0, 1.0);
+    float win = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
+    return (flux / (d2 + cellHalf * cellHalf + 0.5)) * (win * win + 0.01);
+}
+
+float evalCellStaticLightWeight(EmissiveLight l, vec3 cellMin, vec3 cellMax, vec3 cellCenter) {
+    vec4 pr = l.posAndRadius;
+    float r = pr.w;
+    vec3 closest = clamp(pr.xyz, cellMin, cellMax);
+    vec3 diff = pr.xyz - closest;
+    float dist2 = dot(diff, diff);
+    if (dist2 > r * r) {
+        return 0.0;
+    }
+    vec4 na = l.normalAndArea;
+    uint flags = getEmissiveLightFlags(l);
+    float dirFactor = 1.0;
+    if ((flags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u && dot(na.xyz, na.xyz) > 0.25) {
+        vec3 maxCorner = mix(cellMin, cellMax, greaterThanEqual(na.xyz, vec3(0.0)));
+        if (dot(maxCorner - pr.xyz, na.xyz) <= 0.001) {
+            return 0.0;
+        }
+        vec3 toBest = mix(cellCenter, maxCorner, 0.5) - pr.xyz;
+        float dBest = length(toBest);
+        dirFactor = (dBest > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, flags, toBest / dBest), 0.08) : 1.0;
+    } else if ((flags & EMISSIVE_FLAG_DOUBLE_SIDED) != 0u && dot(na.xyz, na.xyz) > 0.25) {
+        vec3 toC = cellCenter - pr.xyz;
+        float dC = length(toC);
+        dirFactor = (dC > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, flags, toC / dC), 0.12) : 1.0;
+    }
+    vec4 cp = l.colorAndPower;
+    float lum = max(dot(cp.rgb, vec3(0.2126, 0.7152, 0.0722)), max(cp.r, max(cp.g, cp.b)) * 0.25);
+    float rRatio2 = clamp(dist2 / max(r * r, 1.0), 0.0, 1.0);
+    float win = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
+    float denom = dist2 + max(na.w * 0.31830989, 0.25);
+    return (cp.w * max(lum, 0.05) * dirFactor / denom) * (win * win);
+}
+
+void sampleStaticLightFromBvh(
+    int nodeCount,
+    int rootIdx,
+    int totalLights,
+    vec3 cellMin,
+    vec3 cellMax,
+    vec3 cellCenter,
+    float cellHalf,
+    inout uint rng,
+    out uint outLightId,
+    out float outW,
+    out float outP
+) {
+    outLightId = RESTIR_LIGHT_INVALID;
+    outW = 0.0;
+    outP = 0.0;
+    if (totalLights <= 0 || nodeCount <= 0 || rootIdx < 0 || rootIdx >= nodeCount) {
+        return;
+    }
+
+    int cur = rootIdx;
+    float pathPdf = 1.0;
+    for (int depth = 0; depth < 32; ++depth) {
+        LightBvhNode node = bvhNodes[cur];
+        uint meta = floatBitsToUint(node.bmaxAndMeta.w);
+        if ((meta & LIGHT_BVH_LEAF_BIT) != 0u) {
+            uint firstLight = meta & 0xFFFFu;
+            uint count = (meta >> 16u) & 0x7FFFu;
+            if (count == 0u) {
+                return;
+            }
+            uint selIdx = RESTIR_LIGHT_INVALID;
+            float selP = 0.0;
+            float wSum = 0.0;
+            uint endLight = min(firstLight + count, uint(totalLights));
+            for (uint i = firstLight; i < endLight; ++i) {
+                float p = evalCellStaticLightWeight(lights[i], cellMin, cellMax, cellCenter);
+                if (p > 0.0) {
+                    wSum += p;
+                    if (nextRand(rng) * wSum < p) {
+                        selIdx = i;
+                        selP = p;
+                    }
+                }
+            }
+            if (selIdx != RESTIR_LIGHT_INVALID && selP > 1e-12 && pathPdf > 1e-12) {
+                outLightId = selIdx;
+                outP = selP;
+                // Unbiased inverse-selection probability W = (sum_leaf p) / (pathPdf * p_sel) = 1 / P(selIdx)
+                outW = clamp(sanitizeFloat(wSum / (pathPdf * selP)), 0.0, 65000.0);
+            }
+            return;
+        }
+
+        int leftIdx = int(meta & 0xFFFFu);
+        int rightIdx = int((meta >> 16u) & 0x7FFFu);
+        if (leftIdx >= nodeCount || rightIdx >= nodeCount) {
+            return;
+        }
+        float impL = evalBvhNodeImportance(bvhNodes[leftIdx], cellMin, cellMax, cellHalf);
+        float impR = evalBvhNodeImportance(bvhNodes[rightIdx], cellMin, cellMax, cellHalf);
+        float impSum = impL + impR;
+        if (impSum <= 1e-12) {
+            return;
+        }
+        float pL = impL / impSum;
+        if (nextRand(rng) < pL) {
+            cur = leftIdx;
+            pathPdf *= pL;
+        } else {
+            cur = rightIdx;
+            pathPdf *= (1.0 - pL);
+        }
+    }
+}
+
+void main() {
+    uint flags = uint(params.bvhRootAndFrame.w);
+    bool fullRebuild = (flags & 1u) != 0u;
+    uint sliceIdx = (flags >> 1u) & 3u;
+
+    uint cellIdx = gl_GlobalInvocationID.x;
+    if (cellIdx >= REGIR_TOTAL_CELLS) {
+        return;
+    }
+
+    vec3 cellMin;
+    float cellSize;
+    if (cellIdx < REGIR_L0_CELLS) {
+        uint x = cellIdx & 63u;
+        uint z = (cellIdx >> 6u) & 63u;
+        uint y = cellIdx >> 12u;
+        // Hybrid LightGrid + ReGIR: unsaturated L0 cells (<= 15 overlapping emitters) are evaluated
+        // deterministically from LightGridBuf in restir_di_temporal.comp -> skip BVH walks completely.
+        ivec3 originCell = params.gridOriginCellAndLightCnt.xyz;
+        ivec3 tCell = ivec3(
+            (originCell.x + int(x)) & 63,
+            (originCell.y + int(y)) & 31,
+            (originCell.z + int(z)) & 63
+        );
+        uint lgBase = ((uint(tCell.y) * 64u + uint(tCell.z)) * 64u + uint(tCell.x)) * 16u;
+        if (cells[lgBase] <= 15u) {
+            return;
+        }
+        cellSize = 2.0;
+        cellMin = vec3(float(x), float(y), float(z)) * 2.0;
+    } else {
+        uint l1 = cellIdx - REGIR_L0_CELLS;
+        uint x = l1 & 31u;
+        uint z = (l1 >> 5u) & 31u;
+        uint y = l1 >> 10u;
+        cellSize = 8.0;
+        cellMin = vec3(-64.0, -96.0, -64.0) + vec3(float(x), float(y), float(z)) * 8.0;
+    }
+    vec3 cellMax = cellMin + vec3(cellSize);
+    vec3 cellCenter = cellMin + vec3(cellSize * 0.5);
+    float cellHalf = cellSize * 0.5;
+
+    int totalLights = params.gridOriginCellAndLightCnt.w;
+    int bvhNodeCount = params.bvhRootAndFrame.x;
+    int bvhRootIdx = params.bvhRootAndFrame.y;
+    uint frame = uint(params.bvhRootAndFrame.z);
+
+    uint cellBase = cellIdx * REGIR_SLOTS_PER_CELL;
+    if (totalLights <= 0 || bvhNodeCount <= 0) {
+        // Immediately extinguish all 8 slots when the last emitter is removed.
+        for (uint s = 0u; s < REGIR_SLOTS_PER_CELL; ++s) {
+            regirCells[cellBase + s] = uvec2(RESTIR_LIGHT_INVALID, 0u);
+        }
+        return;
+    }
+
+    // Rolling 4-slot update per saturated L0 (>15) / L1 cell per frame (2-frame decorrelation);
+    // full 8-slot rebuild whenever light layout or grid origin changes.
+    uint slotStart = fullRebuild ? 0u : ((sliceIdx & 1u) * 4u);
+    uint slotCount = fullRebuild ? REGIR_SLOTS_PER_CELL : 4u;
+
+    // Quick root AABB reachability rejection before running BVH walks.
+    if (bvhRootIdx >= 0 && bvhRootIdx < bvhNodeCount) {
+        if (evalBvhNodeImportance(bvhNodes[bvhRootIdx], cellMin, cellMax, cellHalf) <= 0.0) {
+            for (uint k = 0u; k < slotCount; ++k) {
+                uint slot = (slotStart + k) & 7u;
+                regirCells[cellBase + slot] = uvec2(RESTIR_LIGHT_INVALID, 0u);
+            }
+            return;
+        }
+    }
+
+    uint rng = hashUint(cellIdx * 747796405u ^ frame * 2891336453u ^ 0x9E3779B9u);
+
+    // 1-candidate unbiased BVH importance sample per updated slot (E[f(selId) * outW] == sum f_j).
+    for (uint k = 0u; k < slotCount; ++k) {
+        uint slot = (slotStart + k) & 7u;
+        uint selId;
+        float outW, selP;
+        sampleStaticLightFromBvh(
+                bvhNodeCount, bvhRootIdx, totalLights,
+                cellMin, cellMax, cellCenter, cellHalf,
+                rng, selId, outW, selP
+        );
+
+        if (selId != RESTIR_LIGHT_INVALID && outW > 0.0) {
+            regirCells[cellBase + slot] = uvec2(selId, packRegirWeightFlags(outW, 1u | (1u << 1u)));
+        } else {
+            regirCells[cellBase + slot] = uvec2(RESTIR_LIGHT_INVALID, 0u);
+        }
+    }
+}

@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
+import net.vulkanmod.vulkan.hybrid.rt.ReferencePathTracer;
 import net.vulkanmod.vulkan.hybrid.rt.RtSpecularManager;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import org.joml.Matrix4f;
@@ -38,8 +39,8 @@ class ParamWriterTest {
             ParamWriter writer = new ParamWriter();
             Matrix4f id = new Matrix4f().identity();
 
-            // DirectLightManager.PARAMS_BYTES = 512
-            assertEquals(512, DirectLightManager.PARAMS_BYTES);
+            // DirectLightManager.PARAMS_BYTES = 528
+            assertEquals(528, DirectLightManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -58,10 +59,11 @@ class ParamWriterTest {
                     .putMat4(id)
                     .putVec4(0, 0, 0, 0)
                     .putMat4(id)
+                    .putIVec4(-1, -1, 0, 0)
                     .finish(DirectLightManager.PARAMS_BYTES);
 
-            // GiManager.PARAMS_BYTES = 352
-            assertEquals(352, GiManager.PARAMS_BYTES);
+            // GiManager.PARAMS_BYTES = 368
+            assertEquals(368, GiManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -76,6 +78,7 @@ class ParamWriterTest {
                     .putIVec4(1720, 720, 860, 360)
                     .putIVec4(0, 0, 0, 0)
                     .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
                     .finish(GiManager.PARAMS_BYTES);
 
             // GiManager.PREFILTER_PARAMS_BYTES = 32
@@ -133,8 +136,8 @@ class ParamWriterTest {
                     .putIVec4(1, 1, 0, 0)
                     .finish(PostProcessManager.PARAMS_BYTES);
 
-            // RtSpecularManager.PARAMS_BYTES = 384
-            assertEquals(384, RtSpecularManager.PARAMS_BYTES);
+            // RtSpecularManager.PARAMS_BYTES = 400
+            assertEquals(400, RtSpecularManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -151,10 +154,11 @@ class ParamWriterTest {
                     .putMat4(id)
                     .putIVec4(896, 384, 7, 0)
                     .putVec4(0, 0, 0, 1)
+                    .putIVec4(0, 0, 0, 0)
                     .finish(RtSpecularManager.PARAMS_BYTES);
 
-            // SharcRadianceCache.PARAMS_BYTES = 256
-            assertEquals(256, SharcRadianceCache.PARAMS_BYTES);
+            // SharcRadianceCache.PARAMS_BYTES = 272
+            assertEquals(272, SharcRadianceCache.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -166,10 +170,11 @@ class ParamWriterTest {
                     .putIVec4(0, 0, 0, 0)
                     .putIVec4(0, 0, 0, 0)
                     .putIVec4(1720, 720, 64, 64)
+                    .putIVec4(0, 0, 0, 0)
                     .finish(SharcRadianceCache.PARAMS_BYTES);
 
-            // RainParticleManager.PARAMS_BYTES = 608
-            assertEquals(608, RainParticleManager.PARAMS_BYTES);
+            // RainParticleManager.PARAMS_BYTES = 624
+            assertEquals(624, RainParticleManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -197,6 +202,7 @@ class ParamWriterTest {
                     .putMat4(id)
                     .putVec4(3440, 1440, 0, 0)
                     .putVec4(0, 0, 0, 40.0f)
+                    .putIVec4(0, 0, 0, 0)
                     .finish(RainParticleManager.PARAMS_BYTES);
 
             // AtmosphereManager.PARAMS_BYTES = 512
@@ -244,6 +250,36 @@ class ParamWriterTest {
                     .putVec4(6_360_400.0f, 12800.0f, 6_366_000.0f, 1500.0f) // highRadiiM
                     .putIVec4(1, 0, 512, 0)                // weatherFlagsAndFrame
                     .finish(WeatherSimulationManager.PARAMS_BYTES);
+
+            // LightGridManager.REGIR_PARAMS_BYTES = 64
+            assertEquals(64, LightGridManager.REGIR_PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .finish(LightGridManager.REGIR_PARAMS_BYTES);
+
+            // ReferencePathTracer.PARAMS_BYTES = 352
+            assertEquals(352, ReferencePathTracer.PARAMS_BYTES);
+            writer.reset(ptr)
+                    .putMat4(id)
+                    .putMat4(id)
+                    .putVec4(0, 1, 0, 1)
+                    .putVec4(1, 1, 1, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 0, 0, 0)
+                    .putVec4(0, 64, 0, 0)
+                    .putVec4(0, 0, 0, 1)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putIVec4(1720, 720, 1, 0)
+                    .putIVec4(8, 0, 0, 1)
+                    .putVec4(0, 0, 0, 0)
+                    .putIVec4(0, 0, 0, 0)
+                    .putVec4(0.004653f, 0.004538f, 0, 0)
+                    .finish(ReferencePathTracer.PARAMS_BYTES);
 
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES + 4));
             assertThrows(IllegalStateException.class, () -> writer.finish(PostProcessManager.PARAMS_BYTES - 4));
@@ -350,6 +386,31 @@ class ParamWriterTest {
         } finally {
             MemoryUtil.memFree(buf);
         }
+    }
+
+    @Test
+    void directLightEntityShadowMaskRasterizesExpectedCell() {
+        // Identity shadowVP maps world XY [-1, 1] directly to NDC XY [-1, 1];
+        // place a small unit-ish cube centered at (-0.625, +0.625, 0.0) -> baseUV = (0.1875, 0.1875) -> cell (1, 1) = bit 9.
+        long bits = DirectLightManager.rasterizeShadowObbBits(
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.02f, 0.0f, 0.0f, -0.635f,
+                0.0f, 0.02f, 0.0f, 0.615f,
+                0.0f, 0.0f, 0.02f, -0.01f
+        );
+        assertTrue((bits & (1L << (1 * 8 + 1))) != 0L, "Expected cell (1,1) bit set for OBB at (-0.625, +0.625)");
+        assertEquals(0L, bits & (1L << (7 * 8 + 7)), "Distant corner cell (7,7) must stay clear");
+
+        // OBB completely outside [-1, 1] NDC must produce 0 bits.
+        long outsideBits = DirectLightManager.rasterizeShadowObbBits(
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.02f, 0.0f, 0.0f, 3.0f,
+                0.0f, 0.02f, 0.0f, 3.0f,
+                0.0f, 0.0f, 0.02f, 0.0f
+        );
+        assertEquals(0L, outsideBits, "Out-of-frustum OBB must not set any entity shadow bit");
     }
 
     private static int readStaticInt(Class<?> owner, String fieldName) {

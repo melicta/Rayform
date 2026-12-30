@@ -362,17 +362,25 @@ public class DescriptorSets {
                 offset = (int) bufferSlice.getOffset();
             }
             else {
-                offset = (int) globalUB.getUsedBytes();
-                int alignedSize = UniformBuffer.getAlignedSize(ubo.getSize());
-                globalUB.checkCapacity(alignedSize);
-
-                if (ubo.shouldUpdate()) {
-                    ubo.update(globalUB.getPointer());
-                }
-                globalUB.updateOffset(alignedSize);
-
                 BufferSlice bufferSlice = ubo.getBufferSlice();
-                bufferSlice.set(globalUB, offset, alignedSize);
+                if (!ubo.shouldUpdate()
+                        && !this.frameReset
+                        && this.currentIdx >= 0
+                        && this.boundUBs[i] == globalUB.getId()
+                        && bufferSlice.getBuffer() == globalUB
+                        && bufferSlice.getOffset() + bufferSlice.getSize() <= globalUB.getUsedBytes()) {
+                    // Reuse this frame's already-uploaded slice in globalUB (avoids redundant per-ChunkArea copies).
+                    offset = (int) bufferSlice.getOffset();
+                } else {
+                    offset = (int) globalUB.getUsedBytes();
+                    int alignedSize = UniformBuffer.getAlignedSize(ubo.getSize());
+                    globalUB.checkCapacity(alignedSize);
+
+                    ubo.update(globalUB.getPointer());
+                    globalUB.updateOffset(alignedSize);
+
+                    bufferSlice.set(globalUB, offset, alignedSize);
+                }
             }
 
             this.dynamicOffsets.put(i, offset);

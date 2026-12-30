@@ -53,7 +53,7 @@ public class Config {
     public boolean hybridFarShadowsInRt = false;
     public boolean hybridRtPositionFetch = true;
     public String hybridRtOmm = "auto";
-    public boolean hybridRtAsyncBuild = false;
+    public boolean hybridRtAsyncBuild = true;
     public boolean hybridRtSpecular = true;
     public boolean hybridRtSharc = true;
     public boolean hybridRtRainPuddles = true;

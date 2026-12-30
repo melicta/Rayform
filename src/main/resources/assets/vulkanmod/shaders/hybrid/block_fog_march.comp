@@ -93,12 +93,22 @@ bool isSolidFogBlocker(ivec3 vCoord) {
     return (vtype == 1u);
 }
 
-// Depth-independent steeper near-field world-distance step edge (exact pow(k / MARCH_STEPS, 1.75)
-// via u * sqrt(u * sqrt(u)), avoiding GLSL pow(0.0, y) UB and transcendental cost).
-float blockFogStepEdge(int k) {
-    float u = float(k) * (1.0 / float(MARCH_STEPS));
-    return MARCH_RANGE * u * sqrt(u * sqrt(u));
-}
+// Precomputed near-dense world-distance step edges: MARCH_RANGE * (k / MARCH_STEPS)^1.75 for k = 1..12
+// (eliminates 24 sqrt/px inside the march loop while matching u * sqrt(u * sqrt(u)) bit-for-bit).
+const float MARCH_STEP_EDGES[MARCH_STEPS] = float[MARCH_STEPS](
+    0.41360216,
+    1.39118629,
+    2.82842712,
+    4.67937427,
+    6.91481086,
+    9.51365692,
+    12.45960768,
+    15.73947619,
+    19.34225877,
+    23.25855865,
+    27.48020681,
+    32.00000000
+);
 
 // Hardware trilinear + REPEAT sampling of the world-anchored volume.
 vec3 sampleBlockFogField(vec3 camRelBlocks) {
@@ -156,7 +166,8 @@ float evalDynLightFogVis(vec3 posCamRel, vec3 lightPosCamRel, vec3 rayDir, float
             mask
         ) ? 0.0 : 1.0;
     }
-#endif
+    return 0.0;
+#else
     vec3 startWin = posCamRel + params.voxelCamOffset.xyz;
     vec3 endWin = lightPosCamRel + params.voxelCamOffset.xyz;
     ivec3 startVoxel = ivec3(floor(startWin));
@@ -239,8 +250,11 @@ float evalDynLightFogVis(vec3 posCamRel, vec3 lightPosCamRel, vec3 rayDir, float
         }
     }
     return vis;
+#endif
 }
 
+shared vec4 sTileConeCenterCos; // xyz = rCenter, w = minCos
+shared float sTileConeSin;
 shared uint sTileDynMask;
 
 void main() {
@@ -252,10 +266,11 @@ void main() {
     bool hasBlockFog = params.blockFogParams.y > 0.5;
     vec3 rayOrigin = extractEyeCamRel(params.invCurrMVP);
 
-    // Uniform workgroup frustum-cone culling for up to 32 dynamic lights (1 barrier, before any early return).
+    // 100% WG-uniform parallel frustum-cone culling for up to 32 dynamic lights (before any early return).
     uint dynCnt = (hasBlockFog && fogMode < 2) ? min(dynLights.meta.x, 32u) : 0u;
     if (dynCnt > 0u) {
-        if (gl_LocalInvocationIndex == 0u) {
+        uint lid = gl_LocalInvocationIndex;
+        if (lid == 0u) {
             vec2 invGi = 1.0 / vec2(max(giSize, ivec2(1)));
             vec2 tileBase = vec2(gl_WorkGroupID.xy * 8u);
             vec2 tileHi = min(tileBase + vec2(7.0), vec2(max(giSize - 1, ivec2(0))));
@@ -265,32 +280,30 @@ void main() {
             vec3 r11 = normalize(reconstructCamRelPos(params.invCurrMVP, (tileHi + 0.5) * invGi, 0.5) - rayOrigin);
             vec3 rCenter = normalize(r00 + r10 + r01 + r11);
             float minCos = min(min(dot(rCenter, r00), dot(rCenter, r10)), min(dot(rCenter, r01), dot(rCenter, r11)));
-            float sinHalfCone = sqrt(max(1.0 - minCos * minCos, 0.0));
-
-            uint tileMask = 0u;
-            for (uint dlIdx = 0u; dlIdx < dynCnt; ++dlIdx) {
-                DynamicLight dl = dynLights.lights[dlIdx];
-                float fogStr = dl.fogAndFlags.x;
-                float fogRad = dl.fogAndFlags.y;
-                if (fogStr <= 0.001 || fogRad <= 0.01) {
-                    continue;
-                }
+            sTileConeCenterCos = vec4(rCenter, minCos);
+            sTileConeSin = sqrt(max(1.0 - minCos * minCos, 0.0));
+            sTileDynMask = 0u;
+        }
+        barrier();
+        if (lid < dynCnt) {
+            DynamicLight dl = dynLights.lights[lid];
+            float fogStr = dl.fogAndFlags.x;
+            float fogRad = dl.fogAndFlags.y;
+            if (fogStr > 0.001 && fogRad > 0.01) {
+                vec3 rCenter = sTileConeCenterCos.xyz;
+                float minCos = sTileConeCenterCos.w;
+                float sinHalfCone = sTileConeSin;
                 vec3 v = dl.posCamRelAndRadius.xyz - rayOrigin;
                 float dAxis = dot(v, rCenter);
-                if (dAxis < -fogRad || dAxis > MARCH_RANGE + fogRad) {
-                    continue;
-                }
-                float vLen2 = dot(v, v);
                 float maxR = MARCH_RANGE + fogRad;
-                if (vLen2 > maxR * maxR) {
-                    continue;
-                }
-                float dPerp = sqrt(max(vLen2 - dAxis * dAxis, 0.0));
-                if (dPerp * minCos - dAxis * sinHalfCone <= fogRad) {
-                    tileMask |= (1u << dlIdx);
+                float vLen2 = dot(v, v);
+                if (dAxis >= -fogRad && dAxis <= maxR && vLen2 <= maxR * maxR) {
+                    float dPerp = sqrt(max(vLen2 - dAxis * dAxis, 0.0));
+                    if (dPerp * minCos - dAxis * sinHalfCone <= fogRad) {
+                        atomicOr(sTileDynMask, 1u << lid);
+                    }
                 }
             }
-            sTileDynMask = tileMask;
         }
         barrier();
     }
@@ -377,9 +390,13 @@ void main() {
     float shaftDt = uwShaftEnd / float(MARCH_STEPS);
 
     vec3 accum = vec3(0.0);
-    float transmittance = 1.0;
+    float tau = 0.0;
     bool hitSolidBf = !hasBlockFog;
     float segStart = 0.0;
+    float calibGain = max(params.blockFogParams.x, 0.0);
+    float airStepGain = calibGain * 0.65;
+    float uwStepGain = calibGain * (0.60 * UNDERWATER_OMEGA0_SCALE);
+    float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
 
     // Pre-filter tile-culled dynamic lights once per pixel against [rayOrigin, rayOrigin + rayDir * tEnd]
     // and select at most min(dynLights.meta.y, 2u) shadowed fog lights (lazy 1..2 peak-scatter rays/light).
@@ -427,7 +444,7 @@ void main() {
                 hitSolidBf = true;
             } else {
                 // Near-dense blue-noise jittered world-distance quadrature clipped at tEnd.
-                float nextEdge = blockFogStepEdge(i + 1);
+                float nextEdge = MARCH_STEP_EDGES[i];
                 float segEnd = min(nextEdge, tEnd);
                 float stepDt = segEnd - segStart;
                 float stepDist = mix(segStart, segEnd, xi);
@@ -457,17 +474,15 @@ void main() {
                     // Physically-balanced local aerosol densities with unclamped BLOCK_FOG_CALIBRATION gain
                     // (default 40.0; UI slider 0..1024 scales smoothly across all dimensions).
                     float density;
-                    float calibGain = max(params.blockFogParams.x, 0.0);
-                    float stepGain = calibGain * 0.65;
+                    float stepGain = airStepGain;
                     if (posInWater) {
                         density = UNDERWATER_DENSITY;
-                        stepGain = calibGain * (0.60 * UNDERWATER_OMEGA0_SCALE);
+                        stepGain = uwStepGain;
                     } else if (dimMode == 1) {
                         density = 0.0065 + 0.0040 * exp(-max(worldY - 32.0, 0.0) * 0.022);
                     } else if (dimMode == 2) {
                         density = 0.0028;
                     } else {
-                        float rain = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
                         float hMask = exp(-max(worldY - 64.0, 0.0) * 0.038);
                         density = mix(0.00055 + 0.00095 * hMask, 0.0024 + 0.0012 * hMask, rain);
                     }
@@ -476,9 +491,15 @@ void main() {
                     vec3 margin = vec3(29.0, 13.5, 29.0) - abs(pos);
                     float edgeFade = smoothstep(0.0, 4.0, min(margin.x, min(margin.y, margin.z)));
                     float stepScatterScale = density * stepDt * INV_4PI * stepGain;
+                    float transmittance = 1.0;
+                    bool hasTrans = false;
                     if (edgeFade > 0.0 && totalLights > 0) {
                         vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin) * edgeFade;
-                        accum += transmittance * field * stepScatterScale;
+                        if (max(field.r, max(field.g, field.b)) > 0.0) {
+                            transmittance = exp(-tau);
+                            hasTrans = true;
+                            accum += transmittance * field * stepScatterScale;
+                        }
                     }
                     // Zero-lag analytic dynamic entity light in-scatter with contribution early-out and
                     // lazy 1..2 peak-scatter visibility evaluation (0 wasted RT rays in clear indoor air;
@@ -537,11 +558,14 @@ void main() {
                         }
                         float dynLum = dot(dynField, vec3(0.2126, 0.7152, 0.0722));
                         if (dynLum > 1e-6) {
+                            if (!hasTrans) {
+                                transmittance = exp(-tau);
+                            }
                             dynField *= (6.0 / dynLum) * tanh(dynLum / 6.0);
                             accum += transmittance * dynField * stepScatterScale;
                         }
                     }
-                    transmittance *= exp(-density * stepDt);
+                    tau += density * stepDt;
                 }
             }
         }
@@ -669,8 +693,16 @@ void main() {
             }
 
             if (prevOk) {
-                float motionFactor = smoothstep(0.25, 4.0, motionPx);
-                float alpha = mix(0.20, 0.60, motionFactor);
+                float motionFactor = smoothstep(0.15, 2.0, motionPx);
+                float alpha = mix(0.22, 0.85, motionFactor);
+                float prevLum = dot(prevRgb, vec3(0.2126, 0.7152, 0.0722));
+                float currLum = dot(accum, vec3(0.2126, 0.7152, 0.0722));
+                float lumDiff = abs(prevLum - currLum);
+                float lumThresh = max(prevLum, currLum) * 0.45 + 0.015;
+                if (lumDiff > lumThresh) {
+                    float lumReject = smoothstep(lumThresh, lumThresh * 2.0, lumDiff);
+                    alpha = max(alpha, mix(0.90, 1.0, lumReject));
+                }
                 accum = sanitizeRgb(mix(prevRgb, accum, alpha), 60000.0);
             }
         }

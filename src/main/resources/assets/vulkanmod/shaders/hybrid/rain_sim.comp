@@ -1,8 +1,15 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#endif
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 #extension GL_EXT_ray_query : require
 layout (binding = 19) uniform accelerationStructureEXT tlas;
+#define SHARC_KEYS_BINDING 20
+#define SHARC_RESOLVED_BINDING 21
+#include "hybrid/sharc_common.glsl"
 #endif
 
 #include "hybrid/rt_common.glsl"
@@ -92,6 +99,7 @@ layout (binding = 16, std430) writeonly buffer VisibleSplashSubIndicesBuf {
 
 layout (binding = 17) uniform sampler3D BlockFogVolume;
 layout (binding = 18) uniform sampler2D skyCloudEnvLUT;
+layout (binding = 22) uniform sampler2D ShadowMapFar;
 
 // Sample precipitation heightmap at camera-relative XZ.
 // Packed int: low 16 bits = signed surfaceTopY, high 16 bits = flags (bit 0 = allowsRain, bit 1 = isWater).
@@ -425,12 +433,91 @@ void recordRainRipple(vec3 hitPosCamRel, vec3 vel, float diamMm, bool isWater) {
 }
 
 vec3 sampleIrcAir(vec3 posCamRel) {
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    if ((rtFlags & (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE)) == (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE)) {
+        vec3 sharcRad;
+        float sharcConf;
+        if (sharcQuery(
+                params.tlasAnchorBlock.xyz,
+                posCamRel + params.tlasCamOffset.xyz,
+                vec3(0.0, 1.0, 0.0),
+                length(posCamRel),
+                uint(params.tlasAnchorBlock.w),
+                sharcRad, sharcConf)) {
+            return sharcRad;
+        }
+        return vec3(0.0);
+    }
+#endif
     vec3 winPos = posCamRel + params.voxelCamOffset.xyz;
     if (any(lessThan(winPos, vec3(0.0))) || any(greaterThanEqual(winPos, vec3(128.0)))) {
         return vec3(0.0);
     }
     vec4 val = texture(InIrc, (winPos + vec3(params.voxelOriginMod.xyz)) / 128.0);
     return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
+}
+
+float evalRainDropFarShadow(vec3 posCamRel, vec3 sunDir) {
+    if (params.farShadowCamOffset.w > 0.5) {
+        vec4 sc = params.shadowVP_far * vec4(posCamRel + params.farShadowCamOffset.xyz, 1.0);
+        if (sc.w > 1e-4) {
+            vec3 ndc = sc.xyz / sc.w;
+            if (max(abs(ndc.x), abs(ndc.y)) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+                vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                float mapZ = textureLod(ShadowMapFar, suv, 0.0).r;
+                if (mapZ < 0.99999) {
+                    return (ndc.z - 0.00065 <= mapZ) ? 1.0 : 0.0;
+                }
+            }
+        }
+    }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
+        return rtIsOccludedOpaque(
+            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
+            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+    }
+#endif
+    return 0.50;
+}
+
+// Compute-stage per-drop sun visibility (replaces 2x-per-drop RT query in rain_streak.vsh).
+float evalRainDropSunVis(vec3 posCamRel, vec3 sunDir) {
+    if (params.sunColorAndIntensity.w <= 0.001) {
+        return 0.0;
+    }
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
+        return rtIsOccludedOpaque(
+            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
+            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+    }
+#endif
+    if (params.flagsAndFrame.y != 0) {
+        vec4 sc = params.shadowVP * vec4(posCamRel, 1.0);
+        if (sc.w > 1e-4) {
+            vec3 ndc = sc.xyz / sc.w;
+            if (max(abs(ndc.x), abs(ndc.y)) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
+                vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                float mapZ = textureLod(ShadowMap, suv, 0.0).r;
+                if (mapZ < 0.99999) {
+                    return (ndc.z - 0.00085 <= mapZ) ? 1.0 : 0.0;
+                }
+            }
+        }
+    }
+    return evalRainDropFarShadow(posCamRel, sunDir);
+}
+
+// Pack indirect radiance [0..4] (3x8b) + sunVis [0..1] (7b, 0..126 -> never NaN/Inf in float) into auxAndState.x.
+float packRainDropLight(vec3 indirectRgb, float sunVis) {
+    vec3 c = clamp(sanitizeRgb(indirectRgb, 4.0) * 0.25, vec3(0.0), vec3(1.0));
+    uint rB = uint(round(c.r * 255.0));
+    uint gB = uint(round(c.g * 255.0));
+    uint bB = uint(round(c.b * 255.0));
+    uint sB = uint(round(clamp(sunVis, 0.0, 1.0) * 126.0));
+    return uintBitsToFloat(rB | (gB << 8u) | (bB << 16u) | (sB << 24u));
 }
 
 float evalSplashSunVis(vec3 posCamRel) {
@@ -713,7 +800,7 @@ void respawnRainDrop(
 
     p.posAndDiam = vec4(posCamRel, diam);
     p.velAndPhase = vec4(wind + vec3(0.0, -vt, 0.0) + jitterVel, nextRand(rng) * 6.2831853);
-    p.auxAndState = vec4(nextRand(rng) * (initialFill ? 1.5 : 0.0), 0.0, nextRand(rng), rainEncodeState(lod, alive));
+    p.auxAndState = vec4(0.0, 0.0, nextRand(rng), rainEncodeState(lod, alive));
 }
 
 void respawnRainDrop(
@@ -886,7 +973,7 @@ void main() {
 
     vec3 nextPos = prevPos + vel * dt;
     float oscPhase = p.velAndPhase.w + dt * mix(18.0, 42.0, clamp((diam - 0.5) / 3.5, 0.0, 1.0));
-    float age = p.auxAndState.x + dt;
+    float packedLightPrev = p.auxAndState.x;
     float underRoofAge = p.auxAndState.y;
     float seedNorm = p.auxAndState.z;
 
@@ -1049,7 +1136,7 @@ void main() {
 
     p.posAndDiam = vec4(nextPos, diam);
     p.velAndPhase = vec4(vel, oscPhase);
-    p.auxAndState = vec4(age, underRoofAge, seedNorm, rainEncodeState(lod, true));
+    p.auxAndState = vec4(packedLightPrev, underRoofAge, seedNorm, rainEncodeState(lod, true));
     rainParticles[id] = p;
 
     // Visibility culling & indirect draw compaction.
@@ -1088,6 +1175,12 @@ void main() {
             }
         }
     }
+
+    // Evaluate per-drop sun visibility & indirect light ONCE here in compute (replaces 2x VS RT query).
+    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+    float dropSunVis = evalRainDropSunVis(nextPos, sunDir);
+    vec3 dropIndirect = sampleIrcAir(nextPos);
+    rainParticles[id].auxAndState.x = packRainDropLight(dropIndirect, dropSunVis);
 
     uint outIdx = atomicAdd(indirectArgs.rainCmd.instanceCount, 1u);
     if (outIdx < RAIN_MAX_PARTICLES) {

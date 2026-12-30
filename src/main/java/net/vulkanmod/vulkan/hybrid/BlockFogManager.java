@@ -10,6 +10,7 @@ import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
 import org.lwjgl.vulkan.VkDependencyInfoKHR;
@@ -105,6 +106,8 @@ public class BlockFogManager {
     private boolean halfFogNeedsClear = true;
     private boolean halfFogInitialized = false;
     private boolean halfFogHistoryValid = false;
+    private boolean volumeCleanZero = false;
+    private boolean halfFogCleanZero = false;
     private boolean marchedThisFrame = false;
     private boolean wasBlockFogEnabled = false;
     private boolean hasPrevCell = false;
@@ -140,6 +143,8 @@ public class BlockFogManager {
         this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
         this.halfFogHistoryValid = false;
+        this.volumeCleanZero = false;
+        this.halfFogCleanZero = false;
         this.marchedThisFrame = false;
         this.wasBlockFogEnabled = HybridConfig.BLOCK_FOG_ENABLED;
         this.hasPrevCell = false;
@@ -281,6 +286,7 @@ public class BlockFogManager {
         this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
         this.halfFogHistoryValid = false;
+        this.halfFogCleanZero = false;
         this.marchedThisFrame = false;
     }
 
@@ -292,6 +298,8 @@ public class BlockFogManager {
         this.halfFogNeedsClear = true;
         this.halfFogInitialized = false;
         this.halfFogHistoryValid = false;
+        this.volumeCleanZero = false;
+        this.halfFogCleanZero = false;
         this.marchedThisFrame = false;
         this.halfFogPing = 0;
         this.hasPrevCell = false;
@@ -407,6 +415,7 @@ public class BlockFogManager {
                 clearImage(cmd, stack, this.meta, 0);
             }
             this.pendingClear = false;
+            this.volumeCleanZero = true;
         }
     }
 
@@ -422,6 +431,7 @@ public class BlockFogManager {
         this.halfFogNeedsClear = false;
         this.halfFogInitialized = true;
         this.halfFogHistoryValid = false;
+        this.halfFogCleanZero = true;
     }
 
     public void dispatchVolumeUpdate(
@@ -433,6 +443,14 @@ public class BlockFogManager {
             RtAccelerationManager rtManager
     ) {
         if (!isVolumeActive() || paramsBuf == null || voxelWorld == null || lightGrid == null) {
+            return;
+        }
+        // T1-6: Skip 65K-thread volume update when zero emissive block lights exist; if volume still
+        // holds prior radiance, schedule a full clear on next frame's prepareClearIfNeeded().
+        if (lightGrid.getActiveLightCount() <= 0) {
+            if (!this.volumeCleanZero) {
+                this.pendingClear = true;
+            }
             return;
         }
         this.uParamsDesc.setBuffer(paramsBuf);
@@ -450,6 +468,7 @@ public class BlockFogManager {
                 HybridResourceUtil.divUp(EXTENT_X / 2, LOCAL_X),
                 HybridResourceUtil.divUp(EXTENT_Y / 2, LOCAL_Y),
                 HybridResourceUtil.divUp(EXTENT_Z / 4, LOCAL_Z));
+        this.volumeCleanZero = false;
     }
 
     public void dispatchHalfMarch(
@@ -508,9 +527,40 @@ public class BlockFogManager {
             RtAccelerationManager rtManager,
             StorageBuffer dynLightsBuf
     ) {
+        dispatchHalfMarch(cmd, frameIndex, paramsBuf, gbuffer, shadowMap, fallbackVolume3D, voxelWorld,
+                atmosphereManager, beerShadowMap, rtManager, dynLightsBuf, 1, false);
+    }
+
+    public void dispatchHalfMarch(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            ShadowMap shadowMap,
+            VulkanImage fallbackVolume3D,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager,
+            VulkanImage beerShadowMap,
+            RtAccelerationManager rtManager,
+            StorageBuffer dynLightsBuf,
+            int activeLightCount,
+            boolean isUnderwater
+    ) {
         if (!isMarchReady() || paramsBuf == null || gbuffer == null || shadowMap == null || shadowMap.getDepthImage() == null
                 || voxelWorld == null || voxelWorld.getVoxelOccupancy() == null) {
             return;
+        }
+        // T1-6: Skip half-res march when no emissive/dynamic lights exist and camera is not underwater
+        // (after ensuring both halfFog[0/1] are clean zero; on the 1 transition frame, run the trivial
+        // zero-output march and schedule clearBothHalfFog() for the next frame).
+        int dynLightCount = (dynLightsBuf != null && dynLightsBuf.getDataPtr() != 0L)
+                ? MemoryUtil.memGetInt(dynLightsBuf.getDataPtr())
+                : 0;
+        if (!isUnderwater && (!HybridConfig.BLOCK_FOG_ENABLED || (activeLightCount <= 0 && dynLightCount <= 0))) {
+            if (this.halfFogCleanZero) {
+                return;
+            }
+            this.halfFogNeedsClear = true;
         }
         SharedDummyResources.ensureCleared(cmd);
         VulkanImage volImg = (isVolumeActive() && this.volume != null)
@@ -561,6 +611,7 @@ public class BlockFogManager {
         );
         this.marchPipeline.dispatch(cmd, gx, gy, 1);
         this.halfFogInitialized = true;
+        this.halfFogCleanZero = false;
         this.marchedThisFrame = true;
     }
 
@@ -670,6 +721,8 @@ public class BlockFogManager {
         }
         this.frameBlueNoise = null;
         this.halfFogHistoryValid = false;
+        this.volumeCleanZero = false;
+        this.halfFogCleanZero = false;
         this.marchedThisFrame = false;
     }
 }

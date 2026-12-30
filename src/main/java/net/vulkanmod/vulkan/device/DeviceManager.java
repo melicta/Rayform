@@ -47,6 +47,8 @@ public abstract class DeviceManager {
     public static boolean dualSrcBlendSupported = false;
     public static boolean depthClampSupported = false;
     public static boolean bufferDeviceAddressEnabled = false;
+    public static boolean shaderInt64Enabled = false;
+    public static boolean shaderBufferInt64AtomicsEnabled = false;
     public static boolean hybridSupported = false;
     public static RtCapabilities rtCapabilities = RtCapabilities.UNSUPPORTED;
     public static boolean rayQuerySupported = false;
@@ -280,6 +282,16 @@ public abstract class DeviceManager {
             if (device.availableFeatures12.samplerFilterMinmax()) {
                 deviceVulkan12Features.samplerFilterMinmax(true);
             }
+            shaderInt64Enabled = false;
+            shaderBufferInt64AtomicsEnabled = false;
+            if (device.availableFeatures.features().shaderInt64()) {
+                deviceFeatures.features().shaderInt64(true);
+                shaderInt64Enabled = true;
+            }
+            if (shaderInt64Enabled && device.availableFeatures12.shaderBufferInt64Atomics()) {
+                deviceVulkan12Features.shaderBufferInt64Atomics(true);
+                shaderBufferInt64AtomicsEnabled = true;
+            }
             if (hybridSupported) {
                 if (device.availableFeatures.features().shaderStorageImageWriteWithoutFormat()) {
                     deviceFeatures.features().shaderStorageImageWriteWithoutFormat(true);
@@ -361,11 +373,6 @@ public abstract class DeviceManager {
                             VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR.calloc(stack).sType$Default().rayTracingMaintenance1(true);
                     createInfo.pNext(maintFeatures);
                 }
-                if (rtCapabilities.ommSupported()) {
-                    VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeatures =
-                            VkPhysicalDeviceOpacityMicromapFeaturesEXT.calloc(stack).sType$Default().micromap(true);
-                    createInfo.pNext(ommFeatures);
-                }
             }
 
             HashSet<String> enabledExtensions = new HashSet<>(Vulkan.REQUIRED_DEVICE_EXTENSIONS);
@@ -412,11 +419,14 @@ public abstract class DeviceManager {
                     if (rtCapabilities.maintenance1Supported()) {
                         enabledExtensions.add(KHRRayTracingMaintenance1.VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME);
                     }
-                    if (rtCapabilities.ommSupported()) {
-                        enabledExtensions.add(EXTOpacityMicromap.VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
-                    }
                 }
-                Initializer.LOGGER.info("[DeviceManager] RT capabilities: {}", rtCapabilities.summary());
+                Initializer.LOGGER.info(
+                        "[DeviceManager] RT capabilities: {} | shaderInt64={} shaderBufferInt64Atomics={} deviceLocalVramMiB={}",
+                        rtCapabilities.summary(),
+                        shaderInt64Enabled,
+                        shaderBufferInt64AtomicsEnabled,
+                        getDeviceLocalVramBytes() / (1024L * 1024L)
+                );
 
                 if (device.hasExtension(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME)) {
                     enabledExtensions.add(KHRPushDescriptor.VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -613,6 +623,22 @@ public abstract class DeviceManager {
 
     public static VkPhysicalDeviceMemoryProperties memoryProperties() {
         return memoryProperties;
+    }
+
+    public static long getDeviceLocalVramBytes() {
+        VkPhysicalDeviceMemoryProperties props = memoryProperties;
+        if (props == null) {
+            return 0L;
+        }
+        long total = 0L;
+        int heapCount = props.memoryHeapCount();
+        for (int i = 0; i < heapCount; i++) {
+            VkMemoryHeap heap = props.memoryHeaps(i);
+            if ((heap.flags() & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                total += heap.size();
+            }
+        }
+        return total;
     }
 
     public static Set<String> enabledExtensions() {

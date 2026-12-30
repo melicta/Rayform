@@ -13,6 +13,7 @@ import net.vulkanmod.vulkan.VRenderSystem;
 import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
@@ -68,7 +69,7 @@ import static org.lwjgl.vulkan.VK10.*;
  */
 public final class RainParticleManager {
 
-    public static final int PARAMS_BYTES = 608;
+    public static final int PARAMS_BYTES = 624;
     public static final int MAX_RAIN_PARTICLES = RainPhysicsModel.MAX_RAIN_PARTICLES;
     public static final int MAX_SPLASH_PARTICLES = RainPhysicsModel.MAX_SPLASH_PARTICLES;
     private static final int RAIN_WORKGROUPS = (MAX_RAIN_PARTICLES + 63) / 64;
@@ -129,7 +130,10 @@ public final class RainParticleManager {
     private StorageBufferDescriptor simVisSplashSubDesc;
     private ImageDescriptor simBlockFogVolDesc;
     private ImageDescriptor simSkyCloudEnvDesc;
+    private ImageDescriptor simShadowFarDesc;
     private AccelerationStructureDescriptor simTlasDesc;
+    private StorageBufferDescriptor simSharcKeysDesc;
+    private StorageBufferDescriptor simSharcResolvedDesc;
 
     // Graphics pipelines & descriptors (depthless, native display resolution)
     private GraphicsPipeline streakPipeline;
@@ -139,7 +143,6 @@ public final class RainParticleManager {
     private StorageBufferDescriptor streakLightsDesc;
     private StorageBufferDescriptor streakGridDesc;
     private StorageBufferDescriptor streakDynLightsDesc;
-    private AccelerationStructureDescriptor streakTlasDesc;
 
     private GraphicsPipeline splashDropPipeline;
     private StorageBufferDescriptor splashDropParamsDesc;
@@ -157,11 +160,13 @@ public final class RainParticleManager {
     private StorageBufferDescriptor splashSubIndicesDesc;
 
     private boolean pipelineRtEnabled = false;
+    private boolean pipelineInt64AtomicsEnabled = false;
 
     // Per-frame state
     private boolean pendingReset = true;
     private boolean wasActiveLastFrame = false;
     private boolean rippleFieldActive = false;
+    private boolean dryRainDispatched = false;
     private float dryDecayRemainingSec = 0.0f;
     private boolean rippleNeedsClear = true;
     private int frameCounter = 0;
@@ -302,6 +307,7 @@ public final class RainParticleManager {
         this.simVisSplashSubDesc = new StorageBufferDescriptor(16, "VisibleSplashSubIndicesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.simBlockFogVolDesc = new ImageDescriptor(17, "sampler3D", "BlockFogVolume", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.simSkyCloudEnvDesc = new ImageDescriptor(18, "sampler2D", "skyCloudEnvLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.simShadowFarDesc = new ImageDescriptor(22, "sampler2D", "ShadowMapFar", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         buildSimPipeline();
         createRenderPipelines();
@@ -310,6 +316,9 @@ public final class RainParticleManager {
     private void buildSimPipeline() {
         this.simPipeline = HybridResourceUtil.cleanUpPipeline(this.simPipeline);
         boolean useRt = HybridConfig.isRtActive();
+        boolean useInt64Atomics = useRt && DeviceManager.shaderBufferInt64AtomicsEnabled;
+        this.pipelineRtEnabled = useRt;
+        this.pipelineInt64AtomicsEnabled = useInt64Atomics;
 
         ComputePipeline.Builder builder = ComputePipeline.builder("rain_sim")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/rain_sim.comp")
@@ -332,14 +341,24 @@ public final class RainParticleManager {
                 .addStorageBuffer(this.simVisSplashSubDesc)
                 .addImageDescriptor(this.simBlockFogVolDesc)
                 .addImageDescriptor(this.simSkyCloudEnvDesc)
+                .addImageDescriptor(this.simShadowFarDesc)
                 .setPushConstantSize(16);
         if (useRt) {
             this.simTlasDesc = new AccelerationStructureDescriptor(19, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.simSharcKeysDesc = new StorageBufferDescriptor(20, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.simSharcResolvedDesc = new StorageBufferDescriptor(21, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.simTlasDesc);
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+            builder.addStorageBuffer(this.simSharcKeysDesc);
+            builder.addStorageBuffer(this.simSharcResolvedDesc);
+            builder.setShaderDefines(Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
+            ));
         } else {
             this.simTlasDesc = null;
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+            this.simSharcKeysDesc = null;
+            this.simSharcResolvedDesc = null;
+            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0", "HYBRID_SHARC_INT64_ATOMICS", "0"));
         }
         this.simPipeline = builder.build();
     }
@@ -350,25 +369,17 @@ public final class RainParticleManager {
         this.splashJetPipeline = HybridResourceUtil.cleanUpPipeline(this.splashJetPipeline);
         this.splashSubPipeline = HybridResourceUtil.cleanUpPipeline(this.splashSubPipeline);
 
-        boolean useRt = HybridConfig.isRtActive();
-        this.pipelineRtEnabled = useRt;
-
-        Map<String, String> streakDefines = Map.of(
-                "HYBRID_USE_RT", useRt ? "1" : "0"
-        );
-
+        // Per-drop sun visibility & indirect light are evaluated in rain_sim.comp and packed into RainParticle.auxAndState.x,
+        // eliminating 2x-per-drop RT queries in rain_streak.vsh and the VERTEX_SHADER_BIT AS barrier.
         PipelineConfig streakCfg = PipelineConfig.builder()
                 .withShader(SpirvCompiler.ShaderKind.VERTEX_SHADER, "rain_streak")
                 .withShader(SpirvCompiler.ShaderKind.FRAGMENT_SHADER, "rain_streak")
                 .addImageDescriptor(3, "sampler2D", "GDepth", 0)
-                .addImageDescriptor(4, "sampler2D", "ShadowMap", 1)
-                .addImageDescriptor(5, "sampler3D", "InIrc", 2)
-                .addImageDescriptor(6, "sampler3D", "FroxelAccum", 3)
-                .addImageDescriptor(9, "sampler2D", "ShadowMapFar", 4)
-                .addImageDescriptor(10, "usampler3D", "VoxelOccupancy", 5)
-                .addImageDescriptor(12, "sampler2D", "HdrSceneBg", 6)
-                .addImageDescriptor(13, "sampler3D", "BlockFogVolume", 7)
-                .addImageDescriptor(14, "sampler2D", "skyCloudEnvLUT", 8)
+                .addImageDescriptor(6, "sampler3D", "FroxelAccum", 1)
+                .addImageDescriptor(10, "usampler3D", "VoxelOccupancy", 2)
+                .addImageDescriptor(12, "sampler2D", "HdrSceneBg", 3)
+                .addImageDescriptor(13, "sampler3D", "BlockFogVolume", 4)
+                .addImageDescriptor(14, "sampler2D", "skyCloudEnvLUT", 5)
                 .build();
         this.streakParamsDesc = new StorageBufferDescriptor(0, "RainParamsBuf",
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -377,8 +388,6 @@ public final class RainParticleManager {
         this.streakLightsDesc = new StorageBufferDescriptor(7, "EmissiveLightsBuf", VK_SHADER_STAGE_VERTEX_BIT);
         this.streakGridDesc = new StorageBufferDescriptor(8, "LightGridBuf", VK_SHADER_STAGE_VERTEX_BIT);
         this.streakDynLightsDesc = new StorageBufferDescriptor(15, "DynamicLightsBuf", VK_SHADER_STAGE_VERTEX_BIT);
-        this.streakTlasDesc = useRt ? new AccelerationStructureDescriptor(11, "tlas", VK_SHADER_STAGE_VERTEX_BIT) : null;
-        List<AccelerationStructureDescriptor> streakAs = useRt ? List.of(this.streakTlasDesc) : null;
         this.streakPipeline = PipelineManager.createHybridPipeline(
                 "rain_streak",
                 "hybrid",
@@ -386,8 +395,6 @@ public final class RainParticleManager {
                 CustomVertexFormat.NONE,
                 new int[]{VK_FORMAT_R16G16B16A16_SFLOAT},
                 VK_FORMAT_UNDEFINED,
-                streakAs,
-                streakDefines,
                 this.streakParamsDesc,
                 this.streakParticlesDesc,
                 this.streakIndicesDesc,
@@ -468,9 +475,9 @@ public final class RainParticleManager {
 
     public void rebuildPipelinesForRt() {
         boolean wantRt = HybridConfig.isRtActive();
-        if (this.pipelineRtEnabled != wantRt) {
+        boolean wantInt64Atomics = wantRt && DeviceManager.shaderBufferInt64AtomicsEnabled;
+        if (this.pipelineRtEnabled != wantRt || this.pipelineInt64AtomicsEnabled != wantInt64Atomics) {
             buildSimPipeline();
-            createRenderPipelines();
         }
     }
 
@@ -494,6 +501,7 @@ public final class RainParticleManager {
         this.pendingReset = true;
         this.wasActiveLastFrame = false;
         this.rippleFieldActive = false;
+        this.dryRainDispatched = false;
         this.dryDecayRemainingSec = 0.0f;
         this.rippleNeedsClear = true;
         this.hasSmoothWindAngle = false;
@@ -602,6 +610,39 @@ public final class RainParticleManager {
             boolean cameraCut,
             StorageBuffer dynLightsBuf
     ) {
+        renderRain(cmd, frameIndex, level, ctx, gbuffer, upscaledHdr, hdrSceneBg, froxelAccum,
+                blockFogVolume, blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
+                voxelWorld, shadowMap, giManager, lightGrid, rtManager, null, skyCloudEnvLUT,
+                modelView, proj, dtSec, cameraCut, dynLightsBuf);
+    }
+
+    public void renderRain(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            ClientLevel level,
+            FrameLightingContext ctx,
+            MrtGbuffer gbuffer,
+            VulkanImage upscaledHdr,
+            VulkanImage hdrSceneBg,
+            VulkanImage froxelAccum,
+            VulkanImage blockFogVolume,
+            float blockFogAnchorX,
+            float blockFogAnchorY,
+            float blockFogAnchorZ,
+            boolean blockFogVolumeActive,
+            VoxelWorldManager voxelWorld,
+            ShadowMap shadowMap,
+            GiManager giManager,
+            LightGridManager lightGrid,
+            RtAccelerationManager rtManager,
+            SharcRadianceCache sharcCache,
+            VulkanImage skyCloudEnvLUT,
+            Matrix4f modelView,
+            Matrix4f proj,
+            float dtSec,
+            boolean cameraCut,
+            StorageBuffer dynLightsBuf
+    ) {
         if (!HybridConfig.GPU_RAIN_ENABLED
                 || level == null
                 || ctx.dimMode != EnvironmentState.DIM_OVERWORLD
@@ -642,6 +683,7 @@ public final class RainParticleManager {
         if (raining) {
             this.dryDecayRemainingSec = DRY_DECAY_SEC;
             this.rippleFieldActive = true;
+            this.dryRainDispatched = false;
         } else if (this.dryDecayRemainingSec > 0.0f) {
             this.dryDecayRemainingSec = Math.max(0.0f, this.dryDecayRemainingSec - safeDt);
             this.rippleFieldActive = this.dryDecayRemainingSec > 0.0f;
@@ -763,9 +805,16 @@ public final class RainParticleManager {
             tlasOffZ = (float) (ctx.camZ - rtManager.getTlasAnchorZ());
             rtFlags = rtManager.getRtFlags();
         }
-        if ((this.simTlasDesc != null || this.streakTlasDesc != null) && tlasHandle == VK_NULL_HANDLE) {
+        if (this.simTlasDesc != null && tlasHandle == VK_NULL_HANDLE) {
             return;
         }
+        int anchorBlockX = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorX()) : 0;
+        int anchorBlockY = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorY()) : 0;
+        int anchorBlockZ = (rtManager != null && rtManager.isTlasAnchorInitialized())
+                ? (int) Math.floor(rtManager.getTlasAnchorZ()) : 0;
+        int sharcFrameId = sharcCache != null ? sharcCache.getFrameCounter() : 0;
 
         // Pass un-dimmed sun intensity; overcast transmittance is applied once in rain_streak.vsh.
         float rainSunIntensity = ctx.sunIntensity;
@@ -801,6 +850,7 @@ public final class RainParticleManager {
                 .putMat4(ctx.currUnjitteredVP)
                 .putVec4((float) this.displayWidth, (float) this.displayHeight, ctx.jitterX, ctx.jitterY)
                 .putVec4(blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, bfCalib)
+                .putIVec4(anchorBlockX, anchorBlockY, anchorBlockZ, sharcFrameId)
                 .finish(PARAMS_BYTES);
 
         StorageBuffer hmBuf = this.hmBuffers[frameIndex];
@@ -833,7 +883,8 @@ public final class RainParticleManager {
         this.indirectResetBuf.position(0).limit(doReset ? INDIRECT_BUFFER_BYTES : 64);
         vkCmdUpdateBuffer(cmd, this.indirectArgsBuf.getId(), 0L, this.indirectResetBuf);
         try (MemoryStack stack = stackPush()) {
-            // Ensure all sampled images are in SHADER_READ_ONLY_OPTIMAL before RAIN_SIM in 1 batched barrier.
+            // T5-R1: Combine sampled image transitions (with VERTEX_SHADER_BIT for rain_streak.vsh)
+            // and all 8 buffer barriers into 1 single vkCmdPipelineBarrier2KHR call before RAIN_SIM.
             VulkanImage[] batch = this.sampledImageBatch;
             batch[0] = gDepth;
             batch[1] = voxelOcc;
@@ -845,7 +896,20 @@ public final class RainParticleManager {
             batch[7] = bfVol;
             batch[8] = hdrSceneBg;
             batch[9] = skyEnv;
-            VulkanImage.batchTransitionToShaderRead(stack, cmd, batch);
+
+            VkImageMemoryBarrier2.Buffer imgBars = VkImageMemoryBarrier2.calloc(batch.length, stack);
+            int imgBarCount = 0;
+            for (VulkanImage img : batch) {
+                if (img == null || img.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    continue;
+                }
+                imgBarCount = VulkanImage.appendTransition(
+                        imgBars, imgBarCount, img,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VulkanImage.SHADER_READ_STAGES,
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR
+                );
+            }
 
             long prevVertComputeStage = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR
                     | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR;
@@ -893,11 +957,18 @@ public final class RainParticleManager {
 
             VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
             dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+            if (imgBarCount > 0) {
+                imgBars.limit(imgBarCount);
+                dep.pImageMemoryBarriers(imgBars);
+            }
             dep.pBufferMemoryBarriers(bufBars);
             vkCmdPipelineBarrier2KHR(cmd, dep);
         }
 
         // 4. Compute Simulation Pass (RAIN_SIM)
+        // T5-R1: During dry-tail decay (!raining), dispatch mode=0 only once to mark all drops
+        // dormant; subsequent dry-tail frames only advance remaining splashes (mode=1).
+        boolean runRainMode0 = raining || !this.dryRainDispatched;
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.RAIN_SIM);
         try {
             Renderer.pushDebugSection("Hybrid_RainSim");
@@ -920,29 +991,41 @@ public final class RainParticleManager {
             this.simVisSplashSubDesc.setBuffer(this.visibleSplashSubIndicesBuf);
             this.simBlockFogVolDesc.setImage(bfVol);
             this.simSkyCloudEnvDesc.setImage(skyEnv);
+            this.simShadowFarDesc.setImage(farShadowImg != null ? farShadowImg : shadowImg);
             if (this.simTlasDesc != null) {
                 this.simTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
             }
+            if (this.simSharcKeysDesc != null && this.simSharcResolvedDesc != null) {
+                StorageBuffer sharcKeys = sharcCache != null ? sharcCache.getKeysBufferForRead() : null;
+                StorageBuffer sharcResolved = sharcCache != null ? sharcCache.getResolvedBufferForRead() : null;
+                this.simSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : SharedDummyResources.getZeroBuffer());
+                this.simSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : SharedDummyResources.getZeroBuffer());
+            }
             this.simPipeline.bind(cmd, frameIndex);
-            this.simPipeline.pushConstantsInt4(cmd, 0, 0, 0, 0);
-            this.simPipeline.dispatch(cmd, RAIN_WORKGROUPS, 1, 1);
+            if (runRainMode0) {
+                this.simPipeline.pushConstantsInt4(cmd, 0, 0, 0, 0);
+                this.simPipeline.dispatch(cmd, RAIN_WORKGROUPS, 1, 1);
 
-            try (MemoryStack stack = stackPush()) {
-                VkBufferMemoryBarrier2.Buffer splashBar = VkBufferMemoryBarrier2.calloc(1, stack);
-                splashBar.sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                        .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                        .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.splashParticlesBuf.getId())
-                        .offset(0L)
-                        .size(VK_WHOLE_SIZE);
-                VkDependencyInfo sDep = VkDependencyInfo.calloc(stack);
-                sDep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-                sDep.pBufferMemoryBarriers(splashBar);
-                vkCmdPipelineBarrier2KHR(cmd, sDep);
+                try (MemoryStack stack = stackPush()) {
+                    VkBufferMemoryBarrier2.Buffer splashBar = VkBufferMemoryBarrier2.calloc(1, stack);
+                    splashBar.sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                            .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                            .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .buffer(this.splashParticlesBuf.getId())
+                            .offset(0L)
+                            .size(VK_WHOLE_SIZE);
+                    VkDependencyInfo sDep = VkDependencyInfo.calloc(stack);
+                    sDep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
+                    sDep.pBufferMemoryBarriers(splashBar);
+                    vkCmdPipelineBarrier2KHR(cmd, sDep);
+                }
+                if (!raining) {
+                    this.dryRainDispatched = true;
+                }
             }
 
             this.simPipeline.pushConstantsInt4(cmd, 1, 0, 0, 0);
@@ -1061,28 +1144,23 @@ public final class RainParticleManager {
                     .offset(0L)
                     .size(VK_WHOLE_SIZE);
 
-            // Memory barrier making prior compute/depth/transfer/(optional TLAS build) writes visible
-            // to rain_streak.vsh (VERTEX_SHADER_BIT_KHR) for hoisted per-drop lighting reads.
-            long vsSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
-                    | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
-                    | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
-                    | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
-            long vsSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                    | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR
-                    | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-            long vsDstAccess = VK_ACCESS_2_SHADER_READ_BIT_KHR;
-            if (this.streakTlasDesc != null) {
-                vsSrcStage |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-                vsSrcAccess |= VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-                vsDstAccess |= VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            // Memory barrier making prior compute/transfer writes visible to rain_streak.vsh
+            // (RT sun-visibility queries moved into rain_sim.comp -> no VERTEX_SHADER_BIT AS barrier needed).
+            // T5-R1: Skip entirely during dry-tail decay (!raining) where rainCmd.instanceCount == 0.
+            VkMemoryBarrier2.Buffer memBar = null;
+            if (raining) {
+                long vsSrcStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR
+                        | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+                long vsSrcAccess = VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                        | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
+                memBar = VkMemoryBarrier2.calloc(1, stack);
+                memBar.get(0)
+                        .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(vsSrcStage)
+                        .srcAccessMask(vsSrcAccess)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR);
             }
-            VkMemoryBarrier2.Buffer memBar = VkMemoryBarrier2.calloc(1, stack);
-            memBar.get(0)
-                    .sType(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2_KHR)
-                    .srcStageMask(vsSrcStage)
-                    .srcAccessMask(vsSrcAccess)
-                    .dstStageMask(VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT_KHR)
-                    .dstAccessMask(vsDstAccess);
 
             // Fold upscaledHdr -> COLOR_ATTACHMENT_OPTIMAL into the same batched VkDependencyInfo.
             int hdrOldLayout = upscaledHdr.getCurrentLayout();
@@ -1111,7 +1189,9 @@ public final class RainParticleManager {
 
             VkDependencyInfo dep = VkDependencyInfo.calloc(stack);
             dep.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
-            dep.pMemoryBarriers(memBar);
+            if (memBar != null) {
+                dep.pMemoryBarriers(memBar);
+            }
             dep.pBufferMemoryBarriers(bufBars);
             dep.pImageMemoryBarriers(hdrBar);
             vkCmdPipelineBarrier2KHR(cmd, dep);
@@ -1200,29 +1280,25 @@ public final class RainParticleManager {
                 vkCmdDrawIndirect(cmd, this.indirectArgsBuf.getId(), 48L, 1, 16);
             }
 
-            // 2. Draw rain streaks
-            VTextureSelector.bindTexture(0, gDepth);
-            VTextureSelector.bindTexture(1, shadowImg);
-            VTextureSelector.bindTexture(2, ircImg);
-            VTextureSelector.bindTexture(3, froxelAccum);
-            VTextureSelector.bindTexture(4, farShadowImg != null ? farShadowImg : shadowImg);
-            VTextureSelector.bindTexture(5, voxelOcc);
-            VTextureSelector.bindTexture(6, hdrSceneBg);
-            VTextureSelector.bindTexture(7, bfVol);
-            VTextureSelector.bindTexture(8, skyEnv);
+            // 2. Draw rain streaks (skip during dry-tail decay where rainCmd.instanceCount == 0)
+            if (raining) {
+                VTextureSelector.bindTexture(0, gDepth);
+                VTextureSelector.bindTexture(1, froxelAccum);
+                VTextureSelector.bindTexture(2, voxelOcc);
+                VTextureSelector.bindTexture(3, hdrSceneBg);
+                VTextureSelector.bindTexture(4, bfVol);
+                VTextureSelector.bindTexture(5, skyEnv);
 
-            this.streakParamsDesc.setBuffer(paramsBuf);
-            this.streakParticlesDesc.setBuffer(this.rainParticlesBuf);
-            this.streakIndicesDesc.setBuffer(this.visibleRainIndicesBuf);
-            this.streakLightsDesc.setBuffer(lightsBuf);
-            this.streakGridDesc.setBuffer(gridBuf);
-            this.streakDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
-            if (this.streakTlasDesc != null) {
-                this.streakTlasDesc.setAccelerationStructure(tlasHandle, tlasGen);
+                this.streakParamsDesc.setBuffer(paramsBuf);
+                this.streakParticlesDesc.setBuffer(this.rainParticlesBuf);
+                this.streakIndicesDesc.setBuffer(this.visibleRainIndicesBuf);
+                this.streakLightsDesc.setBuffer(lightsBuf);
+                this.streakGridDesc.setBuffer(gridBuf);
+                this.streakDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+                renderer.bindGraphicsPipeline(this.streakPipeline);
+                renderer.uploadAndBindUBOs(this.streakPipeline);
+                vkCmdDrawIndirect(cmd, this.indirectArgsBuf.getId(), 0L, 1, 16);
             }
-            renderer.bindGraphicsPipeline(this.streakPipeline);
-            renderer.uploadAndBindUBOs(this.streakPipeline);
-            vkCmdDrawIndirect(cmd, this.indirectArgsBuf.getId(), 0L, 1, 16);
 
             // 3. Draw surface splash droplets & water jets
             if (HybridConfig.RAIN_SPLASHES_ENABLED) {

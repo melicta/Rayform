@@ -365,12 +365,14 @@ public class WorldRenderer {
     public void renderSectionLayer(TerrainRenderType renderType, double camX, double camY, double camZ, Matrix4f modelView, Matrix4f projection) {
         Renderer.getInstance().getMainPass().rebindMainTarget();
 
-        this.sortTranslucentSections(camX, camY, camZ);
+        final boolean isTranslucent = renderType == TerrainRenderType.TRANSLUCENT;
+        if (isTranslucent) {
+            this.sortTranslucentSections(camX, camY, camZ);
+        }
 
         ProfilerFiller mcProfiler = net.minecraft.util.profiling.Profiler.get();
         Zone zone = mcProfiler.zone(() -> "render_" + renderType);
 
-        final boolean isTranslucent = renderType == TerrainRenderType.TRANSLUCENT;
         final boolean indirectDraw = Initializer.CONFIG.indirectDraw;
 
         if (!isTranslucent) {
@@ -439,25 +441,47 @@ public class WorldRenderer {
         if (allowedRenderTypes.contains(renderType)) {
             renderType.setCutoutUniform();
 
-            for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(isTranslucent); iterator.hasNext(); ) {
-                ChunkArea chunkArea = iterator.next();
-                var queue = chunkArea.sectionQueue;
-                DrawBuffers drawBuffers = chunkArea.drawBuffers;
+            var pipelineUbos = pipeline.getBuffers();
+            boolean uploadedLayerUBOs = false;
+            try {
+                for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(isTranslucent); iterator.hasNext(); ) {
+                    ChunkArea chunkArea = iterator.next();
+                    var queue = chunkArea.sectionQueue;
+                    DrawBuffers drawBuffers = chunkArea.drawBuffers;
 
-                if (drawBuffers.getAreaBuffer(renderType) != null && queue.size() > 0) {
+                    if (drawBuffers.getAreaBuffer(renderType) != null && queue.size() > 0) {
 
-                    drawBuffers.bindBuffers(Renderer.getCommandBuffer(), pipeline, renderType,
-                                            sectionData,
-                                            camX, camY, camZ,
-                                            currentTimeMs, fadeTimeMs, fadeTimeInv);
+                        drawBuffers.bindBuffers(Renderer.getCommandBuffer(), pipeline, renderType,
+                                                sectionData,
+                                                camX, camY, camZ,
+                                                currentTimeMs, fadeTimeMs, fadeTimeInv);
 
-                    renderer.uploadAndBindUBOs(pipeline);
+                        renderer.uploadAndBindUBOs(pipeline);
+                        if (!uploadedLayerUBOs) {
+                            uploadedLayerUBOs = true;
+                            for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                                UBO ub = pipelineUbos.get(u);
+                                if (ub.useGlobalBuffer()) {
+                                    ub.setUpdate(false);
+                                }
+                            }
+                        }
 
-                    if (indirectDraw) {
-                        drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffers[currentFrame], queue, renderType);
+                        if (indirectDraw) {
+                            drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffers[currentFrame], queue, renderType);
+                        }
+                        else {
+                            drawBuffers.buildDrawBatchesDirect(cameraPos, queue, renderType);
+                        }
                     }
-                    else {
-                        drawBuffers.buildDrawBatchesDirect(cameraPos, queue, renderType);
+                }
+            } finally {
+                if (uploadedLayerUBOs) {
+                    for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                        UBO ub = pipelineUbos.get(u);
+                        if (ub.useGlobalBuffer()) {
+                            ub.setUpdate(true);
+                        }
                     }
                 }
             }
@@ -699,24 +723,46 @@ public class WorldRenderer {
                 && this.indirectBuffers != null
                 && currentFrame < this.indirectBuffers.length;
 
-        for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
-            ChunkArea chunkArea = iterator.next();
-            if (!chunkAreaHasTranslucentDraws(chunkArea)) {
-                continue;
+        var pipelineUbos = pipeline.getBuffers();
+        boolean uploadedLayerUBOs = false;
+        try {
+            for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
+                ChunkArea chunkArea = iterator.next();
+                if (!chunkAreaHasTranslucentDraws(chunkArea)) {
+                    continue;
+                }
+                var queue = chunkArea.sectionQueue;
+                DrawBuffers drawBuffers = chunkArea.drawBuffers;
+                drawBuffers.bindBuffers(
+                        Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
+                        sectionData,
+                        camX, camY, camZ,
+                        currentTimeMs, fadeTimeMs, fadeTimeInv
+                );
+                renderer.uploadAndBindUBOs(pipeline);
+                if (!uploadedLayerUBOs) {
+                    uploadedLayerUBOs = true;
+                    for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                        UBO ub = pipelineUbos.get(u);
+                        if (ub.useGlobalBuffer()) {
+                            ub.setUpdate(false);
+                        }
+                    }
+                }
+                if (indirectDraw) {
+                    drawBuffers.buildDrawBatchesIndirect(cameraPos, this.indirectBuffers[currentFrame], queue, TerrainRenderType.TRANSLUCENT);
+                } else {
+                    drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
+                }
             }
-            var queue = chunkArea.sectionQueue;
-            DrawBuffers drawBuffers = chunkArea.drawBuffers;
-            drawBuffers.bindBuffers(
-                    Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
-                    sectionData,
-                    camX, camY, camZ,
-                    currentTimeMs, fadeTimeMs, fadeTimeInv
-            );
-            renderer.uploadAndBindUBOs(pipeline);
-            if (indirectDraw) {
-                drawBuffers.buildDrawBatchesIndirect(cameraPos, this.indirectBuffers[currentFrame], queue, TerrainRenderType.TRANSLUCENT);
-            } else {
-                drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
+        } finally {
+            if (uploadedLayerUBOs) {
+                for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
+                    UBO ub = pipelineUbos.get(u);
+                    if (ub.useGlobalBuffer()) {
+                        ub.setUpdate(true);
+                    }
+                }
             }
         }
 
@@ -761,6 +807,7 @@ public class WorldRenderer {
     public void cleanUp() {
         if (indirectBuffers != null)
             Arrays.stream(indirectBuffers).forEach(Buffer::scheduleFree);
+        DrawBuffers.cleanUpSharedSectionData();
     }
 
     public static WorldRenderer getInstance() {

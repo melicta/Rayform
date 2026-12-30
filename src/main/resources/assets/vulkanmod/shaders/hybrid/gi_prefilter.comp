@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
@@ -24,57 +25,132 @@ const float16_t SPATIAL_W[3] = float16_t[3](
     0.6065hf  // exp(-2 * 0.25)
 );
 
+const uint MAT_CLASS_FOLIAGE = 1u;
+
 // Compact FP16 10x10 shared-memory tile for 8x8 workgroup + 1px apron
 shared f16vec3 sNorm[100];
-shared float sLinDepth[100]; // FP32 linDepth (negative for sky/OOB)
+shared float sLinDepth[100]; // FP32 linDepth (negative for sky/particle/OOB)
 shared f16vec3 sRad[100];
 shared uint sMat[100];       // precomputed material class (matClassOf)
+shared uint sHasGeo;         // GI-2e: workgroup-uniform sky/particle early-out flag
 
 void main() {
     ivec2 giSize = params.renderAndGiSize.zw;
     ivec2 renderSize = params.renderAndGiSize.xy;
     ivec2 subOff = ivec2(params.flags.z & 1, (params.flags.z >> 1) & 1);
-    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    bool inBounds = (giPx.x < giSize.x && giPx.y < giSize.y);
 
-    for (uint idx = gl_LocalInvocationIndex; idx < 100u; idx += 64u) {
-        uint ty = idx / 10u;
-        uint tx = idx - ty * 10u;
-        ivec2 p = tileOrigin + ivec2(int(tx), int(ty));
+    // GI-2e + STAB-5a: workgroup-uniform sky/particle early-out BEFORE 10x10 SMEM apron load.
+    // Treating GBUF_MAT_PARTICLE (14u) identically to sky prevents falling cherry petals from
+    // contaminating solid wall/leaf prefilter neighborhoods with vec3(0.0).
+    float myDepth = 1.0;
+    vec4 myNm = vec4(0.0);
+    uint myMatId = GBUF_MAT_SKY;
+    bool isGeo = false;
+    if (inBounds) {
+        ivec2 myFullPx = clamp(giPx * 2 + subOff, ivec2(0), renderSize - 1);
+        myDepth = texelFetch(gDepth, myFullPx, 0).r;
+        if (myDepth < 0.999999) {
+            myNm = texelFetch(gNormalMat, myFullPx, 0);
+            myMatId = unpackGNormalMatId(myNm);
+            isGeo = (myMatId != GBUF_MAT_SKY && myMatId != GBUF_MAT_PARTICLE);
+        }
+    }
+
+    if (gl_LocalInvocationIndex == 0u) {
+        sHasGeo = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (subgroupAny(isGeo)) {
+        if (subgroupElect()) {
+            atomicOr(sHasGeo, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (sHasGeo == 0u) {
+        if (inBounds) {
+            imageStore(outGiPrefilteredHalf, giPx, vec4(0.0));
+        }
+        return;
+    }
+
+    // Reuse each thread's already-fetched interior texel (64 texels) + cooperatively load 36 apron texels.
+    int cx = int(gl_LocalInvocationID.x) + 1;
+    int cy = int(gl_LocalInvocationID.y) + 1;
+    int cIdx = cy * 10 + cx;
+    if (!isGeo) {
+        sNorm[cIdx] = f16vec3(0.0hf);
+        sLinDepth[cIdx] = -1.0;
+        sRad[cIdx] = f16vec3(0.0hf);
+        sMat[cIdx] = 0u;
+    } else {
+        sNorm[cIdx] = f16vec3(unpackGNormalMatNormal(myNm));
+        sLinDepth[cIdx] = max(1.0 - myDepth, 1e-5);
+        sMat[cIdx] = matClassOf(myMatId);
+        vec3 radRaw = texelFetch(inGiDiffuseHalf, giPx, 0).rgb;
+        sRad[cIdx] = f16vec3(sanitizeRgb(radRaw, B10G11R11_MAX_SAFE));
+    }
+
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - 1;
+    int localIdx = int(gl_LocalInvocationIndex);
+    if (localIdx < 36) {
+        int tx, ty;
+        if (localIdx < 10) {
+            tx = localIdx;
+            ty = 0;
+        } else if (localIdx < 20) {
+            tx = localIdx - 10;
+            ty = 9;
+        } else if (localIdx < 28) {
+            tx = 0;
+            ty = localIdx - 19;
+        } else {
+            tx = 9;
+            ty = localIdx - 27;
+        }
+        int bIdx = ty * 10 + tx;
+        ivec2 p = tileOrigin + ivec2(tx, ty);
         if (p.x < 0 || p.y < 0 || p.x >= giSize.x || p.y >= giSize.y) {
-            sNorm[idx] = f16vec3(0.0hf);
-            sLinDepth[idx] = -1.0;
-            sRad[idx] = f16vec3(0.0hf);
-            sMat[idx] = 0u;
+            sNorm[bIdx] = f16vec3(0.0hf);
+            sLinDepth[bIdx] = -1.0;
+            sRad[bIdx] = f16vec3(0.0hf);
+            sMat[bIdx] = 0u;
         } else {
             ivec2 fullPx = clamp(p * 2 + subOff, ivec2(0), renderSize - 1);
             float d = texelFetch(gDepth, fullPx, 0).r;
             if (d >= 0.999999) {
-                sNorm[idx] = f16vec3(0.0hf);
-                sLinDepth[idx] = -1.0;
-                sRad[idx] = f16vec3(0.0hf);
-                sMat[idx] = 0u;
+                sNorm[bIdx] = f16vec3(0.0hf);
+                sLinDepth[bIdx] = -1.0;
+                sRad[bIdx] = f16vec3(0.0hf);
+                sMat[bIdx] = 0u;
             } else {
                 vec4 nm = texelFetch(gNormalMat, fullPx, 0);
-                f16vec3 nRaw = f16vec3(nm.rgb);
-                float16_t nLen2 = dot(nRaw, nRaw);
-                sNorm[idx] = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
-                sLinDepth[idx] = max(1.0 - d, 1e-5);
-                sMat[idx] = matClassOf(unpackMatId(nm.a));
-                vec3 radRaw = texelFetch(inGiDiffuseHalf, p, 0).rgb;
-                sRad[idx] = f16vec3(sanitizeRgb(radRaw, B10G11R11_MAX_SAFE));
+                uint mId = unpackGNormalMatId(nm);
+                if (mId == GBUF_MAT_SKY || mId == GBUF_MAT_PARTICLE) {
+                    sNorm[bIdx] = f16vec3(0.0hf);
+                    sLinDepth[bIdx] = -1.0;
+                    sRad[bIdx] = f16vec3(0.0hf);
+                    sMat[bIdx] = 0u;
+                } else {
+                    sNorm[bIdx] = f16vec3(unpackGNormalMatNormal(nm));
+                    sLinDepth[bIdx] = max(1.0 - d, 1e-5);
+                    sMat[bIdx] = matClassOf(mId);
+                    vec3 radRaw = texelFetch(inGiDiffuseHalf, p, 0).rgb;
+                    sRad[bIdx] = f16vec3(sanitizeRgb(radRaw, B10G11R11_MAX_SAFE));
+                }
             }
         }
     }
     barrier();
 
-    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
-    if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
+    if (!inBounds) {
         return;
     }
 
-    int cx = int(gl_LocalInvocationID.x) + 1;
-    int cy = int(gl_LocalInvocationID.y) + 1;
-    int cIdx = cy * 10 + cx;
     float linCenter = sLinDepth[cIdx];
     if (linCenter < 0.0) {
         imageStore(outGiPrefilteredHalf, giPx, vec4(0.0));
@@ -83,6 +159,7 @@ void main() {
 
     f16vec3 centerN = sNorm[cIdx];
     uint centerMatClass = sMat[cIdx];
+    bool isFoliage = (centerMatClass == MAT_CLASS_FOLIAGE);
 
     // Projective screen-space depth-plane gradient on 1/z (linDepth = 1 - d = zNear / z is
     // strictly affine on flat sloped planes). Min-abs one-sided derivatives avoid bridging across
@@ -93,9 +170,9 @@ void main() {
         int idxR = cIdx + 1;
         float maxStep = linCenter * 0.35;
         bool okL = (sLinDepth[idxL] >= 0.0 && sMat[idxL] == centerMatClass
-                && dot(centerN, sNorm[idxL]) >= 0.85hf && abs(sLinDepth[idxL] - linCenter) <= maxStep);
+                && (isFoliage || dot(centerN, sNorm[idxL]) >= 0.85hf) && abs(sLinDepth[idxL] - linCenter) <= maxStep);
         bool okR = (sLinDepth[idxR] >= 0.0 && sMat[idxR] == centerMatClass
-                && dot(centerN, sNorm[idxR]) >= 0.85hf && abs(sLinDepth[idxR] - linCenter) <= maxStep);
+                && (isFoliage || dot(centerN, sNorm[idxR]) >= 0.85hf) && abs(sLinDepth[idxR] - linCenter) <= maxStep);
         if (okL && okR) {
             float dL = linCenter - sLinDepth[idxL];
             float dR = sLinDepth[idxR] - linCenter;
@@ -113,9 +190,9 @@ void main() {
         int idxD = cIdx + 10;
         float maxStep = linCenter * 0.35;
         bool okU = (sLinDepth[idxU] >= 0.0 && sMat[idxU] == centerMatClass
-                && dot(centerN, sNorm[idxU]) >= 0.85hf && abs(sLinDepth[idxU] - linCenter) <= maxStep);
+                && (isFoliage || dot(centerN, sNorm[idxU]) >= 0.85hf) && abs(sLinDepth[idxU] - linCenter) <= maxStep);
         bool okD = (sLinDepth[idxD] >= 0.0 && sMat[idxD] == centerMatClass
-                && dot(centerN, sNorm[idxD]) >= 0.85hf && abs(sLinDepth[idxD] - linCenter) <= maxStep);
+                && (isFoliage || dot(centerN, sNorm[idxD]) >= 0.85hf) && abs(sLinDepth[idxD] - linCenter) <= maxStep);
         if (okU && okD) {
             float dU = linCenter - sLinDepth[idxU];
             float dD = sLinDepth[idxD] - linCenter;
@@ -129,38 +206,66 @@ void main() {
     }
     float slopeFactor = clamp(1.0 + (abs(gradX) + abs(gradY)) / max(linCenter * 0.06, 1e-6), 1.0, 4.0);
 
-    // Symmetric 3x3 (including center) 2-max-trimmed firefly rejection statistics (FP32 to avoid sq overflow).
-    // Including center + trimming top-2 values eliminates hollow 2-dot/bowtie artifacts on sparse speckles,
-    // while max(luma, maxCh * 0.5) ensures saturated red/orange/blue fireflies clamp as cleanly as white.
+    // Symmetric 3x3 (including center) top-2 trimmed firefly rejection statistics + hard
+    // 2.5x mean / 2.5-sigma neighborhood clamp crushes 2-4px firefly clusters BEFORE SVGF temporal!
     const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
     float refDepthTol = linCenter * 0.18 * slopeFactor;
-    float nbSum = 0.0;
-    float nbSqSum = 0.0;
-    float nbMax1 = 0.0;
+    float invDepthScale = -1.44269504 / (linCenter * 0.14 * slopeFactor);
+
+    vec3 cCol = vec3(sRad[cIdx]);
+    float cEnergy = max(max(dot(cCol, LUMA_W), 0.0), max(cCol.r, max(cCol.g, cCol.b)) * 0.5);
+    float nbSum = cEnergy;
+    float nbSqSum = cEnergy * cEnergy;
+    float nbMax1 = cEnergy;
     float nbMax2 = 0.0;
-    float nbCnt = 0.0;
+    float nbCnt = 1.0;
+
+    int nbIdxArr[8];
+    float16_t nbWArr[8];
+    float nbEnergyArr[8];
+    int nCount = 0;
+
     for (int dy = -1; dy <= 1; ++dy) {
-        int row = (cy + dy) * 10 + cx;
+        int rowBase = (cy + dy) * 10 + cx;
+        int dy2 = dy * dy;
+        float predY = linCenter + float(dy) * gradY;
         for (int dx = -1; dx <= 1; ++dx) {
-            int rIdx = row + dx;
-            float rDepth = sLinDepth[rIdx];
-            if (rDepth >= 0.0 && sMat[rIdx] == centerMatClass
-                    && dot(centerN, sNorm[rIdx]) >= 0.80hf) {
-                float predDepth = linCenter + float(dx) * gradX + float(dy) * gradY;
-                if (abs(rDepth - predDepth) <= refDepthTol) {
-                    vec3 rCol = vec3(sRad[rIdx]);
-                    float nEnergy = max(max(dot(rCol, LUMA_W), 0.0), max(rCol.r, max(rCol.g, rCol.b)) * 0.5);
-                    nbSum += nEnergy;
-                    nbSqSum += nEnergy * nEnergy;
-                    if (nEnergy >= nbMax1) {
-                        nbMax2 = nbMax1;
-                        nbMax1 = nEnergy;
-                    } else if (nEnergy > nbMax2) {
-                        nbMax2 = nEnergy;
-                    }
-                    nbCnt += 1.0;
-                }
+            if (dx == 0 && dy == 0) {
+                continue;
             }
+            int k = nCount++;
+            int nbIdx = rowBase + dx;
+            nbIdxArr[k] = nbIdx;
+            float nbDepth = sLinDepth[nbIdx];
+            if (nbDepth < 0.0 || sMat[nbIdx] != centerMatClass) {
+                nbWArr[k] = 0.0hf;
+                nbEnergyArr[k] = 0.0;
+                continue;
+            }
+            float16_t nd = max(dot(centerN, sNorm[nbIdx]), 0.0hf);
+            float depthDiff = abs(nbDepth - (predY + float(dx) * gradX));
+            vec3 nCol = vec3(sRad[nbIdx]);
+            float nEnergy = max(max(dot(nCol, LUMA_W), 0.0), max(nCol.r, max(nCol.g, nCol.b)) * 0.5);
+            nbEnergyArr[k] = nEnergy;
+
+            if ((isFoliage || nd >= 0.80hf) && depthDiff <= refDepthTol) {
+                nbSum += nEnergy;
+                nbSqSum += nEnergy * nEnergy;
+                if (nEnergy >= nbMax1) {
+                    nbMax2 = nbMax1;
+                    nbMax1 = nEnergy;
+                } else if (nEnergy > nbMax2) {
+                    nbMax2 = nEnergy;
+                }
+                nbCnt += 1.0;
+            }
+
+            float16_t nd2 = nd * nd;
+            float16_t nd4 = nd2 * nd2;
+            float16_t nd8 = nd4 * nd4;
+            float16_t wNorm = isFoliage ? mix(0.25hf, 1.0hf, nd2) : (nd8 * nd8);
+            float16_t wDepth = float16_t(exp2(depthDiff * invDepthScale));
+            nbWArr[k] = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
         }
     }
 
@@ -180,56 +285,33 @@ void main() {
         }
         float nbMean = statSum / statCnt;
         float nbStd = sqrt(max(statSqSum / statCnt - nbMean * nbMean, 0.0));
-        maxTapEnergy = min(max(nbMean * 2.5, nbMean + 2.5 * nbStd) + 0.04, B10G11R11_MAX_SAFE);
+        float adaptFloor = clamp(nbMean * 0.5, 0.02, 0.06);
+        maxTapEnergy = min(max(nbMean * 2.5, nbMean + 2.5 * nbStd) + adaptFloor, B10G11R11_MAX_SAFE);
     }
 
-    f16vec3 cRadH = sRad[cIdx];
-    vec3 cCol = vec3(cRadH);
-    float cEnergy = max(max(dot(cCol, LUMA_W), 0.0), max(cCol.r, max(cCol.g, cCol.b)) * 0.5);
     if (cEnergy > maxTapEnergy) {
-        cRadH *= float16_t(maxTapEnergy / max(cEnergy, 1e-4));
+        cCol *= (maxTapEnergy / max(cEnergy, 1e-4));
     }
 
     // FP32 accumulators (NUM-02): bright FP16 taps must never overflow 65504 to +Inf before division.
-    vec3 sumRad = vec3(cRadH);
+    vec3 sumRad = cCol;
     float sumW = 1.0;
-    float invDepthScale = -1.44269504 / (linCenter * 0.14 * slopeFactor);
 
-    // Tight 3x3 (6x6 full-res) edge-aware bilateral prefilter from shared memory
-    for (int dy = -1; dy <= 1; ++dy) {
-        int rowBase = (cy + dy) * 10 + cx;
-        int dy2 = dy * dy;
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            int nbIdx = rowBase + dx;
-            float nbDepth = sLinDepth[nbIdx];
-            if (nbDepth < 0.0 || sMat[nbIdx] != centerMatClass) {
-                continue;
-            }
-
-            float16_t nd = max(dot(centerN, sNorm[nbIdx]), 0.0hf);
-            float16_t nd2 = nd * nd;
-            float16_t nd4 = nd2 * nd2;
-            float16_t nd8 = nd4 * nd4;
-            float16_t wNorm = nd8 * nd8;
-            float predDepth = linCenter + float(dx) * gradX + float(dy) * gradY;
-            float16_t wDepth = float16_t(exp2(abs(nbDepth - predDepth) * invDepthScale));
-            float16_t w = SPATIAL_W[dx * dx + dy2] * wNorm * wDepth;
-
-            f16vec3 nRadH = sRad[nbIdx];
-            vec3 nCol = vec3(nRadH);
-            float nEnergy = max(max(dot(nCol, LUMA_W), 0.0), max(nCol.r, max(nCol.g, nCol.b)) * 0.5);
-            if (nEnergy > maxTapEnergy) {
-                nRadH *= float16_t(maxTapEnergy / max(nEnergy, 1e-4));
-            }
-            sumRad += vec3(nRadH) * float(w);
-            sumW += float(w);
+    for (int k = 0; k < 8; ++k) {
+        float w = float(nbWArr[k]);
+        if (w <= 1e-5) {
+            continue;
         }
+        vec3 nCol = vec3(sRad[nbIdxArr[k]]);
+        float nEnergy = nbEnergyArr[k];
+        if (nEnergy > maxTapEnergy) {
+            nCol *= (maxTapEnergy / max(nEnergy, 1e-4));
+        }
+        sumRad += nCol * w;
+        sumW += w;
     }
 
-    vec3 outRad = vec3(sumRad) / max(float(sumW), 1e-4);
+    vec3 outRad = sumRad / max(sumW, 1e-4);
     if (any(isnan(outRad)) || any(isinf(outRad))) {
         outRad = vec3(0.0);
     }

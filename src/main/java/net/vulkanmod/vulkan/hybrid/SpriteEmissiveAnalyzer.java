@@ -6,6 +6,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.packs.resources.ResourceManager;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -37,6 +40,26 @@ public final class SpriteEmissiveAnalyzer {
     private static final ConcurrentHashMap<Identifier, SpriteEmitInfo> CACHE = new ConcurrentHashMap<>(512);
 
     private SpriteEmissiveAnalyzer() {
+    }
+
+    /**
+     * Normalized sprite-local UV sub-rectangle decomposed from a 4x4 {@code emitMask16} bitmask
+     * (shared by GPU {@code uMaterialAtlas} synthesis and Light BVH area-patch emitters).
+     */
+    public static final class SubRect {
+        public final float uMin;
+        public final float vMin;
+        public final float uMax;
+        public final float vMax;
+        public final float areaFraction;
+
+        public SubRect(float uMin, float vMin, float uMax, float vMax) {
+            this.uMin = uMin;
+            this.vMin = vMin;
+            this.uMax = uMax;
+            this.vMax = vMax;
+            this.areaFraction = Math.max(0.0f, uMax - uMin) * Math.max(0.0f, vMax - vMin);
+        }
     }
 
     /**
@@ -79,6 +102,7 @@ public final class SpriteEmissiveAnalyzer {
         public final float labPbrStrength;
         public final float peakEmissiveScore;
         public final float meanEmissiveScore;
+        private final List<SubRect> cachedSubRects;
 
         public SpriteEmitInfo(
                 boolean analyzedFromPixels,
@@ -114,7 +138,185 @@ public final class SpriteEmissiveAnalyzer {
             this.labPbrStrength = labPbrStrength;
             this.peakEmissiveScore = peakEmissiveScore;
             this.meanEmissiveScore = meanEmissiveScore;
+            this.cachedSubRects = Collections.unmodifiableList(decomposeEmitMask16(emitMask16));
         }
+
+        public int activeCellCount() {
+            return Integer.bitCount(this.emitMask16 & 0xFFFF);
+        }
+
+        public List<SubRect> decomposeSubRects() {
+            return this.cachedSubRects;
+        }
+    }
+
+    /**
+     * Returns the 4x4 emitting-cell bitmask ({@code emitMask16}) for {@code sprite}.
+     */
+    public static short getEmitMask16(@Nullable TextureAtlasSprite sprite) {
+        return analyze(sprite).emitMask16;
+    }
+
+    /**
+     * Greedily decomposes a 4x4 {@code emitMask16} bitmask (bit {@code y * 4 + x}) into disjoint
+     * maximal normalized UV {@link SubRect}s covering all set cells with zero overlap.
+     */
+    public static List<SubRect> decomposeEmitMask16(short emitMask16) {
+        int remaining = emitMask16 & 0xFFFF;
+        if (remaining == 0) {
+            return Collections.emptyList();
+        }
+        if (remaining == 0xFFFF) {
+            return List.of(new SubRect(0.0f, 0.0f, 1.0f, 1.0f));
+        }
+        List<SubRect> rects = new ArrayList<>(4);
+        while (remaining != 0) {
+            int firstBit = Integer.numberOfTrailingZeros(remaining);
+            int x0 = firstBit & 3;
+            int y0 = firstBit >>> 2;
+
+            // Expand horizontally on row y0
+            int x1 = x0;
+            while (x1 + 1 < 4 && (remaining & (1 << (y0 * 4 + (x1 + 1)))) != 0) {
+                x1++;
+            }
+            int rowMask = 0;
+            for (int x = x0; x <= x1; x++) {
+                rowMask |= (1 << x);
+            }
+
+            // Expand vertically while every cell in [x0..x1] is set
+            int y1 = y0;
+            while (y1 + 1 < 4) {
+                int nextRowBits = (remaining >>> ((y1 + 1) * 4)) & 0xF;
+                if ((nextRowBits & rowMask) != rowMask) {
+                    break;
+                }
+                y1++;
+            }
+
+            for (int y = y0; y <= y1; y++) {
+                remaining &= ~(rowMask << (y * 4));
+            }
+            rects.add(new SubRect(x0 * 0.25f, y0 * 0.25f, (x1 + 1) * 0.25f, (y1 + 1) * 0.25f));
+        }
+        return rects;
+    }
+
+    /**
+     * Computes a per-texel normalized emission mask ({@code 0..255} unsigned byte per pixel) for
+     * {@code argbPixels}, using LabPBR 1.3 {@code _s.a} when present or the same island/uniform
+     * detector as {@link #analyzePixels}. Used to populate {@code uMaterialAtlas.a}.
+     */
+    public static byte[] computePerPixelEmissiveMask(
+            int[] argbPixels,
+            int width,
+            int height,
+            @Nullable LabPbrAtlasLoader.LabPbrSpriteData labPbr
+    ) {
+        if (argbPixels == null || width <= 0 || height <= 0 || argbPixels.length < width * height) {
+            return new byte[0];
+        }
+        int total = width * height;
+        byte[] out = new byte[total];
+
+        if (labPbr != null && labPbr.hasEmissive) {
+            for (int y = 0; y < height; y++) {
+                int row = y * width;
+                for (int x = 0; x < width; x++) {
+                    int a = (argbPixels[row + x] >>> 24) & 0xFF;
+                    if (a < 16) {
+                        continue;
+                    }
+                    float em = labPbr.sampleEmissiveAtDiffusePixel(x, y, width, height);
+                    if (em > 0.0f) {
+                        out[row + x] = (byte) Math.clamp(Math.round(em * 255.0f), 1, 255);
+                    }
+                }
+            }
+            return out;
+        }
+
+        int opaqueCount = 0;
+        double sumScore = 0.0;
+        double sumScoreSq = 0.0;
+        float minScore = Float.MAX_VALUE;
+        float maxScore = 0.0f;
+        float[] scores = new float[total];
+        for (int i = 0; i < total; i++) {
+            int argb = argbPixels[i];
+            int a = (argb >>> 24) & 0xFF;
+            if (a < 32) {
+                scores[i] = -1.0f;
+                continue;
+            }
+            float r = SRGB_TO_LINEAR[(argb >>> 16) & 0xFF];
+            float g = SRGB_TO_LINEAR[(argb >>> 8) & 0xFF];
+            float b = SRGB_TO_LINEAR[argb & 0xFF];
+            float score = computeEmissiveScore(r, g, b);
+            scores[i] = score;
+            opaqueCount++;
+            sumScore += score;
+            sumScoreSq += (double) score * score;
+            if (score < minScore) minScore = score;
+            if (score > maxScore) maxScore = score;
+        }
+        if (opaqueCount == 0) {
+            return out;
+        }
+
+        float meanScore = (float) (sumScore / opaqueCount);
+        float variance = (float) Math.max(0.0, (sumScoreSq / opaqueCount) - (double) meanScore * meanScore);
+        float stdScore = (float) Math.sqrt(variance);
+        boolean hasIslandContrast = maxScore > 0.14f
+                && (maxScore - minScore) > 0.16f
+                && stdScore > 0.075f;
+
+        if (hasIslandContrast) {
+            float threshold = Math.max(meanScore + 0.65f * stdScore, maxScore * 0.42f);
+            int emitCount = 0;
+            double emitScoreSum = 0.0;
+            for (int i = 0; i < total; i++) {
+                float s = scores[i];
+                if (s < 0.0f) continue;
+                int argb = argbPixels[i];
+                float r = SRGB_TO_LINEAR[(argb >>> 16) & 0xFF];
+                float g = SRGB_TO_LINEAR[(argb >>> 8) & 0xFF];
+                float b = SRGB_TO_LINEAR[argb & 0xFF];
+                float maxCh = Math.max(r, Math.max(g, b));
+                if (s >= threshold && maxCh >= 0.10f) {
+                    emitCount++;
+                    emitScoreSum += s;
+                }
+            }
+            float emitRatio = (float) emitCount / (float) opaqueCount;
+            float emitMeanScore = emitCount > 0 ? (float) (emitScoreSum / emitCount) : 0.0f;
+            if (emitCount > 0 && emitRatio < 0.72f && emitMeanScore >= meanScore * 1.40f) {
+                float invSpan = 1.0f / Math.max(maxScore - threshold * 0.85f, 0.05f);
+                for (int i = 0; i < total; i++) {
+                    float s = scores[i];
+                    if (s < threshold) continue;
+                    int argb = argbPixels[i];
+                    float r = SRGB_TO_LINEAR[(argb >>> 16) & 0xFF];
+                    float g = SRGB_TO_LINEAR[(argb >>> 8) & 0xFF];
+                    float b = SRGB_TO_LINEAR[argb & 0xFF];
+                    float maxCh = Math.max(r, Math.max(g, b));
+                    if (maxCh >= 0.10f) {
+                        float strength = Math.clamp((s - threshold * 0.85f) * invSpan, 0.35f, 1.0f);
+                        out[i] = (byte) Math.clamp(Math.round(strength * 255.0f), 1, 255);
+                    }
+                }
+                return out;
+            }
+        }
+
+        // Uniformly luminous sprite: every opaque pixel emits at full mask (255).
+        for (int i = 0; i < total; i++) {
+            if (scores[i] >= 0.0f) {
+                out[i] = (byte) 0xFF;
+            }
+        }
+        return out;
     }
 
     public static void clearCache() {

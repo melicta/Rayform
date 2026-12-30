@@ -216,6 +216,12 @@ public class Vulkan {
     }
 
     static void setupDepthFormat() {
+        if (DeviceManager.hybridSupported) {
+            // F-08: Force D32_SFLOAT on hybrid-capable GPUs (identical 4 B/px; SwapChain depth never
+            // uses stencil) so HybridWorldRenderer.getReusableSwapChainDepth() reuses SwapChain depth
+            // on NVIDIA and reclaims ~18.9 MiB VRAM at 3440x1440 with zero new PSOs.
+            use24BitsDepthFormat = false;
+        }
         DEFAULT_DEPTH_FORMAT = DeviceManager.findDepthFormat(use24BitsDepthFormat);
     }
 

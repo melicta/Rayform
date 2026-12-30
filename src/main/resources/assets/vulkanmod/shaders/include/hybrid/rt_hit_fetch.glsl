@@ -28,6 +28,7 @@ const uint RT_TERRAIN_LAYER_SHIFT = 14u;
 const uint RT_TERRAIN_LAYER_MASK  = 3u;
 #endif
 const uint RT_ENTITY_CUSTOM_INDEX = 0x00FFFFFFu;
+const uint RT_META_FLAG_FAR_2X2X2 = 0x8u;
 
 // Outward unit-cube face normals indexed by (primIndex >> 1u), matching TlasBuilder.UNIT_CUBE_INDICES:
 //   0: -Z (prim 0..1), 1: +Z (prim 2..3), 2: -X (prim 4..5),
@@ -67,13 +68,46 @@ layout (buffer_reference, std430, buffer_reference_align = 4) readonly buffer Rt
 };
 
 struct RtSectionVertexMeta {
-    uvec4 addrAndMeta; // xy = uint64 vertDevAddr (lo, hi), z = firstVert, w = flags (bits 0..1 = layer)
-    ivec4 secOrigin;   // xyz = section coords, w = pad
+    uvec4 addrAndMeta; // xy = uint64 vertDevAddr (lo, hi), z = firstVert (geom 0), w = flags (bits 0..1 = layer, bit 3 = far 2x2x2, bits 16..29 = extSlot)
+    ivec4 secOrigin;   // 1x1x1: xyz = section coords, w = alphaFirstVert (geom 1 for 2-geom cutout); 2x2x2: xyzw = firstVert[1..4]
 };
 
 layout (binding = RT_META_BINDING, std430) readonly buffer RtSectionMetaBuf {
     RtSectionVertexMeta sectionMeta[];
 };
+
+uint rtGetMetaBaseVert(RtSectionVertexMeta meta, uint geomIndex) {
+    if ((meta.addrAndMeta.w & RT_META_FLAG_FAR_2X2X2) == 0u) {
+        return (geomIndex == 1u) ? uint(meta.secOrigin.w) : meta.addrAndMeta.z;
+    }
+    if (geomIndex == 0u) return meta.addrAndMeta.z;
+    if (geomIndex == 1u) return uint(meta.secOrigin.x);
+    if (geomIndex == 2u) return uint(meta.secOrigin.y);
+    if (geomIndex == 3u) return uint(meta.secOrigin.z);
+    if (geomIndex == 4u) return uint(meta.secOrigin.w);
+    uint extSlot = (meta.addrAndMeta.w >> 16u) & RT_TERRAIN_SLOT_MASK;
+    RtSectionVertexMeta ext = sectionMeta[extSlot];
+    if (geomIndex == 5u) return ext.addrAndMeta.x;
+    if (geomIndex == 6u) return ext.addrAndMeta.y;
+    return ext.addrAndMeta.z;
+}
+
+float rtEvalEmissionMask(uint matId, vec3 texRgb) {
+    if (matId == 11u || matId == 12u) {
+        return smoothstep(0.18, 0.40, texRgb.r - texRgb.b)
+             * smoothstep(0.50, 0.80, texRgb.r)
+             * smoothstep(-0.04, 0.04, texRgb.r - texRgb.g);
+    }
+    if (matId == 13u) {
+        return smoothstep(0.14, 0.35, min(texRgb.g, texRgb.b) - texRgb.r)
+             * smoothstep(0.32, 0.62, max(texRgb.g, texRgb.b));
+    }
+    if (matId == 14u) {
+        return smoothstep(0.10, 0.30, min(texRgb.r, texRgb.b) - texRgb.g)
+             * smoothstep(0.35, 0.65, max(texRgb.r, texRgb.b));
+    }
+    return 1.0;
+}
 
 struct RtHitInfo {
     float hitT;
@@ -82,6 +116,7 @@ struct RtHitInfo {
     uint primIndex;
     vec2 bary;
     uint layer;
+    uint geomIndex;
 };
 
 // Detailed opaque closest-hit query with geometric/vertex normal extraction.
@@ -98,7 +133,8 @@ bool rtTraceDetailedOpaque(
     hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
     hit.primIndex = 0u;
     hit.bary = vec2(0.0);
-    hit.layer = 3u;
+    hit.layer = 0xFFu;
+    hit.geomIndex = 0u;
 
     if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || tMax <= max(tMin, 1e-4)) {
         return false;
@@ -118,10 +154,11 @@ bool rtTraceDetailedOpaque(
     hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
     hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    hit.geomIndex = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
     hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
     hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
             ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
-            : 3u;
+            : 0xFFu;
 
     vec3 outN = -normalize(dir);
     if (rtIsEntityHit(hit.customIndex)) {
@@ -148,7 +185,7 @@ bool rtTraceDetailedOpaque(
             RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
                 RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint v0 = rtGetMetaBaseVert(meta, hit.geomIndex) + (hit.primIndex >> 1u) * 4u;
                 uint packedAttr = vbuf.words[v0 * 5u + 4u];
                 vec3 n = unpackSnorm4x8(packedAttr).xyz;
                 float nLen = length(n);
@@ -164,9 +201,9 @@ bool rtTraceDetailedOpaque(
     return true;
 }
 
-vec2 rtInterpolateVertexUv(RtSectionVertexMeta meta, uint primIndex, vec2 bary) {
+vec2 rtInterpolateVertexUv(RtSectionVertexMeta meta, uint geomIndex, uint primIndex, vec2 bary) {
     RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-    uint qBase = meta.addrAndMeta.z + (primIndex >> 1u) * 4u;
+    uint qBase = rtGetMetaBaseVert(meta, geomIndex) + (primIndex >> 1u) * 4u;
     uint i0 = qBase;
     uint i1 = qBase + ((primIndex & 1u) == 0u ? 1u : 2u);
     uint i2 = qBase + ((primIndex & 1u) == 0u ? 2u : 3u);
@@ -186,8 +223,13 @@ vec2 rtInterpolateVertexUv(RtSectionVertexMeta meta, uint primIndex, vec2 bary) 
     return uv0 * b0 + uv1 * b1 + uv2 * b2;
 }
 
+vec2 rtInterpolateVertexUv(RtSectionVertexMeta meta, uint primIndex, vec2 bary) {
+    return rtInterpolateVertexUv(meta, 0u, primIndex, bary);
+}
+
 // Distance-gated detailed alpha-tested closest-hit query: alpha-tests LAYER_CUTOUT candidates
-// only when candidate hitT < alphaMaxDist, auto-confirming beyond alphaMaxDist for Turing speed.
+// only in [tMin, min(tMax, alphaMaxDist)]; on near miss traces [alphaMaxDist, tMax] with
+// gl_RayFlagsOpaqueEXT so Turing RT cores never bounce distant cutout hits back to the SM.
 bool rtTraceDetailedAlphaTestedNear(
     vec3 originTlas,
     vec3 dir,
@@ -203,7 +245,8 @@ bool rtTraceDetailedAlphaTestedNear(
     hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
     hit.primIndex = 0u;
     hit.bary = vec2(0.0);
-    hit.layer = 3u;
+    hit.layer = 0xFFu;
+    hit.geomIndex = 0u;
 
     if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || tMax <= max(tMin, 1e-4)) {
         return false;
@@ -212,18 +255,15 @@ bool rtTraceDetailedAlphaTestedNear(
         return rtTraceDetailedOpaque(originTlas, dir, tMin, tMax, mask, hit);
     }
 
+    float nearMax = min(tMax, alphaMaxDist);
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq, tlas,
         gl_RayFlagsCullBackFacingTrianglesEXT,
-        mask, originTlas, tMin, dir, tMax
+        mask, originTlas, tMin, dir, nearMax
     );
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            if (rayQueryGetIntersectionTEXT(rq, false) >= alphaMaxDist) {
-                rayQueryConfirmIntersectionEXT(rq);
-                continue;
-            }
             uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             if (!rtIsValidTerrainCustomIndex(cIdx)
                     || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
@@ -236,24 +276,29 @@ bool rtTraceDetailedAlphaTestedNear(
                 continue;
             }
             uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
             vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-            vec2 uv = rtInterpolateVertexUv(meta, pIdx, b);
+            vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
             if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
         }
     }
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        if (nearMax < tMax) {
+            return rtTraceDetailedOpaque(originTlas, dir, max(nearMax - 1e-4, tMin), tMax, mask, hit);
+        }
         return false;
     }
 
     hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
     hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    hit.geomIndex = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
     hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
     hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
             ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
-            : 3u;
+            : 0xFFu;
 
     vec3 outN = -normalize(dir);
     if (rtIsEntityHit(hit.customIndex)) {
@@ -280,7 +325,7 @@ bool rtTraceDetailedAlphaTestedNear(
             RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
                 RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint v0 = rtGetMetaBaseVert(meta, hit.geomIndex) + (hit.primIndex >> 1u) * 4u;
                 uint packedAttr = vbuf.words[v0 * 5u + 4u];
                 vec3 n = unpackSnorm4x8(packedAttr).xyz;
                 float nLen = length(n);
@@ -296,9 +341,11 @@ bool rtTraceDetailedAlphaTestedNear(
     return true;
 }
 
-// Overload with voxelOccupancy leaf-skip: auto-confirms vtype == 2u leaves via L1-resident
-// voxelOccupancy without BDA/atlas fetches, while keeping pixel-exact cutout alpha-testing for
-// wildflowers, grass, iron bars, doors, trapdoors, and cobwebs within alphaMaxDist.
+// Overload with voxelOccupancy fast-confirm + opaque split:
+//   - Auto-confirms vtype == 1u (grass_block/solid cutout), 2u (leaves), and 4u (emissive) via
+//     L1-resident voxelOccupancy without BDA/atlas fetches.
+//   - Splits traversal into [tMin, min(tMax, alphaMaxDist)] non-opaque -> on miss [alphaMaxDist, tMax]
+//     with gl_RayFlagsOpaqueEXT so Turing RT cores never bounce distant cutout hits back to the SM.
 bool rtTraceDetailedAlphaTestedNear(
     usampler3D voxelOccupancy,
     vec3 originTlas,
@@ -318,7 +365,8 @@ bool rtTraceDetailedAlphaTestedNear(
     hit.customIndex = RT_INVALID_TERRAIN_CUSTOM_INDEX;
     hit.primIndex = 0u;
     hit.bary = vec2(0.0);
-    hit.layer = 3u;
+    hit.layer = 0xFFu;
+    hit.geomIndex = 0u;
 
     if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || tMax <= max(tMin, 1e-4)) {
         return false;
@@ -327,20 +375,17 @@ bool rtTraceDetailedAlphaTestedNear(
         return rtTraceDetailedOpaque(originTlas, dir, tMin, tMax, mask, hit);
     }
 
+    float nearMax = min(tMax, alphaMaxDist);
     vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
     rayQueryEXT rq;
     rayQueryInitializeEXT(
         rq, tlas,
         gl_RayFlagsCullBackFacingTrianglesEXT,
-        mask, originTlas, tMin, dir, tMax
+        mask, originTlas, tMin, dir, nearMax
     );
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             float candT = rayQueryGetIntersectionTEXT(rq, false);
-            if (candT >= alphaMaxDist) {
-                rayQueryConfirmIntersectionEXT(rq);
-                continue;
-            }
             uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             if (!rtIsValidTerrainCustomIndex(cIdx)
                     || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
@@ -350,7 +395,7 @@ bool rtTraceDetailedAlphaTestedNear(
             vec3 candWin = originWin + dir * (candT + 0.001);
             if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
                 uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                if (candVType == 2u) {
+                if (candVType == 1u || candVType == 2u || candVType == 4u) {
                     rayQueryConfirmIntersectionEXT(rq);
                     continue;
                 }
@@ -358,7 +403,7 @@ bool rtTraceDetailedAlphaTestedNear(
                     vec3 candBackWin = originWin + dir * max(candT - 0.001, tMin);
                     if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
                         uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                        if (candBackType == 2u) {
+                        if (candBackType == 1u || candBackType == 2u || candBackType == 4u) {
                             rayQueryConfirmIntersectionEXT(rq);
                             continue;
                         }
@@ -371,24 +416,29 @@ bool rtTraceDetailedAlphaTestedNear(
                 continue;
             }
             uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
             vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-            vec2 uv = rtInterpolateVertexUv(meta, pIdx, b);
+            vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
             if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
         }
     }
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        if (nearMax < tMax) {
+            return rtTraceDetailedOpaque(originTlas, dir, max(nearMax - 1e-4, tMin), tMax, mask, hit);
+        }
         return false;
     }
 
     hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
     hit.customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
     hit.primIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    hit.geomIndex = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
     hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
     hit.layer = rtIsValidTerrainCustomIndex(hit.customIndex)
             ? ((hit.customIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK)
-            : 3u;
+            : 0xFFu;
 
     vec3 outN = -normalize(dir);
     if (rtIsEntityHit(hit.customIndex)) {
@@ -415,7 +465,7 @@ bool rtTraceDetailedAlphaTestedNear(
             RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
             if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u) {
                 RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-                uint v0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+                uint v0 = rtGetMetaBaseVert(meta, hit.geomIndex) + (hit.primIndex >> 1u) * 4u;
                 uint packedAttr = vbuf.words[v0 * 5u + 4u];
                 vec3 n = unpackSnorm4x8(packedAttr).xyz;
                 float nLen = length(n);
@@ -445,6 +495,73 @@ bool rtTraceDetailedAlphaTested(
 }
 
 // Fetch linear albedo, emission level [0..1], and material ID from COMPRESSED_TERRAIN_HYBRID (20 B/vert) via BDA.
+// When a valid GPU uMaterialAtlas (> 1x1) is supplied, per-texel LabPBR/synthesized emission matches G-buffer PBR.
+bool rtSampleDistantSurface(
+    RtHitInfo hit,
+    sampler2D blockAtlas,
+    sampler2D materialAtlas,
+    float mipLod,
+    out vec3 outAlbedoLinear,
+    out float outEmitNorm,
+    out uint outMatId
+) {
+    outAlbedoLinear = vec3(0.0);
+    outEmitNorm = 0.0;
+    outMatId = 1u;
+
+    if (!rtIsValidTerrainCustomIndex(hit.customIndex)) {
+        return false;
+    }
+    RtSectionVertexMeta meta = sectionMeta[hit.customIndex & RT_TERRAIN_SLOT_MASK];
+    if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u) {
+        return false;
+    }
+
+    vec2 uv = rtInterpolateVertexUv(meta, hit.geomIndex, hit.primIndex, hit.bary);
+
+    RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
+    uint i0 = rtGetMetaBaseVert(meta, hit.geomIndex) + (hit.primIndex >> 1u) * 4u;
+    vec3 vtxCol = unpackUnorm4x8(vbuf.words[i0 * 5u + 3u]).rgb;
+    uint packedAttr = vbuf.words[i0 * 5u + 4u];
+    uint rawMatId = (packedAttr >> 24u) & 0xFu;
+    if (rawMatId == 0u) {
+        rawMatId = 1u;
+    }
+    uint emitLevel = (packedAttr >> 28u) & 0xFu;
+
+    vec3 texCol = textureLod(blockAtlas, uv, mipLod).rgb;
+    bool hasMaterialAtlas = (textureSize(materialAtlas, 0).x > 1);
+    float matEmit = hasMaterialAtlas ? textureLod(materialAtlas, uv, mipLod).a : 0.0;
+
+    float baseEmit = (rawMatId == 15u) ? 0.0 : float(emitLevel) * (1.0 / 15.0);
+    if (rawMatId == 4u && emitLevel == 0u) {
+        baseEmit = 1.0;
+    }
+    if (baseEmit > 0.0) {
+        float mask = (hasMaterialAtlas && matEmit > 0.002)
+                ? matEmit
+                : rtEvalEmissionMask(rawMatId, texCol);
+        outEmitNorm = baseEmit * mask;
+    } else if (hasMaterialAtlas && matEmit > 0.002) {
+        outEmitNorm = matEmit;
+    } else {
+        outEmitNorm = 0.0;
+    }
+
+    if (rawMatId == 12u) {
+        outMatId = 5u;
+    } else if (rawMatId == 11u || rawMatId == 13u || rawMatId == 14u) {
+        outMatId = (outEmitNorm > 0.05) ? 4u : 1u;
+    } else if (rawMatId == 15u) {
+        outMatId = (emitLevel == 2u) ? 15u : 11u;
+    } else {
+        outMatId = rawMatId;
+    }
+
+    outAlbedoLinear = srgbToLinear(texCol * vtxCol);
+    return true;
+}
+
 bool rtSampleDistantSurface(
     RtHitInfo hit,
     sampler2D blockAtlas,
@@ -465,16 +582,35 @@ bool rtSampleDistantSurface(
         return false;
     }
 
-    vec2 uv = rtInterpolateVertexUv(meta, hit.primIndex, hit.bary);
+    vec2 uv = rtInterpolateVertexUv(meta, hit.geomIndex, hit.primIndex, hit.bary);
 
     RtTerrainVertexWords vbuf = RtTerrainVertexWords(meta.addrAndMeta.xy);
-    uint i0 = meta.addrAndMeta.z + (hit.primIndex >> 1u) * 4u;
+    uint i0 = rtGetMetaBaseVert(meta, hit.geomIndex) + (hit.primIndex >> 1u) * 4u;
     vec3 vtxCol = unpackUnorm4x8(vbuf.words[i0 * 5u + 3u]).rgb;
     uint packedAttr = vbuf.words[i0 * 5u + 4u];
-    outMatId = (packedAttr >> 24u) & 0xFu;
-    outEmitNorm = (outMatId == 15u) ? 0.0 : float((packedAttr >> 28u) & 0xFu) * (1.0 / 15.0);
+    uint rawMatId = (packedAttr >> 24u) & 0xFu;
+    if (rawMatId == 0u) {
+        rawMatId = 1u;
+    }
+    uint emitLevel = (packedAttr >> 28u) & 0xFu;
 
     vec3 texCol = textureLod(blockAtlas, uv, mipLod).rgb;
+    float baseEmit = (rawMatId == 15u) ? 0.0 : float(emitLevel) * (1.0 / 15.0);
+    if (rawMatId == 4u && emitLevel == 0u) {
+        baseEmit = 1.0;
+    }
+    outEmitNorm = (baseEmit > 0.0) ? (baseEmit * rtEvalEmissionMask(rawMatId, texCol)) : 0.0;
+
+    if (rawMatId == 12u) {
+        outMatId = 5u;
+    } else if (rawMatId == 11u || rawMatId == 13u || rawMatId == 14u) {
+        outMatId = (outEmitNorm > 0.05) ? 4u : 1u;
+    } else if (rawMatId == 15u) {
+        outMatId = (emitLevel == 2u) ? 15u : 11u;
+    } else {
+        outMatId = rawMatId;
+    }
+
     outAlbedoLinear = srgbToLinear(texCol * vtxCol);
     return true;
 }

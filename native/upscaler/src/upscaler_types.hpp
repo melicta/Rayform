@@ -22,6 +22,9 @@ struct UpscaleDispatchParams {
     VkImage reactiveImage = VK_NULL_HANDLE;
     VkImageView reactiveView = VK_NULL_HANDLE;
     VkFormat reactiveFormat = VK_FORMAT_UNDEFINED;
+    VkImage transCompImage = VK_NULL_HANDLE;
+    VkImageView transCompView = VK_NULL_HANDLE;
+    VkFormat transCompFormat = VK_FORMAT_UNDEFINED;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
     uint32_t displayWidth = 0;

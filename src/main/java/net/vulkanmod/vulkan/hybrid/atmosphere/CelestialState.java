@@ -89,10 +89,9 @@ public final class CelestialState {
     private static final float ROLO_LUNAR_B = 0.79945f;
 
     private static final float MIN_SHADOW_ELEVATION = 0.14f;
+    private static final float RT_MIN_SHADOW_ELEVATION = 0.015f;
     private static final float SUN_BASE_ANGULAR_RADIUS_DEG = 0.2665f;
     private static final float MOON_BASE_ANGULAR_RADIUS_DEG = 0.26f;
-    private static final float PHYSICAL_SUN_ANGULAR_RADIUS_DEG = 0.2666f;
-    private static final float PHYSICAL_MOON_ANGULAR_RADIUS_DEG = 0.2590f;
 
     // PLL state
     private long lastDayTime = Long.MIN_VALUE;
@@ -241,7 +240,7 @@ public final class CelestialState {
             this.lastDayTimeAdvanceNs = nowNs;
             if (dayTime != this.lastDayTime) {
                 long delta = dayTime - this.lastDayTime;
-                if (Math.abs(delta) > 40L) {
+                if (Math.abs(delta) > 200L) {
                     this.timeJumpedThisFrame = true;
                 }
                 this.lastDayTime = dayTime;
@@ -254,7 +253,7 @@ public final class CelestialState {
                 this.lastDayTimeAdvanceNs = nowNs;
                 this.daylightAdvancing = true;
             } else if (delta != 0L) {
-                if (Math.abs(delta) > 40L) {
+                if (Math.abs(delta) > 200L) {
                     this.timeJumpedThisFrame = true;
                 }
                 this.lastDayTime = dayTime;
@@ -268,7 +267,7 @@ public final class CelestialState {
             if (this.daylightAdvancing && safeDt > 0.0) {
                 this.smoothDayTime += safeDt * 20.0;
                 double drift = ((double) dayTime + 0.5) - this.smoothDayTime;
-                if (Math.abs(drift) > 20.0) {
+                if (Math.abs(drift) > 160.0) {
                     this.timeJumpedThisFrame = true;
                     this.smoothDayTime = (double) dayTime;
                 } else {
@@ -404,7 +403,8 @@ public final class CelestialState {
                 * (0.04f + 0.96f * this.moonPhaseFactor)
                 * smoothstep(0.0f, 0.10f, this.moonElevation) * nightMoonRamp * fallbackWeatherAtten;
 
-        // Active shadow-casting light (clamped strictly for CSM stability)
+        // Active shadow-casting light: clamp to 0.14 strictly for raster Near CSM stability,
+        // bypassing the clamp when hardware RT Cone-Sun is active so sunrise/sunset shadows stay physically grounded.
         if (!this.isMoonActive) {
             this.shadowLightDir.set(this.visualSunDir);
             this.shadowLightColor.set(this.directSunColor);
@@ -414,16 +414,17 @@ public final class CelestialState {
             this.shadowLightColor.set(this.directMoonColor);
             this.shadowLightIntensity = this.directMoonIntensity;
         }
-        if (this.shadowLightDir.y < MIN_SHADOW_ELEVATION) {
+        float minElev = HybridConfig.isRtConeSunActive() ? RT_MIN_SHADOW_ELEVATION : MIN_SHADOW_ELEVATION;
+        if (this.shadowLightDir.y < minElev) {
             float horizLen = (float) Math.hypot(this.shadowLightDir.x, this.shadowLightDir.z);
-            float targetHoriz = (float) Math.sqrt(1.0f - MIN_SHADOW_ELEVATION * MIN_SHADOW_ELEVATION);
+            float targetHoriz = (float) Math.sqrt(1.0f - minElev * minElev);
             if (horizLen > 1e-6f) {
                 float scale = targetHoriz / horizLen;
                 this.shadowLightDir.x *= scale;
                 this.shadowLightDir.z *= scale;
-                this.shadowLightDir.y = MIN_SHADOW_ELEVATION;
+                this.shadowLightDir.y = minElev;
             } else {
-                this.shadowLightDir.set(targetHoriz, MIN_SHADOW_ELEVATION, 0.0f);
+                this.shadowLightDir.set(targetHoriz, minElev, 0.0f);
             }
         }
 
@@ -436,7 +437,7 @@ public final class CelestialState {
 
     private static float computeSunAngularRadiusRad(float sunAngularScale) {
         if (HybridConfig.PHYSICAL_CELESTIAL_SCALE) {
-            return (float) Math.toRadians(PHYSICAL_SUN_ANGULAR_RADIUS_DEG);
+            return (float) Math.toRadians(HybridConfig.PHYSICAL_SUN_ANGULAR_RADIUS_DEG);
         }
         float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
         return (float) (Math.toRadians(SUN_BASE_ANGULAR_RADIUS_DEG) * safeScale * 1.95f);
@@ -444,7 +445,7 @@ public final class CelestialState {
 
     private static float computeMoonAngularRadiusRad(float sunAngularScale) {
         if (HybridConfig.PHYSICAL_CELESTIAL_SCALE) {
-            return (float) Math.toRadians(PHYSICAL_MOON_ANGULAR_RADIUS_DEG);
+            return (float) Math.toRadians(HybridConfig.PHYSICAL_MOON_ANGULAR_RADIUS_DEG);
         }
         float safeScale = Float.isFinite(sunAngularScale) ? Math.clamp(sunAngularScale, 1.0f, 3.0f) : 1.8f;
         return (float) (Math.toRadians(MOON_BASE_ANGULAR_RADIUS_DEG) * Math.max(2.6f, safeScale * 2.5f));

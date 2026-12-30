@@ -184,6 +184,7 @@ void main() {
         // Adaptive quadratic step count driven by effective atmospheric elevation.
         int steps = int(round(mix(36.0, 20.0, smoothstep(0.0, 0.85, effY))));
         float invSteps = 1.0 / float(steps);
+        AtmoSpec8MiePrecomp miePre = makeAtmoSpec8MiePrecomp(turbidity, rain);
 
         for (int i = 0; i < steps; ++i) {
             float u0 = float(i) * invSteps;
@@ -196,7 +197,7 @@ void main() {
             vec3 p = ro + rdAtmo * t;
             float pR = length(p);
             float alt = max(pR - ATMO_BOTTOM_RADIUS_KM, 0.0);
-            AtmoMediumSpec8 m = sampleAtmoMediumSpec8(alt, turbidity, rain);
+            AtmoMediumSpec8 m = sampleAtmoMediumSpec8Precomp(alt, miePre);
 
             vec4 stepTransLo = exp(-m.extinction.lo * dt);
             vec4 stepTransHi = exp(-m.extinction.hi * dt);

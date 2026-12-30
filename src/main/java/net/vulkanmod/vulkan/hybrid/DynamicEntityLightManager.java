@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
@@ -530,7 +531,9 @@ public final class DynamicEntityLightManager {
         float camRightX = basis[3], camRightZ = basis[5];
         float camUpX = basis[6], camUpY = basis[7], camUpZ = basis[8];
 
-        for (Entity entity : level.entitiesForRendering()) {
+        ObjectArrayList<Entity> frameEntities = MovingEntityTracker.getFrameEntities(level, camX, camY, camZ, cameraEntity);
+        for (int ei = 0, en = frameEntities.size(); ei < en; ei++) {
+            Entity entity = frameEntities.get(ei);
             if (entity == null || entity.isRemoved()) {
                 continue;
             }
@@ -1135,8 +1138,8 @@ public final class DynamicEntityLightManager {
         if (emission <= 0.0f) {
             return;
         }
-        // Calibrated to match LightGrid / direct_lighting.comp placed torch power scale (emission * 0.25)
-        float power = emission * 0.25f;
+        // Calibrated to match placed torch/lantern brightness under HYBRID_EMISSIVE_RADIANCE_SCALE = 7.0
+        float power = emission * 0.14f;
         float radius = Math.clamp(8.0f + emission * (10.0f / 15.0f), 10.0f, 18.0f);
         float dist2 = x * x + y * y + z * z;
         float score = power / (dist2 + 1.0f);

@@ -13,80 +13,148 @@ import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
+import java.util.Map;
+
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
- * Step 5 lightweight compute SVGF denoiser operating strictly on demodulated irradiance
- * ({@code directIrradiance + jointUpsampled(giDiffuseHalf)}):
+ * Split SVGF denoiser (Wave 1C) separating demodulated Direct and Diffuse GI into dedicated streams:
  * <ol>
- *     <li>{@code svgf_temporal.comp}: joint depth/normal bilateral upsample + temporal reprojection + moments/variance</li>
- *     <li>3x {@code svgf_atrous.comp} iterations ({@code stepSize = 1, 2, 4})</li>
+ *     <li><b>Stream 1 — Full-Res ReLAX Direct</b> ({@code width x height}, {@code blockIrradiance}):
+ *         short responsive history ({@code 12..16}), point-to-plane disocclusion, strict foliage normal
+ *         check, and 2 light A-Trous passes ({@code step = 1, 2} with {@code histLen}-driven radius &amp;
+ *         early-out) into {@code B10G11R11_UFLOAT_PACK32} {@code directAtrous}.</li>
+ *     <li><b>Stream 2 — Half-Res ReBLUR GI</b> ({@code giWidth x giHeight}, {@code giPrefilteredHalf}):
+ *         native half-resolution accumulation ({@code 48f} history, CAVE-3/4, STAB-1) with point-to-plane
+ *         disocclusion and 3 half-res A-Trous passes ({@code step = 1, 2, 4}, packed 4,608 B/WG step=4
+ *         SMEM) into {@code RGBA16F} {@code giAtrous}.</li>
  * </ol>
+ * Both streams overlap in Temporal, Step 1, and Step 2 with zero extra Sync2 barriers.
  */
 public class SvgfDenoiserManager {
 
-    private static final int[] ATROUS_STEPS = {1, 2, 4};
+    private static final int[] DIRECT_ATROUS_STEPS = {1, 2};
+    private static final int[] GI_ATROUS_STEPS = {1, 2, 4};
+    private static final int[] ATROUS_WG_X = {16, 16, 16};
+    private static final int[] ATROUS_WG_Y = {16, 8, 8};
+
     // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111] + vec4 jitterDelta [112..127]
     public static final int PARAMS_BYTES = 128;
 
     private int width;
     private int height;
+    private int giWidth;
+    private int giHeight;
 
-    private final VulkanImage[] history = new VulkanImage[2];
-    private final VulkanImage[] moments = new VulkanImage[2];
-    private VulkanImage atrous;
+    // Stream 1: Full-Res ReLAX Direct
+    private final VulkanImage[] directHistory = new VulkanImage[2];
+    private final VulkanImage[] directMoments = new VulkanImage[2];
+    private VulkanImage directAtrous;
+
+    // Stream 2: Half-Res ReBLUR GI
+    private final VulkanImage[] giHistory = new VulkanImage[2];
+    private final VulkanImage[] giMoments = new VulkanImage[2];
+    private VulkanImage giAtrous;
 
     private PerFrameParamBuffer temporalParamsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
 
-    private ComputePipeline temporalPipeline;
-    private StorageBufferDescriptor tParamsDesc;
-    private ImageDescriptor tDepthDesc;
-    private ImageDescriptor tNormalDesc;
-    private ImageDescriptor tMotionDesc;
-    private ImageDescriptor tDirectDesc;
-    private ImageDescriptor tGiHalfDesc;
-    private ImageDescriptor tCurrDistDesc;
-    private ImageDescriptor tPrevDistDesc;
-    private ImageDescriptor tPrevNormDesc;
-    private ImageDescriptor tHistPrevDesc;
-    private ImageDescriptor tMomPrevDesc;
-    private ImageDescriptor tOutHistCurrDesc;
-    private ImageDescriptor tOutMomCurrDesc;
+    private static final class TemporalStream {
+        ComputePipeline pipeline;
+        StorageBufferDescriptor paramsDesc;
+        ImageDescriptor depthDesc;
+        ImageDescriptor normalDesc;
+        ImageDescriptor motionDesc;
+        ImageDescriptor signalDesc;
+        ImageDescriptor currDistDesc;
+        ImageDescriptor prevDistDesc;
+        ImageDescriptor prevNormDesc;
+        ImageDescriptor histPrevDesc;
+        ImageDescriptor momPrevDesc;
+        ImageDescriptor outHistCurrDesc;
+        ImageDescriptor outMomCurrDesc;
+    }
 
-    private ComputePipeline atrousPipeline;
-    private ImageDescriptor aNormalDesc;
-    private ImageDescriptor aCurrDistDesc;
-    private ImageDescriptor aInAtrousDesc;
-    private ImageDescriptor aOutAtrousDesc;
+    private static final class AtrousStage {
+        ComputePipeline pipeline;
+        ImageDescriptor normalDesc;
+        ImageDescriptor currDistDesc;
+        ImageDescriptor inAtrousDesc;
+        ImageDescriptor outAtrousDesc;
+        ImageDescriptor inMomentsDesc;
+    }
 
-    private final VulkanImage[] temporalReadBatch = new VulkanImage[2];
-    private final VulkanImage[] temporalWriteBatch = new VulkanImage[2];
-    private final VulkanImage[] atrousReadBatch = new VulkanImage[1];
-    private final VulkanImage[] atrousWriteBatch = new VulkanImage[1];
-    private final VulkanImage[] finalReadBatch = new VulkanImage[1];
+    private final TemporalStream directTemporal = new TemporalStream();
+    private final TemporalStream giTemporal = new TemporalStream();
+    private final AtrousStage[] directAtrousStages = new AtrousStage[DIRECT_ATROUS_STEPS.length];
+    private final AtrousStage[] giAtrousStages = new AtrousStage[GI_ATROUS_STEPS.length];
+
+    // Pre-allocated zero-alloc Sync2 barrier batches
+    private final VulkanImage[] temporalReadBatch = new VulkanImage[4];
+    private final VulkanImage[] temporalWriteBatch = new VulkanImage[4];
+    private final VulkanImage[] step1ReadBatch = new VulkanImage[4];
+    private final VulkanImage[] step1WriteBatch = new VulkanImage[2];
+    private final VulkanImage[] step2ReadBatch = new VulkanImage[2];
+    private final VulkanImage[] step2WriteBatch = new VulkanImage[2];
+    private final VulkanImage[] step4ReadBatch = new VulkanImage[1];
+    private final VulkanImage[] step4WriteBatch = new VulkanImage[1];
+    private final VulkanImage[] finalReadBatch = new VulkanImage[2];
 
     private int histPing = 0;
     private int frameCounter = 0;
     private boolean hasHistory = false;
+    private Boolean lightGiDenoiseOverride = null;
+
+    /**
+     * Explicitly enables/disables 2-pass light half-res ReBLUR GI ({@code step = 1, 2}, skipping
+     * {@code step = 4}). When unset, automatically activates whenever Half-Res ReSTIR GI is active.
+     */
+    public void setLightGiDenoise(boolean enabled) {
+        this.lightGiDenoiseOverride = enabled;
+    }
+
+    public boolean isLightGiDenoise(GiManager giManager) {
+        if (this.lightGiDenoiseOverride != null) {
+            return this.lightGiDenoiseOverride;
+        }
+        // Keep full 3-pass Half-Res ReBLUR A-Trous {1, 2, 4} (packed 4,608 B/WG SMEM, ~0.12 ms)
+        // by default even with ReSTIR GI so sparse emissive-block bounce noise stays smooth & flicker-free.
+        return false;
+    }
 
     public void init(int width, int height, int framesNum) {
-        this.width = Math.max(1, width);
-        this.height = Math.max(1, height);
-
+        updateDimensions(width, height);
         createImages();
         allocateParamsBuffers(framesNum);
         createPipelines();
     }
 
+    private void updateDimensions(int w, int h) {
+        this.width = Math.max(1, w);
+        this.height = Math.max(1, h);
+        this.giWidth = Math.max(1, this.width / 2);
+        this.giHeight = Math.max(1, this.height / 2);
+    }
+
     private void createImages() {
         for (int i = 0; i < 2; i++) {
-            this.history[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
-            // ReBLUR dual-history moments: vec4(mainM1, fastM1, sigma, histLen) (8 B/px = same VRAM as RG32F)
-            this.moments[i] = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfMoments_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+            this.directHistory[i] = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid SvgfDirectHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+            this.directMoments[i] = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid SvgfDirectMoments_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+
+            this.giHistory[i] = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid SvgfGiHistory_" + i, this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+            this.giMoments[i] = HybridResourceUtil.createComputeTarget2D(
+                    "Hybrid SvgfGiMoments_" + i, this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         }
-        this.atrous = HybridResourceUtil.createComputeTarget2D("Hybrid SvgfAtrous_0", this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
+        // Full-res Direct final output needs RGB only -> B10G11R11 (4 B/px halves downstream read bandwidth).
+        this.directAtrous = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid SvgfDirectAtrous", this.width, this.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, true, true);
+        // Half-res GI scratch + final output carries variance in .a across step=1/2/4 -> RGBA16F (2.36 MiB).
+        this.giAtrous = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid SvgfGiAtrous", this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.histPing = 0;
         this.hasHistory = false;
     }
@@ -96,50 +164,72 @@ public class SvgfDenoiserManager {
     }
 
     private void createPipelines() {
-        this.tParamsDesc = new StorageBufferDescriptor(0, "SvgfParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.tDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tMotionDesc = new ImageDescriptor(3, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tDirectDesc = new ImageDescriptor(4, "sampler2D", "directIrradiance", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tGiHalfDesc = new ImageDescriptor(5, "sampler2D", "giDiffuseHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tCurrDistDesc = new ImageDescriptor(6, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tPrevDistDesc = new ImageDescriptor(7, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tPrevNormDesc = new ImageDescriptor(8, "sampler2D", "prevNormalHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tHistPrevDesc = new ImageDescriptor(9, "sampler2D", "svgfHistoryPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tMomPrevDesc = new ImageDescriptor(10, "sampler2D", "svgfMomentsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.tOutHistCurrDesc = new ImageDescriptor(11, "image2D", "outHistoryCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-        this.tOutMomCurrDesc = new ImageDescriptor(12, "image2D", "outMomentsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        buildTemporalStream(this.directTemporal, "svgf_temporal_direct", 0);
+        buildTemporalStream(this.giTemporal, "svgf_temporal_gi", 1);
 
-        this.temporalPipeline = ComputePipeline.builder("svgf_temporal")
+        for (int s = 0; s < DIRECT_ATROUS_STEPS.length; s++) {
+            this.directAtrousStages[s] = buildAtrousStage(
+                    "svgf_atrous_direct_s" + DIRECT_ATROUS_STEPS[s], DIRECT_ATROUS_STEPS[s], 0);
+        }
+        for (int s = 0; s < GI_ATROUS_STEPS.length; s++) {
+            this.giAtrousStages[s] = buildAtrousStage(
+                    "svgf_atrous_gi_s" + GI_ATROUS_STEPS[s], GI_ATROUS_STEPS[s], 1);
+        }
+    }
+
+    private static void buildTemporalStream(TemporalStream st, String name, int streamId) {
+        st.paramsDesc = new StorageBufferDescriptor(0, "SvgfParams", VK_SHADER_STAGE_COMPUTE_BIT);
+        st.depthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.normalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.motionDesc = new ImageDescriptor(3, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.signalDesc = new ImageDescriptor(4, "sampler2D", "inSignal", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.currDistDesc = new ImageDescriptor(5, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.prevDistDesc = new ImageDescriptor(6, "sampler2D", "prevDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.prevNormDesc = new ImageDescriptor(7, "sampler2D", "prevNormalHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.histPrevDesc = new ImageDescriptor(8, "sampler2D", "svgfHistoryPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.momPrevDesc = new ImageDescriptor(9, "sampler2D", "svgfMomentsPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.outHistCurrDesc = new ImageDescriptor(10, "image2D", "outHistoryCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        st.outMomCurrDesc = new ImageDescriptor(11, "image2D", "outMomentsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+
+        st.pipeline = ComputePipeline.builder(name)
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_temporal.comp")
-                .addStorageBuffer(this.tParamsDesc)
-                .addImageDescriptor(this.tDepthDesc)
-                .addImageDescriptor(this.tNormalDesc)
-                .addImageDescriptor(this.tMotionDesc)
-                .addImageDescriptor(this.tDirectDesc)
-                .addImageDescriptor(this.tGiHalfDesc)
-                .addImageDescriptor(this.tCurrDistDesc)
-                .addImageDescriptor(this.tPrevDistDesc)
-                .addImageDescriptor(this.tPrevNormDesc)
-                .addImageDescriptor(this.tHistPrevDesc)
-                .addImageDescriptor(this.tMomPrevDesc)
-                .addImageDescriptor(this.tOutHistCurrDesc)
-                .addImageDescriptor(this.tOutMomCurrDesc)
+                .setShaderDefines(Map.of("SVGF_STREAM", Integer.toString(streamId)))
+                .addStorageBuffer(st.paramsDesc)
+                .addImageDescriptor(st.depthDesc)
+                .addImageDescriptor(st.normalDesc)
+                .addImageDescriptor(st.motionDesc)
+                .addImageDescriptor(st.signalDesc)
+                .addImageDescriptor(st.currDistDesc)
+                .addImageDescriptor(st.prevDistDesc)
+                .addImageDescriptor(st.prevNormDesc)
+                .addImageDescriptor(st.histPrevDesc)
+                .addImageDescriptor(st.momPrevDesc)
+                .addImageDescriptor(st.outHistCurrDesc)
+                .addImageDescriptor(st.outMomCurrDesc)
                 .build();
+    }
 
-        this.aNormalDesc = new ImageDescriptor(0, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.aCurrDistDesc = new ImageDescriptor(1, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.aInAtrousDesc = new ImageDescriptor(2, "sampler2D", "inAtrous", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
-        this.aOutAtrousDesc = new ImageDescriptor(3, "image2D", "outAtrous", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+    private static AtrousStage buildAtrousStage(String name, int step, int streamId) {
+        AtrousStage st = new AtrousStage();
+        st.normalDesc = new ImageDescriptor(0, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.currDistDesc = new ImageDescriptor(1, "sampler2D", "currDistHistory", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.inAtrousDesc = new ImageDescriptor(2, "sampler2D", "inAtrous", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        st.outAtrousDesc = new ImageDescriptor(3, "image2D", "outAtrous", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        st.inMomentsDesc = new ImageDescriptor(4, "sampler2D", "inMoments", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
-        this.atrousPipeline = ComputePipeline.builder("svgf_atrous")
+        st.pipeline = ComputePipeline.builder(name)
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_atrous.comp")
+                .setShaderDefines(Map.of(
+                        "ATROUS_STEP", Integer.toString(step),
+                        "SVGF_STREAM", Integer.toString(streamId)))
                 .setPushConstantSize(16)
-                .addImageDescriptor(this.aNormalDesc)
-                .addImageDescriptor(this.aCurrDistDesc)
-                .addImageDescriptor(this.aInAtrousDesc)
-                .addImageDescriptor(this.aOutAtrousDesc)
+                .addImageDescriptor(st.normalDesc)
+                .addImageDescriptor(st.currDistDesc)
+                .addImageDescriptor(st.inAtrousDesc)
+                .addImageDescriptor(st.outAtrousDesc)
+                .addImageDescriptor(st.inMomentsDesc)
                 .build();
+        return st;
     }
 
     public void resize(int newWidth, int newHeight) {
@@ -149,8 +239,7 @@ public class SvgfDenoiserManager {
             return;
         }
         freeImages();
-        this.width = w;
-        this.height = h;
+        updateDimensions(w, h);
         createImages();
     }
 
@@ -185,84 +274,144 @@ public class SvgfDenoiserManager {
         }
 
         int prevPing = 1 - this.histPing;
-        VulkanImage histPrev = this.history[prevPing];
-        VulkanImage momPrev = this.moments[prevPing];
-        VulkanImage histCurr = this.history[this.histPing];
-        VulkanImage momCurr = this.moments[this.histPing];
+        VulkanImage dirHistPrev = this.directHistory[prevPing];
+        VulkanImage dirMomPrev = this.directMoments[prevPing];
+        VulkanImage dirHistCurr = this.directHistory[this.histPing];
+        VulkanImage dirMomCurr = this.directMoments[this.histPing];
+
+        VulkanImage giHistPrev = this.giHistory[prevPing];
+        VulkanImage giMomPrev = this.giMoments[prevPing];
+        VulkanImage giHistCurr = this.giHistory[this.histPing];
+        VulkanImage giMomCurr = this.giMoments[this.histPing];
 
         boolean validPrev = this.hasHistory && directLight.hasPrevFrameHistory();
         int giW = giManager.getGiWidth();
         int giH = giManager.getGiHeight();
-        int giSubOffPacked = giManager.getLastSubOffsetPacked();
+        int giSubOffPacked = giManager.getLastSubOffsetPacked() & 3;
 
         writeParams(paramsBuf, giW, giH, 0, validPrev, giSubOffPacked, invCurrMVP, cameraDelta, jitterDeltaX, jitterDeltaY);
 
-        int gx = HybridResourceUtil.divUp(this.width, 8);
-        int gy = HybridResourceUtil.divUp(this.height, 8);
+        int fullGx = HybridResourceUtil.divUp(this.width, 8);
+        int fullGy = HybridResourceUtil.divUp(this.height, 8);
+        int giGx = HybridResourceUtil.divUp(this.giWidth, 8);
+        int giGy = HybridResourceUtil.divUp(this.giHeight, 8);
 
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.SVGF_DENOISE);
-        Renderer.pushDebugSection("Hybrid_SVGF");
+        Renderer.pushDebugSection("Hybrid_SplitSVGF");
+
+        boolean lightGi = isLightGiDenoise(giManager);
 
         try (MemoryStack stack = stackPush()) {
-            // 1. Temporal accumulation & joint bilateral GI upsample
-            // Writes accumIrrad+variance into histCurr and moments+historyLen into momCurr (no duplicate outAtrousInit).
-            this.temporalReadBatch[0] = histPrev;
-            this.temporalReadBatch[1] = momPrev;
-            this.temporalWriteBatch[0] = histCurr;
-            this.temporalWriteBatch[1] = momCurr;
+            // 1. Overlapped Temporal Pass: Full-Res ReLAX Direct + Half-Res ReBLUR GI (1 batched barrier)
+            this.temporalReadBatch[0] = dirHistPrev;
+            this.temporalReadBatch[1] = dirMomPrev;
+            this.temporalReadBatch[2] = giHistPrev;
+            this.temporalReadBatch[3] = giMomPrev;
+            this.temporalWriteBatch[0] = dirHistCurr;
+            this.temporalWriteBatch[1] = dirMomCurr;
+            this.temporalWriteBatch[2] = giHistCurr;
+            this.temporalWriteBatch[3] = giMomCurr;
             VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
 
-            this.tParamsDesc.setBuffer(paramsBuf);
-            this.tDepthDesc.setImage(gbuffer.getDepth());
-            this.tNormalDesc.setImage(gbuffer.getNormalMat());
-            this.tMotionDesc.setImage(gbuffer.getMotion());
-            this.tDirectDesc.setImage(directLight.getBlockIrradiance());
-            this.tGiHalfDesc.setImage(giManager.getGiPrefilteredHalf());
-            this.tCurrDistDesc.setImage(directLight.getCurrDistHistory());
-            this.tPrevDistDesc.setImage(directLight.getPrevDistHistory());
-            this.tPrevNormDesc.setImage(gbuffer.getPrevNormalMat());
-            this.tHistPrevDesc.setImage(histPrev);
-            this.tMomPrevDesc.setImage(momPrev);
-            this.tOutHistCurrDesc.setImage(histCurr);
-            this.tOutMomCurrDesc.setImage(momCurr);
+            dispatchTemporalStream(
+                    this.directTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
+                    directLight.getBlockIrradiance(), dirHistPrev, dirMomPrev, dirHistCurr, dirMomCurr,
+                    fullGx, fullGy);
+            dispatchTemporalStream(
+                    this.giTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
+                    giManager.getGiPrefilteredHalf(), giHistPrev, giMomPrev, giHistCurr, giMomCurr,
+                    giGx, giGy);
 
-            this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+            if (lightGi) {
+                // P3-A Light 2-Pass Half-Res ReBLUR GI (step = 1, 2; skips step = 4 & its Sync2 barrier)
+                // when Half-Res ReSTIR GI feeds low-variance GI:
+                //   Step 1: dirHistCurr -> dirHistPrev, giHistCurr -> giHistPrev (preserves next-frame history)
+                //   Step 2: dirHistPrev -> directAtrous (FINAL), giHistPrev -> giAtrous (FINAL)
+                this.step1ReadBatch[0] = dirHistCurr;
+                this.step1ReadBatch[1] = dirMomCurr;
+                this.step1ReadBatch[2] = giHistCurr;
+                this.step1ReadBatch[3] = giMomCurr;
+                this.step1WriteBatch[0] = dirHistPrev;
+                this.step1WriteBatch[1] = giHistPrev;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.step1ReadBatch, this.step1WriteBatch);
 
-            // 2. 3x A-Trous edge-stopping iterations (step = 1, 2, 4) without atrous[1]:
-            //   Pass 0 (step=1): histCurr  -> atrous     (histCurr stays untouched & SHADER_READ_ONLY for next frame's histPrev)
-            //   Pass 1 (step=2): atrous    -> histPrev   (histPrev is dead after svgf_temporal)
-            //   Pass 2 (step=4): histPrev  -> atrous     (final denoised output in constant this.atrous)
-            for (int s = 0; s < ATROUS_STEPS.length; s++) {
-                VulkanImage src;
-                VulkanImage dst;
-                if (s == 0) {
-                    src = histCurr;
-                    dst = this.atrous;
-                } else if (s == 1) {
-                    src = this.atrous;
-                    dst = histPrev;
-                } else {
-                    src = histPrev;
-                    dst = this.atrous;
-                }
+                dispatchAtrousStage(
+                        this.directAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
+                        dirHistCurr, dirHistPrev, dirMomCurr,
+                        this.width, this.height, 1, 0, ATROUS_WG_X[0], ATROUS_WG_Y[0]);
+                dispatchAtrousStage(
+                        this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
+                        giHistCurr, giHistPrev, giMomCurr,
+                        this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
-                this.atrousReadBatch[0] = src;
-                this.atrousWriteBatch[0] = dst;
-                VulkanImage.batchTransitionToCompute(stack, cmd, this.atrousReadBatch, this.atrousWriteBatch);
+                this.step2ReadBatch[0] = dirHistPrev;
+                this.step2ReadBatch[1] = giHistPrev;
+                this.step2WriteBatch[0] = this.directAtrous;
+                this.step2WriteBatch[1] = this.giAtrous;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.step2ReadBatch, this.step2WriteBatch);
 
-                this.aNormalDesc.setImage(gbuffer.getNormalMat());
-                this.aCurrDistDesc.setImage(directLight.getCurrDistHistory());
-                this.aInAtrousDesc.setImage(src);
-                this.aOutAtrousDesc.setImage(dst);
+                dispatchAtrousStage(
+                        this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
+                        dirHistPrev, this.directAtrous, dirMomCurr,
+                        this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+                dispatchAtrousStage(
+                        this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
+                        giHistPrev, this.giAtrous, giMomCurr,
+                        this.giWidth, this.giHeight, 2, 1 | (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+            } else {
+                // Full 3-Pass Half-Res ReBLUR GI (step = 1, 2, 4) for RT-OFF / non-ReSTIR-GI fallback:
+                // 2. Overlapped A-Trous Step 1:
+                //    Direct: dirHistCurr -> dirHistPrev (dirHistCurr stays untouched for next frame)
+                //    GI:     giHistCurr  -> giAtrous    (giHistCurr stays untouched for next frame)
+                this.step1ReadBatch[0] = dirHistCurr;
+                this.step1ReadBatch[1] = dirMomCurr;
+                this.step1ReadBatch[2] = giHistCurr;
+                this.step1ReadBatch[3] = giMomCurr;
+                this.step1WriteBatch[0] = dirHistPrev;
+                this.step1WriteBatch[1] = this.giAtrous;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.step1ReadBatch, this.step1WriteBatch);
 
-                this.atrousPipeline.bind(cmd, frameIndex);
-                int isLastPass = (s == ATROUS_STEPS.length - 1) ? 1 : 0;
-                this.atrousPipeline.pushConstantsInt4(cmd, this.width, this.height, ATROUS_STEPS[s], isLastPass);
-                this.atrousPipeline.dispatch(cmd, gx, gy, 1);
+                dispatchAtrousStage(
+                        this.directAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
+                        dirHistCurr, dirHistPrev, dirMomCurr,
+                        this.width, this.height, 1, 0, ATROUS_WG_X[0], ATROUS_WG_Y[0]);
+                dispatchAtrousStage(
+                        this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
+                        giHistCurr, this.giAtrous, giMomCurr,
+                        this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
+
+                // 3. Overlapped A-Trous Step 2:
+                //    Direct (FINAL, B10G11R11): dirHistPrev -> directAtrous
+                //    GI:                        giAtrous    -> giHistPrev
+                this.step2ReadBatch[0] = dirHistPrev;
+                this.step2ReadBatch[1] = this.giAtrous;
+                this.step2WriteBatch[0] = this.directAtrous;
+                this.step2WriteBatch[1] = giHistPrev;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.step2ReadBatch, this.step2WriteBatch);
+
+                dispatchAtrousStage(
+                        this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
+                        dirHistPrev, this.directAtrous, dirMomCurr,
+                        this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+                dispatchAtrousStage(
+                        this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
+                        this.giAtrous, giHistPrev, giMomCurr,
+                        this.giWidth, this.giHeight, 2, (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+
+                // 4. Half-Res GI A-Trous Step 4 (FINAL, packed 4,608 B/WG SMEM): giHistPrev -> giAtrous
+                this.step4ReadBatch[0] = giHistPrev;
+                this.step4WriteBatch[0] = this.giAtrous;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.step4ReadBatch, this.step4WriteBatch);
+
+                dispatchAtrousStage(
+                        this.giAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
+                        giHistPrev, this.giAtrous, giMomCurr,
+                        this.giWidth, this.giHeight, 4, 1 | (giSubOffPacked << 1), ATROUS_WG_X[2], ATROUS_WG_Y[2]);
             }
 
-            // Final denoised output always lives in this.atrous (zero descriptor churn downstream).
-            this.finalReadBatch[0] = this.atrous;
+            // 5. Final transition for both constant downstream outputs (compute + fragment read, 0 descriptor churn).
+            this.finalReadBatch[0] = this.directAtrous;
+            this.finalReadBatch[1] = this.giAtrous;
             VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.finalReadBatch);
         }
 
@@ -272,6 +421,62 @@ public class SvgfDenoiserManager {
         this.histPing = prevPing;
         this.hasHistory = true;
         this.frameCounter++;
+    }
+
+    private static void dispatchTemporalStream(
+            TemporalStream st,
+            VkCommandBuffer cmd,
+            int frameIndex,
+            StorageBuffer paramsBuf,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            VulkanImage signalImg,
+            VulkanImage histPrev,
+            VulkanImage momPrev,
+            VulkanImage histCurr,
+            VulkanImage momCurr,
+            int gx,
+            int gy
+    ) {
+        st.paramsDesc.setBuffer(paramsBuf);
+        st.depthDesc.setImage(gbuffer.getDepth());
+        st.normalDesc.setImage(gbuffer.getNormalMat());
+        st.motionDesc.setImage(gbuffer.getMotion());
+        st.signalDesc.setImage(signalImg);
+        st.currDistDesc.setImage(directLight.getCurrDistHistory());
+        st.prevDistDesc.setImage(directLight.getPrevDistHistory());
+        st.prevNormDesc.setImage(gbuffer.getPrevNormalMat());
+        st.histPrevDesc.setImage(histPrev);
+        st.momPrevDesc.setImage(momPrev);
+        st.outHistCurrDesc.setImage(histCurr);
+        st.outMomCurrDesc.setImage(momCurr);
+        st.pipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+    }
+
+    private static void dispatchAtrousStage(
+            AtrousStage st,
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            DirectLightManager directLight,
+            VulkanImage src,
+            VulkanImage dst,
+            VulkanImage momentsImg,
+            int passW,
+            int passH,
+            int step,
+            int flagsW,
+            int wgX,
+            int wgY
+    ) {
+        st.normalDesc.setImage(gbuffer.getNormalMat());
+        st.currDistDesc.setImage(directLight.getCurrDistHistory());
+        st.inAtrousDesc.setImage(src);
+        st.outAtrousDesc.setImage(dst);
+        st.inMomentsDesc.setImage(momentsImg);
+        st.pipeline.bind(cmd, frameIndex);
+        st.pipeline.pushConstantsInt4(cmd, passW, passH, step, flagsW);
+        st.pipeline.dispatch(cmd, HybridResourceUtil.divUp(passW, wgX), HybridResourceUtil.divUp(passH, wgY), 1);
     }
 
     private void writeParams(
@@ -299,10 +504,13 @@ public class SvgfDenoiserManager {
 
     private void freeImages() {
         for (int i = 0; i < 2; i++) {
-            this.history[i] = HybridResourceUtil.freeImage(this.history[i]);
-            this.moments[i] = HybridResourceUtil.freeImage(this.moments[i]);
+            this.directHistory[i] = HybridResourceUtil.freeImage(this.directHistory[i]);
+            this.directMoments[i] = HybridResourceUtil.freeImage(this.directMoments[i]);
+            this.giHistory[i] = HybridResourceUtil.freeImage(this.giHistory[i]);
+            this.giMoments[i] = HybridResourceUtil.freeImage(this.giMoments[i]);
         }
-        this.atrous = HybridResourceUtil.freeImage(this.atrous);
+        this.directAtrous = HybridResourceUtil.freeImage(this.directAtrous);
+        this.giAtrous = HybridResourceUtil.freeImage(this.giAtrous);
     }
 
     private void freeParamsBuffers() {
@@ -313,13 +521,48 @@ public class SvgfDenoiserManager {
     }
 
     public void cleanUp() {
-        this.temporalPipeline = HybridResourceUtil.cleanUpPipeline(this.temporalPipeline);
-        this.atrousPipeline = HybridResourceUtil.cleanUpPipeline(this.atrousPipeline);
+        this.directTemporal.pipeline = HybridResourceUtil.cleanUpPipeline(this.directTemporal.pipeline);
+        this.giTemporal.pipeline = HybridResourceUtil.cleanUpPipeline(this.giTemporal.pipeline);
+        for (int s = 0; s < this.directAtrousStages.length; s++) {
+            if (this.directAtrousStages[s] != null) {
+                this.directAtrousStages[s].pipeline = HybridResourceUtil.cleanUpPipeline(this.directAtrousStages[s].pipeline);
+                this.directAtrousStages[s] = null;
+            }
+        }
+        for (int s = 0; s < this.giAtrousStages.length; s++) {
+            if (this.giAtrousStages[s] != null) {
+                this.giAtrousStages[s].pipeline = HybridResourceUtil.cleanUpPipeline(this.giAtrousStages[s].pipeline);
+                this.giAtrousStages[s] = null;
+            }
+        }
         freeParamsBuffers();
         freeImages();
     }
 
+    /** Full-res denoised ReLAX direct block-light irradiance ({@code B10G11R11}). */
+    public VulkanImage getDenoisedDirect() {
+        return this.directAtrous;
+    }
+
+    /** Half-res denoised ReBLUR diffuse GI ({@code RGBA16F}). */
+    public VulkanImage getDenoisedGiHalf() {
+        return this.giAtrous;
+    }
+
+    /**
+     * Previous frame's half-res GI ReBLUR moments ({@code vec4(mainM1, fastM1, sigma, histLen)})
+     * already in {@code SHADER_READ_ONLY_OPTIMAL} for {@code diffuse_gi_dda.comp} adaptive SPP.
+     */
+    public VulkanImage getPrevGiMoments() {
+        if (!this.hasHistory) {
+            return SharedDummyResources.getBlack2D();
+        }
+        VulkanImage prev = this.giMoments[1 - this.histPing];
+        return prev != null ? prev : SharedDummyResources.getBlack2D();
+    }
+
+    /** Compatibility alias returning full-res denoised direct irradiance. */
     public VulkanImage getDenoisedIrradiance() {
-        return this.atrous;
+        return this.directAtrous;
     }
 }

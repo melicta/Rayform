@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid.rt;
 
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
@@ -28,6 +29,7 @@ public final class SectionVertexMetaBuffer {
     public static final int MAX_SLOTS = SectionBlasPool.MAX_ENTRIES;
     public static final int SLOT_BYTES = 32;
     public static final int BUFFER_BYTES = MAX_SLOTS * SLOT_BYTES;
+    public static final int FLAG_FAR_2X2X2 = 0x8;
     private static final int DIRTY_WORD_COUNT = MAX_SLOTS / 64;
     private static final int MAX_COPY_REGIONS = 16;
     private static final int COPY_MERGE_GAP_SLOTS = 64;
@@ -38,8 +40,12 @@ public final class SectionVertexMetaBuffer {
     private final int[] secX = new int[MAX_SLOTS];
     private final int[] secY = new int[MAX_SLOTS];
     private final int[] secZ = new int[MAX_SLOTS];
+    private final int[] extraW = new int[MAX_SLOTS];
     private final int[] slotAreaIndex = new int[MAX_SLOTS];
     private final int[] slotLayer = new int[MAX_SLOTS];
+    private final Int2IntOpenHashMap areaSlotHead = new Int2IntOpenHashMap(256);
+    private final int[] slotAreaPrev = new int[MAX_SLOTS];
+    private final int[] slotAreaNext = new int[MAX_SLOTS];
     private final int[] runStartSlots = new int[MAX_COPY_REGIONS];
     private final int[] runEndSlots = new int[MAX_COPY_REGIONS];
 
@@ -50,8 +56,11 @@ public final class SectionVertexMetaBuffer {
     private boolean[] hasDirtySlots;
 
     public SectionVertexMetaBuffer() {
+        this.areaSlotHead.defaultReturnValue(-1);
         Arrays.fill(this.slotAreaIndex, -1);
         Arrays.fill(this.slotLayer, -1);
+        Arrays.fill(this.slotAreaPrev, -1);
+        Arrays.fill(this.slotAreaNext, -1);
     }
 
     public void init(int framesNum) {
@@ -106,6 +115,21 @@ public final class SectionVertexMetaBuffer {
             int secY,
             int secZ
     ) {
+        updateSlotWithAreaAndExtra(slot, areaIndex, layer, vertAddr, firstVert, flags, secX, secY, secZ, 0);
+    }
+
+    public void updateSlotWithAreaAndExtra(
+            int slot,
+            int areaIndex,
+            int layer,
+            long vertAddr,
+            int firstVert,
+            int flags,
+            int secX,
+            int secY,
+            int secZ,
+            int extraW
+    ) {
         if (slot < 0 || slot >= MAX_SLOTS) {
             return;
         }
@@ -115,8 +139,31 @@ public final class SectionVertexMetaBuffer {
         this.secX[slot] = secX;
         this.secY[slot] = secY;
         this.secZ[slot] = secZ;
-        this.slotAreaIndex[slot] = areaIndex;
+        this.extraW[slot] = extraW;
+        setSlotArea(slot, areaIndex);
         this.slotLayer[slot] = layer;
+        markDirtyAllFrames(slot);
+    }
+
+    /**
+     * Stores overflow sub-section vertex offsets ({@code firstVert[5..7]}) for a 2x2x2 far BLAS
+     * with 6..8 populated sub-sections. Leaves {@code slotAreaIndex = -1, slotLayer = -1} so
+     * {@link #updateAreaBufferAddress} never overwrites the packed integer offsets.
+     */
+    public void updateFarOverflowSlot(int slot, int firstVert5, int firstVert6, int firstVert7) {
+        if (slot < 0 || slot >= MAX_SLOTS) {
+            return;
+        }
+        long packed56 = (firstVert5 & 0xFFFFFFFFL) | ((firstVert6 & 0xFFFFFFFFL) << 32);
+        this.vertAddr[slot] = packed56;
+        this.firstVert[slot] = firstVert7;
+        this.flags[slot] = 0;
+        this.secX[slot] = 0;
+        this.secY[slot] = 0;
+        this.secZ[slot] = 0;
+        this.extraW[slot] = 0;
+        setSlotArea(slot, -1);
+        this.slotLayer[slot] = -1;
         markDirtyAllFrames(slot);
     }
 
@@ -124,8 +171,8 @@ public final class SectionVertexMetaBuffer {
         if (areaIndex < 0) {
             return;
         }
-        for (int slot = 0; slot < MAX_SLOTS; slot++) {
-            if (this.slotAreaIndex[slot] == areaIndex && this.slotLayer[slot] == layer) {
+        for (int slot = this.areaSlotHead.get(areaIndex); slot >= 0; slot = this.slotAreaNext[slot]) {
+            if (this.slotLayer[slot] == layer) {
                 this.vertAddr[slot] = newVertAddr;
                 markDirtyAllFrames(slot);
             }
@@ -151,7 +198,8 @@ public final class SectionVertexMetaBuffer {
         this.secX[slot] = 0;
         this.secY[slot] = 0;
         this.secZ[slot] = 0;
-        this.slotAreaIndex[slot] = -1;
+        this.extraW[slot] = 0;
+        setSlotArea(slot, -1);
         this.slotLayer[slot] = -1;
         markDirtyAllFrames(slot);
     }
@@ -163,8 +211,12 @@ public final class SectionVertexMetaBuffer {
         Arrays.fill(this.secX, 0);
         Arrays.fill(this.secY, 0);
         Arrays.fill(this.secZ, 0);
+        Arrays.fill(this.extraW, 0);
         Arrays.fill(this.slotAreaIndex, -1);
         Arrays.fill(this.slotLayer, -1);
+        this.areaSlotHead.clear();
+        Arrays.fill(this.slotAreaPrev, -1);
+        Arrays.fill(this.slotAreaNext, -1);
         if (this.needsFullSync != null) {
             Arrays.fill(this.needsFullSync, true);
         }
@@ -335,6 +387,41 @@ public final class SectionVertexMetaBuffer {
         this.hasDirtySlots = null;
     }
 
+    private void setSlotArea(int slot, int newAreaIndex) {
+        int oldArea = this.slotAreaIndex[slot];
+        if (oldArea == newAreaIndex) {
+            return;
+        }
+        if (oldArea >= 0) {
+            int prev = this.slotAreaPrev[slot];
+            int next = this.slotAreaNext[slot];
+            if (prev >= 0) {
+                this.slotAreaNext[prev] = next;
+            } else if (this.areaSlotHead.get(oldArea) == slot) {
+                if (next >= 0) {
+                    this.areaSlotHead.put(oldArea, next);
+                } else {
+                    this.areaSlotHead.remove(oldArea);
+                }
+            }
+            if (next >= 0) {
+                this.slotAreaPrev[next] = prev;
+            }
+            this.slotAreaPrev[slot] = -1;
+            this.slotAreaNext[slot] = -1;
+        }
+        this.slotAreaIndex[slot] = newAreaIndex;
+        if (newAreaIndex >= 0) {
+            int head = this.areaSlotHead.get(newAreaIndex);
+            this.slotAreaPrev[slot] = -1;
+            this.slotAreaNext[slot] = head;
+            if (head >= 0) {
+                this.slotAreaPrev[head] = slot;
+            }
+            this.areaSlotHead.put(newAreaIndex, slot);
+        }
+    }
+
     private void markDirtyAllFrames(int slot) {
         if (this.dirtyWords == null) {
             return;
@@ -357,6 +444,6 @@ public final class SectionVertexMetaBuffer {
         MemoryUtil.memPutInt(ptr + 16L, this.secX[slot]);
         MemoryUtil.memPutInt(ptr + 20L, this.secY[slot]);
         MemoryUtil.memPutInt(ptr + 24L, this.secZ[slot]);
-        MemoryUtil.memPutInt(ptr + 28L, 0);
+        MemoryUtil.memPutInt(ptr + 28L, this.extraW[slot]);
     }
 }

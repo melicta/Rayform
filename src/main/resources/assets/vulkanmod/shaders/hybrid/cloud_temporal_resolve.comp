@@ -319,10 +319,16 @@ void main() {
     ivec2 activeOffset = (checkerDim == 4)
             ? bayer4x4Offset(frameIdx)
             : ((checkerDim == 2) ? bayer2x2Offset(frameIdx) : ivec2(0));
-    bool isCurrSample = (checkerDim <= 1) || ((tPx % checkerDim) == activeOffset);
+    ivec2 checkerMod = (checkerDim != 3)
+            ? (tPx & (checkerDim - 1))
+            : ivec2(uvec2(tPx) % uint(checkerDim));
+    bool isCurrSample = (checkerDim <= 1) || (checkerMod == activeOffset);
 
-    ivec2 centerRaw = clamp(tPx / checkerDim, ivec2(0), rawMax);
-    ivec2 centerAuxCoord = clamp(tPx / checkerDim, ivec2(0), auxMax);
+    ivec2 rawCoord = (checkerDim != 3)
+            ? (tPx >> checkerShift)
+            : ivec2(uvec2(tPx) / uint(checkerDim));
+    ivec2 centerRaw = clamp(rawCoord, ivec2(0), rawMax);
+    ivec2 centerAuxCoord = clamp(rawCoord, ivec2(0), auxMax);
     ivec2 localCenter = centerRaw - baseRaw;
     vec4 centerRawVal;
     vec2 centerAuxVal;

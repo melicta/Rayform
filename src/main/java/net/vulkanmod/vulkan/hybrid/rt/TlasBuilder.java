@@ -18,6 +18,7 @@ import java.util.Arrays;
 
 import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 import static org.lwjgl.vulkan.KHRRayTracingPositionFetch.VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
@@ -30,22 +31,29 @@ public final class TlasBuilder {
 
     public static final int INITIAL_INSTANCE_CAPACITY = 8192;
     public static final int MAX_ENTITY_PROXIES = 512;
-    // PREFER_FAST_TRACE refits degrade BVH quality faster under entity motion; force a full rebuild every 16 refits.
-    private static final int MAX_UPDATE_STREAK = 16;
+    // P2-C: Raise update streak to 64 so MODE_UPDATE_KHR refits handle dynamic entity motion smoothly
+    // without frequent full TLAS rebuilds.
+    private static final int MAX_UPDATE_STREAK = 64;
+    private static final float ENTITY_TRANSFORM_QUANT_SCALE = 64.0f;
+    private static final int TERRAIN_DIRTY_WORDS = SectionBlasPool.MAX_ENTRIES / 64;
+    private static final int MAX_INSTANCE_COPY_REGIONS = 16;
+    private static final int INSTANCE_COPY_MERGE_GAP = 32;
     public static final float ANCHOR_SNAP_BLOCKS = 64.0f;
     public static final float ANCHOR_RECENTER_DIST = 128.0f;
 
     public static final int TERRAIN_SLOT_MASK = 0x3FFF;
     public static final int TERRAIN_LAYER_SHIFT = 14;
     public static final int RT_ENTITY_GLASS_BIT = 0x00200000;
+    /** Dedicated TLAS instance mask for {@link SectionBlasPool#LAYER_WATER} (never overlaps {@code MASK_COLORED_GLASS}). */
+    public static final int MASK_WATER = 0x10;
 
     private static final int TLAS_BUILD_FLAGS =
             VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR
                     | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
 
     private static final int INSTANCE_SIZE = VkAccelerationStructureInstanceKHR.SIZEOF;
-    // 6 chunks (96m = 80m + 16m chunk padding) deterministic distance gate for RT_FLAG_HAS_COLORED_GLASS
-    private static final int COLORED_GLASS_NEARBY_CHUNKS = 6;
+    // 7 chunks (112m = 96m + 1-chunk hysteresis padding) deterministic distance gate for RT_FLAG_HAS_COLORED_GLASS
+    private static final int COLORED_GLASS_NEARBY_CHUNKS = 7;
     private static final int COLORED_GLASS_NEARBY_CHUNKS_SQ =
             COLORED_GLASS_NEARBY_CHUNKS * COLORED_GLASS_NEARBY_CHUNKS;
 
@@ -55,6 +63,10 @@ public final class TlasBuilder {
     private static final int INPUT_USAGE =
             VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    private static final int GPU_INSTANCE_USAGE =
+            INPUT_USAGE | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    private static final int STAGING_INSTANCE_USAGE =
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     private static final int SCRATCH_USAGE =
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
@@ -84,18 +96,58 @@ public final class TlasBuilder {
     private long[] tlasDevAddrs;
     private Buffer[] tlasBuffers;
     private Buffer[] instanceBuffers;
+    private Buffer[] instanceStagingBuffers;
     private int[] instanceCapacities;
     private long[] tlasGeneration;
     private long[] builtSlotGen;
     private boolean[] slotHasNearbyColoredGlass;
     private boolean[] slotHasOpaqueEntities;
     private int[] slotInstanceCount;
+    private boolean[] slotTerrainUploaded;
     private long[] builtTerrainSig;
+    private long[] builtTerrainLayoutSig;
     private int[] builtTerrainCount;
     private boolean[] builtTerrainHasGlass;
+    private float[] builtTerrainGlassMinX;
+    private float[] builtTerrainGlassMinY;
+    private float[] builtTerrainGlassMinZ;
+    private float[] builtTerrainGlassMaxX;
+    private float[] builtTerrainGlassMaxY;
+    private float[] builtTerrainGlassMaxZ;
+    private float[] slotGlassCenterX;
+    private float[] slotGlassCenterY;
+    private float[] slotGlassCenterZ;
+    private float[] slotGlassRadius;
     private int[] builtInstanceCount;
     private boolean[] builtValid;
     private int[] slotUpdateStreak;
+
+    // P2-C: Canonical terrain slot table + per-frame dirty bitsets for incremental TLAS uploads
+    private final int[] entryToTlasSlot = new int[SectionBlasPool.MAX_ENTRIES];
+    private final int[] tlasSlotToEntry = new int[SectionBlasPool.MAX_ENTRIES];
+    private int canonicalTerrainCount = 0;
+    private boolean canonicalValid = false;
+    private long terrainLayoutGen = 1L;
+    private long canonicalAnchorBitsX = 0L;
+    private long canonicalAnchorBitsY = 0L;
+    private long canonicalAnchorBitsZ = 0L;
+    private int canonicalRefSecX = 0;
+    private int canonicalRefSecY = 0;
+    private int canonicalRefSecZ = 0;
+    private int canonicalRadius = -1;
+    private long lastCanonicalMutSeq = Long.MIN_VALUE;
+    private boolean canonicalTerrainHasGlass = false;
+    private float canonicalGlassMinX = Float.POSITIVE_INFINITY;
+    private float canonicalGlassMinY = Float.POSITIVE_INFINITY;
+    private float canonicalGlassMinZ = Float.POSITIVE_INFINITY;
+    private float canonicalGlassMaxX = Float.NEGATIVE_INFINITY;
+    private float canonicalGlassMaxY = Float.NEGATIVE_INFINITY;
+    private float canonicalGlassMaxZ = Float.NEGATIVE_INFINITY;
+    private long[][] dirtyTerrainSlotWords;
+    private boolean[] needsFullTerrainUpload;
+    private boolean[] hasDirtyTerrainSlots;
+    private final int[] copyRunStart = new int[MAX_INSTANCE_COPY_REGIONS + 1];
+    private final int[] copyRunEnd = new int[MAX_INSTANCE_COPY_REGIONS + 1];
 
     private Buffer[] scratchBuffers;
     private long[] scratchSizes;
@@ -112,6 +164,10 @@ public final class TlasBuilder {
     private double anchorY = 0.0;
     private double anchorZ = 0.0;
     private boolean anchorInitialized = false;
+    private int snappedSecX = 0;
+    private int snappedSecY = 0;
+    private int snappedSecZ = 0;
+    private boolean snappedSecInitialized = false;
     private float camOffsetX = 0.0f;
     private float camOffsetY = 0.0f;
     private float camOffsetZ = 0.0f;
@@ -120,6 +176,16 @@ public final class TlasBuilder {
     private long lastSceneSig = Long.MIN_VALUE;
     private boolean hasNearbyColoredGlass = false;
     private boolean hasOpaqueEntities = false;
+    private float coloredGlassCenterX = 0.0f;
+    private float coloredGlassCenterY = 0.0f;
+    private float coloredGlassCenterZ = 0.0f;
+    private float coloredGlassRadius = -1.0f;
+
+    // Zero-alloc latest-frame snapshot for GI/Specular colored-glass sphere culling (<0 = unbounded fallback)
+    private static volatile float lastGlassCenterX = 0.0f;
+    private static volatile float lastGlassCenterY = 0.0f;
+    private static volatile float lastGlassCenterZ = 0.0f;
+    private static volatile float lastGlassRadius = -1.0f;
 
     public void init(int framesNum) {
         cleanUp();
@@ -131,6 +197,7 @@ public final class TlasBuilder {
         this.tlasDevAddrs = new long[framesNum];
         this.tlasBuffers = new Buffer[framesNum];
         this.instanceBuffers = new Buffer[framesNum];
+        this.instanceStagingBuffers = new Buffer[framesNum];
         this.instanceCapacities = new int[framesNum];
         this.tlasGeneration = new long[framesNum];
         this.builtSlotGen = new long[framesNum];
@@ -138,18 +205,44 @@ public final class TlasBuilder {
         this.slotHasNearbyColoredGlass = new boolean[framesNum];
         this.slotHasOpaqueEntities = new boolean[framesNum];
         this.slotInstanceCount = new int[framesNum];
+        this.slotTerrainUploaded = new boolean[framesNum];
         this.builtTerrainSig = new long[framesNum];
         Arrays.fill(this.builtTerrainSig, Long.MIN_VALUE);
+        this.builtTerrainLayoutSig = new long[framesNum];
+        Arrays.fill(this.builtTerrainLayoutSig, Long.MIN_VALUE);
         this.builtTerrainCount = new int[framesNum];
         this.builtTerrainHasGlass = new boolean[framesNum];
+        this.builtTerrainGlassMinX = new float[framesNum];
+        this.builtTerrainGlassMinY = new float[framesNum];
+        this.builtTerrainGlassMinZ = new float[framesNum];
+        this.builtTerrainGlassMaxX = new float[framesNum];
+        this.builtTerrainGlassMaxY = new float[framesNum];
+        this.builtTerrainGlassMaxZ = new float[framesNum];
+        this.slotGlassCenterX = new float[framesNum];
+        this.slotGlassCenterY = new float[framesNum];
+        this.slotGlassCenterZ = new float[framesNum];
+        this.slotGlassRadius = new float[framesNum];
+        Arrays.fill(this.slotGlassRadius, -1.0f);
         this.builtInstanceCount = new int[framesNum];
         this.builtValid = new boolean[framesNum];
         this.slotUpdateStreak = new int[framesNum];
+        this.dirtyTerrainSlotWords = new long[framesNum][TERRAIN_DIRTY_WORDS];
+        this.needsFullTerrainUpload = new boolean[framesNum];
+        Arrays.fill(this.needsFullTerrainUpload, true);
+        this.hasDirtyTerrainSlots = new boolean[framesNum];
+        Arrays.fill(this.hasDirtyTerrainSlots, true);
+        Arrays.fill(this.entryToTlasSlot, -1);
+        this.canonicalTerrainCount = 0;
+        this.canonicalValid = false;
+        this.lastCanonicalMutSeq = Long.MIN_VALUE;
+        this.canonicalTerrainHasGlass = false;
         this.scratchBuffers = new Buffer[framesNum];
         this.scratchSizes = new long[framesNum];
         this.lastSceneSig = Long.MIN_VALUE;
         this.hasNearbyColoredGlass = false;
         this.hasOpaqueEntities = false;
+        this.snappedSecInitialized = false;
+        setColoredGlassSphere(0.0f, 0.0f, 0.0f, -1.0f);
 
         for (int i = 0; i < framesNum; i++) {
             this.scratchSizes[i] = 4L * 1024L * 1024L;
@@ -161,11 +254,19 @@ public final class TlasBuilder {
                     false
             );
             this.instanceCapacities[i] = INITIAL_INSTANCE_CAPACITY;
+            long instBytes = (long) INITIAL_INSTANCE_CAPACITY * INSTANCE_SIZE;
+            this.instanceStagingBuffers[i] = RtBufferUtil.createRtBuffer(
+                    "Hybrid RtInstancesStaging_" + i,
+                    instBytes,
+                    STAGING_INSTANCE_USAGE,
+                    MemoryTypes.HOST_MEM,
+                    false
+            );
             this.instanceBuffers[i] = RtBufferUtil.createRtBuffer(
                     "Hybrid RtInstances_" + i,
-                    (long) INITIAL_INSTANCE_CAPACITY * INSTANCE_SIZE,
-                    INPUT_USAGE,
-                    MemoryTypes.HOST_MEM,
+                    instBytes,
+                    GPU_INSTANCE_USAGE,
+                    MemoryTypes.GPU_MEM,
                     false
             );
             allocateTlasForFrame(i, INITIAL_INSTANCE_CAPACITY);
@@ -180,23 +281,34 @@ public final class TlasBuilder {
 
     public void resetAnchor() {
         this.anchorInitialized = false;
+        this.snappedSecInitialized = false;
         this.camOffsetX = 0.0f;
         this.camOffsetY = 0.0f;
         this.camOffsetZ = 0.0f;
         this.lastSceneSig = Long.MIN_VALUE;
         this.hasNearbyColoredGlass = false;
         this.hasOpaqueEntities = false;
+        setColoredGlassSphere(0.0f, 0.0f, 0.0f, -1.0f);
         if (this.builtSlotGen != null) {
             Arrays.fill(this.builtSlotGen, Long.MIN_VALUE);
         }
+        if (this.slotTerrainUploaded != null) {
+            Arrays.fill(this.slotTerrainUploaded, false);
+        }
         if (this.builtTerrainSig != null) {
             Arrays.fill(this.builtTerrainSig, Long.MIN_VALUE);
+        }
+        if (this.builtTerrainLayoutSig != null) {
+            Arrays.fill(this.builtTerrainLayoutSig, Long.MIN_VALUE);
         }
         if (this.builtTerrainCount != null) {
             Arrays.fill(this.builtTerrainCount, 0);
         }
         if (this.builtTerrainHasGlass != null) {
             Arrays.fill(this.builtTerrainHasGlass, false);
+        }
+        if (this.slotGlassRadius != null) {
+            Arrays.fill(this.slotGlassRadius, -1.0f);
         }
         if (this.builtInstanceCount != null) {
             Arrays.fill(this.builtInstanceCount, 0);
@@ -206,6 +318,22 @@ public final class TlasBuilder {
         }
         if (this.slotUpdateStreak != null) {
             Arrays.fill(this.slotUpdateStreak, 0);
+        }
+        Arrays.fill(this.entryToTlasSlot, -1);
+        this.canonicalTerrainCount = 0;
+        this.canonicalValid = false;
+        this.lastCanonicalMutSeq = Long.MIN_VALUE;
+        this.canonicalTerrainHasGlass = false;
+        if (this.needsFullTerrainUpload != null) {
+            Arrays.fill(this.needsFullTerrainUpload, true);
+        }
+        if (this.hasDirtyTerrainSlots != null) {
+            Arrays.fill(this.hasDirtyTerrainSlots, true);
+        }
+        if (this.dirtyTerrainSlotWords != null) {
+            for (long[] words : this.dirtyTerrainSlotWords) {
+                Arrays.fill(words, 0L);
+            }
         }
     }
 
@@ -239,13 +367,25 @@ public final class TlasBuilder {
                 }
             }
 
-            // Snap culling & nearby colored-glass checks to chunk coordinates (the RT_RADIUS_CHUNKS + 1
-            // margin already pads by a full chunk) so static/intra-chunk frames skip redundant TLAS builds.
+            // 1-chunk hysteresis on TLAS terrain signature (#10 F7): only snap to new chunk coords when
+            // camera moves >1 chunk from snappedSec, preventing full TLAS rebuilds when straddling a chunk border.
             int camSecX = Math.floorDiv((int) Math.floor(camX), 16);
             int camSecY = Math.floorDiv((int) Math.floor(camY), 16);
             int camSecZ = Math.floorDiv((int) Math.floor(camZ), 16);
-            int rtRadius = HybridConfig.RT_RADIUS_CHUNKS;
-            int radiusChunks = rtRadius + 1;
+            if (!this.snappedSecInitialized
+                    || Math.abs(camSecX - this.snappedSecX) > 1
+                    || Math.abs(camSecY - this.snappedSecY) > 1
+                    || Math.abs(camSecZ - this.snappedSecZ) > 1) {
+                this.snappedSecX = camSecX;
+                this.snappedSecY = camSecY;
+                this.snappedSecZ = camSecZ;
+                this.snappedSecInitialized = true;
+            }
+            int refSecX = this.snappedSecX;
+            int refSecY = this.snappedSecY;
+            int refSecZ = this.snappedSecZ;
+            int rtRadius = (blasPool != null) ? blasPool.getEffectiveRtRadius() : HybridConfig.RT_RADIUS_CHUNKS;
+            int radiusChunks = rtRadius + 2;
             int radiusChunksSq = radiusChunks * radiusChunks;
 
             int rawProxyCount = (proxyCollector != null) ? proxyCollector.getObbCount() : 0;
@@ -256,7 +396,7 @@ public final class TlasBuilder {
                     ? Math.min(MAX_ENTITY_PROXIES, (maxProxies + 31) & ~31)
                     : 0;
             long blasGen = (blasPool != null) ? blasPool.getChangeGeneration() : 0L;
-            long terrainSig = computeTerrainSignature(blasGen, camSecX, camSecY, camSecZ, rtRadius);
+            long terrainSig = computeTerrainSignature(blasGen, refSecX, refSecY, refSecZ, rtRadius);
             long sceneSig = computeSceneSignature(terrainSig, maxProxies, proxyCollector);
 
             if (sceneSig == this.lastSceneSig
@@ -266,103 +406,111 @@ public final class TlasBuilder {
                 this.hasNearbyColoredGlass = this.slotHasNearbyColoredGlass[frameIndex];
                 this.hasOpaqueEntities = this.slotHasOpaqueEntities[frameIndex];
                 this.lastInstanceCount = this.slotInstanceCount[frameIndex];
+                setColoredGlassSphere(
+                        this.slotGlassCenterX[frameIndex],
+                        this.slotGlassCenterY[frameIndex],
+                        this.slotGlassCenterZ[frameIndex],
+                        this.slotGlassRadius[frameIndex]
+                );
                 return builtAny;
             }
 
-            boolean reuseTerrain = this.builtTerrainSig != null
-                    && this.builtTerrainSig[frameIndex] == terrainSig
-                    && this.builtValid != null
-                    && this.builtValid[frameIndex]
-                    && this.builtTerrainCount != null
-                    && this.builtTerrainCount[frameIndex] <= this.instanceCapacities[frameIndex];
-
-            // Grow instance buffer if needed.
-            int maxTerrain = blasPool != null ? blasPool.getActiveEntryCount() : 0;
-            int terrainNeeded = reuseTerrain ? this.builtTerrainCount[frameIndex] : maxTerrain;
-            int maxNeeded = Math.min(
-                    terrainNeeded + paddedProxyCount,
-                    (int) Math.min(Integer.MAX_VALUE, DeviceManager.rtCapabilities.maxInstanceCount())
-            );
-            if (maxNeeded > this.instanceCapacities[frameIndex]) {
-                growInstanceBuffer(frameIndex, maxNeeded);
-                reuseTerrain = false;
+            // P2-C: Keep canonical terrain slot table synced via O(changed_slots) mutation log
+            // (falling back to full scan only on anchor/window/radius changes or log overflow).
+            if (blasPool != null) {
+                syncCanonicalTerrain(blasPool, refSecX, refSecY, refSecZ, rtRadius, radiusChunksSq);
+            } else {
+                this.canonicalTerrainCount = 0;
+                this.canonicalTerrainHasGlass = false;
             }
 
-            long dstBase = this.instanceBuffers[frameIndex].getDataPtr();
-            int instanceCount = 0;
-            int terrainCount = 0;
+            int maxCapLimit = (int) Math.min(Integer.MAX_VALUE, DeviceManager.rtCapabilities.maxInstanceCount());
+            int terrainNeeded = this.canonicalTerrainCount;
+            int maxNeeded = Math.min(terrainNeeded + paddedProxyCount, maxCapLimit);
+            if (maxNeeded > this.instanceCapacities[frameIndex]) {
+                growInstanceBuffer(frameIndex, maxNeeded);
+            }
+
+            long dstBase = this.instanceStagingBuffers[frameIndex].getDataPtr();
             int cap = this.instanceCapacities[frameIndex];
-            boolean nearbyColoredGlass = false;
-            boolean terrainHasGlass = false;
+            int terrainCount = Math.min(this.canonicalTerrainCount, cap);
+            int instanceCount = terrainCount;
+            boolean terrainHasGlass = this.canonicalTerrainHasGlass;
+            boolean nearbyColoredGlass = terrainHasGlass;
             boolean opaqueEntities = false;
+            float tGlassMinX = terrainHasGlass ? this.canonicalGlassMinX : Float.POSITIVE_INFINITY;
+            float tGlassMinY = terrainHasGlass ? this.canonicalGlassMinY : Float.POSITIVE_INFINITY;
+            float tGlassMinZ = terrainHasGlass ? this.canonicalGlassMinZ : Float.POSITIVE_INFINITY;
+            float tGlassMaxX = terrainHasGlass ? this.canonicalGlassMaxX : Float.NEGATIVE_INFINITY;
+            float tGlassMaxY = terrainHasGlass ? this.canonicalGlassMaxY : Float.NEGATIVE_INFINITY;
+            float tGlassMaxZ = terrainHasGlass ? this.canonicalGlassMaxZ : Float.NEGATIVE_INFINITY;
+            float gMinX = tGlassMinX, gMinY = tGlassMinY, gMinZ = tGlassMinZ;
+            float gMaxX = tGlassMaxX, gMaxY = tGlassMaxY, gMaxZ = tGlassMaxZ;
+
+            boolean doFullTerrainUpload = this.needsFullTerrainUpload[frameIndex] || !this.slotTerrainUploaded[frameIndex];
+            int runCount = 0;
+            int minCopySlot = Integer.MAX_VALUE;
+            int maxCopySlot = -1;
 
             if (dstBase != 0L && blasPool != null) {
-                if (reuseTerrain) {
-                    terrainCount = this.builtTerrainCount[frameIndex];
-                    terrainHasGlass = this.builtTerrainHasGlass[frameIndex];
-                    instanceCount = terrainCount;
-                    nearbyColoredGlass = terrainHasGlass;
-                } else {
-                    for (int i = 0; i < maxTerrain && instanceCount < cap; i++) {
-                        int e = blasPool.getActiveEntryIndex(i);
-                        if (!blasPool.isEntryReady(e)) {
-                            continue;
-                        }
-                        int secX = blasPool.getEntrySecX(e);
-                        int secY = blasPool.getEntrySecY(e);
-                        int secZ = blasPool.getEntrySecZ(e);
-                        int dSecX = secX - camSecX;
-                        int dSecZ = secZ - camSecZ;
-                        if (dSecX * dSecX + dSecZ * dSecZ > radiusChunksSq) {
-                            continue;
-                        }
-
-                        long blasAddr = blasPool.getEntryAsDevAddr(e);
-                        if (blasAddr == 0L) {
-                            continue;
-                        }
-                        int layer = blasPool.getEntryLayer(e);
-                        if (layer == SectionBlasPool.LAYER_COLORED_GLASS && !nearbyColoredGlass) {
-                            int dSecY = secY - camSecY;
-                            if (dSecX * dSecX + dSecY * dSecY + dSecZ * dSecZ <= COLORED_GLASS_NEARBY_CHUNKS_SQ) {
-                                nearbyColoredGlass = true;
-                            }
-                        }
-                        int mask = switch (layer) {
-                            case SectionBlasPool.LAYER_CUTOUT -> RtBufferUtil.MASK_LEAVES;
-                            case SectionBlasPool.LAYER_COLORED_GLASS -> RtBufferUtil.MASK_COLORED_GLASS;
-                            default -> RtBufferUtil.MASK_SOLID;
-                        };
-                        int layerTag = switch (layer) {
-                            case SectionBlasPool.LAYER_CUTOUT -> 1;
-                            case SectionBlasPool.LAYER_COLORED_GLASS -> 2;
-                            default -> 0;
-                        };
-                        int rawSlot = blasPool.getEntrySlot(e);
-                        int customIndex = (rawSlot >= 0 && rawSlot < SectionVertexMetaBuffer.MAX_SLOTS)
-                                ? ((rawSlot & TERRAIN_SLOT_MASK) | (layerTag << TERRAIN_LAYER_SHIFT))
-                                : RtBufferUtil.INVALID_TERRAIN_CUSTOM_INDEX;
-
-                        float tx = (float) (secX * 16.0 - this.anchorX) + RtBufferUtil.SECTION_POS_OFFSET;
-                        float ty = (float) (secY * 16.0 - this.anchorY) + RtBufferUtil.SECTION_POS_OFFSET;
-                        float tz = (float) (secZ * 16.0 - this.anchorZ) + RtBufferUtil.SECTION_POS_OFFSET;
-
-                        writeInstanceRaw(
-                                dstBase + (long) instanceCount * INSTANCE_SIZE,
-                                RtBufferUtil.SNORM_POSITION_SCALE,
-                                RtBufferUtil.SNORM_POSITION_SCALE,
-                                RtBufferUtil.SNORM_POSITION_SCALE,
-                                tx, ty, tz,
-                                customIndex,
-                                mask,
-                                layerTag,
-                                VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
-                                blasAddr
-                        );
-                        instanceCount++;
+                if (doFullTerrainUpload) {
+                    for (int slot = 0; slot < terrainCount; slot++) {
+                        int e = this.tlasSlotToEntry[slot];
+                        writeTerrainInstanceForEntry(dstBase + (long) slot * INSTANCE_SIZE, blasPool, e);
                     }
-                    terrainCount = instanceCount;
-                    terrainHasGlass = nearbyColoredGlass;
+                    this.needsFullTerrainUpload[frameIndex] = false;
+                    this.hasDirtyTerrainSlots[frameIndex] = false;
+                    Arrays.fill(this.dirtyTerrainSlotWords[frameIndex], 0L);
+                    if (terrainCount > 0) {
+                        this.copyRunStart[0] = 0;
+                        this.copyRunEnd[0] = terrainCount - 1;
+                        runCount = 1;
+                        minCopySlot = 0;
+                        maxCopySlot = terrainCount - 1;
+                    }
+                } else if (this.hasDirtyTerrainSlots[frameIndex]) {
+                    long[] words = this.dirtyTerrainSlotWords[frameIndex];
+                    boolean overflowedRuns = false;
+                    for (int w = 0; w < TERRAIN_DIRTY_WORDS; w++) {
+                        long bits = words[w];
+                        if (bits == 0L) {
+                            continue;
+                        }
+                        int baseSlot = w << 6;
+                        while (bits != 0L) {
+                            int tz = Long.numberOfTrailingZeros(bits);
+                            int slot = baseSlot + tz;
+                            if (slot < terrainCount) {
+                                int e = this.tlasSlotToEntry[slot];
+                                writeTerrainInstanceForEntry(dstBase + (long) slot * INSTANCE_SIZE, blasPool, e);
+                                if (slot < minCopySlot) minCopySlot = slot;
+                                if (slot > maxCopySlot) maxCopySlot = slot;
+                                if (!overflowedRuns) {
+                                    if (runCount == 0) {
+                                        this.copyRunStart[0] = slot;
+                                        this.copyRunEnd[0] = slot;
+                                        runCount = 1;
+                                    } else if (slot - this.copyRunEnd[runCount - 1] - 1 <= INSTANCE_COPY_MERGE_GAP) {
+                                        this.copyRunEnd[runCount - 1] = slot;
+                                    } else if (runCount < MAX_INSTANCE_COPY_REGIONS) {
+                                        this.copyRunStart[runCount] = slot;
+                                        this.copyRunEnd[runCount] = slot;
+                                        runCount++;
+                                    } else {
+                                        overflowedRuns = true;
+                                    }
+                                }
+                            }
+                            bits &= bits - 1L;
+                        }
+                        words[w] = 0L;
+                    }
+                    this.hasDirtyTerrainSlots[frameIndex] = false;
+                    if (overflowedRuns && minCopySlot <= maxCopySlot) {
+                        this.copyRunStart[0] = minCopySlot;
+                        this.copyRunEnd[0] = maxCopySlot;
+                        runCount = 1;
+                    }
                 }
 
                 if (maxProxies > 0 && proxyCollector != null && this.entityBoxBlasDevAddr != 0L) {
@@ -385,6 +533,18 @@ public final class TlasBuilder {
                         if (isTranslucent) {
                             nearbyColoredGlass = true;
                             customIndex |= RT_ENTITY_GLASS_BIT;
+                            float eMinX = r03 + Math.min(0.0f, r00) + Math.min(0.0f, r01) + Math.min(0.0f, r02);
+                            float eMaxX = r03 + Math.max(0.0f, r00) + Math.max(0.0f, r01) + Math.max(0.0f, r02);
+                            float eMinY = r13 + Math.min(0.0f, r10) + Math.min(0.0f, r11) + Math.min(0.0f, r12);
+                            float eMaxY = r13 + Math.max(0.0f, r10) + Math.max(0.0f, r11) + Math.max(0.0f, r12);
+                            float eMinZ = r23 + Math.min(0.0f, r20) + Math.min(0.0f, r21) + Math.min(0.0f, r22);
+                            float eMaxZ = r23 + Math.max(0.0f, r20) + Math.max(0.0f, r21) + Math.max(0.0f, r22);
+                            gMinX = Math.min(gMinX, eMinX);
+                            gMinY = Math.min(gMinY, eMinY);
+                            gMinZ = Math.min(gMinZ, eMinZ);
+                            gMaxX = Math.max(gMaxX, eMaxX);
+                            gMaxY = Math.max(gMaxY, eMaxY);
+                            gMaxZ = Math.max(gMaxZ, eMaxZ);
                         } else {
                             opaqueEntities = true;
                         }
@@ -403,8 +563,11 @@ public final class TlasBuilder {
                             r10 = -r10;
                             r20 = -r20;
                         }
-                        // UNIT_CUBE_INDICES has outward CCW winding; with det > 0 and FRONT_COUNTERCLOCKWISE
-                        // (without CULL_DISABLE), rays originating inside a convex entity OBB exit backfaces cleanly.
+                        // UNIT_CUBE_INDICES has outward CCW winding ((v1-v0)x(v2-v0) points outward).
+                        // In Vulkan RT (Spec §40.3.2), flags=0 treats dot(D, (v1-v0)x(v2-v0)) < 0 as
+                        // front-facing; setting FRONT_COUNTERCLOCKWISE (= FLIP_FACING_BIT_KHR) inverts
+                        // outward CCW faces into backfaces! With det > 0 and flags=0, exterior hits are
+                        // front-facing and rays originating inside a convex entity OBB exit backfaces cleanly.
                         writeInstanceAffineRaw(
                                 dstBase + (long) instanceCount * INSTANCE_SIZE,
                                 r00, r01, r02, r03,
@@ -413,7 +576,7 @@ public final class TlasBuilder {
                                 customIndex,
                                 instanceMask,
                                 sbtOffset,
-                                VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR,
+                                0,
                                 this.entityBoxBlasDevAddr
                         );
                         instanceCount++;
@@ -425,8 +588,72 @@ public final class TlasBuilder {
                                 this.entityBoxBlasDevAddr);
                         instanceCount++;
                     }
+                    if (instanceCount > terrainCount) {
+                        int entityEnd = instanceCount - 1;
+                        if (runCount > 0 && terrainCount - this.copyRunEnd[runCount - 1] - 1 <= INSTANCE_COPY_MERGE_GAP) {
+                            this.copyRunEnd[runCount - 1] = entityEnd;
+                        } else {
+                            this.copyRunStart[runCount] = terrainCount;
+                            this.copyRunEnd[runCount] = entityEnd;
+                            runCount++;
+                        }
+                        if (terrainCount < minCopySlot) minCopySlot = terrainCount;
+                        if (entityEnd > maxCopySlot) maxCopySlot = entityEnd;
+                    }
                 }
             }
+
+            // P2-C: Upload ONLY dirty instance ranges (as little as 64 B on single-block edits, or entity tail only)
+            // from HOST_MEM staging buffer to GPU_MEM instance buffer before TLAS build.
+            if (instanceCount > 0 && runCount > 0
+                    && this.instanceStagingBuffers[frameIndex] != null
+                    && this.instanceBuffers[frameIndex] != null) {
+                VkBufferCopy.Buffer copyRegions = VkBufferCopy.calloc(runCount, stack);
+                for (int r = 0; r < runCount; r++) {
+                    long off = (long) this.copyRunStart[r] * INSTANCE_SIZE;
+                    long len = (long) (this.copyRunEnd[r] - this.copyRunStart[r] + 1) * INSTANCE_SIZE;
+                    copyRegions.get(r)
+                            .srcOffset(off)
+                            .dstOffset(off)
+                            .size(len);
+                }
+                vkCmdCopyBuffer(
+                        cmd,
+                        this.instanceStagingBuffers[frameIndex].getId(),
+                        this.instanceBuffers[frameIndex].getId(),
+                        copyRegions
+                );
+                long barrierOffset = (long) minCopySlot * INSTANCE_SIZE;
+                long barrierBytes = (long) (maxCopySlot - minCopySlot + 1) * INSTANCE_SIZE;
+                VkBufferMemoryBarrier2.Buffer instBarrier = VkBufferMemoryBarrier2.calloc(1, stack);
+                instBarrier.get(0)
+                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                        .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                        .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        .dstStageMask(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR)
+                        .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR)
+                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                        .buffer(this.instanceBuffers[frameIndex].getId())
+                        .offset(barrierOffset)
+                        .size(barrierBytes);
+                VkDependencyInfo dep = VkDependencyInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                        .pBufferMemoryBarriers(instBarrier);
+                vkCmdPipelineBarrier2KHR(cmd, dep);
+            }
+
+            float sphereCx = 0.0f, sphereCy = 0.0f, sphereCz = 0.0f, sphereR = 0.0f;
+            if (nearbyColoredGlass && gMinX <= gMaxX) {
+                sphereCx = 0.5f * (gMinX + gMaxX);
+                sphereCy = 0.5f * (gMinY + gMaxY);
+                sphereCz = 0.5f * (gMinZ + gMaxZ);
+                float dx = gMaxX - gMinX;
+                float dy = gMaxY - gMinY;
+                float dz = gMaxZ - gMinZ;
+                sphereR = 0.5f * (float) Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.5f;
+            }
+            setColoredGlassSphere(sphereCx, sphereCy, sphereCz, sphereR);
 
             this.lastInstanceCount = instanceCount;
             this.hasNearbyColoredGlass = nearbyColoredGlass;
@@ -478,10 +705,13 @@ public final class TlasBuilder {
                 return builtAny;
             }
 
+            long terrainLayoutSig = computeTerrainLayoutSignature(
+                    this.terrainLayoutGen, refSecX, refSecY, refSecZ, rtRadius, terrainCount);
             boolean canUpdate = this.builtValid != null
                     && this.builtValid[frameIndex]
                     && instanceCount > 0
-                    && this.builtTerrainSig[frameIndex] == terrainSig
+                    && this.builtTerrainCount[frameIndex] == terrainCount
+                    && this.builtTerrainLayoutSig[frameIndex] == terrainLayoutSig
                     && this.builtInstanceCount[frameIndex] == instanceCount
                     && this.slotUpdateStreak[frameIndex] < MAX_UPDATE_STREAK;
             long neededScratch = canUpdate ? sizesInfo.updateScratchSize() : sizesInfo.buildScratchSize();
@@ -524,9 +754,21 @@ public final class TlasBuilder {
             this.slotHasNearbyColoredGlass[frameIndex] = nearbyColoredGlass;
             this.slotHasOpaqueEntities[frameIndex] = opaqueEntities;
             this.slotInstanceCount[frameIndex] = instanceCount;
+            this.slotTerrainUploaded[frameIndex] = (instanceCount > 0);
             this.builtTerrainSig[frameIndex] = terrainSig;
+            this.builtTerrainLayoutSig[frameIndex] = terrainLayoutSig;
             this.builtTerrainCount[frameIndex] = terrainCount;
             this.builtTerrainHasGlass[frameIndex] = terrainHasGlass;
+            this.builtTerrainGlassMinX[frameIndex] = tGlassMinX;
+            this.builtTerrainGlassMinY[frameIndex] = tGlassMinY;
+            this.builtTerrainGlassMinZ[frameIndex] = tGlassMinZ;
+            this.builtTerrainGlassMaxX[frameIndex] = tGlassMaxX;
+            this.builtTerrainGlassMaxY[frameIndex] = tGlassMaxY;
+            this.builtTerrainGlassMaxZ[frameIndex] = tGlassMaxZ;
+            this.slotGlassCenterX[frameIndex] = sphereCx;
+            this.slotGlassCenterY[frameIndex] = sphereCy;
+            this.slotGlassCenterZ[frameIndex] = sphereCz;
+            this.slotGlassRadius[frameIndex] = sphereR;
             this.builtInstanceCount[frameIndex] = instanceCount;
             this.builtValid[frameIndex] = (instanceCount > 0);
             this.slotUpdateStreak[frameIndex] = canUpdate ? (this.slotUpdateStreak[frameIndex] + 1) : 0;
@@ -584,6 +826,49 @@ public final class TlasBuilder {
         return this.hasOpaqueEntities;
     }
 
+    public float getColoredGlassSphereCenterX() {
+        return this.coloredGlassCenterX;
+    }
+
+    public float getColoredGlassSphereCenterY() {
+        return this.coloredGlassCenterY;
+    }
+
+    public float getColoredGlassSphereCenterZ() {
+        return this.coloredGlassCenterZ;
+    }
+
+    public float getColoredGlassSphereRadius() {
+        return this.coloredGlassRadius;
+    }
+
+    public static float getLastColoredGlassSphereCenterX() {
+        return lastGlassCenterX;
+    }
+
+    public static float getLastColoredGlassSphereCenterY() {
+        return lastGlassCenterY;
+    }
+
+    public static float getLastColoredGlassSphereCenterZ() {
+        return lastGlassCenterZ;
+    }
+
+    public static float getLastColoredGlassSphereRadius() {
+        return lastGlassRadius;
+    }
+
+    private void setColoredGlassSphere(float cx, float cy, float cz, float r) {
+        this.coloredGlassCenterX = cx;
+        this.coloredGlassCenterY = cy;
+        this.coloredGlassCenterZ = cz;
+        this.coloredGlassRadius = r;
+        lastGlassCenterX = cx;
+        lastGlassCenterY = cy;
+        lastGlassCenterZ = cz;
+        lastGlassRadius = r;
+    }
+
     public void cleanUp() {
         if (DeviceManager.vkDevice != null) {
             if (this.tlasHandles != null) {
@@ -611,6 +896,12 @@ public final class TlasBuilder {
             }
             this.instanceBuffers = null;
         }
+        if (this.instanceStagingBuffers != null) {
+            for (Buffer b : this.instanceStagingBuffers) {
+                if (b != null) b.scheduleFree();
+            }
+            this.instanceStagingBuffers = null;
+        }
         if (this.scratchBuffers != null) {
             for (Buffer b : this.scratchBuffers) {
                 if (b != null) b.scheduleFree();
@@ -637,21 +928,43 @@ public final class TlasBuilder {
         this.slotHasNearbyColoredGlass = null;
         this.slotHasOpaqueEntities = null;
         this.slotInstanceCount = null;
+        this.slotTerrainUploaded = null;
         this.builtTerrainSig = null;
+        this.builtTerrainLayoutSig = null;
         this.builtTerrainCount = null;
         this.builtTerrainHasGlass = null;
+        this.builtTerrainGlassMinX = null;
+        this.builtTerrainGlassMinY = null;
+        this.builtTerrainGlassMinZ = null;
+        this.builtTerrainGlassMaxX = null;
+        this.builtTerrainGlassMaxY = null;
+        this.builtTerrainGlassMaxZ = null;
+        this.slotGlassCenterX = null;
+        this.slotGlassCenterY = null;
+        this.slotGlassCenterZ = null;
+        this.slotGlassRadius = null;
         this.builtInstanceCount = null;
         this.builtValid = null;
         this.slotUpdateStreak = null;
+        this.dirtyTerrainSlotWords = null;
+        this.needsFullTerrainUpload = null;
+        this.hasDirtyTerrainSlots = null;
+        Arrays.fill(this.entryToTlasSlot, -1);
+        this.canonicalTerrainCount = 0;
+        this.canonicalValid = false;
+        this.lastCanonicalMutSeq = Long.MIN_VALUE;
+        this.canonicalTerrainHasGlass = false;
         this.scratchSizes = null;
         this.entityBoxBlasDevAddr = 0L;
         this.entityBoxBuilt = false;
         this.framesNum = 0;
         this.anchorInitialized = false;
+        this.snappedSecInitialized = false;
         this.lastInstanceCount = 0;
         this.lastSceneSig = Long.MIN_VALUE;
         this.hasNearbyColoredGlass = false;
         this.hasOpaqueEntities = false;
+        setColoredGlassSphere(0.0f, 0.0f, 0.0f, -1.0f);
     }
 
     private void updateAnchor(double camX, double camY, double camZ) {
@@ -751,6 +1064,9 @@ public final class TlasBuilder {
             if (this.builtTerrainSig != null) {
                 this.builtTerrainSig[frameIndex] = Long.MIN_VALUE;
             }
+            if (this.builtTerrainLayoutSig != null) {
+                this.builtTerrainLayoutSig[frameIndex] = Long.MIN_VALUE;
+            }
             if (this.builtTerrainCount != null) {
                 this.builtTerrainCount[frameIndex] = 0;
             }
@@ -774,22 +1090,48 @@ public final class TlasBuilder {
         while (newCap < neededCapacity) {
             newCap *= 2;
         }
+        if (this.instanceStagingBuffers[frameIndex] != null) {
+            this.instanceStagingBuffers[frameIndex].scheduleFree();
+        }
         if (this.instanceBuffers[frameIndex] != null) {
             this.instanceBuffers[frameIndex].scheduleFree();
         }
+        long instBytes = (long) newCap * INSTANCE_SIZE;
+        this.instanceStagingBuffers[frameIndex] = RtBufferUtil.createRtBuffer(
+                "Hybrid RtInstancesStaging_" + frameIndex,
+                instBytes,
+                STAGING_INSTANCE_USAGE,
+                MemoryTypes.HOST_MEM,
+                false
+        );
         this.instanceBuffers[frameIndex] = RtBufferUtil.createRtBuffer(
                 "Hybrid RtInstances_" + frameIndex,
-                (long) newCap * INSTANCE_SIZE,
-                INPUT_USAGE,
-                MemoryTypes.HOST_MEM,
+                instBytes,
+                GPU_INSTANCE_USAGE,
+                MemoryTypes.GPU_MEM,
                 false
         );
         this.instanceCapacities[frameIndex] = newCap;
         if (this.builtSlotGen != null) {
             this.builtSlotGen[frameIndex] = Long.MIN_VALUE;
         }
+        if (this.slotTerrainUploaded != null) {
+            this.slotTerrainUploaded[frameIndex] = false;
+        }
+        if (this.needsFullTerrainUpload != null) {
+            this.needsFullTerrainUpload[frameIndex] = true;
+        }
+        if (this.hasDirtyTerrainSlots != null) {
+            this.hasDirtyTerrainSlots[frameIndex] = true;
+        }
+        if (this.dirtyTerrainSlotWords != null && this.dirtyTerrainSlotWords[frameIndex] != null) {
+            Arrays.fill(this.dirtyTerrainSlotWords[frameIndex], 0L);
+        }
         if (this.builtTerrainSig != null) {
             this.builtTerrainSig[frameIndex] = Long.MIN_VALUE;
+        }
+        if (this.builtTerrainLayoutSig != null) {
+            this.builtTerrainLayoutSig[frameIndex] = Long.MIN_VALUE;
         }
         if (this.builtTerrainCount != null) {
             this.builtTerrainCount[frameIndex] = 0;
@@ -939,6 +1281,240 @@ public final class TlasBuilder {
         this.entityBoxBuilt = true;
     }
 
+    private void syncCanonicalTerrain(
+            SectionBlasPool blasPool,
+            int refSecX,
+            int refSecY,
+            int refSecZ,
+            int rtRadius,
+            int radiusChunksSq
+    ) {
+        long axBits = Double.doubleToRawLongBits(this.anchorX);
+        long ayBits = Double.doubleToRawLongBits(this.anchorY);
+        long azBits = Double.doubleToRawLongBits(this.anchorZ);
+        long poolMutSeq = blasPool.getMutationSequence();
+
+        boolean fullRebuild = !this.canonicalValid
+                || axBits != this.canonicalAnchorBitsX
+                || ayBits != this.canonicalAnchorBitsY
+                || azBits != this.canonicalAnchorBitsZ
+                || refSecX != this.canonicalRefSecX
+                || refSecY != this.canonicalRefSecY
+                || refSecZ != this.canonicalRefSecZ
+                || rtRadius != this.canonicalRadius
+                || this.lastCanonicalMutSeq == Long.MIN_VALUE
+                || poolMutSeq < this.lastCanonicalMutSeq
+                || (poolMutSeq - this.lastCanonicalMutSeq) > SectionBlasPool.MUTATION_LOG_CAPACITY;
+
+        if (fullRebuild) {
+            Arrays.fill(this.entryToTlasSlot, -1);
+            this.canonicalTerrainCount = 0;
+            this.terrainLayoutGen++;
+            this.canonicalAnchorBitsX = axBits;
+            this.canonicalAnchorBitsY = ayBits;
+            this.canonicalAnchorBitsZ = azBits;
+            this.canonicalRefSecX = refSecX;
+            this.canonicalRefSecY = refSecY;
+            this.canonicalRefSecZ = refSecZ;
+            this.canonicalRadius = rtRadius;
+            this.canonicalValid = true;
+            this.lastCanonicalMutSeq = poolMutSeq;
+
+            int maxTerrain = blasPool.getActiveEntryCount();
+            for (int i = 0; i < maxTerrain && this.canonicalTerrainCount < SectionBlasPool.MAX_ENTRIES; i++) {
+                int e = blasPool.getActiveEntryIndex(i);
+                if (!isTerrainEntryVisible(blasPool, e, refSecX, refSecZ, radiusChunksSq)) {
+                    continue;
+                }
+                int slot = this.canonicalTerrainCount++;
+                this.tlasSlotToEntry[slot] = e;
+                this.entryToTlasSlot[e] = slot;
+            }
+            recomputeCanonicalGlassBounds(blasPool, refSecX, refSecY, refSecZ);
+            if (this.needsFullTerrainUpload != null) {
+                Arrays.fill(this.needsFullTerrainUpload, true);
+            }
+            if (this.hasDirtyTerrainSlots != null) {
+                Arrays.fill(this.hasDirtyTerrainSlots, true);
+            }
+            if (this.dirtyTerrainSlotWords != null) {
+                for (long[] words : this.dirtyTerrainSlotWords) {
+                    Arrays.fill(words, 0L);
+                }
+            }
+            return;
+        }
+
+        if (poolMutSeq == this.lastCanonicalMutSeq) {
+            return;
+        }
+
+        boolean glassTouched = false;
+        boolean layoutChanged = false;
+        for (long seq = this.lastCanonicalMutSeq; seq < poolMutSeq; seq++) {
+            int e = blasPool.getMutatedEntry(seq);
+            if (e < 0 || e >= SectionBlasPool.MAX_ENTRIES) {
+                continue;
+            }
+            int curSlot = this.entryToTlasSlot[e];
+            boolean wantInTlas = isTerrainEntryVisible(blasPool, e, refSecX, refSecZ, radiusChunksSq);
+            if (wantInTlas) {
+                if (curSlot >= 0) {
+                    // In-place BLAS address/compaction update: slot layout & active flags unchanged -> MODE_UPDATE_KHR legal!
+                    markTerrainSlotDirtyAllFrames(curSlot);
+                } else if (this.canonicalTerrainCount < SectionBlasPool.MAX_ENTRIES) {
+                    int slot = this.canonicalTerrainCount++;
+                    this.tlasSlotToEntry[slot] = e;
+                    this.entryToTlasSlot[e] = slot;
+                    markTerrainSlotDirtyAllFrames(slot);
+                    layoutChanged = true;
+                }
+                if (blasPool.getEntryLayer(e) == SectionBlasPool.LAYER_COLORED_GLASS) {
+                    glassTouched = true;
+                }
+            } else if (curSlot >= 0) {
+                int lastSlot = --this.canonicalTerrainCount;
+                this.entryToTlasSlot[e] = -1;
+                if (curSlot < lastSlot) {
+                    int movedEntry = this.tlasSlotToEntry[lastSlot];
+                    this.tlasSlotToEntry[curSlot] = movedEntry;
+                    this.entryToTlasSlot[movedEntry] = curSlot;
+                    markTerrainSlotDirtyAllFrames(curSlot);
+                }
+                layoutChanged = true;
+                glassTouched = true;
+            }
+        }
+        if (layoutChanged) {
+            this.terrainLayoutGen++;
+        }
+        this.lastCanonicalMutSeq = poolMutSeq;
+        if (glassTouched) {
+            recomputeCanonicalGlassBounds(blasPool, refSecX, refSecY, refSecZ);
+        }
+    }
+
+    private static boolean isTerrainEntryVisible(
+            SectionBlasPool blasPool,
+            int e,
+            int refSecX,
+            int refSecZ,
+            int radiusChunksSq
+    ) {
+        if (!blasPool.isEntryReady(e) || blasPool.getEntryAsDevAddr(e) == 0L) {
+            return false;
+        }
+        int dSecX = blasPool.getEntrySecX(e) - refSecX;
+        int dSecZ = blasPool.getEntrySecZ(e) - refSecZ;
+        return dSecX * dSecX + dSecZ * dSecZ <= radiusChunksSq;
+    }
+
+    private void recomputeCanonicalGlassBounds(SectionBlasPool blasPool, int refSecX, int refSecY, int refSecZ) {
+        boolean hasGlass = false;
+        float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
+        float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
+        for (int slot = 0; slot < this.canonicalTerrainCount; slot++) {
+            int e = this.tlasSlotToEntry[slot];
+            if (blasPool.getEntryLayer(e) != SectionBlasPool.LAYER_COLORED_GLASS) {
+                continue;
+            }
+            int secX = blasPool.getEntrySecX(e);
+            int secY = blasPool.getEntrySecY(e);
+            int secZ = blasPool.getEntrySecZ(e);
+            int dSecX = secX - refSecX;
+            int dSecY = secY - refSecY;
+            int dSecZ = secZ - refSecZ;
+            if (dSecX * dSecX + dSecY * dSecY + dSecZ * dSecZ <= COLORED_GLASS_NEARBY_CHUNKS_SQ) {
+                hasGlass = true;
+                float sMinX = (float) (secX * 16.0 - this.anchorX);
+                float sMinY = (float) (secY * 16.0 - this.anchorY);
+                float sMinZ = (float) (secZ * 16.0 - this.anchorZ);
+                minX = Math.min(minX, sMinX);
+                minY = Math.min(minY, sMinY);
+                minZ = Math.min(minZ, sMinZ);
+                maxX = Math.max(maxX, sMinX + 16.0f);
+                maxY = Math.max(maxY, sMinY + 16.0f);
+                maxZ = Math.max(maxZ, sMinZ + 16.0f);
+            }
+        }
+        this.canonicalTerrainHasGlass = hasGlass;
+        this.canonicalGlassMinX = minX;
+        this.canonicalGlassMinY = minY;
+        this.canonicalGlassMinZ = minZ;
+        this.canonicalGlassMaxX = maxX;
+        this.canonicalGlassMaxY = maxY;
+        this.canonicalGlassMaxZ = maxZ;
+    }
+
+    private void markTerrainSlotDirtyAllFrames(int slot) {
+        if (this.dirtyTerrainSlotWords == null || slot < 0 || slot >= SectionBlasPool.MAX_ENTRIES) {
+            return;
+        }
+        int wordIdx = slot >>> 6;
+        long bit = 1L << (slot & 63);
+        for (int f = 0; f < this.dirtyTerrainSlotWords.length; f++) {
+            this.hasDirtyTerrainSlots[f] = true;
+            if (!this.needsFullTerrainUpload[f]) {
+                this.dirtyTerrainSlotWords[f][wordIdx] |= bit;
+            }
+        }
+    }
+
+    private void writeTerrainInstanceForEntry(long dstAddr, SectionBlasPool blasPool, int e) {
+        long blasAddr = blasPool.getEntryAsDevAddr(e);
+        int layer = blasPool.getEntryLayer(e);
+        int secX = blasPool.getEntrySecX(e);
+        int secY = blasPool.getEntrySecY(e);
+        int secZ = blasPool.getEntrySecZ(e);
+        int mask = switch (layer) {
+            case SectionBlasPool.LAYER_CUTOUT -> RtBufferUtil.MASK_LEAVES;
+            case SectionBlasPool.LAYER_COLORED_GLASS -> RtBufferUtil.MASK_COLORED_GLASS;
+            case SectionBlasPool.LAYER_WATER -> MASK_WATER;
+            default -> RtBufferUtil.MASK_SOLID;
+        };
+        int layerTag = switch (layer) {
+            case SectionBlasPool.LAYER_CUTOUT -> 1;
+            case SectionBlasPool.LAYER_COLORED_GLASS -> 2;
+            case SectionBlasPool.LAYER_WATER -> 3;
+            default -> 0;
+        };
+        int rawSlot = blasPool.getEntrySlot(e);
+        int customIndex = (rawSlot >= 0 && rawSlot < SectionVertexMetaBuffer.MAX_SLOTS)
+                ? ((rawSlot & TERRAIN_SLOT_MASK) | (layerTag << TERRAIN_LAYER_SHIFT))
+                : RtBufferUtil.INVALID_TERRAIN_CUSTOM_INDEX;
+        // Keep CULL_DISABLE on ALL terrain layers (including LAYER_SOLID):
+        //   - Single-sided underground ceilings/walls (only 1 meshed face) never leak sky/sun rays.
+        //   - Depth-reconstructed surface origins within ~5 mm of a 1-block wall (cave_leak) that
+        //     start slightly past the front face are still blocked by the back face (0% leak).
+        // Entity OBBs (writeInstanceAffineRaw above) keep flags=0 (outward-CCW front-facing) so
+        // rays originating inside convex entity boxes exit backfaces cleanly.
+        int instFlags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+
+        if (blasPool.isEntryFarCluster(e)) {
+            // 2x2x2 Far BLAS bakes SNORM_POSITION_SCALE + (ox*16 + 4.0) into per-geometry transformData.
+            float tx = (float) (secX * 16.0 - this.anchorX);
+            float ty = (float) (secY * 16.0 - this.anchorY);
+            float tz = (float) (secZ * 16.0 - this.anchorZ);
+            writeInstanceRaw(dstAddr, 1.0f, 1.0f, 1.0f, tx, ty, tz, customIndex, mask, layerTag, instFlags, blasAddr);
+        } else {
+            float tx = (float) (secX * 16.0 - this.anchorX) + RtBufferUtil.SECTION_POS_OFFSET;
+            float ty = (float) (secY * 16.0 - this.anchorY) + RtBufferUtil.SECTION_POS_OFFSET;
+            float tz = (float) (secZ * 16.0 - this.anchorZ) + RtBufferUtil.SECTION_POS_OFFSET;
+            writeInstanceRaw(
+                    dstAddr,
+                    RtBufferUtil.SNORM_POSITION_SCALE,
+                    RtBufferUtil.SNORM_POSITION_SCALE,
+                    RtBufferUtil.SNORM_POSITION_SCALE,
+                    tx, ty, tz,
+                    customIndex,
+                    mask,
+                    layerTag,
+                    instFlags,
+                    blasAddr
+            );
+        }
+    }
+
     private static void writeInstanceRaw(
             long addr,
             float sx, float sy, float sz,
@@ -1005,6 +1581,28 @@ public final class TlasBuilder {
         MemoryUtil.memPutLong(addr + VkAccelerationStructureInstanceKHR.ACCELERATIONSTRUCTUREREFERENCE, blasDevAddr);
     }
 
+    private long computeTerrainLayoutSignature(
+            long layoutGen,
+            int camSecX,
+            int camSecY,
+            int camSecZ,
+            int rtRadius,
+            int terrainCount
+    ) {
+        long h = 0xcbf29ce484222325L;
+        h = mixHash(h, layoutGen);
+        h = mixHash(h, Double.doubleToRawLongBits(this.anchorX));
+        h = mixHash(h, Double.doubleToRawLongBits(this.anchorY));
+        h = mixHash(h, Double.doubleToRawLongBits(this.anchorZ));
+        h = mixHash(h, camSecX);
+        h = mixHash(h, camSecY);
+        h = mixHash(h, camSecZ);
+        h = mixHash(h, rtRadius);
+        h = mixHash(h, terrainCount);
+        h = mixHash(h, this.entityBoxBuilt ? 1L : 0L);
+        return (h == Long.MIN_VALUE) ? 0L : h;
+    }
+
     private long computeTerrainSignature(
             long blasGen,
             int camSecX,
@@ -1048,18 +1646,18 @@ public final class TlasBuilder {
                     h = mixHash(h, 0x55AA55AAL);
                     continue;
                 }
-                h = mixHash(h, Math.round(r00 * 256.0f));
-                h = mixHash(h, Math.round(r01 * 256.0f));
-                h = mixHash(h, Math.round(r02 * 256.0f));
-                h = mixHash(h, Math.round(r03 * 256.0f));
-                h = mixHash(h, Math.round(r10 * 256.0f));
-                h = mixHash(h, Math.round(r11 * 256.0f));
-                h = mixHash(h, Math.round(r12 * 256.0f));
-                h = mixHash(h, Math.round(r13 * 256.0f));
-                h = mixHash(h, Math.round(r20 * 256.0f));
-                h = mixHash(h, Math.round(r21 * 256.0f));
-                h = mixHash(h, Math.round(r22 * 256.0f));
-                h = mixHash(h, Math.round(r23 * 256.0f));
+                h = mixHash(h, Math.round(r00 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r01 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r02 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r03 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r10 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r11 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r12 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r13 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r20 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r21 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r22 * ENTITY_TRANSFORM_QUANT_SCALE));
+                h = mixHash(h, Math.round(r23 * ENTITY_TRANSFORM_QUANT_SCALE));
                 h = mixHash(h, proxyCollector.getObbCustomIndex(p));
                 h = mixHash(h, proxyCollector.isObbTranslucent(p) ? 1L : 0L);
             }

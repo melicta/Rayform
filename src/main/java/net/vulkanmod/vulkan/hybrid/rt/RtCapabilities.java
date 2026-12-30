@@ -18,12 +18,40 @@ public record RtCapabilities(
         long maxPrimitiveCount,
         boolean hasDedicatedComputeQueue,
         int graphicsFamily,
-        int computeFamily
+        int computeFamily,
+        boolean serSupported,
+        boolean serHardwarePreferred,
+        long deviceLocalVramBytes
 ) {
+    private static final long BYTES_PER_MIB = 1024L * 1024L;
+    private static final long LOW_VRAM_THRESHOLD_BYTES = 8L * 1024L * BYTES_PER_MIB;
+
     public static final RtCapabilities UNSUPPORTED = new RtCapabilities(
             false, false, false, false, false, false, false,
-            256, 0L, 0L, false, -1, -1
+            256, 0L, 0L, false, -1, -1,
+            false, false, 0L
     );
+
+    public long deviceLocalVramMiB() {
+        return Math.max(0L, this.deviceLocalVramBytes / BYTES_PER_MIB);
+    }
+
+    public boolean hasAtLeastVramMiB(long minMiB) {
+        return this.deviceLocalVramBytes >= Math.max(0L, minMiB) * BYTES_PER_MIB;
+    }
+
+    public boolean isLowVram() {
+        return this.deviceLocalVramBytes > 0L && this.deviceLocalVramBytes <= LOW_VRAM_THRESHOLD_BYTES;
+    }
+
+    public static boolean detectHardwareSerPreferred(int vendorId, String deviceName, boolean serSupported) {
+        if (!serSupported) {
+            return false;
+        }
+        // Hardware Shader Execution Reordering engines exist on NVIDIA Ada Lovelace and Blackwell;
+        // Turing/Ampere emulate SER without dedicated hardware reordering.
+        return detectHardwareOmmPreferred(vendorId, deviceName, true);
+    }
 
     public static boolean detectHardwareOmmPreferred(int vendorId, String deviceName, boolean ommSupported) {
         if (!ommSupported) {
@@ -83,11 +111,13 @@ public record RtCapabilities(
         }
         return String.format(
                 Locale.ROOT,
-                "rayQuery=true posFetch=%s maint1=%s omm=%s(hwPref=%s) snormVtx=%s timelineSem=%s scratchAlign=%d maxInst=%d maxPrim=%d dedCompute=%s(gfx=%d,cmp=%d)",
+                "rayQuery=true posFetch=%s maint1=%s omm=%s(hwPref=%s) ser=%s(hwPref=%s) snormVtx=%s timelineSem=%s scratchAlign=%d maxInst=%d maxPrim=%d dedCompute=%s(gfx=%d,cmp=%d) vramMiB=%d",
                 positionFetchSupported,
                 maintenance1Supported,
                 ommSupported,
                 ommHardwarePreferred,
+                serSupported,
+                serHardwarePreferred,
                 snormVertexSupported,
                 timelineSemaphoreSupported,
                 minScratchOffsetAlignment,
@@ -95,7 +125,8 @@ public record RtCapabilities(
                 maxPrimitiveCount,
                 hasDedicatedComputeQueue,
                 graphicsFamily,
-                computeFamily
+                computeFamily,
+                deviceLocalVramMiB()
         );
     }
 }

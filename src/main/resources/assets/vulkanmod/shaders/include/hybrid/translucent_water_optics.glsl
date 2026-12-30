@@ -228,4 +228,197 @@ vec4 traceWaterSSR(
     return vec4(0.0);
 }
 
+// 7-mip hierarchical Hi-Z SSR against hizDepth (mips 0..6) with full-res GDepth sub-pixel verification.
+// Automatically falls back to traceWaterSSR(...) when hizDepthTex is a 1x1 dummy (e.g. underwater or specular OFF).
+vec4 traceWaterSSRHiZ(
+    sampler2D hizDepthTex, sampler2D gDepthTex, sampler2D hdrOpaqueBgTex,
+    mat4 mvp, mat4 invCurrMVP,
+    vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0, vec2 renderSizeF
+) {
+    ivec2 hizSize = textureSize(hizDepthTex, 0);
+    if (hizSize.x <= 1 || hizSize.y <= 1) {
+        return traceWaterSSR(gDepthTex, hdrOpaqueBgTex, mvp, invCurrMVP, originCamRel, R, surfDist, fragCoord, uv0);
+    }
+
+    vec3 eyeCamRel = extractEyeCamRel(invCurrMVP);
+    vec3 toEyeVec = eyeCamRel - originCamRel;
+    float origLen = length(toEyeVec);
+    vec3 toCam = (origLen > 1e-4) ? (toEyeVec / origLen) : vec3(0.0, 0.0, 1.0);
+    float rDotCam = dot(R, toCam);
+    if (rDotCam > 0.45 || R.y > 0.90) {
+        return vec4(0.0);
+    }
+    float backRayFade = 1.0 - smoothstep(0.18, 0.45, rDotCam);
+
+    vec4 startClip = mvp * vec4(originCamRel, 1.0);
+    if (startClip.w <= 0.05) {
+        return vec4(0.0);
+    }
+    float maxWorldT = 160.0;
+    vec4 endClip = mvp * vec4(originCamRel + R * maxWorldT, 1.0);
+    if (endClip.w <= 0.05) {
+        float denom = endClip.w - startClip.w;
+        if (abs(denom) < 1e-6) {
+            return vec4(0.0);
+        }
+        maxWorldT = maxWorldT * max((0.05 - startClip.w) / denom, 0.0);
+        if (maxWorldT <= 0.05) {
+            return vec4(0.0);
+        }
+        endClip = mvp * vec4(originCamRel + R * maxWorldT, 1.0);
+        if (endClip.w <= 0.05) {
+            return vec4(0.0);
+        }
+    }
+
+    vec3 startNdc = startClip.xyz / startClip.w;
+    vec3 endNdc = endClip.xyz / endClip.w;
+    vec3 s0 = vec3(startNdc.x * 0.5 + 0.5, 0.5 - startNdc.y * 0.5, startNdc.z);
+    vec3 s1 = vec3(endNdc.x * 0.5 + 0.5, 0.5 - endNdc.y * 0.5, endNdc.z);
+    vec3 sd = s1 - s0;
+
+    float aMin = 0.0;
+    float aMax = 1.0;
+    if (abs(sd.x) > 1e-6) {
+        float tx0 = (0.0 - s0.x) / sd.x;
+        float tx1 = (1.0 - s0.x) / sd.x;
+        aMin = max(aMin, min(tx0, tx1));
+        aMax = min(aMax, max(tx0, tx1));
+    } else if (s0.x < 0.0 || s0.x > 1.0) {
+        return vec4(0.0);
+    }
+    if (abs(sd.y) > 1e-6) {
+        float ty0 = (0.0 - s0.y) / sd.y;
+        float ty1 = (1.0 - s0.y) / sd.y;
+        aMin = max(aMin, min(ty0, ty1));
+        aMax = min(aMax, max(ty0, ty1));
+    } else if (s0.y < 0.0 || s0.y > 1.0) {
+        return vec4(0.0);
+    }
+    if (abs(sd.z) > 1e-6) {
+        float tz0 = (0.0 - s0.z) / sd.z;
+        float tz1 = (1.0 - s0.z) / sd.z;
+        aMin = max(aMin, min(tz0, tz1));
+        aMax = min(aMax, max(tz0, tz1));
+    } else if (s0.z < 0.0 || s0.z > 1.0) {
+        return vec4(0.0);
+    }
+    if (aMax <= aMin) {
+        return vec4(0.0);
+    }
+
+    ivec2 renderSize = max(ivec2(round(renderSizeF)), ivec2(1));
+    ivec2 halfSize = max(renderSize / 2, ivec2(1));
+    vec2 hizScale = vec2(halfSize) / vec2(hizSize);
+    vec3 h0 = vec3(s0.xy * hizScale, s0.z);
+    vec3 hd = vec3(sd.xy * hizScale, sd.z);
+
+    float pxLen = max(abs(hd.x) * float(hizSize.x), abs(hd.y) * float(hizSize.y));
+    if (pxLen < 0.75) {
+        return vec4(0.0);
+    }
+    float jitter = ignHash(fragCoord);
+    float t = max(aMin, (1.25 + 0.5 * jitter) / pxLen);
+    if (t >= aMax) {
+        return vec4(0.0);
+    }
+
+    ivec2 startPx = clamp(ivec2(fragCoord), ivec2(0), renderSize - 1);
+    int mip = 1;
+
+    for (int iter = 0; iter < 28; ++iter) {
+        if (t >= aMax) {
+            break;
+        }
+        vec2 currHizUV = h0.xy + hd.xy * t;
+        if (any(lessThan(currHizUV, vec2(0.0))) || any(greaterThanEqual(currHizUV, hizScale))) {
+            break;
+        }
+
+        ivec2 mipResI = max(hizSize >> mip, ivec2(1));
+        vec2 mipRes = vec2(mipResI);
+        ivec2 cell = clamp(ivec2(floor(currHizUV * mipRes)), ivec2(0), mipResI - 1);
+        float cellMinZ = texelFetch(hizDepthTex, cell, mip).r;
+
+        vec2 nextBound = vec2(
+            hd.x >= 0.0 ? float(cell.x + 1) : float(cell.x),
+            hd.y >= 0.0 ? float(cell.y + 1) : float(cell.y)
+        ) / mipRes;
+        float tx = (abs(hd.x) > 1e-7) ? ((nextBound.x - h0.x) / hd.x) : 1e30;
+        float ty = (abs(hd.y) > 1e-7) ? ((nextBound.y - h0.y) / hd.y) : 1e30;
+        float tCellExit = min(tx, ty);
+        float tExitClamped = min(tCellExit, aMax);
+
+        float rayZEntry = h0.z + hd.z * t;
+        float rayZExit = h0.z + hd.z * tExitClamped;
+        float rayZMax = max(rayZEntry, rayZExit);
+
+        if (rayZMax < cellMinZ) {
+            float dtCell = max(tCellExit - t, 0.0);
+            t += max(dtCell, 1e-4) + 1e-5;
+            mip = min(mip + 1, 6);
+            continue;
+        }
+
+        if (hd.z > 0.0 && rayZEntry < cellMinZ && cellMinZ <= rayZExit) {
+            float tCross = (cellMinZ - h0.z) / hd.z;
+            if (tCross > t && tCross < tExitClamped) {
+                t = tCross;
+                rayZEntry = cellMinZ;
+            }
+        }
+
+        if (mip > 0) {
+            mip--;
+            continue;
+        }
+
+        // At mip == 0, test entry and midpoint full-res depth texels along the half-res cell.
+        float subTs[2] = float[2](t, 0.5 * (t + tExitClamped));
+        ivec2 prevSubPx = ivec2(-1);
+        for (int sub = 0; sub < 2; ++sub) {
+            float subT = subTs[sub];
+            vec2 sUV = clamp((h0.xy + hd.xy * subT) / hizScale, vec2(0.0), vec2(1.0));
+            ivec2 sPx = clamp(ivec2(sUV * vec2(renderSize)), ivec2(0), renderSize - 1);
+            if (sPx == startPx || sPx == prevSubPx) {
+                continue;
+            }
+            prevSubPx = sPx;
+            float sDepth = texelFetch(gDepthTex, sPx, 0).r;
+            if (sDepth < 0.999999 && rayZMax >= sDepth) {
+                vec2 hitCenterUV = (vec2(sPx) + 0.5) / vec2(renderSize);
+                if (dot(hitCenterUV - uv0, hitCenterUV - uv0) < 2.5e-7) {
+                    continue;
+                }
+                vec3 hitPos = reconstructCamRelPos(invCurrMVP, hitCenterUV, sDepth);
+                float hitT = dot(hitPos - originCamRel, R);
+                if (hitT > 0.05 && hitT <= 165.0) {
+                    float tCross = (abs(hd.z) > 1e-6)
+                            ? clamp((sDepth - h0.z) / hd.z, t, tExitClamped)
+                            : subT;
+                    vec2 sUVCross = clamp((h0.xy + hd.xy * tCross) / hizScale, vec2(0.0), vec2(1.0));
+                    float zCross = clamp(h0.z + hd.z * tCross, 0.0, 0.99999);
+                    vec3 rayPos = reconstructCamRelPos(invCurrMVP, sUVCross, zCross);
+                    float deltaD = length(rayPos - eyeCamRel) - length(hitPos - eyeCamRel);
+                    float maxThick = clamp(0.28 + hitT * 0.08, 0.28, 2.5);
+                    if (deltaD >= -0.08 && deltaD <= maxThick) {
+                        float edge = min(min(hitCenterUV.x, 1.0 - hitCenterUV.x), min(hitCenterUV.y, 1.0 - hitCenterUV.y));
+                        float edgeFade = smoothstep(0.0, 0.06, edge);
+                        float thickFade = 1.0 - smoothstep(maxThick * 0.65, maxThick, deltaD);
+                        float alpha = edgeFade * thickFade * backRayFade;
+                        if (alpha > 0.001) {
+                            return vec4(textureLod(hdrOpaqueBgTex, hitCenterUV, 0.0).rgb, alpha);
+                        }
+                    }
+                }
+            }
+        }
+
+        float dtCell = max(tCellExit - t, 0.0);
+        t += max(dtCell, 1e-4) + 1e-5;
+    }
+
+    return vec4(0.0);
+}
+
 #endif

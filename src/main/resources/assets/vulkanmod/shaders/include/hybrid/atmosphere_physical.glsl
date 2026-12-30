@@ -168,31 +168,48 @@ AtmoSpec8 atmoRgbToSpec8(vec3 rgb) {
     return s;
 }
 
-// 8-band physical atmosphere medium with hygroscopic Angstrom exponent & single-scattering albedo.
-AtmoMediumSpec8 sampleAtmoMediumSpec8(float altitudeKm, float turbidity, float wetness) {
-    float h = max(altitudeKm, 0.0);
+struct AtmoSpec8MiePrecomp {
+    vec4 mieExtSeaLo;
+    vec4 mieExtSeaHi;
+    float omega0;
+};
+
+// Precomputes loop-invariant Angstrom Mie sea-level spectral extinction & single-scattering albedo
+// so raymarch loops avoid recomputing 8 scalar pow() calls per step.
+AtmoSpec8MiePrecomp makeAtmoSpec8MiePrecomp(float turbidity, float wetness) {
     float turb = clamp(turbidity, 0.30, 6.0);
     float wet = clamp(wetness, 0.0, 1.0);
+    float alpha = mix(1.15, 0.15, wet);
+    float mieBase = 4.40e-3 * turb;
+    AtmoSpec8MiePrecomp pre;
+    pre.mieExtSeaLo = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_LO, vec4(alpha));
+    pre.mieExtSeaHi = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_HI, vec4(alpha));
+    pre.omega0 = mix(0.91, 0.992, wet);
+    return pre;
+}
 
+AtmoMediumSpec8 sampleAtmoMediumSpec8Precomp(float altitudeKm, AtmoSpec8MiePrecomp pre) {
+    float h = max(altitudeKm, 0.0);
     float dR = exp(-h / ATMO_RAYLEIGH_H_KM);
     float dM = exp(-h / ATMO_MIE_H_KM);
     float dO = max(0.0, 1.0 - abs(h - ATMO_OZONE_CENTER_KM) / ATMO_OZONE_HALF_WIDTH_KM);
 
-    float alpha = mix(1.15, 0.15, wet);
-    float omega0 = mix(0.91, 0.992, wet);
-
-    float mieBase = 4.40e-3 * turb * dM;
-    vec4 mieExtLo = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_LO, vec4(alpha));
-    vec4 mieExtHi = mieBase * pow(vec4(550.0) / ATMO_LAMBDA_HI, vec4(alpha));
+    vec4 mieExtLo = pre.mieExtSeaLo * dM;
+    vec4 mieExtHi = pre.mieExtSeaHi * dM;
 
     AtmoMediumSpec8 m;
     m.rayleighScat.lo = ATMO_RAYLEIGH_SPEC_LO * dR;
     m.rayleighScat.hi = ATMO_RAYLEIGH_SPEC_HI * dR;
-    m.mieScat.lo = omega0 * mieExtLo;
-    m.mieScat.hi = omega0 * mieExtHi;
+    m.mieScat.lo = pre.omega0 * mieExtLo;
+    m.mieScat.hi = pre.omega0 * mieExtHi;
     m.extinction.lo = m.rayleighScat.lo + mieExtLo + ATMO_OZONE_SPEC_LO * dO;
     m.extinction.hi = m.rayleighScat.hi + mieExtHi + ATMO_OZONE_SPEC_HI * dO;
     return m;
+}
+
+// 8-band physical atmosphere medium with hygroscopic Angstrom exponent & single-scattering albedo.
+AtmoMediumSpec8 sampleAtmoMediumSpec8(float altitudeKm, float turbidity, float wetness) {
+    return sampleAtmoMediumSpec8Precomp(altitudeKm, makeAtmoSpec8MiePrecomp(turbidity, wetness));
 }
 
 // Nearest non-negative intersection distance with a sphere centered at origin, or -1.0.

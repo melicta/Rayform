@@ -1,6 +1,10 @@
 package net.vulkanmod.vulkan.memory.buffer.index;
 
 import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.Synchronization;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.IndexBuffer;
 import org.lwjgl.system.MemoryUtil;
@@ -60,6 +64,13 @@ public class AutoIndexBuffer {
         this.indexBuffer.copyBuffer(buffer, buffer.remaining());
 
         MemoryUtil.memFree(buffer);
+
+        // P0-A: IndexBuffer.copyBuffer() records a fence-tracked TransferQueue copy (outside
+        // UploadManager's RT upload timeline). When async-compute RT BLAS builds are enabled, wait
+        // for this rare create/realloc copy so ComputeQueue never reads uninitialized indices.
+        if (HybridConfig.useRtAsyncBuild()) {
+            Synchronization.INSTANCE.waitFences();
+        }
     }
 
     public void checkCapacity(int vertexCount) {
@@ -67,7 +78,7 @@ public class AutoIndexBuffer {
             int newVertexCount = Math.max(this.vertexCount * 2, vertexCount);
             Initializer.LOGGER.info("Reallocating AutoIndexBuffer from {} to {}", this.vertexCount, newVertexCount);
 
-            this.indexBuffer.scheduleFree();
+            deferOrScheduleFree(this.indexBuffer);
             createIndexBuffer(newVertexCount);
         }
     }
@@ -77,7 +88,20 @@ public class AutoIndexBuffer {
     }
 
     public void freeBuffer() {
-        this.indexBuffer.scheduleFree();
+        deferOrScheduleFree(this.indexBuffer);
+    }
+
+    private static void deferOrScheduleFree(IndexBuffer buf) {
+        if (buf == null) {
+            return;
+        }
+        HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+        RtAccelerationManager rt = (hybrid != null) ? hybrid.getRtAccelerationManager() : null;
+        if (rt != null && rt.isActive()) {
+            rt.deferBufferFree(buf);
+        } else {
+            buf.scheduleFree();
+        }
     }
 
     public int getIndexCount(int vertexCount) {

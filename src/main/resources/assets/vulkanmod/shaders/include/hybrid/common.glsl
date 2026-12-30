@@ -21,6 +21,24 @@ float ignHash(vec2 p) {
     return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
+// Samples the shared 128x128x64 RGBA8_UNORM 3D Spatiotemporal Blue Noise (STBN) texture
+// (.rg = 2D vector STBN, .b/.a = 2 independent scalar STBN channels). Uses power-of-2 bitmasks
+// (zero OpSRem/OpSMod) and falls back cleanly to IGN if a 1x1x2 dummy is ever bound.
+vec4 sampleStbn4(sampler3D stbnTex, ivec2 px, uint frame) {
+    ivec3 sz = textureSize(stbnTex, 0);
+    if (sz.x <= 1) {
+        vec2 p = vec2(px);
+        float f = float(frame & 63u);
+        return vec4(
+            ignHash(p + vec2(f * 5.588238, 0.0)),
+            ignHash(p + vec2(f * 7.213 + 17.3, 31.7)),
+            ignHash(p + vec2(f * 3.17 + 43.1, 11.9)),
+            ignHash(p + vec2(f * 9.41 + 7.7, 53.3))
+        );
+    }
+    return texelFetch(stbnTex, ivec3(px.x & (sz.x - 1), px.y & (sz.y - 1), int(frame) & (sz.z - 1)), 0);
+}
+
 float phaseHG(float cosTheta, float g) {
     float g2 = g * g;
     float denom = max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4);
@@ -82,8 +100,8 @@ vec3 extractEyeCamRel(mat4 invCurrMVP) {
 // Uses z=0.0 and z=0.5 (never z=1.0, where w == 0 produces NaN).
 vec3 reconstructSkyRay(mat4 invCurrMVP, vec2 uv) {
     vec2 ndcXY = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    vec4 nearH = invCurrMVP * vec4(ndcXY, 0.0, 1.0);
-    vec4 midH = invCurrMVP * vec4(ndcXY, 0.5, 1.0);
+    vec4 nearH = invCurrMVP[0] * ndcXY.x + invCurrMVP[1] * ndcXY.y + invCurrMVP[3];
+    vec4 midH = nearH + invCurrMVP[2] * 0.5;
     vec3 nearP = nearH.xyz / (abs(nearH.w) > 1e-6 ? nearH.w : 1.0);
     vec3 midP = midH.xyz / (abs(midH.w) > 1e-6 ? midH.w : 1.0);
     vec3 rawRay = midP - nearP;
@@ -91,8 +109,116 @@ vec3 reconstructSkyRay(mat4 invCurrMVP, vec2 uv) {
     return (rawRayLen > 1e-6) ? (rawRay / rawRayLen) : vec3(0.0, 1.0, 0.0);
 }
 
+// ============================================================================
+// Bit-Exact R16G16B16A16_UNORM gNormalMat Encoding / Decoding (P1-B)
+//   R, G (2x UNORM16): Cigolle et al. (2014) branchless octahedral unit normal
+//                      mapped [-1, 1] -> [0, 65534/65535] so 0.0 lands on exact
+//                      integer 32767 (0.000000 deg error on all 6 cardinal axes,
+//                      <= 0.0036 deg max across the entire unit sphere).
+//   B    (UNORM16):    bits 0..7  = dry linear roughness byte (0..255)
+//                      bits 8..15 = LabPBR 1.3 F0 / metal byte (0..255)
+//   A    (UNORM16):    bits 0..3  = matId (0u = GBUF_MAT_SKY, 14u = GBUF_MAT_PARTICLE)
+//                      bits 4..9  = skyLight6 (0..63; 0 is exact 0.0 for 0% cave_leak)
+//                      bits 10..15 = porSss6 (0..15 = porosity 0..64/255,
+//                                             16..63 = SSS 65..255/255; zero boundary bleed)
+// Clear value vec4(0.0) decodes cleanly to matId == GBUF_MAT_SKY (0u).
+// ============================================================================
+vec2 octWrap(vec2 v) {
+    return (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 octEncode(vec3 n) {
+    float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+    vec3 nn = (l1 > 1e-6) ? (n / l1) : vec3(0.0, 1.0, 0.0);
+    vec2 p = nn.xy;
+    if (nn.z < 0.0) {
+        p = octWrap(p);
+    }
+    const float halfScale = 32767.0 / 65535.0;
+    return clamp(p * halfScale + halfScale, vec2(0.0), vec2(1.0));
+}
+
+vec3 octDecode(vec2 f) {
+    vec2 p = clamp(f * (65535.0 / 32767.0) - 1.0, vec2(-1.0), vec2(1.0));
+    vec3 n = vec3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+    float t = max(-n.z, 0.0);
+    n.x += (n.x >= 0.0) ? -t : t;
+    n.y += (n.y >= 0.0) ? -t : t;
+    float len2 = dot(n, n);
+    return (len2 > 1e-12) ? (n * inversesqrt(len2)) : vec3(0.0, 1.0, 0.0);
+}
+
+vec4 packGNormalMatUnorm16(vec3 N, float rough, uint labPbrG, uint matId, float skyNorm, float porSss) {
+    vec2 oct = octEncode(N);
+    uint r8 = uint(clamp(round(clamp(rough, 0.0, 1.0) * 255.0), 0.0, 255.0));
+    uint g8 = labPbrG & 0xFFu;
+    uint b16 = r8 | (g8 << 8u);
+
+    uint m4 = matId & 0xFu;
+    uint sky6 = uint(clamp(round(clamp(skyNorm, 0.0, 1.0) * 63.0), 0.0, 63.0));
+    float pClamped = clamp(porSss, 0.0, 1.0);
+    uint por6;
+    if (pClamped <= (64.5 / 255.0)) {
+        por6 = min(15u, uint(round(pClamped * (255.0 / 64.0) * 15.0)));
+    } else {
+        por6 = 16u + min(47u, uint(round(clamp((pClamped * 255.0 - 65.0) * (1.0 / 190.0), 0.0, 1.0) * 47.0)));
+    }
+    uint a16 = m4 | (sky6 << 4u) | (por6 << 10u);
+    return vec4(oct, float(b16) * (1.0 / 65535.0), float(a16) * (1.0 / 65535.0));
+}
+
+uint unpackGNormalMatId(vec4 g) {
+    return uint(round(clamp(g.a, 0.0, 1.0) * 65535.0)) & 0xFu;
+}
+
+bool unpackGNormalMatValid(vec4 g) {
+    return unpackGNormalMatId(g) != GBUF_MAT_SKY;
+}
+
+vec3 unpackGNormalMatNormal(vec4 g) {
+    return unpackGNormalMatValid(g) ? octDecode(g.xy) : vec3(0.0, 1.0, 0.0);
+}
+
+float unpackGNormalMatSky(vec4 g) {
+    uint a16 = uint(round(clamp(g.a, 0.0, 1.0) * 65535.0));
+    return float((a16 >> 4u) & 0x3Fu) * (1.0 / 63.0);
+}
+
+void unpackGNormalMatPbr(vec4 g, out float rough, out uint labPbrG, out float porSss) {
+    uint b16 = uint(round(clamp(g.b, 0.0, 1.0) * 65535.0));
+    rough = float(b16 & 0xFFu) * (1.0 / 255.0);
+    labPbrG = (b16 >> 8u) & 0xFFu;
+    uint a16 = uint(round(clamp(g.a, 0.0, 1.0) * 65535.0));
+    uint por6 = (a16 >> 10u) & 0x3Fu;
+    porSss = (por6 <= 15u)
+            ? (float(por6) * (64.0 / (15.0 * 255.0)))
+            : ((65.0 + float(por6 - 16u) * (190.0 / 47.0)) * (1.0 / 255.0));
+}
+
+void unpackGNormalMatUnorm16(
+    vec4 g,
+    out vec3 N,
+    out float rough,
+    out uint labPbrG,
+    out uint matId,
+    out float skyNorm,
+    out float porSss
+) {
+    uint a16 = uint(round(clamp(g.a, 0.0, 1.0) * 65535.0));
+    matId = a16 & 0xFu;
+    skyNorm = float((a16 >> 4u) & 0x3Fu) * (1.0 / 63.0);
+    uint por6 = (a16 >> 10u) & 0x3Fu;
+    porSss = (por6 <= 15u)
+            ? (float(por6) * (64.0 / (15.0 * 255.0)))
+            : ((65.0 + float(por6 - 16u) * (190.0 / 47.0)) * (1.0 / 255.0));
+    uint b16 = uint(round(clamp(g.b, 0.0, 1.0) * 65535.0));
+    rough = float(b16 & 0xFFu) * (1.0 / 255.0);
+    labPbrG = (b16 >> 8u) & 0xFFu;
+    N = (matId != GBUF_MAT_SKY) ? octDecode(g.xy) : vec3(0.0, 1.0, 0.0);
+}
+
 uint unpackMatId(float nmAlpha) {
-    return uint(floor(nmAlpha + 0.001));
+    return uint(round(clamp(nmAlpha, 0.0, 1.0) * 65535.0)) & 0xFu;
 }
 
 bool isEntityMat(uint matId) {
@@ -100,28 +226,33 @@ bool isEntityMat(uint matId) {
 }
 
 float unpackSkyLight(float nmAlpha) {
-    return fract(nmAlpha) * (16.0 / 15.0);
+    uint a16 = uint(round(clamp(nmAlpha, 0.0, 1.0) * 65535.0));
+    return float((a16 >> 4u) & 0x3Fu) * (1.0 / 63.0);
 }
 
 // Exact normalized C1 analytical AgX hyperbolic sigmoid (Quasi / Blender AgX).
 // Satisfies f(0) = 0, f(x0) = y0, f(1) = 1 with continuous slope s = 2.45 at fulcrum x0 = 10 / 16.5.
+// T5-P1: Precomputed kt/ks constants and per-channel parameter selection before pow() halve 12 -> 6 pow().
 vec3 agxDefaultContrastApprox(vec3 x) {
     const float x0 = 10.0 / 16.5;
     const float y0 = 0.45866;
     const float s = 2.45;
     const float pt = 1.5;
     const float ps = 1.65;
-    const float sx0 = s * x0;
-    const float sx1 = s * (1.0 - x0);
-    float kt = sx0 / pow(max(pow(sx0 / y0, pt) - 1.0, 1e-6), 1.0 / pt);
-    float ks = sx1 / pow(max(pow(sx1 / (1.0 - y0), ps) - 1.0, 1e-6), 1.0 / ps);
+    const float invPt = 1.0 / pt;
+    const float invPs = 1.0 / ps;
+    const float kt = 0.520025357; // sx0 / pow(pow(sx0 / y0, pt) - 1.0, 1.0 / pt)
+    const float ks = 0.726932054; // sx1 / pow(pow(sx1 / (1.0 - y0), ps) - 1.0, 1.0 / ps)
 
     vec3 t = clamp(x, vec3(0.0), vec3(1.0));
-    vec3 dToe = max(vec3(x0) - t, vec3(0.0));
-    vec3 dSh = max(t - vec3(x0), vec3(0.0));
-    vec3 fToe = vec3(y0) - (s * dToe) / pow(vec3(1.0) + pow(max((s * dToe) / kt, vec3(1e-6)), vec3(pt)), vec3(1.0 / pt));
-    vec3 fSh = vec3(y0) + (s * dSh) / pow(vec3(1.0) + pow(max((s * dSh) / ks, vec3(1e-6)), vec3(ps)), vec3(1.0 / ps));
-    return mix(fToe, fSh, greaterThan(t, vec3(x0)));
+    bvec3 isSh = greaterThan(t, vec3(x0));
+    vec3 d = max(mix(vec3(x0) - t, t - vec3(x0), isSh), vec3(0.0));
+    vec3 k = mix(vec3(kt), vec3(ks), isSh);
+    vec3 p = mix(vec3(pt), vec3(ps), isSh);
+    vec3 invP = mix(vec3(invPt), vec3(invPs), isSh);
+    vec3 sgn = mix(vec3(-1.0), vec3(1.0), isSh);
+    vec3 sd = s * d;
+    return vec3(y0) + sgn * (sd / pow(vec3(1.0) + pow(max(sd / k, vec3(1e-6)), p), invP));
 }
 
 vec3 agxTonemap(vec3 val) {

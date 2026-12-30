@@ -55,6 +55,7 @@ public final class FrameMetricsRing {
         public float avgGpuMs;
         public float avgCpuActiveMs;
         public float avgFenceWaitMs;
+        public float avgPacingMs;
         public float avgAcquireMs;
         public float lastVramUsedMb;
         public float yAxisMaxMs = Y_AXIS_STEPS[0];
@@ -76,6 +77,7 @@ public final class FrameMetricsRing {
             this.avgGpuMs = 0.0f;
             this.avgCpuActiveMs = 0.0f;
             this.avgFenceWaitMs = 0.0f;
+            this.avgPacingMs = 0.0f;
             this.avgAcquireMs = 0.0f;
             this.lastVramUsedMb = 0.0f;
             this.yAxisMaxMs = Y_AXIS_STEPS[0];
@@ -96,6 +98,7 @@ public final class FrameMetricsRing {
     private final float[] frameTimeMs = new float[CAPACITY];
     private final float[] cpuActiveMs = new float[CAPACITY];
     private final float[] fenceWaitMs = new float[CAPACITY];
+    private final float[] pacingMs = new float[CAPACITY];
     private final float[] acquireMs = new float[CAPACITY];
     private final float[] vramUsedMb = new float[CAPACITY];
 
@@ -118,10 +121,22 @@ public final class FrameMetricsRing {
     }
 
     public void recordCpuFrame(float frameMs, float cpuActiveMs, float fenceWaitMs, float acquireMs, float vramMb) {
+        recordCpuFrame(frameMs, cpuActiveMs, fenceWaitMs, 0.0f, acquireMs, vramMb);
+    }
+
+    public void recordCpuFrame(
+            float frameMs,
+            float cpuActiveMs,
+            float fenceWaitMs,
+            float pacingMs,
+            float acquireMs,
+            float vramMb
+    ) {
         int idx = this.cpuCursor;
         this.frameTimeMs[idx] = sanitizePositive(frameMs);
         this.cpuActiveMs[idx] = sanitizePositive(cpuActiveMs);
         this.fenceWaitMs[idx] = sanitizePositive(fenceWaitMs);
+        this.pacingMs[idx] = sanitizePositive(pacingMs);
         this.acquireMs[idx] = sanitizePositive(acquireMs);
         this.vramUsedMb[idx] = sanitizePositive(vramMb);
         this.cpuCursor = (idx + 1) % CAPACITY;
@@ -204,6 +219,11 @@ public final class FrameMetricsRing {
         return slot >= 0 ? this.fenceWaitMs[slot] : 0.0f;
     }
 
+    public float getPacingMs(int chronologicalIdx) {
+        int slot = mapIndex(this.cpuCursor, this.cpuCount, chronologicalIdx);
+        return slot >= 0 ? this.pacingMs[slot] : 0.0f;
+    }
+
     public float getAcquireMs(int chronologicalIdx) {
         int slot = mapIndex(this.cpuCursor, this.cpuCount, chronologicalIdx);
         return slot >= 0 ? this.acquireMs[slot] : 0.0f;
@@ -284,6 +304,7 @@ public final class FrameMetricsRing {
             double sumFrame = 0.0;
             double sumCpuActive = 0.0;
             double sumFenceWait = 0.0;
+            double sumPacing = 0.0;
             double sumAcquire = 0.0;
 
             for (int i = 0; i < n; i++) {
@@ -293,6 +314,7 @@ public final class FrameMetricsRing {
                 sumFrame += ft;
                 sumCpuActive += this.cpuActiveMs[slot];
                 sumFenceWait += this.fenceWaitMs[slot];
+                sumPacing += this.pacingMs[slot];
                 sumAcquire += this.acquireMs[slot];
 
                 if (ft < 8.0f) {
@@ -339,6 +361,7 @@ public final class FrameMetricsRing {
 
             out.avgCpuActiveMs = (float) (sumCpuActive / n);
             out.avgFenceWaitMs = (float) (sumFenceWait / n);
+            out.avgPacingMs = (float) (sumPacing / n);
             out.avgAcquireMs = (float) (sumAcquire / n);
             out.lastVramUsedMb = getLastVramUsedMb();
             long deltaFrames = this.totalCpuFramesRecorded - this.lastScaleUpdateCpuFrames;
@@ -384,6 +407,7 @@ public final class FrameMetricsRing {
         Arrays.fill(this.frameTimeMs, 0.0f);
         Arrays.fill(this.cpuActiveMs, 0.0f);
         Arrays.fill(this.fenceWaitMs, 0.0f);
+        Arrays.fill(this.pacingMs, 0.0f);
         Arrays.fill(this.acquireMs, 0.0f);
         Arrays.fill(this.vramUsedMb, 0.0f);
         Arrays.fill(this.gpuTotalMs, 0.0f);
@@ -399,7 +423,7 @@ public final class FrameMetricsRing {
         float frameMs = stats.avgFrameMs;
         float gpuMs = stats.avgGpuMs;
         float cpuMs = stats.avgCpuActiveMs;
-        float fenceMs = stats.avgFenceWaitMs;
+        float gpuWaitMs = stats.avgFenceWaitMs + stats.avgPacingMs;
         float acqMs = stats.avgAcquireMs;
 
         boolean hasFiniteFpsCap = fpsCap > 0 && fpsCap < 260;
@@ -414,10 +438,10 @@ public final class FrameMetricsRing {
         }
 
         if (stats.gpuSampleCount > 0) {
-            if (gpuMs >= frameMs * 0.82f || (gpuMs > cpuMs * 1.15f && fenceMs > frameMs * 0.12f)) {
+            if (gpuMs >= frameMs * 0.82f || (gpuMs > cpuMs * 1.15f && gpuWaitMs > frameMs * 0.12f)) {
                 return Bottleneck.GPU_BOUND;
             }
-            if (cpuMs >= frameMs * 0.82f || (cpuMs > gpuMs * 1.15f && fenceMs < frameMs * 0.08f)) {
+            if (cpuMs >= frameMs * 0.82f || (cpuMs > gpuMs * 1.15f && gpuWaitMs < frameMs * 0.08f)) {
                 return Bottleneck.CPU_BOUND;
             }
             return Bottleneck.BALANCED;
@@ -426,7 +450,7 @@ public final class FrameMetricsRing {
         if (cpuMs >= frameMs * 0.85f) {
             return Bottleneck.CPU_BOUND;
         }
-        if (fenceMs >= frameMs * 0.25f) {
+        if (gpuWaitMs >= frameMs * 0.25f) {
             return Bottleneck.GPU_BOUND;
         }
         return Bottleneck.BALANCED;

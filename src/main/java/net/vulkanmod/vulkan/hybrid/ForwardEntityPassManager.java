@@ -47,6 +47,7 @@ import org.lwjgl.vulkan.VkViewport;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.function.BiConsumer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.KHRDynamicRendering.vkCmdBeginRenderingKHR;
@@ -151,6 +152,10 @@ public final class ForwardEntityPassManager {
     private boolean replaying;
 
     private final VulkanImage[] savedTextures = new VulkanImage[MAX_CAPTURED_TEXTURES];
+    private DeferredDraw captureTargetDraw;
+    private final BiConsumer<String, RenderSetup.TextureAndSampler> captureRenderTypeTexConsumer = this::captureRenderTypeTexture;
+    private final BiConsumer<String, GpuBufferSlice> captureUniformSliceConsumer = this::captureUniformSlice;
+    private final BiConsumer<String, VkRenderPass.TextureViewAndSampler> captureEncoderTexConsumer = this::captureEncoderTexture;
     private boolean lastScissorEnabled;
     private int lastScissorX;
     private int lastScissorY;
@@ -355,23 +360,15 @@ public final class ForwardEntityPassManager {
         d.modelView.set(modelView);
         d.textureMat.set(textureMat);
 
-        int tIdx = 0;
+        d.texCount = 0;
         if (textures != null && !textures.isEmpty()) {
-            for (Map.Entry<String, RenderSetup.TextureAndSampler> entry : textures.entrySet()) {
-                if (tIdx >= MAX_CAPTURED_TEXTURES) {
-                    break;
-                }
-                RenderSetup.TextureAndSampler ts = entry.getValue();
-                if (ts != null && ts.textureView() instanceof VkTextureView vView
-                        && ts.sampler() instanceof VkSampler vSamp) {
-                    d.texNames[tIdx] = entry.getKey();
-                    d.texViews[tIdx] = vView;
-                    d.texSamplers[tIdx] = vSamp;
-                    tIdx++;
-                }
+            this.captureTargetDraw = d;
+            try {
+                textures.forEach(this.captureRenderTypeTexConsumer);
+            } finally {
+                this.captureTargetDraw = null;
             }
         }
-        d.texCount = tIdx;
 
         if (scissorState != null && scissorState.enabled()) {
             d.scissorEnabled = true;
@@ -426,57 +423,27 @@ public final class ForwardEntityPassManager {
         d.hasIndexBuffer = (ibRaw != null);
 
         // Snapshot bound uniform slices (DynamicTransforms, Projection, Fog, Globals) into arena
-        int uIdx = 0;
+        d.uniformCount = 0;
         Map<String, GpuBufferSlice> uniformSlices = renderPass.getUniformSlices();
         if (!uniformSlices.isEmpty()) {
-            for (Map.Entry<String, GpuBufferSlice> entry : uniformSlices.entrySet()) {
-                if (uIdx >= MAX_CAPTURED_UNIFORMS) {
-                    break;
-                }
-                GpuBufferSlice slice = entry.getValue();
-                if (slice == null || !(slice.buffer() instanceof VkGpuBuffer uBuf) || uBuf.isClosed()) {
-                    continue;
-                }
-                int len = (int) slice.length();
-                if (len <= 0 || slice.offset() < 0L || slice.offset() + len > uBuf.size()) {
-                    continue;
-                }
-                long srcPtr = 0L;
-                if (uBuf.hasCpuShadow()) {
-                    srcPtr = uBuf.getCpuShadowPtr() + slice.offset();
-                } else if (uBuf.getBuffer() != null && uBuf.getBuffer().getDataPtr() != 0L) {
-                    srcPtr = uBuf.getBuffer().getDataPtr() + slice.offset();
-                }
-                if (srcPtr != 0L) {
-                    int off = stageRawPtr(srcPtr, len);
-                    if (off >= 0) {
-                        d.uniformNames[uIdx] = entry.getKey();
-                        d.uniformArenaOffsets[uIdx] = off;
-                        d.uniformLengths[uIdx] = len;
-                        uIdx++;
-                    }
-                }
+            this.captureTargetDraw = d;
+            try {
+                uniformSlices.forEach(this.captureUniformSliceConsumer);
+            } finally {
+                this.captureTargetDraw = null;
             }
         }
-        d.uniformCount = uIdx;
 
-        int tIdx = 0;
+        d.texCount = 0;
         Map<String, VkRenderPass.TextureViewAndSampler> samplerBindings = renderPass.getSamplerBindings();
         if (!samplerBindings.isEmpty()) {
-            for (Map.Entry<String, VkRenderPass.TextureViewAndSampler> entry : samplerBindings.entrySet()) {
-                if (tIdx >= MAX_CAPTURED_TEXTURES) {
-                    break;
-                }
-                VkRenderPass.TextureViewAndSampler ts = entry.getValue();
-                if (ts != null && ts.view() != null && ts.sampler() != null) {
-                    d.texNames[tIdx] = entry.getKey();
-                    d.texViews[tIdx] = ts.view();
-                    d.texSamplers[tIdx] = ts.sampler();
-                    tIdx++;
-                }
+            this.captureTargetDraw = d;
+            try {
+                samplerBindings.forEach(this.captureEncoderTexConsumer);
+            } finally {
+                this.captureTargetDraw = null;
             }
         }
-        d.texCount = tIdx;
 
         if (renderPass.isScissorEnabled()) {
             d.scissorEnabled = true;
@@ -488,6 +455,61 @@ public final class ForwardEntityPassManager {
             d.scissorEnabled = false;
         }
         return true;
+    }
+
+    private void captureRenderTypeTexture(String name, RenderSetup.TextureAndSampler ts) {
+        DeferredDraw d = this.captureTargetDraw;
+        if (d == null || d.texCount >= MAX_CAPTURED_TEXTURES || ts == null) {
+            return;
+        }
+        if (ts.textureView() instanceof VkTextureView vView && ts.sampler() instanceof VkSampler vSamp) {
+            int idx = d.texCount++;
+            d.texNames[idx] = name;
+            d.texViews[idx] = vView;
+            d.texSamplers[idx] = vSamp;
+        }
+    }
+
+    private void captureUniformSlice(String name, GpuBufferSlice slice) {
+        DeferredDraw d = this.captureTargetDraw;
+        if (d == null || d.uniformCount >= MAX_CAPTURED_UNIFORMS || slice == null) {
+            return;
+        }
+        if (!(slice.buffer() instanceof VkGpuBuffer uBuf) || uBuf.isClosed()) {
+            return;
+        }
+        int len = (int) slice.length();
+        if (len <= 0 || slice.offset() < 0L || slice.offset() + len > uBuf.size()) {
+            return;
+        }
+        long srcPtr = 0L;
+        if (uBuf.hasCpuShadow()) {
+            srcPtr = uBuf.getCpuShadowPtr() + slice.offset();
+        } else if (uBuf.getBuffer() != null && uBuf.getBuffer().getDataPtr() != 0L) {
+            srcPtr = uBuf.getBuffer().getDataPtr() + slice.offset();
+        }
+        if (srcPtr != 0L) {
+            int off = stageRawPtr(srcPtr, len);
+            if (off >= 0) {
+                int idx = d.uniformCount++;
+                d.uniformNames[idx] = name;
+                d.uniformArenaOffsets[idx] = off;
+                d.uniformLengths[idx] = len;
+            }
+        }
+    }
+
+    private void captureEncoderTexture(String name, VkRenderPass.TextureViewAndSampler ts) {
+        DeferredDraw d = this.captureTargetDraw;
+        if (d == null || d.texCount >= MAX_CAPTURED_TEXTURES || ts == null) {
+            return;
+        }
+        if (ts.view() != null && ts.sampler() != null) {
+            int idx = d.texCount++;
+            d.texNames[idx] = name;
+            d.texViews[idx] = ts.view();
+            d.texSamplers[idx] = ts.sampler();
+        }
     }
 
     /**

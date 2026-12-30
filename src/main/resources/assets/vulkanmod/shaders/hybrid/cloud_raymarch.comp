@@ -1,16 +1,18 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/params.glsl"
 #include "hybrid/atmosphere_physical.glsl"
+#define HYBRID_CLOUDS_FP16 1
 #include "hybrid/clouds_common.glsl"
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform CloudPC {
-    ivec4 pc; // x = targetW, y = targetH, z = checkerDim, w = maxSteps
+    ivec4 pc; // x = targetW, y = targetH, z = checkerDim | (hasTileFlags << 8), w = maxSteps
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
@@ -36,6 +38,10 @@ layout (set = 0, binding = 10) uniform sampler2D beerShadowMap;
 layout (set = 0, binding = 11, rgba16f) uniform writeonly image2D outCloudRaw;
 layout (set = 0, binding = 12, rg16f) uniform writeonly image2D outCloudAux;
 layout (set = 0, binding = 13) uniform sampler2D skyIrradianceLUT;
+layout (set = 0, binding = 14) uniform sampler3D stbnTex;
+layout (set = 0, binding = 15, std430) readonly buffer SpecTileFlagsBuf {
+    uint flags[];
+} tileFlags;
 
 const float MIN_CLOUD_TRANSMITTANCE = 0.06;
 const float MAX_SCENE_DIST_KM = 80.0;
@@ -55,6 +61,7 @@ shared vec3 sLightRadL2;
 shared vec3 sLightDirL2;
 shared vec3 sCrepSunRad;
 shared vec3 sCrepMoonRad;
+shared uint sTileNeedsMarch;
 
 ivec2 checkerOffset(int frame, int checkerDim) {
     if (checkerDim == 4) {
@@ -436,106 +443,27 @@ void main() {
     float dayFactor = clamp(weather.weatherAxesAndDay.w, 0.0, 1.0);
     float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.002);
 
-    // Hoist screen-uniform sky ambient and all 4 layer staggered light lookups ONCE per workgroup.
-    // Must execute before any per-thread return so barrier() is 100% uniform.
-    if (gl_LocalInvocationIndex == 0u) {
-        sCrepSunRad = vec3(0.0);
-        sCrepMoonRad = vec3(0.0);
-        if (dimMode == 0 && (atmoFlags & 1) != 0) {
-            vec3 sunDir0 = (length(atmo.visualSunDirAndElev.xyz) > 1e-5)
-                ? normalize(atmo.visualSunDirAndElev.xyz)
-                : vec3(0.0, 1.0, 0.0);
-            vec3 moonDir0 = (length(atmo.visualMoonDirAndPhase.xyz) > 1e-5)
-                ? normalize(atmo.visualMoonDirAndPhase.xyz)
-                : vec3(0.0, 1.0, 0.0);
-            sSunDir = sunDir0;
-            sMoonDir = moonDir0;
-
-            float l1Cover = clamp(0.25 * weather.l1Params.x + 0.75 * weather.l1Params.y, 0.0, 1.0);
-            float l1UpperTrans = exp(-l1Cover * mix(0.35, 1.45, rain) * (1.0 + 0.55 * thunder));
-
-            float sunScaleC = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-            float moonPhaseC = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
-            float nightWC = 1.0 - smoothstep(-0.14, -0.01, sunElev);
-            float moonScaleC = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
-                             * (0.04 + 0.96 * moonPhaseC) * nightWC;
-            float cuMidRKm = (cuBaseR + 0.5 * cuThick) * 0.001;
-            vec3 eSkyCloud = sanitizeRgb(
-                sunScaleC * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, sunDir0.y)
-                + moonScaleC * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, moonDir0.y),
-                32.0
-            );
-            float ambDeckAtten = mix(1.0, 0.55, clamp(l1Cover * (0.45 + 0.55 * rain) + 0.25 * thunder, 0.0, 1.0));
-            // Physical upper-mesosphere OI night airglow + starlight hemispheric ambient (~8e-4)
-            // so thick night cloud bases never drop to zero.
-            const vec3 NIGHT_AIRGLOW_AMB = vec3(0.00075, 0.00090, 0.00095);
-            sSkyAmbColor = (eSkyCloud * 2.0 + NIGHT_AIRGLOW_AMB) * ambDeckAtten;
-
-            if (hasL0) {
-                sLightRadL0 = evalStaggeredLightRad(
-                    sunElev, -0.025, sunDir0, moonDir0,
-                    (cuBaseR + 0.5 * cuThick) * 0.001, l1UpperTrans, sLightDirL0
-                );
-            }
-            if (hasL1) {
-                float l1StormUpperTrans = exp(-rain * 0.65 - thunder * 0.35);
-                sLightRadL1 = evalStaggeredLightRad(
-                    sunElev, -0.025, sunDir0, moonDir0,
-                    (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans, sLightDirL1
-                );
-            }
-            if (hasCongestus) {
-                sLightRadCong = evalStaggeredLightRad(
-                    sunElev, -0.025, sunDir0, moonDir0,
-                    (congBaseR + 0.5 * congThick) * 0.001, 1.0, sLightDirCong
-                );
-            }
-            if (hasL2) {
-                sLightRadL2 = evalStaggeredLightRad(
-                    sunElev, -0.028, sunDir0, moonDir0,
-                    ciR * 0.001, 1.0, sLightDirL2
-                );
-            }
-
-            vec3 crepSunTrans = atmoSampleTransmittance(transmittanceLUT, camR, max(sunDir0.y, -0.025));
-            vec3 crepMoonTrans = atmoSampleTransmittance(transmittanceLUT, camR, max(moonDir0.y, 0.0));
-            float crepSunVis = smoothstep(-0.02, 0.06, sunElev);
-            float crepMoonVis = smoothstep(-0.02, 0.06, moonDir0.y) * (1.0 - smoothstep(-0.14, -0.02, sunElev));
-            float crepLowSunGuard = smoothstep(0.02, 0.09, max(max(sunDir0.y, moonDir0.y), 0.0));
-            sCrepSunRad = sanitizeRgb(atmo.sunRadianceAndTurb.rgb * crepSunTrans * (crepSunVis * crepLowSunGuard), 32.0);
-            sCrepMoonRad = sanitizeRgb(atmo.moonRadianceAndEarth.rgb * crepMoonTrans * ((0.04 + 0.96 * moonPhaseC) * crepMoonVis * crepLowSunGuard), 32.0);
-        }
-    }
-    memoryBarrierShared();
-    barrier();
-
     ivec2 rawPx = ivec2(gl_GlobalInvocationID.xy);
     ivec2 rawSize = imageSize(outCloudRaw);
     ivec2 auxSize = imageSize(outCloudAux);
-    if (rawPx.x >= rawSize.x || rawPx.y >= rawSize.y || rawPx.x >= auxSize.x || rawPx.y >= auxSize.y) {
+    bool rawInBounds = (rawPx.x < rawSize.x && rawPx.y < rawSize.y && rawPx.x < auxSize.x && rawPx.y < auxSize.y);
+
+    // Workgroup-uniform early exit when Overworld clouds are disabled.
+    if (dimMode != 0 || (atmoFlags & 1) == 0) {
+        if (rawInBounds) {
+            imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(outCloudAux, rawPx, vec4(0.0, 0.0, 0.0, 0.0));
+        }
         return;
     }
 
     int targetW = max(pc.x, 1);
     int targetH = max(pc.y, 1);
-    int checkerDim = (pc.z == 4) ? 4 : ((pc.z == 2) ? 2 : 1);
+    int checkerDimRaw = pc.z & 0xFF;
+    int checkerDim = (checkerDimRaw == 4) ? 4 : ((checkerDimRaw == 2) ? 2 : 1);
+    bool hasTileFlags = ((pc.z >> 8) & 1) != 0;
     int frame = atmo.atmoFlagsAndFrame.z;
     ivec2 tPx = rawPx * checkerDim + checkerOffset(frame, checkerDim);
-
-    if (tPx.x >= targetW || tPx.y >= targetH) {
-        imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(outCloudAux, rawPx, vec4(0.0, 0.0, 0.0, 0.0));
-        return;
-    }
-
-    if (dimMode != 0 || (atmoFlags & 1) == 0) {
-        imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, 1.0));
-        imageStore(outCloudAux, rawPx, vec4(0.0, 0.0, 0.0, 0.0));
-        return;
-    }
-
-    vec2 uv = (vec2(tPx) + 0.5) / vec2(float(targetW), float(targetH));
-    vec3 rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
 
     float camWorldY = weather.windBaseAndStorm.w;
     vec2 camCloudXZ = weather.camCloudPosAndScale.xz;
@@ -551,93 +479,241 @@ void main() {
     if (hasL1) nearestShellR = min(nearestShellR, acBaseR);
     if (hasL2) nearestShellR = min(nearestShellR, ciR);
 
-    // Depth block max across covering gDepth pixels (1x1..8x8)
-    ivec2 gSize = textureSize(gDepth, 0);
-    bool anySky = false;
-    float maxDepth = 0.0;
-    vec2 maxDepthUv = uv;
-    if (gSize.x == targetW && gSize.y == targetH) {
-        float d = texelFetch(gDepth, tPx, 0).r;
-        if (d >= 0.999999) {
-            anySky = true;
-        } else {
-            maxDepth = d;
-        }
-    } else {
-        vec2 gScale = vec2(gSize) / vec2(float(targetW), float(targetH));
-        ivec2 g0 = clamp(ivec2(floor(vec2(tPx) * gScale)), ivec2(0), gSize - 1);
-        ivec2 gSpan = clamp(ivec2(ceil(gScale)), ivec2(1), ivec2(8));
-        for (int gy = 0; gy < gSpan.y; ++gy) {
-            for (int gx = 0; gx < gSpan.x; ++gx) {
-                ivec2 gp = min(g0 + ivec2(gx, gy), gSize - 1);
-                float d = texelFetch(gDepth, gp, 0).r;
-                if (d >= 0.999999) {
-                    anySky = true;
-                } else if (d > maxDepth) {
-                    maxDepth = d;
-                    maxDepthUv = (vec2(gp) + 0.5) / vec2(gSize);
-                }
-            }
-        }
-    }
-
-    // Immediate early-out when below cumulus base looking at or below horizon (horizSmooth == 0.0).
-    if (rCamM <= cuBaseR - 80.0 && rayDir.y <= 0.0) {
-        imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, anySky ? 1.0 : -1.0));
-        imageStore(outCloudAux, rawPx, vec4(anySky ? MAX_SCENE_DIST_KM : 0.0, 0.0, 0.0, 0.0));
-        return;
-    }
-
     float renderDistBlocks = (vol.blockFogParams.z > 16.0) ? vol.blockFogParams.z : 256.0;
-    float borderFogEnd = max(renderDistBlocks - 16.0, 48.0);
-    float borderCloudStartXZ = borderFogEnd * 0.50;
+    float borderFogEnd = max(renderDistBlocks - min(36.0, renderDistBlocks * 0.25), 32.0);
+    float borderBaseStart = mix(0.54, 0.44, rain);
+    float minBorderCloudXZ = borderFogEnd * borderBaseStart * 0.98;
+    // Wave 1C: Pre-WinA 1b unified tile_classify sets TILE_FLAG_CLOUD_VISIBLE (bit 2 = 4u) whenever
+    // any pixel in a 16x16 full-res tile is sky OR linear depth > 48m. When the camera is at least
+    // 48m below the cumulus base and chunk-border mountain fog starts beyond 49m, tiles with bit 2 == 0
+    // are guaranteed 100% enclosed foreground/cave terrain -> skip gDepth & all LUT fetches (-90% cave cost).
+    bool canUseTileCloudSkip = hasTileFlags && (rCamM < cuBaseR - 480.0) && (minBorderCloudXZ > 49.0);
+    ivec2 gSizeFull = max(vol.renderAndGiSize.xy, ivec2(1));
+    ivec2 halfSizeTile = max(vol.renderAndGiSize.zw, ivec2(1));
+    int tileCountX = (halfSizeTile.x + 7) >> 3;
+    int tileCountY = (halfSizeTile.y + 7) >> 3;
+    ivec2 tileMaxCoord = max(ivec2(tileCountX - 1, tileCountY - 1), ivec2(0));
 
+    // Evaluate per-thread gDepth / horizon / terrain occlusion BEFORE the lid==0 12-LUT preamble
+    // so 100%-occluded overhang/ground/cave workgroups skip all LUT fetches and barriers cleanly.
+    bool needsMarch = false;
     bool hasGeomLimit = false;
     float maxSceneDistM = MAX_SCENE_DIST_KM * 1000.0;
     float distToTerrainCloudM = -1.0;
-    if (!anySky) {
-        if (nearestShellR > 1e8) {
-            imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
-            imageStore(outCloudAux, rawPx, vec4(0.0));
-            return;
-        }
-        vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
-        maxSceneDistM = sanitizeFloat(length(sceneRel));
-        float maxSceneDistCloudM = maxSceneDistM * CLOUD_SCALE;
-        bool terrainBeforeClouds = false;
-        if (rCamM < nearestShellR) {
-            if (maxSceneDistCloudM <= (nearestShellR - rCamM)) {
-                terrainBeforeClouds = true;
+    vec3 rayDir = vec3(0.0, 1.0, 0.0);
+
+    if (rawInBounds) {
+        if (tPx.x >= targetW || tPx.y >= targetH) {
+            imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(outCloudAux, rawPx, vec4(0.0, 0.0, 0.0, 0.0));
+        } else {
+            bool tileOccludedSkip = false;
+            if (canUseTileCloudSkip && tileCountX > 0 && tileCountY > 0) {
+                ivec2 tileMin;
+                ivec2 tileHi;
+                if (gSizeFull.x == targetW && gSizeFull.y == targetH) {
+                    tileMin = clamp(tPx >> 4, ivec2(0), tileMaxCoord);
+                    tileHi = tileMin;
+                } else {
+                    vec2 gScaleT = vec2(gSizeFull) / vec2(float(targetW), float(targetH));
+                    ivec2 g0T = clamp(ivec2(floor(vec2(tPx) * gScaleT)), ivec2(0), gSizeFull - 1);
+                    ivec2 gSpanT = clamp(ivec2(ceil(gScaleT)), ivec2(1), ivec2(8));
+                    ivec2 g1T = min(g0T + gSpanT - 1, gSizeFull - 1);
+                    tileMin = clamp(g0T >> 4, ivec2(0), tileMaxCoord);
+                    tileHi = clamp(g1T >> 4, ivec2(0), tileMaxCoord);
+                }
+                uint visMask = 0u;
+                for (int ty = tileMin.y; ty <= tileHi.y; ++ty) {
+                    int rowOff = ty * tileCountX;
+                    for (int tx = tileMin.x; tx <= tileHi.x; ++tx) {
+                        visMask |= tileFlags.flags[rowOff + tx];
+                    }
+                }
+                tileOccludedSkip = ((visMask & 4u) == 0u);
+            }
+
+            if (tileOccludedSkip) {
+                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
+                imageStore(outCloudAux, rawPx, vec4(0.0));
             } else {
-                float ns0, ns1;
-                if (intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
-                    && maxSceneDistCloudM <= max(ns1, 0.0)) {
-                    terrainBeforeClouds = true;
+            vec2 uv = (vec2(tPx) + 0.5) / vec2(float(targetW), float(targetH));
+            rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
+
+            // Depth block max across covering gDepth pixels (1x1..8x8)
+            ivec2 gSize = textureSize(gDepth, 0);
+            bool anySky = false;
+            float maxDepth = 0.0;
+            vec2 maxDepthUv = uv;
+            if (gSize.x == targetW && gSize.y == targetH) {
+                float d = texelFetch(gDepth, tPx, 0).r;
+                if (d >= 0.999999) {
+                    anySky = true;
+                } else {
+                    maxDepth = d;
+                }
+            } else {
+                vec2 gScale = vec2(gSize) / vec2(float(targetW), float(targetH));
+                ivec2 g0 = clamp(ivec2(floor(vec2(tPx) * gScale)), ivec2(0), gSize - 1);
+                ivec2 gSpan = clamp(ivec2(ceil(gScale)), ivec2(1), ivec2(8));
+                for (int gy = 0; gy < gSpan.y; ++gy) {
+                    for (int gx = 0; gx < gSpan.x; ++gx) {
+                        ivec2 gp = min(g0 + ivec2(gx, gy), gSize - 1);
+                        float d = texelFetch(gDepth, gp, 0).r;
+                        if (d >= 0.999999) {
+                            anySky = true;
+                        } else if (d > maxDepth) {
+                            maxDepth = d;
+                            maxDepthUv = (vec2(gp) + 0.5) / vec2(gSize);
+                        }
+                    }
                 }
             }
-        }
-        if (terrainBeforeClouds) {
-            bool borderBgCloud = (rayDir.y > 0.0) && (length(sceneRel.xz) >= borderCloudStartXZ);
-            if (!borderBgCloud) {
-                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
-                imageStore(outCloudAux, rawPx, vec4(sanitizeFloatMax(maxSceneDistM * 0.001, MAX_SCENE_DIST_KM), 0.0, 0.0, 0.0));
-                return;
+
+            if (rCamM <= cuBaseR - 80.0 && rayDir.y <= 0.0) {
+                imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, anySky ? 1.0 : -1.0));
+                imageStore(outCloudAux, rawPx, vec4(anySky ? MAX_SCENE_DIST_KM : 0.0, 0.0, 0.0, 0.0));
+            } else if (!anySky) {
+                if (nearestShellR > 1e8) {
+                    imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
+                    imageStore(outCloudAux, rawPx, vec4(0.0));
+                } else {
+                    vec3 sceneRel = reconstructCamRelPos(atmo.invCurrUnjitteredVP, maxDepthUv, maxDepth);
+                    maxSceneDistM = sanitizeFloat(length(sceneRel));
+                    float maxSceneDistCloudM = maxSceneDistM * CLOUD_SCALE;
+                    bool terrainBeforeClouds = false;
+                    if (rCamM < nearestShellR) {
+                        if (maxSceneDistCloudM <= (nearestShellR - rCamM)) {
+                            terrainBeforeClouds = true;
+                        } else {
+                            float ns0, ns1;
+                            if (intersectCloudSphereM(roCloudM, rayDir, nearestShellR, ns0, ns1)
+                                && maxSceneDistCloudM <= max(ns1, 0.0)) {
+                                terrainBeforeClouds = true;
+                            }
+                        }
+                    }
+                    if (terrainBeforeClouds) {
+                        float ridgeLift = smoothstep(0.03, 0.16, rayDir.y);
+                        float dStart = min(mix(borderBaseStart, max(borderBaseStart, 0.62), ridgeLift), max(0.44, 0.96 - 24.0 / borderFogEnd));
+                        float borderCloudStartXZ = borderFogEnd * dStart * 0.98;
+                        bool borderBgCloud = (rayDir.y > 0.0) && (length(sceneRel.xz) >= borderCloudStartXZ);
+                        if (!borderBgCloud) {
+                            imageStore(outCloudRaw, rawPx, vec4(0.0, 0.0, 0.0, -1.0));
+                            imageStore(outCloudAux, rawPx, vec4(sanitizeFloatMax(maxSceneDistM * 0.001, MAX_SCENE_DIST_KM), 0.0, 0.0, 0.0));
+                        } else {
+                            // Dissolving border mountain rim strictly in front of clouds: raymarch full background clouds.
+                            hasGeomLimit = false;
+                            needsMarch = true;
+                        }
+                    } else {
+                        hasGeomLimit = true;
+                        distToTerrainCloudM = maxSceneDistCloudM;
+                        needsMarch = true;
+                    }
+                }
+            } else {
+                needsMarch = true;
             }
-            // Dissolving border mountain rim strictly in front of clouds: raymarch full background clouds.
-            hasGeomLimit = false;
-        } else {
-            hasGeomLimit = true;
-            distToTerrainCloudM = maxSceneDistCloudM;
+            }
         }
     }
 
-    // Stratified blue-noise + R1 temporal dither sampled on rawPx (un-aliased on inCloudRaw grid)
-    int cycleLen = max(checkerDim * checkerDim, 1);
-    float blueNoise = texelFetch(cloudNoise2D, rawPx & 511, 0).b;
-    float phaseOff = float(frame & (cycleLen - 1)) / float(cycleLen);
-    float dither = fract(blueNoise + phaseOff + 0.61803398875 * float((frame / cycleLen) & 63));
-    float lightBlueNoise = texelFetch(cloudNoise2D, (rawPx + ivec2(137, 293)) & 511, 0).b;
-    float lightDither = fract(lightBlueNoise + phaseOff + 0.61803398875 * float((frame / cycleLen) & 63));
+    // 100% WG-uniform vote: skip the 12-LUT preamble completely on fully occluded terrain/cave tiles.
+    if (gl_LocalInvocationIndex == 0u) {
+        sTileNeedsMarch = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (subgroupAny(needsMarch)) {
+        if (subgroupElect()) {
+            atomicOr(sTileNeedsMarch, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (sTileNeedsMarch == 0u) {
+        return;
+    }
+
+    // Hoist screen-uniform sky ambient and all 4 layer staggered light lookups ONCE per active workgroup.
+    if (gl_LocalInvocationIndex == 0u) {
+        sCrepSunRad = vec3(0.0);
+        sCrepMoonRad = vec3(0.0);
+        vec3 sunDir0 = (length(atmo.visualSunDirAndElev.xyz) > 1e-5)
+            ? normalize(atmo.visualSunDirAndElev.xyz)
+            : vec3(0.0, 1.0, 0.0);
+        vec3 moonDir0 = (length(atmo.visualMoonDirAndPhase.xyz) > 1e-5)
+            ? normalize(atmo.visualMoonDirAndPhase.xyz)
+            : vec3(0.0, 1.0, 0.0);
+        sSunDir = sunDir0;
+        sMoonDir = moonDir0;
+
+        float l1Cover = clamp(0.25 * weather.l1Params.x + 0.75 * weather.l1Params.y, 0.0, 1.0);
+        float l1UpperTrans = exp(-l1Cover * mix(0.35, 1.45, rain) * (1.0 + 0.55 * thunder));
+
+        float sunScaleC = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+        float moonPhaseC = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+        float nightWC = 1.0 - smoothstep(-0.14, -0.01, sunElev);
+        float moonScaleC = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
+                         * (0.04 + 0.96 * moonPhaseC) * nightWC;
+        float cuMidRKm = (cuBaseR + 0.5 * cuThick) * 0.001;
+        vec3 eSkyCloud = sanitizeRgb(
+            sunScaleC * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, sunDir0.y)
+            + moonScaleC * atmoSampleSkyIrradiance(skyIrradianceLUT, cuMidRKm, moonDir0.y),
+            32.0
+        );
+        float ambDeckAtten = mix(1.0, 0.55, clamp(l1Cover * (0.45 + 0.55 * rain) + 0.25 * thunder, 0.0, 1.0));
+        // Physical upper-mesosphere OI night airglow + starlight hemispheric ambient (~8e-4)
+        // so thick night cloud bases never drop to zero.
+        const vec3 NIGHT_AIRGLOW_AMB = vec3(0.00075, 0.00090, 0.00095);
+        sSkyAmbColor = (eSkyCloud * 2.0 + NIGHT_AIRGLOW_AMB) * ambDeckAtten;
+
+        if (hasL0) {
+            sLightRadL0 = evalStaggeredLightRad(
+                sunElev, -0.025, sunDir0, moonDir0,
+                (cuBaseR + 0.5 * cuThick) * 0.001, l1UpperTrans, sLightDirL0
+            );
+        }
+        if (hasL1) {
+            float l1StormUpperTrans = exp(-rain * 0.65 - thunder * 0.35);
+            sLightRadL1 = evalStaggeredLightRad(
+                sunElev, -0.025, sunDir0, moonDir0,
+                (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans, sLightDirL1
+            );
+        }
+        if (hasCongestus) {
+            sLightRadCong = evalStaggeredLightRad(
+                sunElev, -0.025, sunDir0, moonDir0,
+                (congBaseR + 0.5 * congThick) * 0.001, 1.0, sLightDirCong
+            );
+        }
+        if (hasL2) {
+            sLightRadL2 = evalStaggeredLightRad(
+                sunElev, -0.028, sunDir0, moonDir0,
+                ciR * 0.001, 1.0, sLightDirL2
+            );
+        }
+
+        vec3 crepSunTrans = atmoSampleTransmittance(transmittanceLUT, camR, max(sunDir0.y, -0.025));
+        vec3 crepMoonTrans = atmoSampleTransmittance(transmittanceLUT, camR, max(moonDir0.y, 0.0));
+        float crepSunVis = smoothstep(-0.02, 0.06, sunElev);
+        float crepMoonVis = smoothstep(-0.02, 0.06, moonDir0.y) * (1.0 - smoothstep(-0.14, -0.02, sunElev));
+        float crepLowSunGuard = smoothstep(0.02, 0.09, max(max(sunDir0.y, moonDir0.y), 0.0));
+        sCrepSunRad = sanitizeRgb(atmo.sunRadianceAndTurb.rgb * crepSunTrans * (crepSunVis * crepLowSunGuard), 32.0);
+        sCrepMoonRad = sanitizeRgb(atmo.moonRadianceAndEarth.rgb * crepMoonTrans * ((0.04 + 0.96 * moonPhaseC) * crepMoonVis * crepLowSunGuard), 32.0);
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (!needsMarch) {
+        return;
+    }
+
+    // Wave 1C: 128x128x64 3D STBN replaces 2D cloudNoise2D.b scalar noise (zero OpSRem/OpSMod).
+    vec4 stbnCloud = sampleStbn4(stbnTex, rawPx, uint(frame));
+    float dither = stbnCloud.r;
+    float lightDither = stbnCloud.g;
 
     vec3 sunDir = sSunDir;
     vec3 moonDir = sMoonDir;
@@ -734,6 +810,8 @@ void main() {
 
                     int i = 0;
                     bool coarseMode = true;
+                    bool justSkipped = false;
+                    int emptyStreak = 0;
                     while (i < segSteps) {
                         if (float(trans) < MIN_CLOUD_TRANSMITTANCE) {
                             break;
@@ -748,13 +826,17 @@ void main() {
                                 : 0.0;
                             if (covSample <= 0.01) {
                                 i += 2;
+                                justSkipped = true;
                                 continue;
                             }
                             coarseMode = false;
-                            if (i > 0) {
+                            emptyStreak = 0;
+                            if (justSkipped && i > 0) {
+                                justSkipped = false;
                                 i -= 1;
                                 continue;
                             }
+                            justSkipped = false;
                         }
                         int stepIdx = i;
                         ++i;
@@ -765,6 +847,10 @@ void main() {
                             cuBaseR, cuThick, cloudCoverageMap, worleyBubbly3D, worleySwirley3D, midBankAmt, windL0Dir
                         );
                         if (density <= 1e-4) {
+                            emptyStreak++;
+                            if (emptyStreak >= 2) {
+                                coarseMode = true;
+                            }
                             continue;
                         }
 
@@ -776,8 +862,13 @@ void main() {
                             density *= mix(1.0, 1.0 - smoothstep(22500.0, 30000.0, distXZ), congBlend);
                         }
                         if (density <= 1e-4) {
+                            emptyStreak++;
+                            if (emptyStreak >= 2) {
+                                coarseMode = true;
+                            }
                             continue;
                         }
+                        emptyStreak = 0;
 
                         float stepT = exp(-density * extCoeff * stepLen);
                         vec2 lh = stepLightJitter(lightDither, stepIdx + seg * 32);
@@ -1161,71 +1252,72 @@ void main() {
                 vec3 extRatios = evalFroxelSpectralExtRatios(rain);
                 float cloudBaseWorldY = CLOUD_SEA_LEVEL_Y + (cuBaseR - CLOUD_PLANET_RADIUS_M) * (1.0 / CLOUD_SCALE);
                 vec3 directRad = sCrepSunRad * sunPhase + sCrepMoonRad * moonPhaseP;
+                if (dot(directRad, vec3(1.0)) > 1e-4) {
+                    int crepSteps = clamp(int(mix(20.0, 10.0, smoothstep(0.05, 0.65, rayDir.y))), 10, 20);
+                    float span = tEndWorld - tStartWorld;
+                    vec3 shaftTransRgb = vec3(1.0);
+                    vec3 inScatRgb = vec3(0.0);
+                    float shaftDepthSum = 0.0;
+                    float shaftDepthWeight = 0.0;
+                    for (int i = 0; i < crepSteps; ++i) {
+                        float u0 = float(i) / float(crepSteps);
+                        float u1 = float(i + 1) / float(crepSteps);
+                        float t0 = tStartWorld + span * (u0 * u0);
+                        float t1 = tStartWorld + span * (u1 * u1);
+                        float dt = t1 - t0;
+                        float tSample = mix(t0, t1, lightDither);
+                        vec3 camRelPos = rayDir * tSample;
 
-                int crepSteps = clamp(int(mix(20.0, 10.0, smoothstep(0.05, 0.65, rayDir.y))), 10, 20);
-                float span = tEndWorld - tStartWorld;
-                vec3 shaftTransRgb = vec3(1.0);
-                vec3 inScatRgb = vec3(0.0);
-                float shaftDepthSum = 0.0;
-                float shaftDepthWeight = 0.0;
-                for (int i = 0; i < crepSteps; ++i) {
-                    float u0 = float(i) / float(crepSteps);
-                    float u1 = float(i + 1) / float(crepSteps);
-                    float t0 = tStartWorld + span * (u0 * u0);
-                    float t1 = tStartWorld + span * (u1 * u1);
-                    float dt = t1 - t0;
-                    float tSample = mix(t0, t1, lightDither);
-                    vec3 camRelPos = rayDir * tSample;
+                        float bsmEdgeFade = 0.0;
+                        vec3 bsmRGB = sampleBeerShadowMapVolumetricWithFade(
+                            beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds, bsmEdgeFade
+                        );
+                        if (bsmEdgeFade <= 1e-4) {
+                            break;
+                        }
 
-                    float bsmEdgeFade = 0.0;
-                    vec3 bsmRGB = sampleBeerShadowMapVolumetricWithFade(
-                        beerShadowMap, atmo.cloudShadowVP, camRelPos, atmo.cloudShadowBounds, bsmEdgeFade
-                    );
-                    if (bsmEdgeFade <= 1e-4) {
-                        break;
+                        float cuOpen = clamp(bsmRGB.r, 0.0, 1.0);
+                        float acOpen = clamp(bsmRGB.g, 0.0, 1.0);
+                        float ciOpen = clamp(bsmRGB.b, 0.0, 1.0);
+                        float beamVis = cuOpen * mix(1.0, acOpen, 0.70) * mix(1.0, ciOpen, 0.35) * bsmEdgeFade;
+
+                        float worldY = camWorldY + camRelPos.y;
+                        float mistAltGate = smoothstep(38.0, 62.0, worldY);
+                        float subCloudProf = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 165.0, rain))
+                                           * (1.0 - smoothstep(cloudBaseWorldY - 36.0, cloudBaseWorldY - 4.0, worldY))
+                                           * mistAltGate;
+
+                        float sigmaT = sigmaSubBase * subCloudProf;
+                        if (sigmaT > 1e-7) {
+                            vec3 sigmaRgb = vec3(sigmaT) * extRatios;
+                            vec3 stepTransRgb = exp(-sigmaRgb * dt);
+                            vec3 integRgb = (vec3(1.0) - stepTransRgb) / max(sigmaRgb, vec3(1e-6));
+                            vec3 stepInScat = (sigmaRgb * omega0) * (directRad * beamVis) * integRgb;
+                            vec3 contrib = shaftTransRgb * stepInScat;
+                            inScatRgb += contrib;
+                            float stepW = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
+                            shaftDepthSum += tSample * stepW;
+                            shaftDepthWeight += stepW;
+                            shaftTransRgb *= stepTransRgb;
+                        }
                     }
-
-                    float cuOpen = clamp(bsmRGB.r, 0.0, 1.0);
-                    float acOpen = clamp(bsmRGB.g, 0.0, 1.0);
-                    float ciOpen = clamp(bsmRGB.b, 0.0, 1.0);
-                    float beamVis = cuOpen * mix(1.0, acOpen, 0.70) * mix(1.0, ciOpen, 0.35) * bsmEdgeFade;
-
-                    float worldY = camWorldY + camRelPos.y;
-                    float mistAltGate = smoothstep(38.0, 62.0, worldY);
-                    float subCloudProf = exp2(-max(worldY - 64.0, 0.0) / mix(115.0, 165.0, rain))
-                                       * (1.0 - smoothstep(cloudBaseWorldY - 36.0, cloudBaseWorldY - 4.0, worldY))
-                                       * mistAltGate;
-
-                    float sigmaT = sigmaSubBase * subCloudProf;
-                    if (sigmaT > 1e-7) {
-                        vec3 sigmaRgb = vec3(sigmaT) * extRatios;
-                        vec3 stepTransRgb = exp(-sigmaRgb * dt);
-                        vec3 integRgb = (vec3(1.0) - stepTransRgb) / max(sigmaRgb, vec3(1e-6));
-                        vec3 stepInScat = (sigmaRgb * omega0) * (directRad * beamVis) * integRgb;
-                        vec3 contrib = shaftTransRgb * stepInScat;
-                        inScatRgb += contrib;
-                        float stepW = dot(contrib, vec3(0.2126, 0.7152, 0.0722));
-                        shaftDepthSum += tSample * stepW;
-                        shaftDepthWeight += stepW;
-                        shaftTransRgb *= stepTransRgb;
+                    float crepWeight = crepBelowCu * crepHorizFade;
+                    inScatRgb = sanitizeRgb(inScatRgb * crepWeight, 32.0);
+                    shaftTransRgb = mix(vec3(1.0), shaftTransRgb, crepWeight);
+                    float shaftMeanTrans = clamp(dot(shaftTransRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+                    result.scattering = result.scattering * shaftTransRgb + inScatRgb;
+                    result.transmittance *= shaftMeanTrans;
+                    if (shaftDepthWeight > 1e-5) {
+                        float shaftDistCloudM = clamp(shaftDepthSum / shaftDepthWeight, 250.0, 1400.0) * CLOUD_SCALE;
+                        float crepLum = dot(inScatRgb, vec3(0.2126, 0.7152, 0.0722));
+                        float totalLum = dot(result.scattering, vec3(0.2126, 0.7152, 0.0722));
+                        float shaftBlend = (result.apparentDistM >= 9e5)
+                            ? 1.0
+                            : clamp(crepLum / max(totalLum, 1e-5), 0.0, 1.0);
+                        result.apparentDistM = (result.apparentDistM >= 9e5)
+                            ? shaftDistCloudM
+                            : mix(result.apparentDistM, shaftDistCloudM, shaftBlend);
                     }
-                }
-                float crepWeight = crepBelowCu * crepHorizFade;
-                inScatRgb = sanitizeRgb(inScatRgb * crepWeight, 32.0);
-                shaftTransRgb = mix(vec3(1.0), shaftTransRgb, crepWeight);
-                float shaftMeanTrans = clamp(dot(shaftTransRgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                result.scattering = result.scattering * shaftTransRgb + inScatRgb;
-                result.transmittance *= shaftMeanTrans;
-                if (shaftDepthWeight > 1e-5) {
-                    float shaftDistCloudM = clamp(shaftDepthSum / shaftDepthWeight, 250.0, 1400.0) * CLOUD_SCALE;
-                    float crepLum = dot(inScatRgb, vec3(0.2126, 0.7152, 0.0722));
-                    float totalLum = dot(result.scattering, vec3(0.2126, 0.7152, 0.0722));
-                    float shaftBlend = (result.apparentDistM >= 9e5)
-                        ? 1.0
-                        : clamp(crepLum / max(totalLum, 1e-5), 0.0, 1.0);
-                    result.apparentDistM = (result.apparentDistM >= 9e5)
-                        ? shaftDistCloudM
-                        : mix(result.apparentDistM, shaftDistCloudM, shaftBlend);
                 }
             }
         }

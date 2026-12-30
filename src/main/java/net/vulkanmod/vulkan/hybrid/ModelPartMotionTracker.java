@@ -1,6 +1,8 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -26,6 +28,68 @@ public final class ModelPartMotionTracker {
     public static final int SLOT_NONE = 0;
     public static final int SLOT_FIRST_FRAME = 253;
     public static final int SLOT_STATIC_BLOCK_ENTITY = 254;
+    public static final int ENTITY_ID_NONE = Integer.MIN_VALUE;
+    private static final int MAX_ENTITY_ID_STACK_DEPTH = 16;
+
+    /**
+     * Mixin duck interface implemented by {@code EntityRenderState} so {@code EntityRenderDispatcher.extractEntity}
+     * tags each extracted render state with its exact {@link Entity#getId()} and
+     * {@code ModelFeatureRenderer.renderModel} / {@code EntityRenderDispatcher.submit} push it onto the
+     * thread-local stack with zero allocations.
+     */
+    public interface EntityRenderStateIdHolder {
+        int vulkanmod$getEntityId();
+        void vulkanmod$setEntityId(int entityId);
+    }
+
+    private static final class EntityIdStack {
+        final int[] ids = new int[MAX_ENTITY_ID_STACK_DEPTH];
+        int depth = 0;
+
+        int current() {
+            if (this.depth <= 0) {
+                return ENTITY_ID_NONE;
+            }
+            int idx = this.depth - 1;
+            return (idx < MAX_ENTITY_ID_STACK_DEPTH) ? this.ids[idx] : ENTITY_ID_NONE;
+        }
+
+        void push(int entityId) {
+            if (this.depth < MAX_ENTITY_ID_STACK_DEPTH) {
+                this.ids[this.depth] = entityId;
+            }
+            this.depth++;
+        }
+
+        void pop() {
+            if (this.depth > 0) {
+                this.depth--;
+            }
+        }
+
+        void clear() {
+            this.depth = 0;
+        }
+    }
+
+    private static final ThreadLocal<EntityIdStack> RENDER_ENTITY_ID_STACK =
+            ThreadLocal.withInitial(EntityIdStack::new);
+
+    public static void pushCurrentRenderEntityId(int entityId) {
+        RENDER_ENTITY_ID_STACK.get().push(entityId);
+    }
+
+    public static void popCurrentRenderEntityId() {
+        RENDER_ENTITY_ID_STACK.get().pop();
+    }
+
+    public static int getCurrentRenderEntityId() {
+        return RENDER_ENTITY_ID_STACK.get().current();
+    }
+
+    public static void clearCurrentRenderEntityId() {
+        RENDER_ENTITY_ID_STACK.get().clear();
+    }
 
     /** 192 slots * 3 vec4s (row-major 3x4 affine) = 576 vec4s = 2304 floats = 9216 bytes. */
     public static final int PART_MATS_FLOAT_COUNT = MAX_PART_SLOTS * 12;
@@ -95,6 +159,7 @@ public final class ModelPartMotionTracker {
     }
 
     private final EntityBox[] nearbyEntities = new EntityBox[MAX_NEARBY_ENTITIES];
+    private final Int2IntOpenHashMap entityIdToNearbyIdx = new Int2IntOpenHashMap(MAX_NEARBY_ENTITIES);
     private int nearbyEntityCount = 0;
 
     private Long2ObjectOpenHashMap<PoseEntry> prevPoses = new Long2ObjectOpenHashMap<>(INITIAL_POSE_POOL);
@@ -132,8 +197,10 @@ public final class ModelPartMotionTracker {
     private float prevCamOffY;
     private float prevCamOffZ;
     private int usedSlots = 0;
+    private int lastMatchedEntityId = ENTITY_ID_NONE;
 
     public ModelPartMotionTracker() {
+        this.entityIdToNearbyIdx.defaultReturnValue(-1);
         for (int i = 0; i < MAX_NEARBY_ENTITIES; i++) {
             this.nearbyEntities[i] = new EntityBox();
         }
@@ -151,7 +218,10 @@ public final class ModelPartMotionTracker {
         releasePrevAll();
         releaseCurrAll();
         this.nearbyEntityCount = 0;
+        this.entityIdToNearbyIdx.clear();
+        clearCurrentRenderEntityId();
         this.usedSlots = 0;
+        this.lastMatchedEntityId = ENTITY_ID_NONE;
         this.hasAnchor = false;
         this.frameActive = false;
         Arrays.fill(this.selfLitBitWords, 0);
@@ -196,6 +266,8 @@ public final class ModelPartMotionTracker {
         this.partMetallicBuf = partMetallicBuf;
         this.usedSlots = 0;
         this.nearbyEntityCount = 0;
+        this.entityIdToNearbyIdx.clear();
+        clearCurrentRenderEntityId();
         releaseCurrAll();
         Arrays.fill(this.selfLitBitWords, 0);
         Arrays.fill(this.metallicBitWords, 0);
@@ -269,7 +341,9 @@ public final class ModelPartMotionTracker {
         int count = 0;
         int farthestIdx = 0;
         double farthestDistSq = -1.0;
-        for (Entity entity : level.entitiesForRendering()) {
+        ObjectArrayList<Entity> frameEntities = MovingEntityTracker.getFrameEntities(level, camX, camY, camZ, cameraEntity);
+        for (int ei = 0, en = frameEntities.size(); ei < en; ei++) {
+            Entity entity = frameEntities.get(ei);
             if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)) {
                 continue;
             }
@@ -337,6 +411,9 @@ public final class ModelPartMotionTracker {
             }
         }
         this.nearbyEntityCount = count;
+        for (int i = 0; i < count; i++) {
+            this.entityIdToNearbyIdx.put(this.nearbyEntities[i].entityId, i);
+        }
         this.frameActive = true;
     }
 
@@ -366,6 +443,8 @@ public final class ModelPartMotionTracker {
         this.partMetallicBuf = partMetallicBuf;
         this.usedSlots = 0;
         this.nearbyEntityCount = 0;
+        this.entityIdToNearbyIdx.clear();
+        clearCurrentRenderEntityId();
         releaseCurrAll();
         Arrays.fill(this.selfLitBitWords, 0);
         Arrays.fill(this.metallicBitWords, 0);
@@ -432,6 +511,7 @@ public final class ModelPartMotionTracker {
                 return;
             }
             slot = farthestIdx;
+            this.entityIdToNearbyIdx.remove(this.nearbyEntities[slot].entityId);
         }
         this.nearbyEntities[slot].set(
                 entityId, distSq,
@@ -443,6 +523,7 @@ public final class ModelPartMotionTracker {
                 cz + halfExtent + padXZ,
                 cx, cy, cz, selfLit, metallic
         );
+        this.entityIdToNearbyIdx.put(entityId, slot);
     }
 
     static long makeEntityOwnerKey(int entityId, int partId) {
@@ -467,6 +548,7 @@ public final class ModelPartMotionTracker {
             float localCenterY,
             float localCenterZ
     ) {
+        this.lastMatchedEntityId = ENTITY_ID_NONE;
         if (!this.frameActive || currCamRelPose == null || this.partMatsBuf == null) {
             return SLOT_NONE;
         }
@@ -495,42 +577,79 @@ public final class ModelPartMotionTracker {
         float worldCenterY = cy + this.currCamOffY;
         float worldCenterZ = cz + this.currCamOffZ;
 
-        // Match nearest entity whose expanded AABB contains the part center.
-        // If an entity already recorded this partId this frame with a matching pose (armor/eyes/wool
-        // multi-layer pass), reuse its slot immediately; if its recorded pose differs significantly,
-        // skip it so a crowded neighbor of the same species never steals another mob's motion matrix.
+        // Prefer exact Minecraft Entity.getId() bound by EntityRenderDispatcher / ModelFeatureRenderer
+        // (O(1) lookup, eliminates crowded-mob AABB mis-attribution). Fall back to AABB matching only
+        // when no active render entity ID is bound (e.g. BlockEntities, ModelPartSubmit, or direct callers).
         EntityBox matchedEntity = null;
-        float bestDistSq = Float.MAX_VALUE;
-        for (int i = 0; i < this.nearbyEntityCount; i++) {
-            EntityBox box = this.nearbyEntities[i];
-            if (cx >= box.minX && cx <= box.maxX
-                    && cy >= box.minY && cy <= box.maxY
-                    && cz >= box.minZ && cz <= box.maxZ) {
-                long candKey = makeEntityOwnerKey(box.entityId, partId);
-                PoseEntry existing = this.currPoses.get(candKey);
+        int directEntityId = getCurrentRenderEntityId();
+        if (directEntityId != ENTITY_ID_NONE) {
+            int idx = this.entityIdToNearbyIdx.get(directEntityId);
+            if (idx >= 0 && idx < this.nearbyEntityCount) {
+                EntityBox directBox = this.nearbyEntities[idx];
+                long directKey = makeEntityOwnerKey(directBox.entityId, partId);
+                PoseEntry existing = this.currPoses.get(directKey);
                 if (existing != null) {
                     float cdx = worldCenterX - existing.worldCenterX;
                     float cdy = worldCenterY - existing.worldCenterY;
                     float cdz = worldCenterZ - existing.worldCenterZ;
                     float cDistSq = cdx * cdx + cdy * cdy + cdz * cdz;
+                    this.lastMatchedEntityId = directBox.entityId;
                     if (cDistSq < MULTI_LAYER_CENTER_EPS_SQ
                             && maxMatrixDiff(this.scratchCurrWorld, existing.worldPose) < MULTI_LAYER_POSE_EPS) {
                         return existing.frameSlot;
                     }
-                    continue;
+                    // Same entity reusing one ModelPart at a distinct pose (e.g. EnderDragon tail segments):
+                    // preserve the first segment's slot and fall back cleanly to rigid entity motion.
+                    return SLOT_NONE;
                 }
-                float dx = cx - box.cx;
-                float dy = cy - box.cy;
-                float dz = cz - box.cz;
-                float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < bestDistSq) {
-                    bestDistSq = d2;
-                    matchedEntity = box;
+                matchedEntity = directBox;
+            } else {
+                // Known dynamic entity excluded from nearbyEntities (first-person cameraEntity, >64m, or >128th):
+                // never steal a neighbor's slot or misclassify as SLOT_STATIC_BLOCK_ENTITY.
+                this.lastMatchedEntityId = directEntityId;
+                return SLOT_NONE;
+            }
+        } else {
+            // Fallback AABB matching when no direct entityId is bound (BlockEntities, ModelPartSubmit, tests).
+            // If an entity already recorded this partId this frame with a matching pose (armor/eyes/wool
+            // multi-layer pass), reuse its slot immediately; if its recorded pose differs significantly,
+            // skip it so a crowded neighbor of the same species never steals another mob's motion matrix.
+            float bestDistSq = Float.MAX_VALUE;
+            for (int i = 0; i < this.nearbyEntityCount; i++) {
+                EntityBox box = this.nearbyEntities[i];
+                if (cx >= box.minX && cx <= box.maxX
+                        && cy >= box.minY && cy <= box.maxY
+                        && cz >= box.minZ && cz <= box.maxZ) {
+                    long candKey = makeEntityOwnerKey(box.entityId, partId);
+                    PoseEntry existing = this.currPoses.get(candKey);
+                    if (existing != null) {
+                        float cdx = worldCenterX - existing.worldCenterX;
+                        float cdy = worldCenterY - existing.worldCenterY;
+                        float cdz = worldCenterZ - existing.worldCenterZ;
+                        float cDistSq = cdx * cdx + cdy * cdy + cdz * cdz;
+                        if (cDistSq < MULTI_LAYER_CENTER_EPS_SQ
+                                && maxMatrixDiff(this.scratchCurrWorld, existing.worldPose) < MULTI_LAYER_POSE_EPS) {
+                            this.lastMatchedEntityId = box.entityId;
+                            return existing.frameSlot;
+                        }
+                        continue;
+                    }
+                    float dx = cx - box.cx;
+                    float dy = cy - box.cy;
+                    float dz = cz - box.cz;
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        matchedEntity = box;
+                    }
                 }
             }
         }
 
         boolean isDynamicEntity = (matchedEntity != null);
+        if (isDynamicEntity) {
+            this.lastMatchedEntityId = matchedEntity.entityId;
+        }
         boolean isSelfLit = isDynamicEntity && matchedEntity.selfLit;
         boolean isMetallic = isDynamicEntity && matchedEntity.metallic;
         long ownerKey;
@@ -624,6 +743,7 @@ public final class ModelPartMotionTracker {
     }
 
     public void endFrame() {
+        clearCurrentRenderEntityId();
         if (!this.frameActive) {
             return;
         }
@@ -641,6 +761,11 @@ public final class ModelPartMotionTracker {
 
     public int getUsedSlots() {
         return this.usedSlots;
+    }
+
+    /** Returns the entity ID matched by the most recent {@link #recordPartPose} call, or {@link #ENTITY_ID_NONE}. */
+    public int getLastMatchedEntityId() {
+        return this.lastMatchedEntityId;
     }
 
     public static boolean isTeleportJump(float dx, float dy, float dz) {

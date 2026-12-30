@@ -16,10 +16,19 @@ import java.util.Queue;
 
 public class TaskDispatcher {
     private static final int MAX_SECTION_UPDATES_PER_FRAME = 32;
-    private static final long MAX_SECTION_UPDATE_BUDGET_NS = 2_500_000L;
+    private static final int MAX_SECTION_UPDATES_RAPID_ROTATION = 16;
+    private static final long COMBINED_CHUNK_CPU_BUDGET_NS = 3_000_000L; // 3.0 ms combined w/ SectionGraph
+    private static final long DEFAULT_SECTION_UPDATE_BUDGET_NS = 2_000_000L; // 2.0 ms
+    private static final long RAPID_SECTION_UPDATE_BUDGET_NS = 1_000_000L; // 1.0 ms
+    private static final long MIN_SECTION_UPDATE_BUDGET_NS = 800_000L; // 0.8 ms
+    private static final long SCHEDULE_SAMPLE_STALE_NS = 20_000_000L;
 
     private final Queue<CompileResult> compileResults = Queues.newLinkedBlockingDeque();
     public final ThreadBuilderPack fixedBuffers;
+
+    private long lastRebuildScheduleCostNs = 0L;
+    private long lastRebuildScheduleStampNs = 0L;
+    private boolean lastRapidRotation = false;
 
     private volatile boolean stopThreads;
     private Thread[] threads;
@@ -64,6 +73,7 @@ public class TaskDispatcher {
             BuilderResources builderResources = new BuilderResources();
             Thread thread = new Thread(() -> runTaskThread(builderResources),
                                        "Builder-" + i);
+            thread.setDaemon(true);
             thread.setPriority(Thread.NORM_PRIORITY);
 
             this.threads[i] = thread;
@@ -142,12 +152,29 @@ public class TaskDispatcher {
 
     }
 
+    public void noteRebuildScheduleCostNs(long elapsedNs, boolean rapidRotation) {
+        this.lastRebuildScheduleCostNs = Math.max(0L, elapsedNs);
+        this.lastRebuildScheduleStampNs = System.nanoTime();
+        this.lastRapidRotation = rapidRotation;
+    }
+
     public boolean updateSections() {
         CompileResult result;
         boolean flag = false;
         int uploaded = 0;
-        long deadline = System.nanoTime() + MAX_SECTION_UPDATE_BUDGET_NS;
-        while (uploaded < MAX_SECTION_UPDATES_PER_FRAME && (result = this.compileResults.poll()) != null) {
+        long nowNs = System.nanoTime();
+        boolean recentSchedule = this.lastRebuildScheduleStampNs != 0L
+                && (nowNs - this.lastRebuildScheduleStampNs) <= SCHEDULE_SAMPLE_STALE_NS;
+        long scheduleCostNs = recentSchedule ? this.lastRebuildScheduleCostNs : 0L;
+        boolean rapidRotation = recentSchedule && this.lastRapidRotation;
+        this.lastRebuildScheduleCostNs = 0L;
+
+        long baseBudget = rapidRotation ? RAPID_SECTION_UPDATE_BUDGET_NS : DEFAULT_SECTION_UPDATE_BUDGET_NS;
+        long remainingBudget = COMBINED_CHUNK_CPU_BUDGET_NS - scheduleCostNs;
+        long budgetNs = Math.max(MIN_SECTION_UPDATE_BUDGET_NS, Math.min(baseBudget, remainingBudget));
+        int maxUploads = rapidRotation ? MAX_SECTION_UPDATES_RAPID_ROTATION : MAX_SECTION_UPDATES_PER_FRAME;
+        long deadline = nowNs + budgetNs;
+        while (uploaded < maxUploads && (result = this.compileResults.poll()) != null) {
             flag = true;
             uploaded++;
             doSectionUpdate(result);

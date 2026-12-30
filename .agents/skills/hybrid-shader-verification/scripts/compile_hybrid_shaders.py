@@ -2,8 +2,8 @@
 """Offline Vulkan 1.2 / SPIR-V 1.5 compiler & OpSRem/OpSMod auditor for VulkanMod hybrid shaders.
 
 Uses LWJGL's bundled libshaderc.so via ctypes (pure Python 3 stdlib, no external tools required).
-Mirrors ShaderContractTest.java: compiles all 62 hybrid shaders across 77 macro variants and
-scans cloud/atmosphere/froxel SPIR-V binaries for signed remainder/modulo opcodes (OpSRem/OpSMod).
+Mirrors ShaderContractTest.java: compiles all hybrid shaders across all macro variants and
+scans cloud/atmosphere/froxel/stbn SPIR-V binaries for signed remainder/modulo opcodes (OpSRem/OpSMod).
 """
 
 from __future__ import annotations
@@ -40,8 +40,8 @@ SPIRV_MAGIC = 0x07230203
 OP_SREM = 138  # OpSRem (GLSL signed `%` - NVIDIA UB on negative operands without VK_KHR_maintenance8)
 OP_SMOD = 139  # OpSMod
 
-# Shaders audited for signed modulo/remainder (sky/cloud/froxel seams)
-OPSREM_AUDIT_GLOBS = ("cloud_*.comp", "atmo_*.comp", "froxel_*.comp")
+# Shaders audited for signed modulo/remainder (sky/cloud/froxel/stbn seams)
+OPSREM_AUDIT_GLOBS = ("cloud_*.comp", "atmo_*.comp", "froxel_*.comp", "stbn_*.comp")
 
 # Pre-existing benign OpSMod (139) allowlist: filename -> (max_expected_count, reason).
 # OpSRem (138) is NEVER allowlisted; any OpSMod outside this map or above max_expected_count fails.
@@ -306,6 +306,24 @@ def shader_kind_for_path(path: Path) -> int:
 
 def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
     """Return exact macro variants matching ShaderContractTest.java."""
+    if "SVGF_STREAM" in src and "ATROUS_STEP" in src:
+        return [
+            ("SVGF_STREAM=0,ATROUS_STEP=1", [("SVGF_STREAM", "0"), ("ATROUS_STEP", "1")]),
+            ("SVGF_STREAM=0,ATROUS_STEP=2", [("SVGF_STREAM", "0"), ("ATROUS_STEP", "2")]),
+            ("SVGF_STREAM=1,ATROUS_STEP=1", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "1")]),
+            ("SVGF_STREAM=1,ATROUS_STEP=2", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "2")]),
+            ("SVGF_STREAM=1,ATROUS_STEP=4", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "4")]),
+        ]
+    if "SVGF_STREAM" in src:
+        return [
+            ("SVGF_STREAM=0", [("SVGF_STREAM", "0")]),
+            ("SVGF_STREAM=1", [("SVGF_STREAM", "1")]),
+        ]
+    if "HYBRID_COMPOSITE_WET" in src:
+        return [
+            ("HYBRID_COMPOSITE_WET=0", [("HYBRID_COMPOSITE_WET", "0")]),
+            ("HYBRID_COMPOSITE_WET=1", [("HYBRID_COMPOSITE_WET", "1")]),
+        ]
     if "HYBRID_USE_RT" in src:
         variants: list[tuple[str, list[tuple[str, str]]]] = [
             ("HYBRID_USE_RT=0", [("HYBRID_USE_RT", "0")]),
@@ -321,7 +339,26 @@ def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
                     [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "1")],
                 )
             )
+        if "HYBRID_SHARC_INT64_ATOMICS" in src:
+            variants.append(
+                (
+                    "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_SHARC_INT64_ATOMICS=1",
+                    [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "1"), ("HYBRID_SHARC_INT64_ATOMICS", "1")],
+                )
+            )
+        if "HYBRID_RT_FULL_SUN" in src:
+            variants.append(
+                (
+                    "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_RT_FULL_SUN=1",
+                    [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "1"), ("HYBRID_RT_FULL_SUN", "1")],
+                )
+            )
         return variants
+    if "HYBRID_SHARC_INT64_ATOMICS" in src:
+        return [
+            ("default", []),
+            ("HYBRID_SHARC_INT64_ATOMICS=1", [("HYBRID_SHARC_INT64_ATOMICS", "1")]),
+        ]
     return [("default", [])]
 
 

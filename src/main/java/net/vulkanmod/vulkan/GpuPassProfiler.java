@@ -40,6 +40,7 @@ public class GpuPassProfiler {
         DIRECT_LIGHT,
         WINDOW_A,
         WINDOW_B,
+        SIGMA_SUN,
         DIFFUSE_GI,
         SVGF_DENOISE,
         RT_SPECULAR,
@@ -47,9 +48,11 @@ public class GpuPassProfiler {
         CLOUD_MARCH,
         CLOUD_RESOLVE,
         TRANSLUCENT,
+        FORWARD_ENTITY,
         RAIN_SIM,
         RAIN_RENDER,
         UPSCALER,
+        HAND_PASS,
         TONEMAP_HUD
     }
 
@@ -482,13 +485,16 @@ public class GpuPassProfiler {
         float[] g = this.tmpGpuGroups;
         g[0] = freshPassMs(Pass.SHADOW_MAP, recordedMask);
         g[1] = freshPassMs(Pass.GBUFFER, recordedMask)
-                + freshPassMs(Pass.TRANSLUCENT, recordedMask);
+                + freshPassMs(Pass.TRANSLUCENT, recordedMask)
+                + freshPassMs(Pass.FORWARD_ENTITY, recordedMask)
+                + freshPassMs(Pass.HAND_PASS, recordedMask);
         g[2] = freshPassMs(Pass.VOXEL_UPLOAD, recordedMask)
                 + freshPassMs(Pass.LIGHT_GRID, recordedMask)
                 + freshPassMs(Pass.RT_AS_BUILD, recordedMask)
                 + freshPassMs(Pass.TLAS_BUILD, recordedMask);
         g[3] = freshPassMs(Pass.ATMO_LUTS, recordedMask)
-                + freshPassMs(Pass.DIRECT_LIGHT, recordedMask);
+                + freshPassMs(Pass.DIRECT_LIGHT, recordedMask)
+                + freshPassMs(Pass.SIGMA_SUN, recordedMask);
         g[4] = freshPassMs(Pass.DIFFUSE_GI, recordedMask)
                 + freshPassMs(Pass.SVGF_DENOISE, recordedMask);
         g[5] = freshPassMs(Pass.RT_SPECULAR, recordedMask);

@@ -4,9 +4,12 @@ import com.llamalad7.mixinextras.sugar.Local;
 import net.minecraft.client.GraphicsPreset;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.Options;
+import net.minecraft.client.gui.screens.AccessibilityOnboardingScreen;
 import net.minecraft.client.gui.screens.TitleScreen;
 import net.minecraft.client.main.GameConfig;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.render.chunk.WorldRenderer;
+import net.vulkanmod.render.chunk.build.task.TaskDispatcher;
 import net.vulkanmod.render.texture.SpriteUpdateUtil;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
@@ -32,15 +35,64 @@ public class MinecraftMixin {
 
     @Inject(method = "tick", at = @At("TAIL"))
     private void autoLoadBenchmarkWorld(CallbackInfo ci) {
-        if (this.vulkanmod$autoLoadTriggered || HybridConfig.AUTO_LOAD_WORLD.isBlank()) {
+        if (this.vulkanmod$autoLoadTriggered) {
             return;
         }
-        Minecraft mc = (Minecraft) (Object) this;
-        if (mc.level != null || mc.getOverlay() != null || !(mc.screen instanceof TitleScreen)) {
-            return;
-        }
-        this.vulkanmod$autoLoadTriggered = true;
         String worldName = HybridConfig.AUTO_LOAD_WORLD;
+        boolean usedAlias = false;
+        if (worldName.isBlank()) {
+            String alias = System.getProperty("vulkanmod.hybrid.autoWorld", "").trim();
+            if (!alias.isBlank()) {
+                worldName = alias;
+                usedAlias = true;
+            }
+        }
+        boolean autoBenchFallback = false;
+        if (worldName.isBlank()) {
+            if (HybridConfig.AUTO_QUIT && !HybridConfig.BENCH_SCENE.isBlank()) {
+                autoBenchFallback = true;
+            } else {
+                return;
+            }
+        }
+
+        Minecraft mc = (Minecraft) (Object) this;
+        if (mc.level != null || mc.getOverlay() != null) {
+            return;
+        }
+        if (mc.screen instanceof AccessibilityOnboardingScreen) {
+            Initializer.LOGGER.info("Skipping AccessibilityOnboardingScreen for automated world load.");
+            this.options.onboardingAccessibilityFinished();
+            mc.setScreen(new TitleScreen());
+            return;
+        }
+        if (!(mc.screen instanceof TitleScreen)) {
+            return;
+        }
+
+        this.vulkanmod$autoLoadTriggered = true;
+        if (usedAlias) {
+            Initializer.LOGGER.warn(
+                    "Property -Dvulkanmod.hybrid.autoWorld is deprecated; use -Dvulkanmod.hybrid.autoLoadWorld={}",
+                    worldName
+            );
+        }
+        if (autoBenchFallback) {
+            if (mc.getLevelSource().levelExists("HybridBench")) {
+                worldName = "HybridBench";
+                Initializer.LOGGER.warn(
+                        "benchScene='{}' with autoQuit=true had no -Dvulkanmod.hybrid.autoLoadWorld; falling back to 'HybridBench'",
+                        HybridConfig.BENCH_SCENE
+                );
+            } else {
+                Initializer.LOGGER.error(
+                        "benchScene='{}' with autoQuit=true requires -Dvulkanmod.hybrid.autoLoadWorld=<save> (default 'HybridBench' not found in saves/). Stopping instead of hanging on TitleScreen.",
+                        HybridConfig.BENCH_SCENE
+                );
+                mc.stop();
+                return;
+            }
+        }
         if (!mc.getLevelSource().levelExists(worldName)) {
             Initializer.LOGGER.error("Auto-load world '{}' does not exist in saves/", worldName);
             if (HybridConfig.AUTO_QUIT) {
@@ -74,15 +126,32 @@ public class MinecraftMixin {
         SpriteUpdateUtil.setDoUpload(doUpload);
     }
 
+    @Unique
+    private static void stopChunkBuilderThreads() {
+        WorldRenderer worldRenderer = WorldRenderer.getInstance();
+        if (worldRenderer != null) {
+            TaskDispatcher taskDispatcher = worldRenderer.getTaskDispatcher();
+            if (taskDispatcher != null) {
+                taskDispatcher.stopThreads();
+            }
+        }
+    }
+
     @Inject(method = "close", at = @At(value = "HEAD"))
     public void close(CallbackInfo ci) {
+        stopChunkBuilderThreads();
         Vulkan.waitIdle();
     }
 
 
     @Inject(method = "close", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/renderer/VirtualScreen;close()V"))
     public void close2(CallbackInfo ci) {
+        stopChunkBuilderThreads();
         Vulkan.cleanUp();
+        if (HybridConfig.AUTO_QUIT) {
+            Initializer.LOGGER.info("[HybridBench] autoQuit=true: Vulkan cleanup finished cleanly -> exiting JVM (status 0).");
+            Runtime.getRuntime().halt(0);
+        }
     }
 
     @Inject(method = "resizeDisplay", at = @At("HEAD"))

@@ -257,6 +257,7 @@ elseif(WIN32)
         "-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=."
     )
     target_link_options(vulkanmod_upscaler PRIVATE
+        -static
         -static-libstdc++
         -static-libgcc
         -Wl,--gc-sections

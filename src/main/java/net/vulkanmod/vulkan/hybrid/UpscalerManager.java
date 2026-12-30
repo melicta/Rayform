@@ -1,6 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.config.Platform;
 import net.vulkanmod.vulkan.GpuPassProfiler;
@@ -46,6 +47,7 @@ public class UpscalerManager {
 
     private VulkanImage depthR32f;
     private VulkanImage reactiveMask;
+    private VulkanImage transparencyCompMask;
     private VulkanImage upscaledHdr;
 
     private PerFrameParamBuffer paramsBuffers;
@@ -62,11 +64,13 @@ public class UpscalerManager {
     private ImageDescriptor erNormalDesc;
     private ImageDescriptor erPrevNormalDesc;
     private ImageDescriptor erMotionDesc;
+    private ImageDescriptor erOutTransCompDesc;
 
     private long nativeHandle = 0L;
     private int activeMode = NativeUpscaler.MODE_NONE;
     private String activeInfo = "BilinearFallback";
     private boolean forceReset = true;
+    private boolean prevFrameHadEntities = true;
     private long lastFrameNs = 0L;
 
     public void init(int renderWidth, int renderHeight, int displayWidth, int displayHeight, int framesNum) {
@@ -101,6 +105,16 @@ public class UpscalerManager {
                 .setClamp(true)
                 .createVulkanImage();
 
+        this.transparencyCompMask = VulkanImage.builder(fsrInputW, fsrInputH)
+                .setName("Hybrid UpscalerTransparencyCompMask")
+                .setFormat(VK_FORMAT_R8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT
+                        | VK_IMAGE_USAGE_STORAGE_BIT
+                        | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(false)
+                .setClamp(true)
+                .createVulkanImage();
+
         this.upscaledHdr = VulkanImage.builder(this.displayWidth, this.displayHeight)
                 .setName("Hybrid UpscaledHdr")
                 .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
@@ -114,10 +128,12 @@ public class UpscalerManager {
                 .createVulkanImage();
 
         this.forceReset = true;
+        this.prevFrameHadEntities = true;
     }
 
     public void requestReset() {
         this.forceReset = true;
+        this.prevFrameHadEntities = true;
     }
 
     private void createPipelines() {
@@ -137,6 +153,7 @@ public class UpscalerManager {
         this.erNormalDesc = new ImageDescriptor(2, "sampler2D", "gNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.erPrevNormalDesc = new ImageDescriptor(3, "sampler2D", "prevNormalMat", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.erMotionDesc = new ImageDescriptor(4, "sampler2D", "gMotion", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.erOutTransCompDesc = new ImageDescriptor(5, "image2D", "outTransCompMask", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.extractReactivePipeline = ComputePipeline.builder("extract_reactive")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/extract_reactive.comp")
                 .setPushConstantSize(16)
@@ -145,6 +162,7 @@ public class UpscalerManager {
                 .addImageDescriptor(this.erNormalDesc)
                 .addImageDescriptor(this.erPrevNormalDesc)
                 .addImageDescriptor(this.erMotionDesc)
+                .addImageDescriptor(this.erOutTransCompDesc)
                 .build();
     }
 
@@ -227,6 +245,7 @@ public class UpscalerManager {
         Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{})",
                 this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
         this.forceReset = true;
+        this.prevFrameHadEntities = true;
     }
 
     private static String prepareNgxCacheDir() {
@@ -383,17 +402,30 @@ public class UpscalerManager {
                     long reactiveView = 0L;
                     int reactiveFmt = VK_FORMAT_UNDEFINED;
                     boolean extractedReactive = false;
-                    if (this.reactiveMask != null && this.extractReactivePipeline != null
+                    long transCompImg = 0L;
+                    long transCompView = 0L;
+                    int transCompFmt = VK_FORMAT_UNDEFINED;
+                    boolean extractedTransComp = false;
+                    HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
+                    boolean currHasEntities = hasPotentialEntitiesInFrame(hybrid);
+                    boolean hasEntitiesInFrameOrPrev = currHasEntities || this.prevFrameHadEntities;
+                    this.prevFrameHadEntities = currHasEntities;
+                    if (this.reactiveMask != null && this.transparencyCompMask != null && this.extractReactivePipeline != null
                             && this.reactiveMask.width == this.renderWidth && this.reactiveMask.height == this.renderHeight) {
-                        // Batched barrier 1: pre-extract-reactive (up to 4 reads + reactiveMask write).
-                        VkImageMemoryBarrier2KHR.Buffer preExtract = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                        // Batched barrier 1: pre-extract-reactive (up to 4 reads + reactiveMask & transparencyCompMask discard-writes).
+                        VkImageMemoryBarrier2KHR.Buffer preExtract = VkImageMemoryBarrier2KHR.calloc(6, stack);
                         int preExtractCount = 0;
                         preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, hdrColor, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getMotion(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                         preExtractCount = appendEnsureComputeRead(preExtract, preExtractCount, gbuffer.getPrevNormalMat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                        preExtractCount = appendWriteGeneral(
+                        preExtractCount = appendDiscardWriteGeneral(
                                 preExtract, preExtractCount, this.reactiveMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                        );
+                        preExtractCount = appendDiscardWriteGeneral(
+                                preExtract, preExtractCount, this.transparencyCompMask,
                                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
                                 VK_ACCESS_2_SHADER_WRITE_BIT_KHR
                         );
@@ -404,17 +436,20 @@ public class UpscalerManager {
                         this.erNormalDesc.setImage(gbuffer.getNormalMat());
                         this.erPrevNormalDesc.setImage(gbuffer.getPrevNormalMat());
                         this.erMotionDesc.setImage(gbuffer.getMotion());
+                        this.erOutTransCompDesc.setImage(this.transparencyCompMask);
                         int rx = HybridResourceUtil.divUp(this.renderWidth, 8);
                         int ry = HybridResourceUtil.divUp(this.renderHeight, 8);
                         float safeCamMotion = (!reset && Float.isFinite(camMotionSpeed) && camMotionSpeed > 0.0f)
                                 ? camMotionSpeed
                                 : 0.0f;
+                        // T5-U1: z = 0 (reset), 1 (prev history, no entities), 2 (prev history, entities present).
+                        float histFlag = reset ? 0.0f : (hasEntitiesInFrameOrPrev ? 2.0f : 1.0f);
                         this.extractReactivePipeline.bind(cmd, frameIndex);
                         this.extractReactivePipeline.pushConstantsFloat4(
                                 cmd,
                                 reset ? 0.0f : jitterDeltaX,
                                 reset ? 0.0f : jitterDeltaY,
-                                reset ? 0.0f : 1.0f,
+                                histFlag,
                                 safeCamMotion
                         );
                         this.extractReactivePipeline.dispatch(cmd, rx, ry, 1);
@@ -423,10 +458,17 @@ public class UpscalerManager {
                         reactiveImg = this.reactiveMask.getId();
                         reactiveView = this.reactiveMask.getImageView();
                         reactiveFmt = this.reactiveMask.format;
+                        if (!isDlss && this.transparencyCompMask.width == this.renderWidth
+                                && this.transparencyCompMask.height == this.renderHeight) {
+                            extractedTransComp = true;
+                            transCompImg = this.transparencyCompMask.getId();
+                            transCompView = this.transparencyCompMask.getImageView();
+                            transCompFmt = this.transparencyCompMask.format;
+                        }
                     }
 
-                    // Batched barrier 2: pre-native-upscale (reactiveMask + depth + hdrColor + motion + upscaledHdr).
-                    VkImageMemoryBarrier2KHR.Buffer preNative = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                    // Batched barrier 2: pre-native-upscale (reactiveMask + transparencyCompMask + depth + hdrColor + motion + upscaledHdr).
+                    VkImageMemoryBarrier2KHR.Buffer preNative = VkImageMemoryBarrier2KHR.calloc(6, stack);
                     int preNativeCount = 0;
                     if (extractedReactive) {
                         long reactiveDstStage = isDlss
@@ -444,6 +486,16 @@ public class UpscalerManager {
                                 reactiveDstAccess
                         );
                         reactiveTransitioned = isDlss;
+                    }
+                    if (extractedTransComp) {
+                        preNativeCount = VulkanImage.appendTransition(
+                                preNative, preNativeCount, this.transparencyCompMask,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                                VK_ACCESS_2_SHADER_READ_BIT_KHR
+                        );
                     }
 
                     VulkanImage depthInput = gbuffer.getDepth();
@@ -468,20 +520,27 @@ public class UpscalerManager {
                             ? (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR
                                | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_READ_BIT_KHR)
                             : (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR);
-                    preNativeCount = appendWriteGeneral(
+                    // T5-U2: upscaledHdr is overwritten in full by DLSS/FSR3; discard prior-frame contents via UNDEFINED.
+                    preNativeCount = appendDiscardWriteGeneral(
                             preNative, preNativeCount, this.upscaledHdr, outDstStage, outDstAccess);
                     upscaledTransitioned = true;
                     VulkanImage.flushImageBarriers(stack, cmd, preNative, preNativeCount);
                     nativeAttempted = true;
 
-                    HybridWorldRenderer hybrid = HybridWorldRenderer.getInstance();
-                    PostProcessManager postProcessManager = hybrid != null ? hybrid.getPostProcessManager() : null;
-                    float preExposure = (postProcessManager != null)
-                            ? Math.max(0.05f, postProcessManager.getLastAdaptedExposure())
-                            : 1.0f;
+                    float preExposure;
+                    if (reset) {
+                        preExposure = resolveInitialExposure();
+                    } else {
+                        PostProcessManager postProcessManager = hybrid != null ? hybrid.getPostProcessManager() : null;
+                        preExposure = (postProcessManager != null)
+                                ? Math.max(0.04f, postProcessManager.getLastAdaptedExposure())
+                                : 1.0f;
+                    }
                     if (!Float.isFinite(preExposure)) {
                         preExposure = 1.0f;
                     }
+                    // DLSS deprecated built-in sharpening; pass 0.0f for DLSS while retaining FSR 3 RCAS sharpness.
+                    float sharpness = isDlss ? 0.0f : HybridConfig.SHARPNESS;
 
                     upscaledByNative = NativeUpscaler.dispatch(
                             this.nativeHandle,
@@ -494,14 +553,15 @@ public class UpscalerManager {
                             this.displayWidth, this.displayHeight,
                             jitterX, jitterY,
                             -(float) this.renderWidth, -(float) this.renderHeight,
-                            HybridConfig.SHARPNESS,
+                            sharpness,
                             frameTimeMs,
                             preExposure,
                             0.05f,
                             Float.MAX_VALUE,
                             fovVerticalRad,
                             reset,
-                            reactiveImg, reactiveView, reactiveFmt
+                            reactiveImg, reactiveView, reactiveFmt,
+                            transCompImg, transCompView, transCompFmt
                     );
                     threw = false;
                 } finally {
@@ -516,29 +576,33 @@ public class UpscalerManager {
                             ? (VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
                             : VK_ACCESS_2_SHADER_WRITE_BIT_KHR;
 
-                    // Batched barrier 3: post-native-upscale restore of DLSS inputs + upscaledHdr -> SHADER_READ_ONLY_OPTIMAL.
-                    VkImageMemoryBarrier2KHR.Buffer postNative = VkImageMemoryBarrier2KHR.calloc(5, stack);
+                    // Batched barrier 3: post-native-upscale restore of needed DLSS inputs + upscaledHdr -> SHADER_READ_ONLY_OPTIMAL.
+                    // T5-U2:
+                    //  - reactiveMask is never read after DLSS (next frame preExtract overwrites it from UNDEFINED).
+                    //  - gMotion is never read after DLSS in LIT mode (next frame MrtGbuffer clears it from UNDEFINED).
+                    //  - DLSS binds color/depth/motion read-only (rw=false), so their restore uses srcAccess=0 (execution dep only).
+                    VkImageMemoryBarrier2KHR.Buffer postNative = VkImageMemoryBarrier2KHR.calloc(4, stack);
                     int postCount = 0;
                     if (isDlss) {
                         if (reactiveTransitioned && this.reactiveMask != null) {
                             this.reactiveMask.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            postCount = appendRestoreFromNativeToShaderRead(
-                                    postNative, postCount, this.reactiveMask, nativeSrcStage, nativeSrcAccess);
                         }
                         if (hdrTransitioned) {
                             hdrColor.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
                             postCount = appendRestoreFromNativeToShaderRead(
-                                    postNative, postCount, hdrColor, nativeSrcStage, nativeSrcAccess);
+                                    postNative, postCount, hdrColor, nativeSrcStage, 0L);
                         }
                         if (depthTransitioned) {
                             gbuffer.getDepth().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
                             postCount = appendRestoreFromNativeToShaderRead(
-                                    postNative, postCount, gbuffer.getDepth(), nativeSrcStage, nativeSrcAccess);
+                                    postNative, postCount, gbuffer.getDepth(), nativeSrcStage, 0L);
                         }
                         if (motionTransitioned) {
                             gbuffer.getMotion().setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
-                            postCount = appendRestoreFromNativeToShaderRead(
-                                    postNative, postCount, gbuffer.getMotion(), nativeSrcStage, nativeSrcAccess);
+                            if (HybridConfig.DEBUG_VIEW != HybridConfig.DebugView.LIT) {
+                                postCount = appendRestoreFromNativeToShaderRead(
+                                        postNative, postCount, gbuffer.getMotion(), nativeSrcStage, 0L);
+                            }
                         }
                     }
                     if (!threw && upscaledByNative && upscaledTransitioned) {
@@ -567,7 +631,7 @@ public class UpscalerManager {
                             VK_ACCESS_2_SHADER_WRITE_BIT_KHR
                     );
                 } else {
-                    preFbCount = appendWriteGeneral(
+                    preFbCount = appendDiscardWriteGeneral(
                             preFallback, preFbCount, this.upscaledHdr,
                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
                             VK_ACCESS_2_SHADER_WRITE_BIT_KHR
@@ -600,9 +664,13 @@ public class UpscalerManager {
     }
 
     private void writeUpscaleParams(StorageBuffer paramsBuf) {
+        float sharpness = Float.isFinite(HybridConfig.SHARPNESS)
+                ? Math.clamp(HybridConfig.SHARPNESS, 0.0f, 1.0f)
+                : 0.0f;
         this.paramWriter.reset(paramsBuf)
                 .putIVec4(this.displayWidth, this.displayHeight, this.renderWidth, this.renderHeight)
-                .padTo(PARAMS_BYTES)
+                .putVec4(sharpness, 0.0f, 0.0f, 0.0f)
+                .putIVec4(0, 0, 0, 0)
                 .finish(PARAMS_BYTES);
     }
 
@@ -645,14 +713,61 @@ public class UpscalerManager {
         return VulkanImage.appendTransition(barriers, count, img, targetLayout, dstStage, dstAccess);
     }
 
-    private static int appendWriteGeneral(
+    private static float resolveInitialExposure() {
+        Minecraft mc = Minecraft.getInstance();
+        int dimMode = (mc != null && mc.level != null)
+                ? EnvironmentState.getDimensionMode(mc.level)
+                : EnvironmentState.DIM_OVERWORLD;
+        return switch (dimMode) {
+            case EnvironmentState.DIM_NETHER -> 1.15f;
+            case EnvironmentState.DIM_END -> 1.25f;
+            default -> 1.0f;
+        };
+    }
+
+    private static boolean hasPotentialEntitiesInFrame(HybridWorldRenderer hybrid) {
+        if (hybrid == null) {
+            return true;
+        }
+        ModelPartMotionTracker mpm = hybrid.getModelPartMotionTracker();
+        EntityPartProxyCollector epc = hybrid.getEntityPartProxyCollector();
+        boolean noTrackedPartsOrObbs = mpm != null && mpm.getUsedSlots() == 0
+                && epc != null && epc.getObbCount() == 0;
+        if (!noTrackedPartsOrObbs) {
+            return true;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        boolean noWorldEntities = mc != null && mc.level != null && mc.options != null
+                && mc.options.getCameraType().isFirstPerson()
+                && mc.player != null && mc.getCameraEntity() == mc.player
+                && mc.level.getEntityCount() <= 1;
+        return !noWorldEntities;
+    }
+
+    private static int appendDiscardWriteGeneral(
             VkImageMemoryBarrier2.Buffer barriers,
             int count,
             VulkanImage img,
             long dstStage,
             long dstAccess
     ) {
-        return VulkanImage.appendTransition(barriers, count, img, VK_IMAGE_LAYOUT_GENERAL, dstStage, dstAccess);
+        int cur = img.getCurrentLayout();
+        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VulkanImage.srcStageForLayout(cur);
+        // Full-image overwrite: discard stale contents via oldLayout=UNDEFINED. Use canonical srcAccess
+        // (0 for read-only/UNDEFINED; SHADER_WRITE|TRANSFER_WRITE for GENERAL so unwritten/unread targets
+        // like 1x1 transparencyCompMask in DLSS mode never trigger a Sync2 WAW hazard).
+        long srcAccess = VulkanImage.srcAccessForLayout(cur);
+        VulkanImage.fillBarrier2(
+                barriers.get(count), img,
+                srcStage, srcAccess,
+                dstStage, dstAccess,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL
+        );
+        img.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+        return count + 1;
     }
 
     public VulkanImage getDepthR32f() {
@@ -670,6 +785,7 @@ public class UpscalerManager {
     private void freeTargets() {
         this.depthR32f = HybridResourceUtil.freeImage(this.depthR32f);
         this.reactiveMask = HybridResourceUtil.freeImage(this.reactiveMask);
+        this.transparencyCompMask = HybridResourceUtil.freeImage(this.transparencyCompMask);
         this.upscaledHdr = HybridResourceUtil.freeImage(this.upscaledHdr);
     }
 

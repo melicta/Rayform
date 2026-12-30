@@ -12,6 +12,40 @@ vec3 _hybridSrgbToLinear(vec3 _c) {
     return mix(_c / 12.92, pow((_c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), _c));
 }
 
+// Bit-exact R16G16B16A16_UNORM gNormalMat packer (lockstep with common.glsl:packGNormalMatUnorm16).
+vec2 _hybridOctWrap(vec2 _v) {
+    return (1.0 - abs(_v.yx)) * vec2(_v.x >= 0.0 ? 1.0 : -1.0, _v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 _hybridOctEncode(vec3 _n) {
+    float _l1 = abs(_n.x) + abs(_n.y) + abs(_n.z);
+    vec3 _nn = (_l1 > 1e-6) ? (_n / _l1) : vec3(0.0, 1.0, 0.0);
+    vec2 _p = _nn.xy;
+    if (_nn.z < 0.0) {
+        _p = _hybridOctWrap(_p);
+    }
+    const float _halfScale = 32767.0 / 65535.0;
+    return clamp(_p * _halfScale + _halfScale, vec2(0.0), vec2(1.0));
+}
+
+vec4 _hybridPackGNormalMatUnorm16(vec3 _n, float _rough, uint _labPbrG, uint _matId, float _skyNorm, float _porSss) {
+    vec2 _oct = _hybridOctEncode(_n);
+    uint _r8 = uint(clamp(round(clamp(_rough, 0.0, 1.0) * 255.0), 0.0, 255.0));
+    uint _g8 = _labPbrG & 0xFFu;
+    uint _b16 = _r8 | (_g8 << 8u);
+    uint _m4 = _matId & 0xFu;
+    uint _sky6 = uint(clamp(round(clamp(_skyNorm, 0.0, 1.0) * 63.0), 0.0, 63.0));
+    float _pClamped = clamp(_porSss, 0.0, 1.0);
+    uint _por6;
+    if (_pClamped <= (64.5 / 255.0)) {
+        _por6 = min(15u, uint(round(_pClamped * (255.0 / 64.0) * 15.0)));
+    } else {
+        _por6 = 16u + min(47u, uint(round(clamp((_pClamped * 255.0 - 65.0) * (1.0 / 190.0), 0.0, 1.0) * 47.0)));
+    }
+    uint _a16 = _m4 | (_sky6 << 4u) | (_por6 << 10u);
+    return vec4(_oct, float(_b16) * (1.0 / 65535.0), float(_a16) * (1.0 / 65535.0));
+}
+
 void main() {
 #ifdef HYBRID_DISCARD_SHADOW
     // Dynamically-uniform early discard before _orig_main() skips blob-shadow texture/fog work
@@ -76,6 +110,7 @@ void main() {
     _partSlot = _hybridPartSlot;
 #endif
     bool _isStaticBE = (_partSlot == 254u);
+    bool _isFirstFrame = (_partSlot == 253u);
     bool _hasPartMat = (_partSlot >= 1u && _partSlot <= 192u);
     bool _isSelfLit = false;
     bool _isMetallic = false;
@@ -136,13 +171,20 @@ void main() {
     }
 #endif
 
-    vec4 _prevClip = PrevUnjitteredVP * vec4(_prevPos, 1.0);
     vec2 _motion;
-    if (_prevClip.w > 1e-5) {
-        vec2 _prevUV = vec2(_prevClip.x, -_prevClip.y) / _prevClip.w * 0.5 + 0.5;
-        _motion = clamp(_currUV - _prevUV, vec2(-16.0), vec2(16.0));
-    } else {
+    if (_isFirstFrame) {
+        // Explicit disocclusion sentinel for newly spawned / first-frame / teleported entity parts
+        // (SLOT_FIRST_FRAME = 253): places prevUV = currUV - vec2(2.0) outside [0, 1) so SVGF,
+        // ReSTIR DI, specular denoise, extract_reactive, and FSR3/DLSS immediately reject stale history.
         _motion = vec2(2.0, 2.0);
+    } else {
+        vec4 _prevClip = PrevUnjitteredVP * vec4(_prevPos, 1.0);
+        if (_prevClip.w > 1e-5) {
+            vec2 _prevUV = vec2(_prevClip.x, -_prevClip.y) / _prevClip.w * 0.5 + 0.5;
+            _motion = clamp(_currUV - _prevUV, vec2(-16.0), vec2(16.0));
+        } else {
+            _motion = vec2(2.0, 2.0);
+        }
     }
 
 #ifdef HYBRID_IS_ARMOR
@@ -166,7 +208,7 @@ void main() {
 
     uint _matId = 1u;
 #ifdef HYBRID_IS_PARTICLE
-    _matId = 0u;
+    _matId = 14u;
 #elif defined(HYBRID_IS_ENTITY)
     _matId = _isStaticBE ? 1u : (_isMetallic ? 9u : 8u);
 #endif
@@ -228,8 +270,29 @@ void main() {
     _outAlpha = 1.0;
 #endif
 
+    float _dryRough = 0.78;
+    uint _labPbrG = 10u;
+    float _porSss = 54.0 / 255.0;
+    if (_matId == 14u) {
+        _dryRough = 0.85;
+        _labPbrG = 10u;
+        _porSss = 0.0;
+    } else if (_matId == 9u) {
+        _dryRough = 0.26;
+        _labPbrG = 255u;
+        _porSss = 0.0;
+    } else if (_matId == 8u) {
+        _dryRough = 0.78;
+        _labPbrG = 10u;
+        _porSss = 46.0 / 255.0;
+    } else if (_matId == 4u) {
+        _dryRough = 0.55;
+        _labPbrG = 10u;
+        _porSss = 0.0;
+    }
+
     _mrtAlbedo = vec4(_HYBRID_FRAG_OUT.rgb, _outAlpha);
-    _mrtNormalMat = vec4(_N, float(_matId) + floor(_skyLight * 15.0 + 0.5) * (1.0 / 16.0));
+    _mrtNormalMat = _hybridPackGNormalMatUnorm16(_N, _dryRough, _labPbrG, _matId, _skyLight, _porSss);
     _mrtMotion = _motion;
     _mrtEmissive = vec4(_emit, _emitA);
 #endif

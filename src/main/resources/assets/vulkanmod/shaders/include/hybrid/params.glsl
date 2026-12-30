@@ -4,7 +4,10 @@
 // Canonical std430 SSBO parameter block field definitions.
 // Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
 
-// DirectLightManager.PARAMS_BYTES = 512
+// DirectLightManager.PARAMS_BYTES = 528
+// entityShadowMask: xy = 64-bit 8x8 near-CSM opaque entity mask,
+//                   z  = restirFlags (bit0=staticIdsValid, bit1=regirActive, bit2=sigmaHistValid, bits8..15=dynLightCount),
+//                   w  = floatBitsToUint(celestialAngularRadiusRad)
 #define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -22,9 +25,10 @@
     vec4 tlasCamOffset; \
     mat4 cloudShadowVP; \
     vec4 cloudShadowBounds; \
-    mat4 currJitteredVP;
+    mat4 currJitteredVP; \
+    uvec4 entityShadowMask;
 
-// GiManager.PARAMS_BYTES = 352
+// GiManager.PARAMS_BYTES = 368
 #define HYBRID_GI_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 currJitteredVP; \
@@ -38,7 +42,8 @@
     ivec4 lightGridOriginCell; \
     ivec4 renderAndGiSize; \
     ivec4 originSecDelta; \
-    vec4 tlasCamOffset;
+    vec4 tlasCamOffset; \
+    ivec4 tlasAnchorBlock;
 
 // GiManager.PREFILTER_PARAMS_BYTES = 32
 #define HYBRID_GI_PREFILTER_PARAMS_FIELDS \
@@ -85,7 +90,7 @@
     vec4 exposureParams; \
     ivec4 swapchainFlags;
 
-// RtSpecularManager.PARAMS_BYTES = 384
+// RtSpecularManager.PARAMS_BYTES = 400
 #define HYBRID_SPECULAR_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 currJitteredVP; \
@@ -101,9 +106,10 @@
     vec4 jitterDeltaAndEnv; \
     mat4 prevUnjitteredVP; \
     ivec4 hizSizeAndFlags; \
-    vec4 cameraDeltaAndPad;
+    vec4 cameraDeltaAndPad; \
+    ivec4 tlasAnchorBlock;
 
-// SharcRadianceCache.PARAMS_BYTES = 256
+// SharcRadianceCache.PARAMS_BYTES = 272
 #define HYBRID_SHARC_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -114,9 +120,10 @@
     vec4 tlasCamOffset; \
     ivec4 voxelOriginMod; \
     ivec4 lightGridOriginCell; \
-    ivec4 renderSize;
+    ivec4 renderSize; \
+    ivec4 tlasAnchorBlock;
 
-// RainParticleManager.PARAMS_BYTES = 608
+// RainParticleManager.PARAMS_BYTES = 624
 #define HYBRID_RAIN_PARAMS_FIELDS \
     mat4 currJitteredVP; \
     mat4 shadowVP; \
@@ -143,7 +150,8 @@
     vec4 tlasCamOffset; \
     mat4 currUnjitteredVP; \
     vec4 displaySizeAndJitter; \
-    vec4 blockFogAnchorAndCalib;
+    vec4 blockFogAnchorAndCalib; \
+    ivec4 tlasAnchorBlock;
 
 // AtmosphereManager.PARAMS_BYTES = 512
 #define HYBRID_ATMOSPHERE_PARAMS_FIELDS \
@@ -186,5 +194,12 @@
     vec4 layerRadiiM; \
     vec4 highRadiiM; \
     ivec4 weatherFlagsAndFrame;
+
+// LightGridManager.REGIR_PARAMS_BYTES = 64
+#define HYBRID_REGIR_PARAMS_FIELDS \
+    ivec4 gridOriginCellAndLightCnt; \
+    ivec4 bvhRootAndFrame; \
+    vec4 camOffsetAndDynCnt; \
+    ivec4 l1OriginBlockAndPad;
 
 #endif

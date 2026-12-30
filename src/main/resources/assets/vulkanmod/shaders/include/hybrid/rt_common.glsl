@@ -13,6 +13,7 @@ const uint RT_MASK_SOLID  = 0x01u;
 const uint RT_MASK_LEAVES = 0x02u;
 const uint RT_MASK_GLASS  = 0x04u;
 const uint RT_MASK_ENTITY = 0x08u;
+const uint RT_MASK_WATER  = 0x10u;
 
 #ifndef HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
 #define HYBRID_RT_ENTITY_INDEX_BIT_DEFINED
@@ -35,6 +36,7 @@ const uint RT_FLAG_USE_OMM           = 8u;
 const uint RT_FLAG_FULL_SUN          = 16u;
 const uint RT_FLAG_SHARC_ACTIVE      = 32u;
 const uint RT_FLAG_HAS_ENTITIES      = 64u;
+const uint RT_FLAG_SIGMA_SUN         = 128u;
 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
 
@@ -414,19 +416,26 @@ vec3 rtEvalColoredGlassTransmittance(
     ivec3 lastGlassVoxel = ivec3(-999999);
 
     for (int iter = 0; iter < 6 && glassHits < 3; ++iter) {
-        rayQueryEXT rq;
-        rayQueryInitializeEXT(
-            rq, tlas,
-            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-            RT_MASK_GLASS, originTlas, tCur, dir, tMax
-        );
-        while (rayQueryProceedEXT(rq)) {}
-        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        bool hasHit = false;
+        float glassT = 0.0;
+        uint customIndex = 0u;
+        {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                RT_MASK_GLASS, originTlas, tCur, dir, tMax
+            );
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                hasHit = true;
+                glassT = rayQueryGetIntersectionTEXT(rq, true);
+                customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            }
+        }
+        if (!hasHit) {
             break;
         }
-
-        float glassT = rayQueryGetIntersectionTEXT(rq, true);
-        uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
         if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
             vec3 srgb = vec3(
                 float(customIndex & 0x3Fu),
@@ -525,19 +534,26 @@ vec3 rtEvalColoredGlassTransmittance(
     ivec3 lastGlassVoxel = ivec3(-999999);
 
     for (int iter = 0; iter < maxIters && glassHits < maxPanes; ++iter) {
-        rayQueryEXT rq;
-        rayQueryInitializeEXT(
-            rq, tlas,
-            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-            RT_MASK_GLASS, originTlas, tCur, dir, tMax
-        );
-        while (rayQueryProceedEXT(rq)) {}
-        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        bool hasHit = false;
+        float glassT = 0.0;
+        uint customIndex = 0u;
+        {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                RT_MASK_GLASS, originTlas, tCur, dir, tMax
+            );
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                hasHit = true;
+                glassT = rayQueryGetIntersectionTEXT(rq, true);
+                customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            }
+        }
+        if (!hasHit) {
             break;
         }
-
-        float glassT = rayQueryGetIntersectionTEXT(rq, true);
-        uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
         if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
             vec3 srgb = vec3(
                 float(customIndex & 0x3Fu),
@@ -637,6 +653,7 @@ bool rtTraceVisibilityCombined(
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod,
     float glassTintStrength,
+    bool allowCutoutAlpha,
     out vec3 outCutoutTrans,
     out vec3 outGlassTint
 ) {
@@ -657,83 +674,129 @@ bool rtTraceVisibilityCombined(
     bool cleared = false;
 
 #ifdef RT_CUTOUT_ALPHA_TEST
-    // Keep pixel-exact cutout alpha-testing nearby (12m local lights, 16m sun/long rays),
-    // while skipping BDA+atlas fetches on vtype == 2u leaves (handled by outer 0.45 transmittance).
-    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 16.0 : 12.0;
+    // Keep pixel-exact cutout/leaf alpha-testing nearby (12m local lights, 24m sun/long rays),
+    // while skipping BDA+atlas fetches on vtype 1 (grass_block) and 4 (emissive),
+    // and splitting [tCur, alphaEnd] non-opaque -> [alphaEnd, tMax] pure opaque for Turing RT cores.
+    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 24.0 : 12.0;
 #endif
 
     for (int iter = 0; iter < 8; ++iter) {
-        rayQueryEXT rq;
+        bool hasHit = false;
+        float hitT = tMax;
+        uint sbtOffset = 0u;
+        uint hitCustomIndex = 0u;
+
 #ifdef RT_CUTOUT_ALPHA_TEST
-        uint rqFlags = (tCur >= cutoutAlphaMaxDist)
-            ? (gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT)
-            : gl_RayFlagsCullBackFacingTrianglesEXT;
-        rayQueryInitializeEXT(
-            rq, tlas,
-            rqFlags,
-            mask, originTlas, tCur, dir, tMax
-        );
-        while (rayQueryProceedEXT(rq)) {
-            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                float candT = rayQueryGetIntersectionTEXT(rq, false);
-                if (candT >= cutoutAlphaMaxDist) {
-                    rayQueryConfirmIntersectionEXT(rq);
-                    continue;
-                }
-                uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-                if (!rtIsValidTerrainCustomIndex(cIdx)
-                        || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
-                    rayQueryConfirmIntersectionEXT(rq);
-                    continue;
-                }
-                // Check L1-resident voxelOccupancy BEFORE BDA/atlas fetches: leaves (vtype == 2u)
-                // are handled by the outer 0.45 dappled transmittance loop, never per-texel alpha.
-                vec3 candWin = originWin + dir * (candT + 0.001);
-                if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
-                    uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                    if (candVType == 2u) {
-                        rayQueryConfirmIntersectionEXT(rq);
-                        continue;
-                    }
-                    if (candVType == 0u) {
-                        vec3 candBackWin = originWin + dir * max(candT - 0.001, tCur);
-                        if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
-                            uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                            if (candBackType == 2u) {
+        if (allowCutoutAlpha && tCur < cutoutAlphaMaxDist) {
+            float alphaEnd = min(tMax, cutoutAlphaMaxDist);
+            {
+                rayQueryEXT rq;
+                rayQueryInitializeEXT(
+                    rq, tlas,
+                    gl_RayFlagsCullBackFacingTrianglesEXT,
+                    mask, originTlas, tCur, dir, alphaEnd
+                );
+                while (rayQueryProceedEXT(rq)) {
+                    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                        uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                        if (!rtIsValidTerrainCustomIndex(cIdx)
+                                || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                            continue;
+                        }
+                        // Check L1-resident voxelOccupancy BEFORE BDA/atlas fetches:
+                        // vtype 1 (solid grass_block) and 4 (emissive) never need per-texel alpha.
+                        float candT = rayQueryGetIntersectionTEXT(rq, false);
+                        vec3 candWin = originWin + dir * (candT + 0.001);
+                        if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
+                            uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                            if (candVType == 1u || candVType == 4u) {
                                 rayQueryConfirmIntersectionEXT(rq);
                                 continue;
                             }
+                            if (candVType == 0u) {
+                                vec3 candBackWin = originWin + dir * max(candT - 0.001, tCur);
+                                if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
+                                    uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                                    if (candBackType == 1u || candBackType == 4u) {
+                                        rayQueryConfirmIntersectionEXT(rq);
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
+                        if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                            continue;
+                        }
+                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                        uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                        vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                        vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
+                        if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
+                            rayQueryConfirmIntersectionEXT(rq);
                         }
                     }
                 }
-                RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
-                if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
-                    rayQueryConfirmIntersectionEXT(rq);
-                    continue;
+                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    hasHit = true;
+                    hitT = rayQueryGetIntersectionTEXT(rq, true);
+                    sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+                    hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
                 }
-                uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                vec2 uv = rtInterpolateVertexUv(meta, pIdx, b);
-                if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
-                    rayQueryConfirmIntersectionEXT(rq);
+            }
+            if (!hasHit && alphaEnd < tMax) {
+                rayQueryEXT rqFar;
+                rayQueryInitializeEXT(
+                    rqFar, tlas,
+                    gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                    mask, originTlas, alphaEnd, dir, tMax
+                );
+                while (rayQueryProceedEXT(rqFar)) {}
+                if (rayQueryGetIntersectionTypeEXT(rqFar, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    hasHit = true;
+                    hitT = rayQueryGetIntersectionTEXT(rqFar, true);
+                    sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rqFar, true);
+                    hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rqFar, true);
                 }
+            }
+        } else {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                mask, originTlas, tCur, dir, tMax
+            );
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                hasHit = true;
+                hitT = rayQueryGetIntersectionTEXT(rq, true);
+                sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+                hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
             }
         }
 #else
-        rayQueryInitializeEXT(
-            rq, tlas,
-            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-            mask, originTlas, tCur, dir, tMax
-        );
-        while (rayQueryProceedEXT(rq)) {}
+        {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                mask, originTlas, tCur, dir, tMax
+            );
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                hasHit = true;
+                hitT = rayQueryGetIntersectionTEXT(rq, true);
+                sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+                hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            }
+        }
 #endif
-        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        if (!hasHit) {
             cleared = true;
             break;
         }
-
-        float hitT = rayQueryGetIntersectionTEXT(rq, true);
-        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
 
         // sbtOffset == 0u: SOLID terrain or OPAQUE entity -> immediate hard occlusion (1 traversal).
         if (sbtOffset == 0u) {
@@ -745,7 +808,7 @@ bool rtTraceVisibilityCombined(
         // Allow up to 3 stacked stained-glass hits (multiplicative Beer-Lambert tinting),
         // skipping same-voxel exit faces and non-glass air exits to avoid double-tinting.
         if (sbtOffset == 2u) {
-            uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            uint customIndex = hitCustomIndex;
             if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
                 vec3 srgb = vec3(
                     float(customIndex & 0x3Fu),
@@ -824,19 +887,19 @@ bool rtTraceVisibilityCombined(
             uint occ = texelFetch(voxelOccupancy, tc, 0).r;
             uint vtype = occ >> 28u;
 #ifdef RT_CUTOUT_ALPHA_TEST
-            if (hitT < cutoutAlphaMaxDist) {
+            if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
                 uint effType = vtype;
                 if (effType == 0u) {
                     vec3 backWinA = originWin + dir * max(hitT - 0.001, tCur);
                     if (all(greaterThanEqual(backWinA, vec3(0.0))) && all(lessThan(backWinA, vec3(128.0)))) {
                         uint backTypeA = texelFetch(voxelOccupancy, (ivec3(floor(backWinA)) + voxelOriginMod) & 127, 0).r >> 28u;
-                        if (backTypeA == 2u || backTypeA == 7u) {
-                            effType = backTypeA;
+                        if (backTypeA == 7u) {
+                            effType = 7u;
                         }
                     }
                 }
-                if (effType != 2u && effType != 7u) {
-                    // Opaque alpha-tested cutout texel (iron bars, sunflower, cobweb, doors, trapdoors, grates, etc.).
+                if (effType != 7u) {
+                    // Opaque alpha-tested leaf/cutout texel (leaves, iron bars, sunflower, cobweb, doors, trapdoors, grates, etc.).
                     outCutoutTrans = vec3(0.0);
                     return false;
                 }
@@ -919,7 +982,52 @@ bool rtTraceVisibilityCombined(
     return true;
 }
 
+// Backwards-compatible overload defaulting allowCutoutAlpha = true.
+bool rtTraceVisibilityCombined(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength,
+    out vec3 outCutoutTrans,
+    out vec3 outGlassTint
+) {
+    return rtTraceVisibilityCombined(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, true,
+        outCutoutTrans, outGlassTint);
+}
+
 // Fused visibility query matching voxel DDA attenuation semantics in 1 TLAS traversal for misses/opaque hits.
+vec3 rtTraceVisibilityTuring(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    bool allowCutoutAlpha
+) {
+    vec3 cutoutTrans;
+    vec3 glassTint;
+    if (!rtTraceVisibilityCombined(
+            voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, allowCutoutAlpha, cutoutTrans, glassTint)) {
+        return vec3(0.0);
+    }
+    return cutoutTrans * glassTint;
+}
+
 vec3 rtTraceVisibilityTuring(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -932,14 +1040,9 @@ vec3 rtTraceVisibilityTuring(
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod
 ) {
-    vec3 cutoutTrans;
-    vec3 glassTint;
-    if (!rtTraceVisibilityCombined(
-            voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, cutoutTrans, glassTint)) {
-        return vec3(0.0);
-    }
-    return cutoutTrans * glassTint;
+    return rtTraceVisibilityTuring(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, true);
 }
 
 // Single closest-hit stained-glass / translucent-entity tint lookup along the sun ray.
@@ -971,6 +1074,7 @@ float rtEvalSunShadowTuring(
     vec3 voxelCamOffset,
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod,
+    bool allowCutoutAlpha,
     out vec3 outColorTint
 ) {
     outColorTint = vec3(1.0);
@@ -978,7 +1082,7 @@ float rtEvalSunShadowTuring(
     vec3 glassTint;
     if (!rtTraceVisibilityCombined(
             voxelOccupancy, voxelAlbedoEmit, origTlas, sunDir, tMin, tMax, rtFlags,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.85, cutoutTrans, glassTint)) {
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.85, allowCutoutAlpha, cutoutTrans, glassTint)) {
         return 0.0;
     }
     float vis = max(cutoutTrans.r, max(cutoutTrans.g, cutoutTrans.b));
@@ -987,6 +1091,24 @@ float rtEvalSunShadowTuring(
     }
     outColorTint = (cutoutTrans / vis) * glassTint;
     return vis;
+}
+
+float rtEvalSunShadowTuring(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 origTlas,
+    vec3 sunDir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    out vec3 outColorTint
+) {
+    return rtEvalSunShadowTuring(
+        voxelOccupancy, voxelAlbedoEmit, origTlas, sunDir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, true, outColorTint);
 }
 
 #endif // defined(HYBRID_USE_RT) && HYBRID_USE_RT

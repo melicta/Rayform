@@ -1,10 +1,55 @@
 #ifndef HYBRID_SPECULAR_COMMON_GLSL
 #define HYBRID_SPECULAR_COMMON_GLSL
 
+const uint SPEC_MAT_SKY = 0u;
 const uint SPEC_MAT_ENTITY = 8u;
 const uint SPEC_MAT_ENTITY_METAL = 9u;
 const uint SPEC_MAT_POLISHED = 11u;
+const uint SPEC_MAT_PARTICLE = 14u;
 const uint SPEC_MAT_METAL = 15u;
+
+// Evaluates LabPBR 1.3 F0 & metallic from the G byte (0..255):
+// - 0..229: dielectric F0 = G / 255 (G == 0 falls back to standard dielectric 0.04)
+// - 230..237: LabPBR 1.3 canonical hardcoded metals (Fe, Au, Al, Cr, Cu, Pb, Pt, Ag)
+// - 238..255: albedo-tinted metal (F0 = max(albedoLin, 0.04))
+void evalLabPbrF0Metallic(uint labPbrG, vec3 albedoLin, out vec3 outF0, out float outMetallic) {
+    if (labPbrG >= 230u) {
+        outMetallic = 1.0;
+        if (labPbrG == 230u) {
+            outF0 = vec3(0.562, 0.565, 0.578); // Iron (Fe)
+        } else if (labPbrG == 231u) {
+            outF0 = vec3(1.000, 0.782, 0.344); // Gold (Au)
+        } else if (labPbrG == 232u) {
+            outF0 = vec3(0.913, 0.922, 0.924); // Aluminum (Al)
+        } else if (labPbrG == 233u) {
+            outF0 = vec3(0.550, 0.556, 0.554); // Chrome (Cr)
+        } else if (labPbrG == 234u) {
+            outF0 = vec3(0.955, 0.638, 0.538); // Copper (Cu)
+        } else if (labPbrG == 235u) {
+            outF0 = vec3(0.632, 0.626, 0.641); // Lead (Pb)
+        } else if (labPbrG == 236u) {
+            outF0 = vec3(0.673, 0.637, 0.585); // Platinum (Pt)
+        } else if (labPbrG == 237u) {
+            outF0 = vec3(0.972, 0.960, 0.915); // Silver (Ag)
+        } else {
+            outF0 = max(albedoLin, vec3(0.04)); // 238..255 custom / albedo metal
+        }
+        return;
+    }
+    outMetallic = 0.0;
+    float f0s = (labPbrG == 0u) ? 0.04 : max(float(labPbrG) * (1.0 / 255.0), 0.02);
+    outF0 = vec3(f0s);
+}
+
+// Fast predicate for dry pixels that require half-res specular tracing (shared by tile classify, trace, denoise, composite).
+bool isDryPbrSpecular(uint matId, float dryRough, uint labPbrG) {
+    if (matId == SPEC_MAT_SKY || matId == SPEC_MAT_PARTICLE) {
+        return false;
+    }
+    return (matId == SPEC_MAT_METAL || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_ENTITY_METAL)
+            || (labPbrG >= 230u)
+            || (dryRough <= 0.35);
+}
 
 // Kaplanyan (2016) geometric specular anti-aliasing from screen-space normal derivatives (~6 ALU).
 float applyGeometricSpecularAA(float roughness, vec3 N, vec3 Nx, vec3 Ny) {
@@ -165,6 +210,32 @@ WetSurfaceState evalWetSurfaceState(
         }
     }
 
+    return ws;
+}
+
+WetSurfaceState evalWetSurfaceState(
+    uint matId,
+    vec3 albedoLin,
+    vec3 N,
+    float skyLight,
+    float rainWetness,
+    vec2 worldXZ,
+    int dimMode,
+    float voxelPoolBias,
+    float voxelRoofBlock,
+    bool computeEdgeGrad,
+    float gbufPorSss
+) {
+    WetSurfaceState ws = evalWetSurfaceState(
+        matId, albedoLin, N, skyLight, rainWetness, worldXZ, dimMode,
+        voxelPoolBias, voxelRoofBlock, computeEdgeGrad);
+    if (gbufPorSss > 1e-4) {
+        if (gbufPorSss <= (64.5 / 255.0)) {
+            ws.porosity = clamp(gbufPorSss * (255.0 / 64.0), 0.0, 1.0);
+        } else {
+            ws.porosity = 0.0;
+        }
+    }
     return ws;
 }
 
@@ -353,40 +424,69 @@ vec3 evalRainRippleNormal(vec2 worldXZ, float timeSec, float rainWetness, float 
     return evalRainRippleNormal(worldXZ, timeSec, rainWetness, puddle, puddle, worldDist);
 }
 
-bool evalSpecularMaterialWet(
+bool evalSpecularMaterialPbrWet(
     uint matId,
     vec3 albedoLin,
+    float dryRough,
+    uint labPbrG,
     WetSurfaceState ws,
     out float outRoughness,
     out vec3 outF0,
     out float outMetallic,
     out float outSpecWeight
 ) {
+    if (matId == SPEC_MAT_SKY || matId == SPEC_MAT_PARTICLE) {
+        outRoughness = 0.0;
+        outF0 = vec3(0.0);
+        outMetallic = 0.0;
+        outSpecWeight = 0.0;
+        return false;
+    }
+
+    vec3 baseF0;
+    float baseMetallic;
+    evalLabPbrF0Metallic(labPbrG, albedoLin, baseF0, baseMetallic);
+    float safeDryRough = clamp(dryRough, 0.03, 0.98);
+
     if (matId == SPEC_MAT_ENTITY_METAL) {
         outMetallic = 0.78;
-        outRoughness = mix(0.26, 0.10, ws.dampFilm);
-        outF0 = mix(vec3(0.04), max(albedoLin, vec3(0.12)), outMetallic);
+        outRoughness = mix(safeDryRough, min(safeDryRough, 0.10), ws.dampFilm);
+        outF0 = (labPbrG >= 230u && labPbrG <= 237u)
+                ? baseF0
+                : mix(vec3(0.04), max(albedoLin, vec3(0.12)), outMetallic);
         outSpecWeight = 1.0;
         return true;
     }
-    if (matId == SPEC_MAT_ENTITY && ws.dampFilm > 0.08) {
+    if (matId == SPEC_MAT_ENTITY) {
+        if (ws.dampFilm > 0.08) {
+            outMetallic = 0.0;
+            outRoughness = mix(safeDryRough, 0.14, ws.dampFilm);
+            outF0 = vec3(0.035);
+            outSpecWeight = smoothstep(0.08, 0.45, ws.dampFilm) * 0.85;
+            return true;
+        }
+        outRoughness = 0.0;
+        outF0 = vec3(0.0);
         outMetallic = 0.0;
-        outRoughness = mix(0.75, 0.14, ws.dampFilm);
-        outF0 = vec3(0.035);
-        outSpecWeight = smoothstep(0.08, 0.45, ws.dampFilm) * 0.85;
-        return true;
+        outSpecWeight = 0.0;
+        return false;
     }
-    if (matId == SPEC_MAT_METAL) {
-        outMetallic = 0.85;
-        outRoughness = mix(0.14, 0.08, ws.dampFilm);
-        outF0 = mix(vec3(0.05), max(albedoLin, vec3(0.18)), outMetallic);
+    if (baseMetallic > 0.5 || matId == SPEC_MAT_METAL) {
+        if (labPbrG >= 230u && labPbrG <= 237u) {
+            outMetallic = 0.95;
+            outF0 = baseF0;
+        } else {
+            outMetallic = 0.85;
+            outF0 = mix(vec3(0.05), max(albedoLin, vec3(0.18)), outMetallic);
+        }
+        outRoughness = mix(safeDryRough, min(safeDryRough, 0.08), ws.dampFilm);
         outSpecWeight = 1.0;
         return true;
     }
-    if (matId == SPEC_MAT_POLISHED) {
+    if ((matId == SPEC_MAT_POLISHED || safeDryRough <= 0.35) && ws.puddle > 0.02) {
         outMetallic = 0.0;
-        outRoughness = mix(0.22, 0.028, ws.puddle);
-        outF0 = mix(vec3(0.05), vec3(0.022), ws.puddle);
+        outRoughness = mix(min(safeDryRough, 0.35), 0.028, ws.puddle);
+        outF0 = mix(baseF0, vec3(0.022), ws.puddle);
         outSpecWeight = mix(0.92, 0.98, ws.puddle);
         return true;
     }
@@ -397,11 +497,35 @@ bool evalSpecularMaterialWet(
         outSpecWeight = smoothstep(0.02, 0.28, ws.puddle) * 0.98;
         return true;
     }
+    if (matId == SPEC_MAT_POLISHED || safeDryRough <= 0.35) {
+        outMetallic = 0.0;
+        outRoughness = clamp(safeDryRough, 0.03, 0.35);
+        outF0 = baseF0;
+        outSpecWeight = (matId == SPEC_MAT_POLISHED) ? 0.92 : ((1.0 - smoothstep(0.22, 0.38, safeDryRough)) * 0.92);
+        return true;
+    }
     outRoughness = 0.0;
     outF0 = vec3(0.0);
     outMetallic = 0.0;
     outSpecWeight = 0.0;
     return false;
+}
+
+bool evalSpecularMaterialWet(
+    uint matId,
+    vec3 albedoLin,
+    WetSurfaceState ws,
+    out float outRoughness,
+    out vec3 outF0,
+    out float outMetallic,
+    out float outSpecWeight
+) {
+    float defaultRough = (matId == SPEC_MAT_METAL) ? 0.14
+            : ((matId == SPEC_MAT_POLISHED) ? 0.22
+            : ((matId == SPEC_MAT_ENTITY_METAL) ? 0.26 : 0.78));
+    uint defaultG = (matId == SPEC_MAT_METAL || matId == SPEC_MAT_ENTITY_METAL) ? 255u
+            : ((matId == SPEC_MAT_POLISHED) ? 13u : 10u);
+    return evalSpecularMaterialPbrWet(matId, albedoLin, defaultRough, defaultG, ws, outRoughness, outF0, outMetallic, outSpecWeight);
 }
 
 // Karis (2014) / Lazarov (2013) analytical split-sum GGX directional albedo (scale, bias).
@@ -414,20 +538,42 @@ vec2 evalGgxEnvBrdfApprox(float roughness, float NdotV) {
     return clamp(ab, vec2(0.0), vec2(1.0));
 }
 
-// Turquin (2019) analytical multi-scattering energy compensation factor for GGX microfacets.
+// Kulla & Conty (2017) analytical hemispherical average GGX albedo E_avg(r) matching Karis/Lazarov.
+float evalGgxEnergyAvg(float roughness) {
+    return clamp(1.0 - 0.55 * clamp(roughness, 0.02, 1.0), 0.15, 0.999);
+}
+
+// Kulla & Conty (2017) symmetric multi-scattering GGX BRDF lobe f_ms(V, L).
+// Strictly satisfies Helmholtz reciprocity f_ms(V, L) == f_ms(L, V) and energy conservation.
+vec3 evalSymmetricMsComp(vec3 F0, float NdotV, float NdotL, float r) {
+    vec2 dfgV = evalGgxEnvBrdfApprox(r, NdotV);
+    vec2 dfgL = evalGgxEnvBrdfApprox(r, NdotL);
+    float eV = clamp(dfgV.x + dfgV.y, 0.05, 1.0);
+    float eL = clamp(dfgL.x + dfgL.y, 0.05, 1.0);
+    float eAvg = evalGgxEnergyAvg(r);
+    float oneMinusEAvg = max(1.0 - eAvg, 1e-4);
+    float fMsGeom = ((1.0 - eV) * (1.0 - eL)) / (3.14159265 * oneMinusEAvg);
+    vec3 fAvg = F0 * (20.0 / 21.0) + vec3(1.0 / 21.0);
+    vec3 fMsColor = (fAvg * fAvg * eAvg) / max(vec3(1.0) - fAvg * oneMinusEAvg, vec3(1e-4));
+    return fMsColor * fMsGeom;
+}
+
+// Kulla-Conty directional multi-scattering energy compensation multiplier for IBL / VNDF reflections.
 vec3 evalGgxMultiScatterComp(vec3 F0, float roughness, float NdotV) {
     vec2 dfg = evalGgxEnvBrdfApprox(roughness, NdotV);
     float ess = clamp(dfg.x + dfg.y, 0.15, 1.0);
-    return vec3(1.0) + F0 * ((1.0 / ess) - 1.0);
+    vec3 fAvg = F0 * (20.0 / 21.0) + vec3(1.0 / 21.0);
+    return vec3(1.0) + fAvg * ((1.0 / ess) - 1.0);
 }
 
-// Computes exact Fresnel * Turquin multi-scattering multiplier for a VNDF-weighted (G2/G1)
+// Computes exact Fresnel * Kulla-Conty multi-scattering multiplier for a VNDF-weighted (G2/G1)
 // reflection sample, and outputs the total directional specular reflectance for energy-conserving kD.
 vec3 evalGgxVndfCompositeWeight(float NdotV, vec3 F0, float roughness, out vec3 outTotalRefl) {
     vec2 dfg = evalGgxEnvBrdfApprox(roughness, NdotV);
     float ess = clamp(dfg.x + dfg.y, 0.15, 1.0);
     vec3 fSingle = F0 * dfg.x + vec3(dfg.y);
-    vec3 msComp = vec3(1.0) + F0 * ((1.0 / ess) - 1.0);
+    vec3 fAvg = F0 * (20.0 / 21.0) + vec3(1.0 / 21.0);
+    vec3 msComp = vec3(1.0) + fAvg * ((1.0 / ess) - 1.0);
     outTotalRefl = clamp(fSingle * msComp, vec3(0.0), vec3(1.0));
     return (fSingle / ess) * msComp;
 }
@@ -444,8 +590,36 @@ vec3 evalFresnelSchlickRoughness(float cosTheta, vec3 F0, float roughness) {
     return F0 + (max(vec3(1.0 - roughness), F0) - F0) * (c2 * c2 * c);
 }
 
-// Unified height-correlated Smith GGX direct specular BRDF * NdotL with single F(VdotH)
-// and analytical Turquin multi-scattering compensation.
+// Fresnel-less height-correlated Smith GGX (D * vis * NdotL) for reflection buffers whose Fresnel
+// multiplier is applied once at composite time (eliminates 1/compFWeight amplification blow-ups).
+float evalGgxDirectNdfVis(vec3 N, vec3 V, vec3 L, float roughness) {
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    if (NdotL <= 0.0) {
+        return 0.0;
+    }
+    vec3 hRaw = V + L;
+    float hLen2 = dot(hRaw, hRaw);
+    if (hLen2 <= 1e-8 || isnan(hLen2) || isinf(hLen2)) {
+        return 0.0;
+    }
+    vec3 H = hRaw * inversesqrt(hLen2);
+    float NdotH = max(dot(N, H), 0.0);
+
+    float r = clamp(roughness, 0.03, 1.0);
+    float a = r * r;
+    float a2 = a * a;
+    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-6);
+
+    float lambdaV = NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2);
+    float lambdaL = NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2);
+    float vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
+    return sanitizeFloatMax(D * vis * NdotL, 24.0);
+}
+
+// Unified height-correlated Smith GGX direct specular BRDF * NdotL with symmetric Kulla-Conty
+// multi-scattering compensation (strictly satisfies Helmholtz reciprocity).
 // Multiply the returned value by perpendicular incident irradiance E (where E = PI * (E/PI)).
 vec3 evalGgxDirectSpecular(vec3 N, vec3 V, vec3 L, float roughness, vec3 F0) {
     float NdotL = max(dot(N, L), 0.0);
@@ -474,8 +648,9 @@ vec3 evalGgxDirectSpecular(vec3 N, vec3 V, vec3 L, float roughness, vec3 F0) {
     float vis = 0.5 / max(lambdaV + lambdaL, 1e-5);
 
     vec3 F = evalFresnelSchlick(VdotH, F0);
-    vec3 msComp = evalGgxMultiScatterComp(F0, r, NdotV);
-    vec3 res = F * msComp * (D * vis * NdotL);
+    vec3 fSingle = F * (D * vis);
+    vec3 fMulti = evalSymmetricMsComp(F0, NdotV, NdotL, r);
+    vec3 res = (fSingle + fMulti) * NdotL;
     return sanitizeRgb(res, 24.0);
 }
 
@@ -491,20 +666,59 @@ void buildSpecularOnb(vec3 n, out vec3 t, out vec3 b) {
     b = vec3(bx, s + n.y * n.y * a, -n.y);
 }
 
-// Dupuy & Benyoub (2023) spherical-cap GGX VNDF importance sampling.
-// Returns reflected ray R and exact height-correlated Smith weight G2(V, R) / G1(V).
-// Zero Dirac mirror-clamp bias: rare below-horizon rays return outWeight = 0.0.
-vec3 sampleGgxVndf(vec3 N, vec3 V, float roughness, vec2 xi, out float outWeight) {
+// Exact solid-angle PDF of Eto & Tokuyoshi (2023) Bounded VNDF for direction L (for MIS).
+float evalGgxBoundedVndfPdf(vec3 N, vec3 V, vec3 L, float roughness) {
+    float NdotL = dot(N, L);
+    float NdotV = max(dot(N, V), 1e-4);
+    if (NdotL <= 1e-4) {
+        return 0.0;
+    }
+    vec3 hRaw = V + L;
+    float hLen2 = dot(hRaw, hRaw);
+    if (hLen2 <= 1e-8) {
+        return 0.0;
+    }
+    vec3 H = hRaw * inversesqrt(hLen2);
+    float NdotH = max(dot(N, H), 0.0);
+
     float r = clamp(roughness, 0.02, 1.0);
     float alpha = max(r * r, 4e-4);
+    float a2 = alpha * alpha;
+    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-6);
+
+    float sinV = sqrt(max(1.0 - NdotV * NdotV, 0.0));
+    float s = 1.0 + sinV;
+    float s2 = s * s;
+    float k = (1.0 - a2) * s2 / max(s2 + a2 * NdotV * NdotV, 1e-6);
+    float vLen = sqrt(a2 * (1.0 - NdotV * NdotV) + NdotV * NdotV);
+    return D / max(2.0 * (k * NdotV + vLen), 1e-6);
+}
+
+// Eto & Tokuyoshi (2023) Bounded VNDF importance sampling for Smith-GGX reflections.
+// Returns reflected ray R, unbiased importance weight w = (G2(V,R)/G1(V)) * (1+k*Vh.z)/(1+Vh.z),
+// and exact solid-angle PDF p_bounded(R) for two-sided MIS.
+vec3 sampleGgxVndf(vec3 N, vec3 V, float roughness, vec2 xi, out float outWeight, out float outPdf) {
+    float r = clamp(roughness, 0.02, 1.0);
+    float alpha = max(r * r, 4e-4);
+    float a2 = alpha * alpha;
 
     vec3 t, b;
     buildSpecularOnb(N, t, b);
-    vec3 Ve = vec3(dot(V, t), dot(V, b), max(dot(V, N), 1e-4));
-    vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+    float NdotV = max(dot(N, V), 1e-4);
+    vec3 Ve = vec3(dot(V, t), dot(V, b), NdotV);
+    vec3 vRaw = vec3(alpha * Ve.x, alpha * Ve.y, Ve.z);
+    float vLen = max(length(vRaw), 1e-5);
+    vec3 Vh = vRaw / vLen;
+
+    // Eto & Tokuyoshi (2023) Eq. (5) isotropic spherical-cap bound k in [0, 1].
+    float s = 1.0 + length(Ve.xy);
+    float s2 = s * s;
+    float k = (1.0 - a2) * s2 / max(s2 + a2 * NdotV * NdotV, 1e-6);
+    float zMin = -k * Vh.z;
 
     float phi = 6.2831853 * xi.x;
-    float z = fma(1.0 - clamp(xi.y, 0.0, 0.99999), 1.0 + Vh.z, -Vh.z);
+    float z = fma(1.0 - clamp(xi.y, 0.0, 0.99999), 1.0 - zMin, zMin);
     float sinTheta = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
     vec3 c = vec3(sinTheta * cos(phi), sinTheta * sin(phi), z);
     vec3 hStd = c + Vh;
@@ -521,22 +735,32 @@ vec3 sampleGgxVndf(vec3 N, vec3 V, float roughness, vec2 xi, out float outWeight
     float NdotR = dot(N, R);
     if (NdotR <= 1e-4) {
         outWeight = 0.0;
+        outPdf = 0.0;
         return R;
     }
 
-    float NdotV = max(dot(N, V), 1e-4);
-    float a2 = alpha * alpha;
-    float tan2V = max(1.0 - NdotV * NdotV, 0.0) / max(NdotV * NdotV, 1e-6);
-    float tan2R = max(1.0 - NdotR * NdotR, 0.0) / max(NdotR * NdotR, 1e-6);
-    float lambdaV = 0.5 * (sqrt(1.0 + a2 * tan2V) - 1.0);
-    float lambdaR = 0.5 * (sqrt(1.0 + a2 * tan2R) - 1.0);
-    outWeight = clamp((1.0 + lambdaV) / max(1.0 + lambdaV + lambdaR, 1e-5), 0.0, 1.0);
+    float rLenEllip = sqrt(a2 * max(1.0 - NdotR * NdotR, 0.0) + NdotR * NdotR);
+    float lambdaV = 0.5 * (vLen / NdotV - 1.0);
+    float lambdaR = 0.5 * (rLenEllip / NdotR - 1.0);
+    float capRatio = (1.0 + k * Vh.z) / max(1.0 + Vh.z, 1e-5);
+    outWeight = clamp(capRatio * (1.0 + lambdaV) / max(1.0 + lambdaV + lambdaR, 1e-5), 0.0, 1.0);
+
+    float NdotH = max(dot(N, H), 0.0);
+    float dDenom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+    float D = a2 / max(3.14159265 * dDenom * dDenom, 1e-6);
+    outPdf = D / max(2.0 * (k * NdotV + vLen), 1e-6);
     return R;
+}
+
+vec3 sampleGgxVndf(vec3 N, vec3 V, float roughness, vec2 xi, out float outWeight) {
+    float pdf;
+    return sampleGgxVndf(N, V, roughness, xi, outWeight, pdf);
 }
 
 vec3 sampleGgxReflection(vec3 N, vec3 V, float roughness, vec2 xi) {
     float w;
-    return sampleGgxVndf(N, V, roughness, xi, w);
+    float pdf;
+    return sampleGgxVndf(N, V, roughness, xi, w, pdf);
 }
 
 #endif

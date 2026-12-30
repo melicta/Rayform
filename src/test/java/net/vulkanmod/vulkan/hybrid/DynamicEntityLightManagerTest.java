@@ -206,9 +206,9 @@ class DynamicEntityLightManagerTest {
             assertTrue(creeper >= 0.40f && creeper <= 0.80f, "Creeper ignite pulse out of bounds: " + creeper);
         }
 
-        // Priority invariant: a real torch (emission 14 -> power 3.5) at 6 m strictly outscores
+        // Priority invariant: a real torch (emission 14 -> power 1.96) at 6 m strictly outscores
         // a subtle eye light (power 0.24 * NEAR_FIELD_SCORE_WEIGHT) even at 1 m.
-        float torchScoreAt6m = (14.0f * 0.25f) / (36.0f + 1.0f);
+        float torchScoreAt6m = (14.0f * 0.14f) / (36.0f + 1.0f);
         float eyeScoreAt1m = (0.24f / (1.0f + 1.0f)) * DynamicEntityLightManager.NEAR_FIELD_SCORE_WEIGHT;
         assertTrue(torchScoreAt6m > eyeScoreAt1m,
                 "Real lights must strictly outscore subtle eye lights so eye lights never evict real emitters");

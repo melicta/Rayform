@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -48,6 +50,8 @@ public final class EntityPartProxyCollector {
     public static final int MAX_OBBS = 512;
     public static final int MAX_CAPTURED_PARTS = 384;
     public static final int ENTITY_INDEX_BIT = 0x00800000;
+    public static final int MATCH_ENTITY_NONE = -1;
+    public static final int MATCH_ENTITY_UNRESOLVED = -2;
 
     public static final int DEFAULT_ENTITY_RGB = EntityVisualTraits.DEFAULT_ENTITY_RGB;
     public static final int DEFAULT_BLOCK_ENTITY_RGB = 0x9B7653;
@@ -73,7 +77,6 @@ public final class EntityPartProxyCollector {
     private static final int DUPLICATE_LOOKBACK = 12;
     private static final int BE_HASH_SIZE = 1024;
     private static final int BE_HASH_MASK = BE_HASH_SIZE - 1;
-    private static final int MAX_BE_CACHED_SECTIONS = 729; // 9x9x9 sections within +-64m
     private static final double CAM_TELEPORT_SQ = 64.0 * 64.0;
     private static final AABB EMPTY_AABB_SENTINEL = new AABB(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     private static final AABB UNIT_CUBE_AABB = new AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
@@ -133,6 +136,7 @@ public final class EntityPartProxyCollector {
 
     private final EntitySnapshot[] nearbyEntities = new EntitySnapshot[MAX_NEARBY_ENTITIES];
     private int nearbyEntityCount = 0;
+    private final Int2IntOpenHashMap entityIdToSnapshotIdx = new Int2IntOpenHashMap(MAX_NEARBY_ENTITIES);
 
     // Current-frame finalized OBBs (row-major 3x4 = 12 floats per OBB)
     private final float[] currMats = new float[MAX_OBBS * 12];
@@ -160,15 +164,33 @@ public final class EntityPartProxyCollector {
     private AABB[] beBoundsCache = new AABB[0];
     private final double[] beBoundsScratch = new double[6];
 
-    // Cached list of nearby sections containing BlockEntities (eliminates 9x9x9 = 729 section scan every frame)
-    private final RenderSection[] cachedBeSections = new RenderSection[MAX_BE_CACHED_SECTIONS];
-    private int cachedBeSectionCount = 0;
+    // Cached static fallback BlockEntity OBBs (zero per-frame getBlockState/getShape/getMapColor on cache hit)
+    private static final int MAX_CACHED_FALLBACK_BES = MAX_OBBS;
+    private static final int MAX_CACHED_DYNAMIC_BES = 64;
+    private final int[] cachedBeBlockX = new int[MAX_CACHED_FALLBACK_BES];
+    private final int[] cachedBeBlockY = new int[MAX_CACHED_FALLBACK_BES];
+    private final int[] cachedBeBlockZ = new int[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeMinX = new float[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeMinY = new float[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeMinZ = new float[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeLenX = new float[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeLenY = new float[MAX_CACHED_FALLBACK_BES];
+    private final float[] cachedBeLenZ = new float[MAX_CACHED_FALLBACK_BES];
+    private final int[] cachedBeCustomIdx = new int[MAX_CACHED_FALLBACK_BES];
+    private int cachedBeCount = 0;
+    private final BlockEntity[] cachedDynamicBes = new BlockEntity[MAX_CACHED_DYNAMIC_BES];
+    private int cachedDynamicBeCount = 0;
+    private double cachedBeAnchorX = 0.0;
+    private double cachedBeAnchorY = 0.0;
+    private double cachedBeAnchorZ = 0.0;
     private int cachedBeCamSecX = Integer.MIN_VALUE;
     private int cachedBeCamSecY = Integer.MIN_VALUE;
     private int cachedBeCamSecZ = Integer.MIN_VALUE;
     private int cachedBeLevelMinY = Integer.MIN_VALUE;
+    private int cachedBeLevelHash = 0;
     private long cachedBeVoxelGen = Long.MIN_VALUE;
     private SectionGrid cachedBeGrid = null;
+    private boolean cachedBeHadUncompiled = false;
 
     // Frame state
     private boolean frameActive = false;
@@ -192,10 +214,12 @@ public final class EntityPartProxyCollector {
         for (int i = 0; i < MAX_NEARBY_ENTITIES; i++) {
             this.nearbyEntities[i] = new EntitySnapshot();
         }
+        this.entityIdToSnapshotIdx.defaultReturnValue(MATCH_ENTITY_NONE);
     }
 
     public void reset() {
         this.nearbyEntityCount = 0;
+        this.entityIdToSnapshotIdx.clear();
         this.currCount = 0;
         this.prevCount = 0;
         this.hasPrevSnapshot = false;
@@ -203,16 +227,19 @@ public final class EntityPartProxyCollector {
         this.frameActive = false;
         this.hasFpPlayer = false;
         Arrays.fill(this.beBoundsCache, null);
-        if (this.cachedBeSectionCount > 0) {
-            Arrays.fill(this.cachedBeSections, 0, this.cachedBeSectionCount, null);
-            this.cachedBeSectionCount = 0;
+        this.cachedBeCount = 0;
+        if (this.cachedDynamicBeCount > 0) {
+            Arrays.fill(this.cachedDynamicBes, 0, this.cachedDynamicBeCount, null);
+            this.cachedDynamicBeCount = 0;
         }
         this.cachedBeCamSecX = Integer.MIN_VALUE;
         this.cachedBeCamSecY = Integer.MIN_VALUE;
         this.cachedBeCamSecZ = Integer.MIN_VALUE;
         this.cachedBeLevelMinY = Integer.MIN_VALUE;
+        this.cachedBeLevelHash = 0;
         this.cachedBeVoxelGen = Long.MIN_VALUE;
         this.cachedBeGrid = null;
+        this.cachedBeHadUncompiled = false;
     }
 
     /**
@@ -413,7 +440,9 @@ public final class EntityPartProxyCollector {
         int farthestIdx = 0;
         double farthestDistSq = -1.0;
 
-        for (Entity entity : level.entitiesForRendering()) {
+        ObjectArrayList<Entity> frameEntities = MovingEntityTracker.getFrameEntities(level, camX, camY, camZ, cameraEntity);
+        for (int ei = 0, en = frameEntities.size(); ei < en; ei++) {
+            Entity entity = frameEntities.get(ei);
             if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)
                     || entity.isInvisible()) {
                 continue;
@@ -499,7 +528,64 @@ public final class EntityPartProxyCollector {
         }
 
         this.nearbyEntityCount = count;
+        this.entityIdToSnapshotIdx.clear();
+        for (int i = 0; i < count; i++) {
+            this.entityIdToSnapshotIdx.put(this.nearbyEntities[i].entityId, i);
+        }
         this.frameActive = true;
+    }
+
+    /**
+     * Resolves the matched nearby entity index once per {@code ModelPart} so multi-cube parts do not
+     * re-scan up to 128 entities per cube. Uses {@code hintEntityId} (from {@link ModelPartMotionTracker})
+     * for an O(1) lookup when available, falling back to a single scan on miss.
+     *
+     * @return snapshot index in {@code [0, nearbyEntityCount)}, or {@link #MATCH_ENTITY_NONE} for BlockEntities
+     */
+    public int matchEntityForModelPart(Matrix4f pose, CubeModel firstCube, int hintEntityId) {
+        if (!this.frameActive || pose == null || firstCube == null || this.nearbyEntityCount == 0) {
+            return MATCH_ENTITY_NONE;
+        }
+        float lcx = (firstCube.minX + firstCube.maxX) * (0.5f / 16.0f);
+        float lcy = (firstCube.minY + firstCube.maxY) * (0.5f / 16.0f);
+        float lcz = (firstCube.minZ + firstCube.maxZ) * (0.5f / 16.0f);
+        float cx = pose.m00() * lcx + pose.m10() * lcy + pose.m20() * lcz + pose.m30();
+        float cy = pose.m01() * lcx + pose.m11() * lcy + pose.m21() * lcz + pose.m31();
+        float cz = pose.m02() * lcx + pose.m12() * lcy + pose.m22() * lcz + pose.m32();
+        if (cx * cx + cy * cy + cz * cz > MAX_ENTITY_DIST_SQ) {
+            return MATCH_ENTITY_NONE;
+        }
+
+        if (hintEntityId != ModelPartMotionTracker.ENTITY_ID_NONE) {
+            int idx = this.entityIdToSnapshotIdx.get(hintEntityId);
+            if (idx >= 0 && idx < this.nearbyEntityCount) {
+                EntitySnapshot e = this.nearbyEntities[idx];
+                if (cx >= e.matchMinX && cx <= e.matchMaxX
+                        && cy >= e.matchMinY && cy <= e.matchMaxY
+                        && cz >= e.matchMinZ && cz <= e.matchMaxZ) {
+                    return idx;
+                }
+            }
+        }
+
+        int bestIdx = MATCH_ENTITY_NONE;
+        float bestDistSq = Float.MAX_VALUE;
+        for (int i = 0; i < this.nearbyEntityCount; i++) {
+            EntitySnapshot e = this.nearbyEntities[i];
+            if (cx >= e.matchMinX && cx <= e.matchMaxX
+                    && cy >= e.matchMinY && cy <= e.matchMaxY
+                    && cz >= e.matchMinZ && cz <= e.matchMaxZ) {
+                float dx = cx - e.cx;
+                float dy = cy - e.cy;
+                float dz = cz - e.cz;
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    bestIdx = i;
+                }
+            }
+        }
+        return bestIdx;
     }
 
     /**
@@ -510,6 +596,14 @@ public final class EntityPartProxyCollector {
      * @param argbColor raw ARGB32 vertex tint passed to {@code ModelPart.compile}
      */
     public void recordModelPartCube(Matrix4f pose, CubeModel cubeModel, int argbColor) {
+        recordModelPartCube(pose, cubeModel, argbColor, MATCH_ENTITY_UNRESOLVED);
+    }
+
+    /**
+     * Captures a rendered {@code ModelPart.Cube} with an optional pre-matched entity index from
+     * {@link #matchEntityForModelPart} to avoid redundant per-cube entity scans.
+     */
+    public void recordModelPartCube(Matrix4f pose, CubeModel cubeModel, int argbColor, int matchedEntityIdx) {
         if (!this.frameActive || this.currCount >= MAX_CAPTURED_PARTS || pose == null || cubeModel == null) {
             return;
         }
@@ -546,21 +640,25 @@ public final class EntityPartProxyCollector {
             return;
         }
 
-        // Match nearest entity containing part center.
+        // Match nearest entity containing part center (O(1) when pre-matched per ModelPart).
         EntitySnapshot matched = null;
-        float bestDistSq = Float.MAX_VALUE;
-        for (int i = 0; i < this.nearbyEntityCount; i++) {
-            EntitySnapshot e = this.nearbyEntities[i];
-            if (cx >= e.matchMinX && cx <= e.matchMaxX
-                    && cy >= e.matchMinY && cy <= e.matchMaxY
-                    && cz >= e.matchMinZ && cz <= e.matchMaxZ) {
-                float dx = cx - e.cx;
-                float dy = cy - e.cy;
-                float dz = cz - e.cz;
-                float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < bestDistSq) {
-                    bestDistSq = d2;
-                    matched = e;
+        if (matchedEntityIdx >= 0 && matchedEntityIdx < this.nearbyEntityCount) {
+            matched = this.nearbyEntities[matchedEntityIdx];
+        } else if (matchedEntityIdx == MATCH_ENTITY_UNRESOLVED) {
+            float bestDistSq = Float.MAX_VALUE;
+            for (int i = 0; i < this.nearbyEntityCount; i++) {
+                EntitySnapshot e = this.nearbyEntities[i];
+                if (cx >= e.matchMinX && cx <= e.matchMaxX
+                        && cy >= e.matchMinY && cy <= e.matchMaxY
+                        && cz >= e.matchMinZ && cz <= e.matchMaxZ) {
+                    float dx = cx - e.cx;
+                    float dy = cy - e.cy;
+                    float dz = cz - e.cz;
+                    float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < bestDistSq) {
+                        bestDistSq = d2;
+                        matched = e;
+                    }
                 }
             }
         }
@@ -1070,12 +1168,15 @@ public final class EntityPartProxyCollector {
             return;
         }
         int levelMinY = level.getMinY();
+        int levelHash = System.identityHashCode(level);
         int camSecX = Mth.floor(this.currCamX) >> 4;
         int camSecY = (Mth.floor(this.currCamY) - levelMinY) >> 4;
         int camSecZ = Mth.floor(this.currCamZ) >> 4;
         long voxelGen = VoxelSectionData.getVoxelChangeGeneration();
 
-        if (sectionGrid != this.cachedBeGrid
+        if (this.cachedBeHadUncompiled
+                || sectionGrid != this.cachedBeGrid
+                || levelHash != this.cachedBeLevelHash
                 || camSecX != this.cachedBeCamSecX
                 || camSecY != this.cachedBeCamSecY
                 || camSecZ != this.cachedBeCamSecZ
@@ -1090,8 +1191,19 @@ public final class EntityPartProxyCollector {
             int minSecY = Math.max(0, camSecY - 4);
             int maxSecY = Math.min(gridHeight - 1, camSecY + 4);
 
-            int prevCount = this.cachedBeSectionCount;
-            int count = 0;
+            double anchorX = (double) (camSecX << 4);
+            double anchorY = (double) (levelMinY + (camSecY << 4));
+            double anchorZ = (double) (camSecZ << 4);
+            this.cachedBeAnchorX = anchorX;
+            this.cachedBeAnchorY = anchorY;
+            this.cachedBeAnchorZ = anchorZ;
+
+            int staticCount = 0;
+            int prevDynCount = this.cachedDynamicBeCount;
+            int dynCount = 0;
+            boolean hadUncompiled = false;
+            double[] bounds = this.beBoundsScratch;
+
             for (int sx = minSecX; sx <= maxSecX; sx++) {
                 int expectedX = sx << 4;
                 for (int sz = minSecZ; sz <= maxSecZ; sz++) {
@@ -1105,37 +1217,108 @@ public final class EntityPartProxyCollector {
                                 || section.yOffset != (levelMinY + (sy << 4))) {
                             continue;
                         }
-                        if (count < MAX_BE_CACHED_SECTIONS) {
-                            this.cachedBeSections[count++] = section;
+                        var compiled = section.getCompiledSection();
+                        if (compiled == null || compiled == net.vulkanmod.render.chunk.build.task.CompiledSection.UNCOMPILED) {
+                            hadUncompiled = true;
+                            continue;
+                        }
+                        List<BlockEntity> blockEntities = compiled.getBlockEntities();
+                        for (int bi = 0, n = blockEntities.size(); bi < n; bi++) {
+                            BlockEntity be = blockEntities.get(bi);
+                            if (be == null || be.isRemoved()) {
+                                continue;
+                            }
+                            BlockState state = be.getBlockState();
+                            if (state.isSolidRender()) {
+                                continue;
+                            }
+                            if (state.getBlock().hasDynamicShape()
+                                    || state.hasOffsetFunction()
+                                    || state.getBlock() instanceof ShulkerBoxBlock) {
+                                if (dynCount < MAX_CACHED_DYNAMIC_BES) {
+                                    this.cachedDynamicBes[dynCount++] = be;
+                                }
+                                continue;
+                            }
+                            if (staticCount >= MAX_CACHED_FALLBACK_BES) {
+                                continue;
+                            }
+                            BlockPos pos = be.getBlockPos();
+                            if (!resolveBlockEntityBounds(level, pos, state, bounds)) {
+                                continue;
+                            }
+                            float sxLen = (float) (bounds[3] - bounds[0]);
+                            float syLen = (float) (bounds[4] - bounds[1]);
+                            float szLen = (float) (bounds[5] - bounds[2]);
+                            if (sxLen <= 0.04f || syLen <= 0.04f || szLen <= 0.04f) {
+                                continue;
+                            }
+                            int mapCol = state.getMapColor(level, pos).col;
+                            int rgb24 = (mapCol != 0) ? (mapCol & 0x00FFFFFF) : DEFAULT_BLOCK_ENTITY_RGB;
+                            int emit4 = Math.clamp(state.getLightEmission(), 0, 15);
+                            this.cachedBeBlockX[staticCount] = pos.getX();
+                            this.cachedBeBlockY[staticCount] = pos.getY();
+                            this.cachedBeBlockZ[staticCount] = pos.getZ();
+                            this.cachedBeMinX[staticCount] = (float) (pos.getX() + bounds[0] - anchorX);
+                            this.cachedBeMinY[staticCount] = (float) (pos.getY() + bounds[1] - anchorY);
+                            this.cachedBeMinZ[staticCount] = (float) (pos.getZ() + bounds[2] - anchorZ);
+                            this.cachedBeLenX[staticCount] = sxLen;
+                            this.cachedBeLenY[staticCount] = syLen;
+                            this.cachedBeLenZ[staticCount] = szLen;
+                            this.cachedBeCustomIdx[staticCount] = packEntityCustomIndexRgb24(rgb24, emit4, false);
+                            staticCount++;
                         }
                     }
                 }
             }
-            if (count < prevCount) {
-                Arrays.fill(this.cachedBeSections, count, prevCount, null);
+            if (dynCount < prevDynCount) {
+                Arrays.fill(this.cachedDynamicBes, dynCount, prevDynCount, null);
             }
-            this.cachedBeSectionCount = count;
+            this.cachedBeCount = staticCount;
+            this.cachedDynamicBeCount = dynCount;
             this.cachedBeCamSecX = camSecX;
             this.cachedBeCamSecY = camSecY;
             this.cachedBeCamSecZ = camSecZ;
             this.cachedBeLevelMinY = levelMinY;
+            this.cachedBeLevelHash = levelHash;
             this.cachedBeVoxelGen = voxelGen;
             this.cachedBeGrid = sectionGrid;
+            this.cachedBeHadUncompiled = hadUncompiled;
         }
 
-        double[] bounds = this.beBoundsScratch;
-        for (int si = 0; si < this.cachedBeSectionCount && this.currCount < MAX_OBBS; si++) {
-            RenderSection section = this.cachedBeSections[si];
-            if (section == null || !section.containsBlockEntities()) {
+        // Fast re-anchor of cached static BlockEntities (zero getBlockState/getShape/getMapColor calls).
+        float shiftX = (float) (this.cachedBeAnchorX - this.currCamX);
+        float shiftY = (float) (this.cachedBeAnchorY - this.currCamY);
+        float shiftZ = (float) (this.cachedBeAnchorZ - this.currCamZ);
+        for (int i = 0; i < this.cachedBeCount && this.currCount < MAX_OBBS; i++) {
+            float sxLen = this.cachedBeLenX[i];
+            float syLen = this.cachedBeLenY[i];
+            float szLen = this.cachedBeLenZ[i];
+            float minX = this.cachedBeMinX[i] + shiftX;
+            float minY = this.cachedBeMinY[i] + shiftY;
+            float minZ = this.cachedBeMinZ[i] + shiftZ;
+            float cx = minX + 0.5f * sxLen;
+            float cy = minY + 0.5f * syLen;
+            float cz = minZ + 0.5f * szLen;
+            if (cx * cx + cy * cy + cz * cz > MAX_ENTITY_DIST_SQ) {
                 continue;
             }
-            var compiled = section.getCompiledSection();
-            if (compiled == null || compiled == net.vulkanmod.render.chunk.build.task.CompiledSection.UNCOMPILED) {
+            if (isBlockAlreadyCaptured(this.cachedBeBlockX[i], this.cachedBeBlockY[i], this.cachedBeBlockZ[i])) {
                 continue;
             }
-            List<BlockEntity> blockEntities = compiled.getBlockEntities();
-            for (int bi = 0, n = blockEntities.size(); bi < n && this.currCount < MAX_OBBS; bi++) {
-                BlockEntity be = blockEntities.get(bi);
+            appendRawObb(
+                    sxLen, 0.0f, 0.0f, minX,
+                    0.0f, syLen, 0.0f, minY,
+                    0.0f, 0.0f, szLen, minZ,
+                    this.cachedBeCustomIdx[i]
+            );
+        }
+
+        // Live resolution for rare dynamic-shape BlockEntities (e.g. opening ShulkerBoxes).
+        if (this.cachedDynamicBeCount > 0 && this.currCount < MAX_OBBS) {
+            double[] bounds = this.beBoundsScratch;
+            for (int di = 0; di < this.cachedDynamicBeCount && this.currCount < MAX_OBBS; di++) {
+                BlockEntity be = this.cachedDynamicBes[di];
                 if (be == null || be.isRemoved()) {
                     continue;
                 }
@@ -1150,10 +1333,7 @@ public final class EntityPartProxyCollector {
                     continue;
                 }
                 BlockState state = be.getBlockState();
-                if (state.isSolidRender()) {
-                    continue;
-                }
-                if (!resolveBlockEntityBounds(level, pos, state, bounds)) {
+                if (state.isSolidRender() || !resolveBlockEntityBounds(level, pos, state, bounds)) {
                     continue;
                 }
                 float minX = (float) (pos.getX() + bounds[0] - this.currCamX);
@@ -1218,6 +1398,7 @@ public final class EntityPartProxyCollector {
     void beginFrameForTest(double camX, double camY, double camZ) {
         this.currCount = 0;
         this.nearbyEntityCount = 0;
+        this.entityIdToSnapshotIdx.clear();
         clearCapturedBeKeys();
         this.currCamX = camX;
         this.currCamY = camY;
@@ -1239,13 +1420,15 @@ public final class EntityPartProxyCollector {
             return;
         }
         double distSq = (double) cx * cx + (double) cy * cy + (double) cz * cz;
-        this.nearbyEntities[this.nearbyEntityCount++].set(
+        int idx = this.nearbyEntityCount++;
+        this.nearbyEntities[idx].set(
                 entityId, distSq,
                 cx - halfExtent, cy - halfExtent, cz - halfExtent,
                 cx + halfExtent, cy + halfExtent, cz + halfExtent,
                 (float) ENTITY_MATCH_PAD_XZ, (float) ENTITY_MATCH_PAD_Y_MIN, (float) ENTITY_MATCH_PAD_Y_MAX,
                 0.0f, baseRgb24, 0, false, translucent, false, false
         );
+        this.entityIdToSnapshotIdx.put(entityId, idx);
     }
 
     boolean isBlockAlreadyCaptured(int bx, int by, int bz) {

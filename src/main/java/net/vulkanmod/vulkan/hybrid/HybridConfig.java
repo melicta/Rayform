@@ -95,6 +95,23 @@ public final class HybridConfig {
 		}
 	}
 
+	public enum RtPosFetchMode {
+		AUTO,
+		ON,
+		OFF;
+
+		public static RtPosFetchMode parse(String value) {
+			if (value == null || value.isBlank()) {
+				return AUTO;
+			}
+			return switch (value.trim().toLowerCase(Locale.ROOT)) {
+				case "on", "true", "1", "yes", "force" -> ON;
+				case "off", "false", "0", "no", "disabled" -> OFF;
+				default -> AUTO;
+			};
+		}
+	}
+
 	public enum CloudQuality {
 		PERFORMANCE(2, 2, 24, false),
 		BALANCED(1, 2, 32, true),
@@ -331,10 +348,25 @@ public final class HybridConfig {
 		"vulkanmod.hybrid.farShadowsInRt",
 		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridFarShadowsInRt
 	);
-	public static volatile boolean RT_POSITION_FETCH = parseBooleanProperty(
-		"vulkanmod.hybrid.rtPositionFetch",
-		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtPositionFetch
+	/**
+	 * P2-A: Split-overlap 1-SPP physical 0.2666 deg Cone-RT sun (0..320 m) + Stage-10 SIGMA denoiser
+	 * + 1/32-amortized Far CSM beyond RT radius (skipped when render distance &lt;= RT radius),
+	 * eliminating Near CSM + Colored SM rasterization in RT mode.
+	 * Default ON in RT mode ({@code -Dvulkanmod.hybrid.rtConeSun=false} restores legacy Near CSM).
+	 */
+	public static volatile boolean RT_CONE_SUN = parseBooleanProperty(
+		"vulkanmod.hybrid.rtConeSun",
+		true
 	);
+	/**
+	 * Minimum device-local VRAM required for {@link RtPosFetchMode#AUTO} to enable
+	 * {@code VK_KHR_ray_tracing_position_fetch} (12 GiB). On 8 GiB GPUs (e.g. RTX 2070 Super),
+	 * disabling position fetch saves 200-350 MiB of BLAS VRAM while normals are fetched from
+	 * {@code SectionVertexMetaBuffer} in the same vertex cache line.
+	 */
+	public static final long RT_POS_FETCH_AUTO_MIN_VRAM_BYTES = 12L * 1024L * 1024L * 1024L;
+	public static volatile RtPosFetchMode RT_POS_FETCH_MODE = parseRtPosFetchMode(STARTUP_CONFIG);
+	public static volatile boolean RT_POSITION_FETCH = (RT_POS_FETCH_MODE != RtPosFetchMode.OFF);
 	public static volatile RtOmmMode RT_OMM_MODE = RtOmmMode.parse(
 		resolveString(
 			"vulkanmod.hybrid.rtOmm",
@@ -344,7 +376,7 @@ public final class HybridConfig {
 	);
 	public static volatile boolean RT_ASYNC_BUILD = parseBooleanProperty(
 		"vulkanmod.hybrid.rtAsyncBuild",
-		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridRtAsyncBuild
+		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridRtAsyncBuild
 	);
 	public static volatile boolean RT_SPECULAR_ENABLED = parseBooleanProperty(
 		"vulkanmod.hybrid.rtSpecular",
@@ -430,15 +462,15 @@ public final class HybridConfig {
 		STARTUP_CONFIG != null && STARTUP_CONFIG.hybridScenicTonemap
 	);
 	/**
-	 * {@code true} (default) = physical celestial discs (Sun 0.2665 deg / Moon 0.259 deg angular radius);
+	 * {@code true} (default) = physical celestial discs (Sun 0.2666 deg / Moon 0.2590 deg angular radius);
 	 * {@code false} = legacy enlarged Minecraft discs. {@code -Dvulkanmod.hybrid.physicalCelestialScale}.
 	 */
 	public static volatile boolean PHYSICAL_CELESTIAL_SCALE = parseBooleanProperty(
 		"vulkanmod.hybrid.physicalCelestialScale",
 		STARTUP_CONFIG == null || STARTUP_CONFIG.hybridPhysicalCelestialScale
 	);
-	public static final float PHYSICAL_SUN_ANGULAR_RADIUS_DEG = 0.2665f;
-	public static final float PHYSICAL_MOON_ANGULAR_RADIUS_DEG = 0.259f;
+	public static final float PHYSICAL_SUN_ANGULAR_RADIUS_DEG = 0.2666f;
+	public static final float PHYSICAL_MOON_ANGULAR_RADIUS_DEG = 0.2590f;
 	/**
 	 * Reserved no-op flag retained for {@code vulkanmod_settings.json} and {@code HybridConfigTest}
 	 * compatibility; atmosphere LUT dispatches currently run inline on the graphics queue.
@@ -552,7 +584,7 @@ public final class HybridConfig {
 	public static final int LIGHT_GRID_CELL_COUNT =
 		LIGHT_GRID_XZ * LIGHT_GRID_Y * LIGHT_GRID_XZ;
 	public static final int LIGHT_GRID_CELL_INTS = 16;
-	public static final int MAX_EMISSIVE_LIGHTS = 4096;
+	public static final int MAX_EMISSIVE_LIGHTS = 16384;
 
 	private HybridConfig() {}
 
@@ -692,8 +724,12 @@ public final class HybridConfig {
 		return isRtActive() && RT_MODE == RtMode.FULL;
 	}
 
+	public static boolean isRtConeSunActive() {
+		return isRtActive() && RT_CONE_SUN;
+	}
+
 	public static boolean skipFarShadowMap() {
-		return isRtActive() && !FAR_SHADOWS_IN_RT;
+		return isRtActive() && !FAR_SHADOWS_IN_RT && !RT_CONE_SUN;
 	}
 
 	public static boolean skipColoredShadowMap() {
@@ -705,11 +741,36 @@ public final class HybridConfig {
 	}
 
 	public static boolean skipNearShadowMap() {
-		return isRtFullSun();
+		return isRtFullSun() || isRtConeSunActive();
+	}
+
+	/**
+	 * Returns {@code true} when hardware RT sun rays already cover the full loaded render distance
+	 * ({@code renderDistanceChunks * 16 <= (effectiveRtRadiusChunks + 1) * 16}), allowing
+	 * {@link ShadowMap} to skip Far CSM rendering cleanly while keeping allocation intact if
+	 * render distance is later raised above the RT radius.
+	 */
+	public static boolean isFarShadowCoveredByRt(int renderDistanceChunks, int effectiveRtRadiusChunks) {
+		if (!isRtActive() || !skipNearShadowMap()) {
+			return false;
+		}
+		int rtMaxDistBlocks = (effectiveRtRadiusChunks + 1) * 16;
+		return renderDistanceChunks * 16 <= rtMaxDistBlocks;
 	}
 
 	public static boolean useRtPositionFetch() {
-		return isRtActive() && RT_POSITION_FETCH && DeviceManager.rtCapabilities.positionFetchSupported();
+		return useRtPositionFetch(DeviceManager.getDeviceLocalVramBytes());
+	}
+
+	static boolean useRtPositionFetch(long deviceLocalVramBytes) {
+		if (!isRtActive() || !DeviceManager.rtCapabilities.positionFetchSupported()) {
+			return false;
+		}
+		return switch (RT_POS_FETCH_MODE) {
+			case ON -> true;
+			case OFF -> false;
+			case AUTO -> RT_POSITION_FETCH && deviceLocalVramBytes >= RT_POS_FETCH_AUTO_MIN_VRAM_BYTES;
+		};
 	}
 
 	public static boolean useRtOmm() {
@@ -878,12 +939,26 @@ public final class HybridConfig {
 
 	public static void setRtPositionFetch(boolean enabled) {
 		RT_POSITION_FETCH = enabled;
+		RT_POS_FETCH_MODE = enabled ? RtPosFetchMode.ON : RtPosFetchMode.OFF;
 		if (Initializer.CONFIG != null) {
 			Initializer.CONFIG.hybridRtPositionFetch = enabled;
 		}
 		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
 		if (hwr != null) {
-			hwr.scheduleRtPipelineReinit();
+			hwr.scheduleRtReinit();
+		}
+	}
+
+	public static void setRtPosFetchMode(RtPosFetchMode mode) {
+		RtPosFetchMode resolved = mode != null ? mode : RtPosFetchMode.AUTO;
+		RT_POS_FETCH_MODE = resolved;
+		RT_POSITION_FETCH = (resolved != RtPosFetchMode.OFF);
+		if (Initializer.CONFIG != null) {
+			Initializer.CONFIG.hybridRtPositionFetch = RT_POSITION_FETCH;
+		}
+		HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+		if (hwr != null) {
+			hwr.scheduleRtReinit();
 		}
 	}
 
@@ -953,7 +1028,7 @@ public final class HybridConfig {
 				String.format(Locale.ROOT, "%.1f", BLOCK_FOG_CALIBRATION),
 				RT_MODE.name(),
 				RT_RADIUS_CHUNKS,
-				RT_POSITION_FETCH,
+				RT_POS_FETCH_MODE.name() + "(" + useRtPositionFetch() + ")",
 				RT_OMM_MODE.name(),
 				RT_ASYNC_BUILD,
 				RT_SPECULAR_ENABLED,
@@ -1094,12 +1169,16 @@ public final class HybridConfig {
 	/**
 	 * Resolves the near-CSM resolution: CLI {@code -Dvulkanmod.hybrid.shadowResolution} wins, then an
 	 * explicit (non-zero) JSON value; otherwise ({@code 0} = auto) the default is
-	 * {@value #RT_DEFAULT_SHADOW_RESOLUTION} when RT shadows are enabled and
-	 * {@value #LEGACY_DEFAULT_SHADOW_RESOLUTION} with {@code RT_MODE == OFF}.
+	 * {@value #RT_DEFAULT_SHADOW_RESOLUTION} when hardware RT shadows are supported and active, and
+	 * {@value #LEGACY_DEFAULT_SHADOW_RESOLUTION} with {@code RT_MODE == OFF} or on non-RT GPUs.
 	 */
 	static int parseShadowResolution(Config cfg, RtMode rtMode) {
+		return parseShadowResolution(cfg, rtMode, DeviceManager.rayQuerySupported);
+	}
+
+	static int parseShadowResolution(Config cfg, RtMode rtMode, boolean rayQuerySupported) {
 		String raw = System.getProperty("vulkanmod.hybrid.shadowResolution");
-		int res = defaultShadowResolution(rtMode);
+		int res = defaultShadowResolution(rtMode, rayQuerySupported);
 		if (cfg != null && cfg.hybridShadowResolution > AUTO_SHADOW_RESOLUTION) {
 			res = cfg.hybridShadowResolution;
 		}
@@ -1107,7 +1186,7 @@ public final class HybridConfig {
 			try {
 				int parsed = Integer.parseInt(raw.trim());
 				res = (parsed <= AUTO_SHADOW_RESOLUTION)
-					? defaultShadowResolution(rtMode)
+					? defaultShadowResolution(rtMode, rayQuerySupported)
 					: parsed;
 			} catch (NumberFormatException ignored) {
 				Initializer.LOGGER.warn(
@@ -1121,9 +1200,26 @@ public final class HybridConfig {
 	}
 
 	public static int defaultShadowResolution(RtMode rtMode) {
-		return (rtMode == null || rtMode == RtMode.OFF)
+		return defaultShadowResolution(rtMode, DeviceManager.rayQuerySupported);
+	}
+
+	public static int defaultShadowResolution(RtMode rtMode, boolean rayQuerySupported) {
+		return (!rayQuerySupported || rtMode == null || rtMode == RtMode.OFF)
 			? LEGACY_DEFAULT_SHADOW_RESOLUTION
 			: RT_DEFAULT_SHADOW_RESOLUTION;
+	}
+
+	/**
+	 * Resolves the effective near-CSM resolution after {@link DeviceManager#rayQuerySupported} has
+	 * been initialized, updating {@link #SHADOW_RESOLUTION} when Auto mode is active.
+	 */
+	public static int resolveEffectiveShadowResolution() {
+		if (SHADOW_RESOLUTION_AUTO) {
+			int autoRes = defaultShadowResolution(RT_MODE);
+			SHADOW_RESOLUTION = autoRes;
+			return autoRes;
+		}
+		return SHADOW_RESOLUTION;
 	}
 
 	public static void setScenicTonemap(boolean enabled) {
@@ -1163,6 +1259,21 @@ public final class HybridConfig {
 			}
 		}
 		return Math.clamp(value, minVal, maxVal);
+	}
+
+	private static RtPosFetchMode parseRtPosFetchMode(Config cfg) {
+		String raw = System.getProperty("vulkanmod.hybrid.rtPosFetch");
+		if (raw != null && !raw.isBlank()) {
+			return RtPosFetchMode.parse(raw);
+		}
+		String legacyRaw = System.getProperty("vulkanmod.hybrid.rtPositionFetch");
+		if (legacyRaw != null && !legacyRaw.isBlank()) {
+			return RtPosFetchMode.parse(legacyRaw);
+		}
+		if (cfg != null && !cfg.hybridRtPositionFetch) {
+			return RtPosFetchMode.OFF;
+		}
+		return RtPosFetchMode.AUTO;
 	}
 
 	private static boolean parseBooleanProperty(String key, boolean fallback) {

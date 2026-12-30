@@ -1,5 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.vulkanmod.render.profiling.hud.FrameMetricsRing;
+import net.vulkanmod.render.profiling.hud.MetricsSnapshot;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import org.junit.jupiter.api.Test;
 
@@ -65,10 +67,20 @@ class GpuPassProfilerMathTest {
     void passEnumFits32BitMaskAndContainsOverlapPasses() {
         GpuPassProfiler.Pass[] passes = GpuPassProfiler.Pass.values();
         assertTrue(passes.length <= 32, "Pass count must fit in 32-bit query masks");
-        assertEquals(22, passes.length);
+        assertEquals(25, passes.length);
         assertEquals(GpuPassProfiler.Pass.RT_AS_BUILD.ordinal() + 1, GpuPassProfiler.Pass.TLAS_BUILD.ordinal());
         assertEquals(GpuPassProfiler.Pass.DIRECT_LIGHT.ordinal() + 1, GpuPassProfiler.Pass.WINDOW_A.ordinal());
         assertEquals(GpuPassProfiler.Pass.WINDOW_A.ordinal() + 1, GpuPassProfiler.Pass.WINDOW_B.ordinal());
+        assertEquals(GpuPassProfiler.Pass.WINDOW_B.ordinal() + 1, GpuPassProfiler.Pass.SIGMA_SUN.ordinal());
+        assertEquals(FrameMetricsRing.GpuPassGroup.DIRECT_ATMO,
+                MetricsSnapshot.groupForPass(GpuPassProfiler.Pass.SIGMA_SUN));
+        assertEquals("SIGMA Sun", MetricsSnapshot.displayNameForPass(GpuPassProfiler.Pass.SIGMA_SUN));
+        assertEquals(FrameMetricsRing.GpuPassGroup.GEOMETRY,
+                MetricsSnapshot.groupForPass(GpuPassProfiler.Pass.FORWARD_ENTITY));
+        assertEquals(FrameMetricsRing.GpuPassGroup.GEOMETRY,
+                MetricsSnapshot.groupForPass(GpuPassProfiler.Pass.HAND_PASS));
+        assertEquals("Fwd Entity", MetricsSnapshot.displayNameForPass(GpuPassProfiler.Pass.FORWARD_ENTITY));
+        assertEquals("Hand Pass", MetricsSnapshot.displayNameForPass(GpuPassProfiler.Pass.HAND_PASS));
     }
 
     @Test

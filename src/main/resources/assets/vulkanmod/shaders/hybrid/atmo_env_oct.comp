@@ -83,7 +83,8 @@ void main() {
     const float spread = 0.065;
     float vSpread = spread * smoothstep(-0.02, 0.08, dir.y);
 
-    vec3 env = textureLod(skyViewLUT, atmoSkyViewUvFromDir(dir, sunDir, camR), 0.0).rgb * 0.40;
+    vec3 centerSky = textureLod(skyViewLUT, atmoSkyViewUvFromDir(dir, sunDir, camR), 0.0).rgb;
+    vec3 env = centerSky * 0.40;
     env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir + t1 * spread), sunDir, camR), 0.0).rgb * 0.15;
     env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir - t1 * spread), sunDir, camR), 0.0).rgb * 0.15;
     env += textureLod(skyViewLUT, atmoSkyViewUvFromDir(normalize(dir + t2 * vSpread), sunDir, camR), 0.0).rgb * 0.15;
@@ -102,10 +103,7 @@ void main() {
         float thunder = clamp(weather.simTimeAndDt.w, 0.0, 1.0);
         float dayFactor = clamp(weather.weatherAxesAndDay.w, 0.0, 1.0);
 
-        vec3 clearSky = sanitizeRgb(
-            textureLod(skyViewLUT, atmoSkyViewUvFromDir(dir, sunDir, camR), 0.0).rgb,
-            32.0
-        );
+        vec3 clearSky = sanitizeRgb(centerSky, 32.0);
 
         float l1Cover = clamp(0.25 * weather.l1Params.x + 0.75 * weather.l1Params.y, 0.0, 1.0);
         float l1UpperTrans = exp(-l1Cover * mix(0.35, 1.45, rain) * (1.0 + 0.55 * thunder));
@@ -163,6 +161,8 @@ void main() {
                 float sunShareL0 = sunFadeL0 / max(sunFadeL0 + moonFadeL0, 1e-5);
                 float cosSun = dot(dir, sunDir);
                 float cosMoon = dot(dir, moonDir);
+                float basePhaseSun = useSunL0 ? evalCloudPhaseSingle(cosSun) : 0.0;
+                float basePhaseMoon = useMoonL0 ? evalCloudPhaseSingle(cosMoon) : 0.0;
                 float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float extCoeff = max(weather.l0OpticsAndShadow.x, 1e-4);
@@ -220,15 +220,15 @@ void main() {
                         );
                         float dL0Blend = mix(dL0M, dL0S, sunShareL0);
                         float tauSky = (dens * 0.5 + dL0Blend * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sSun = evalCloudScattering8Oct(
+                        vec2 sSun = evalCloudScattering8OctPrecomp(
                             dens, dL0S * 90.0 + dL1S * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55
+                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseSun
                         );
-                        vec2 sMoon = evalCloudScattering8Oct(
+                        vec2 sMoon = evalCloudScattering8OctPrecomp(
                             dens, dL0M * 90.0 + dL1M * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55
+                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseMoon
                         );
                         l0ScatSun += sSun.x * l0T;
                         l0ScatMoon += sMoon.x * l0T;
@@ -243,10 +243,10 @@ void main() {
                             1.0
                         );
                         float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sSun = evalCloudScattering8Oct(
+                        vec2 sSun = evalCloudScattering8OctPrecomp(
                             dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55
+                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseSun
                         );
                         l0ScatSun += sSun.x * l0T;
                         l0ScatAmb += sSun.y * l0T;
@@ -260,19 +260,19 @@ void main() {
                             1.0
                         );
                         float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sMoon = evalCloudScattering8Oct(
+                        vec2 sMoon = evalCloudScattering8OctPrecomp(
                             dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55
+                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseMoon
                         );
                         l0ScatMoon += sMoon.x * l0T;
                         l0ScatAmb += sMoon.y * l0T;
                     } else {
                         float tauSky = dens * (1.0 - h) * cuEffThick;
-                        vec2 sAmb = evalCloudScattering8Oct(
+                        vec2 sAmb = evalCloudScattering8OctPrecomp(
                             dens, 1e4, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, 0.0, 0.0,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55
+                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, 1.0 / (4.0 * ATMO_PI)
                         );
                         l0ScatAmb += sAmb.y * l0T;
                     }
@@ -325,6 +325,8 @@ void main() {
                 float sunShareL1 = sunFadeL1 / max(sunFadeL1 + moonFadeL1, 1e-5);
                 float cosSun = dot(dir, sunDir);
                 float cosMoon = dot(dir, moonDir);
+                float basePhaseSunL1 = useSunL1 ? evalCloudPhaseSingle(cosSun) : 0.0;
+                float basePhaseMoonL1 = useMoonL1 ? evalCloudPhaseSingle(cosMoon) : 0.0;
                 float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
                 float sb = clamp(weather.l1Params.z, 0.0, 1.0);
@@ -380,15 +382,15 @@ void main() {
                         );
                         float dLBlend = mix(dLM, dLS, sunShareL1);
                         float tauSky = (dens * 0.5 + dLBlend * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sSun = evalCloudScattering8Oct(
+                        vec2 sSun = evalCloudScattering8OctPrecomp(
                             dens, dens * 120.0 + dLS * 320.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50
+                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseSunL1
                         );
-                        vec2 sMoon = evalCloudScattering8Oct(
+                        vec2 sMoon = evalCloudScattering8OctPrecomp(
                             dens, dens * 120.0 + dLM * 320.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50
+                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseMoonL1
                         );
                         l1ScatSun += sSun.x * l1T;
                         l1ScatMoon += sMoon.x * l1T;
@@ -402,10 +404,10 @@ void main() {
                             1.0
                         );
                         float tauSky = (dens * 0.5 + dL * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sSun = evalCloudScattering8Oct(
+                        vec2 sSun = evalCloudScattering8OctPrecomp(
                             dens, dens * 120.0 + dL * 320.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50
+                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseSunL1
                         );
                         l1ScatSun += sSun.x * l1T;
                         l1ScatAmb += sSun.y * l1T;
@@ -418,19 +420,19 @@ void main() {
                             1.0
                         );
                         float tauSky = (dens * 0.5 + dL * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sMoon = evalCloudScattering8Oct(
+                        vec2 sMoon = evalCloudScattering8OctPrecomp(
                             dens, dens * 120.0 + dL * 320.0, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50
+                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseMoonL1
                         );
                         l1ScatMoon += sMoon.x * l1T;
                         l1ScatAmb += sMoon.y * l1T;
                     } else {
                         float tauSky = dens * (1.0 - h) * acThick * 0.30;
-                        vec2 sAmb = evalCloudScattering8Oct(
+                        vec2 sAmb = evalCloudScattering8OctPrecomp(
                             dens, 1e4, tauSky, tauGround,
                             extCoeff, scatCoeff, stepT, 0.0, 0.0,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50
+                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, 1.0 / (4.0 * ATMO_PI)
                         );
                         l1ScatAmb += sAmb.y * l1T;
                     }

@@ -395,8 +395,22 @@ public class VulkanImage {
                                               VulkanImage[] readImages, VulkanImage[] writeImages,
                                               VulkanImage[] readWriteImages, boolean readInFragment,
                                               VkMemoryBarrier2KHR.Buffer extraMemoryBarriers) {
+        batchTransitionCompute(stack, cmd, readImages, writeImages, readWriteImages, readInFragment,
+                extraMemoryBarriers, null);
+    }
+
+    /**
+     * Issues a single batched {@code vkCmdPipelineBarrier2KHR} with optional extra
+     * {@code VkMemoryBarrier2KHR} and {@code VkBufferMemoryBarrier2KHR} entries.
+     */
+    public static void batchTransitionCompute(MemoryStack stack, VkCommandBuffer cmd,
+                                              VulkanImage[] readImages, VulkanImage[] writeImages,
+                                              VulkanImage[] readWriteImages, boolean readInFragment,
+                                              VkMemoryBarrier2KHR.Buffer extraMemoryBarriers,
+                                              VkBufferMemoryBarrier2KHR.Buffer extraBufferBarriers) {
         VkDependencyInfoKHR.Buffer depInfos = buildBatchTransitionComputeDepInfo(
-                stack, readImages, writeImages, readWriteImages, readInFragment, extraMemoryBarriers);
+                stack, readImages, writeImages, readWriteImages, readInFragment,
+                extraMemoryBarriers, extraBufferBarriers);
         if (depInfos != null) {
             KHRSynchronization2.vkCmdPipelineBarrier2KHR(cmd, depInfos.get(0));
         }
@@ -406,18 +420,30 @@ public class VulkanImage {
      * Builds a 1-element {@code VkDependencyInfoKHR.Buffer} (usable with both
      * {@code vkCmdPipelineBarrier2KHR} and split-barrier {@code vkCmdSetEvent2KHR} /
      * {@code vkCmdWaitEvents2KHR}) and advances each transitioned image's tracked layout.
-     * Returns {@code null} if no image or memory barriers were populated.
+     * Returns {@code null} if no image, buffer, or memory barriers were populated.
      */
     public static VkDependencyInfoKHR.Buffer buildBatchTransitionComputeDepInfo(
             MemoryStack stack,
             VulkanImage[] readImages, VulkanImage[] writeImages,
             VulkanImage[] readWriteImages, boolean readInFragment,
             VkMemoryBarrier2KHR.Buffer extraMemoryBarriers) {
+        return buildBatchTransitionComputeDepInfo(
+                stack, readImages, writeImages, readWriteImages, readInFragment,
+                extraMemoryBarriers, null);
+    }
+
+    public static VkDependencyInfoKHR.Buffer buildBatchTransitionComputeDepInfo(
+            MemoryStack stack,
+            VulkanImage[] readImages, VulkanImage[] writeImages,
+            VulkanImage[] readWriteImages, boolean readInFragment,
+            VkMemoryBarrier2KHR.Buffer extraMemoryBarriers,
+            VkBufferMemoryBarrier2KHR.Buffer extraBufferBarriers) {
         int maxCount = (readImages != null ? readImages.length : 0)
                 + (writeImages != null ? writeImages.length : 0)
                 + (readWriteImages != null ? readWriteImages.length : 0);
         boolean hasMemBarriers = extraMemoryBarriers != null && extraMemoryBarriers.remaining() > 0;
-        if (maxCount == 0 && !hasMemBarriers) {
+        boolean hasBufBarriers = extraBufferBarriers != null && extraBufferBarriers.remaining() > 0;
+        if (maxCount == 0 && !hasMemBarriers && !hasBufBarriers) {
             return null;
         }
         VkImageMemoryBarrier2KHR.Buffer barriers = maxCount > 0
@@ -481,7 +507,7 @@ public class VulkanImage {
             }
         }
 
-        if (count == 0 && !hasMemBarriers) {
+        if (count == 0 && !hasMemBarriers && !hasBufBarriers) {
             return null;
         }
 
@@ -490,6 +516,9 @@ public class VulkanImage {
         dependencyInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
         if (hasMemBarriers) {
             dependencyInfo.pMemoryBarriers(extraMemoryBarriers);
+        }
+        if (hasBufBarriers) {
+            dependencyInfo.pBufferMemoryBarriers(extraBufferBarriers);
         }
         if (count > 0) {
             barriers.limit(count);
@@ -1090,10 +1119,10 @@ public class VulkanImage {
                      VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32,
                      VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
                      VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
-                     VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
-                case VK_FORMAT_R16_SFLOAT, VK_FORMAT_D16_UNORM -> 2;
+                     VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_B10G11R11_UFLOAT_PACK32 -> 4;
+                case VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_D16_UNORM -> 2;
                 case VK_FORMAT_R8_UNORM -> 1;
-                case VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT,
+                case VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SFLOAT,
                      VK_FORMAT_D32_SFLOAT_S8_UINT -> 8;
                 case VK_FORMAT_R32G32B32A32_SFLOAT -> 16;
 

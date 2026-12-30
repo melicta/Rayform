@@ -56,6 +56,7 @@ void main() {
     uint bestIdx[15];
     float bestScore[15];
     uint count = 0u;
+    uint totalHits = 0u;
     uint minSlot = 0u;
     float minScore = 1e30;
 
@@ -142,6 +143,11 @@ void main() {
                     dirFactor = (dCenter > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, pFlags, toCenter / dCenter), 0.10) : 1.0;
                 }
 
+                // Count exact untruncated overlapping emitters after backface culling so ReSTIR DI
+                // can detect unsaturated cells (<= 15u) vs saturated cells (> 15u -> per-pixel LightBVH)
+                // deterministically.
+                totalHits++;
+
                 // Score using smooth cell-center distance (while keeping closest-point dist2 <= r*r
                 // for conservative inclusion) and boost near-field emitters so close low-em blocks
                 // like magma are never evicted at 2x2x2 cell boundaries by distant occluded em=15 lights.
@@ -155,21 +161,24 @@ void main() {
                 if (dist2C < 36.0) {
                     score *= 1.0 + 12.0 / (dist2C + 0.5);
                 }
+                uint candId = sLightId[j];
+                // Deterministic Top-15 selection (tie-break equal scores by smaller lightId so subgroup
+                // atomic compaction order never flips which emitters occupy the cell).
                 if (count < MAX_CELL_LIGHTS) {
-                    bestIdx[count] = sLightId[j];
+                    bestIdx[count] = candId;
                     bestScore[count] = score;
-                    if (score < minScore) {
+                    if (score < minScore || (score == minScore && candId > bestIdx[minSlot])) {
                         minScore = score;
                         minSlot = count;
                     }
                     count++;
-                } else if (score > minScore) {
-                    bestIdx[minSlot] = sLightId[j];
+                } else if (score > minScore || (score == minScore && candId < bestIdx[minSlot])) {
+                    bestIdx[minSlot] = candId;
                     bestScore[minSlot] = score;
                     minSlot = 0u;
                     minScore = bestScore[0];
                     for (uint k = 1u; k < MAX_CELL_LIGHTS; ++k) {
-                        if (bestScore[k] < minScore) {
+                        if (bestScore[k] < minScore || (bestScore[k] == minScore && bestIdx[k] > bestIdx[minSlot])) {
                             minScore = bestScore[k];
                             minSlot = k;
                         }
@@ -182,7 +191,7 @@ void main() {
 
     uint cellFlat = (uint(toroidalCell.y) * GRID_XZ + uint(toroidalCell.z)) * GRID_XZ + uint(toroidalCell.x);
     uint outBase = cellFlat * CELL_INTS;
-    cells[outBase] = count;
+    cells[outBase] = totalHits;
     for (uint k = 0u; k < MAX_CELL_LIGHTS; ++k) {
         cells[outBase + 1u + k] = (k < count) ? bestIdx[k] : 0u;
     }

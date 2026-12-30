@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.memory;
 
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.Long2ReferenceOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -10,7 +11,6 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
 import net.vulkanmod.vulkan.queue.Queue;
 import net.vulkanmod.vulkan.texture.VulkanImage;
-import net.vulkanmod.vulkan.util.Pair;
 import net.vulkanmod.vulkan.util.VkResult;
 import org.apache.commons.lang3.Validate;
 import org.lwjgl.PointerBuffer;
@@ -22,7 +22,7 @@ import org.lwjgl.vulkan.VkBufferCreateInfo;
 import org.lwjgl.vulkan.VkImageCreateInfo;
 
 import java.nio.LongBuffer;
-import java.util.List;
+import java.util.ArrayDeque;
 import java.util.function.Consumer;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -47,11 +47,31 @@ public class MemoryManager {
 
     private int currentFrame = 0;
 
+    private static final long FRAME_DRAIN_BUDGET_NS = 600_000L;
+    private static final int MAX_OPS_PER_FRAME = 64;
+    private static final int MAX_BUFFERS_PER_FRAME = 24;
+    private static final int MAX_IMAGES_PER_FRAME = 8;
+    private static final int MAX_SEGMENTS_PER_FRAME = 64;
+    private static final int BACKLOG_SAFETY_THRESHOLD = 2048;
+
     private final ObjectArrayList<Buffer.BufferInfo>[] freeableBuffers = new ObjectArrayList[Frames];
     private final ObjectArrayList<VulkanImage>[] freeableImages = new ObjectArrayList[Frames];
 
     private final ObjectArrayList<Runnable>[] frameOps = new ObjectArrayList[Frames];
-    private final ObjectArrayList<Pair<AreaBuffer, Integer>>[] segmentsToFree = new ObjectArrayList[Frames];
+    private final ObjectArrayList<AreaBuffer>[] segmentBuffersToFree = new ObjectArrayList[Frames];
+    private final IntArrayList[] segmentOffsetsToFree = new IntArrayList[Frames];
+
+    // Reusable FIFO queues holding items whose in-flight frame fence has already completed.
+    // Drained in strict FIFO order under a per-frame CPU time budget to prevent chunk-area
+    // destruction bursts from stalling the render thread in the Vulkan driver.
+    private final ArrayDeque<Buffer.BufferInfo> readyBuffers = new ArrayDeque<>(256);
+    private final ArrayDeque<VulkanImage> readyImages = new ArrayDeque<>(64);
+    private final ArrayDeque<Runnable> readyOps = new ArrayDeque<>(1024);
+    // Primitive parallel power-of-2 ring for ready segment frees (zero Pair/Integer boxing).
+    private AreaBuffer[] readySegmentBuffers = new AreaBuffer[256];
+    private int[] readySegmentOffsets = new int[256];
+    private int readySegmentHead = 0;
+    private int readySegmentCount = 0;
 
     //debug
     private ObjectArrayList<StackTraceElement[]>[] stackTraces;
@@ -72,7 +92,8 @@ public class MemoryManager {
             this.freeableImages[i] = new ObjectArrayList<>();
 
             this.frameOps[i] = new ObjectArrayList<>();
-            this.segmentsToFree[i] = new ObjectArrayList<>();
+            this.segmentBuffersToFree[i] = new ObjectArrayList<>();
+            this.segmentOffsetsToFree[i] = new IntArrayList();
         }
 
         if (DEBUG) {
@@ -85,10 +106,33 @@ public class MemoryManager {
 
     public synchronized void initFrame(int frame) {
         this.setCurrentFrame(frame);
-        this.freeBuffers(frame);
-        this.freeImages(frame);
-        this.doFrameOps(frame);
-        this.freeSegments(frame);
+        this.enqueueFrameSlot(frame);
+
+        int totalBacklog = this.getReadyBacklogSize();
+        if (totalBacklog == 0) {
+            return;
+        }
+
+        int capScale = 1;
+        if (totalBacklog > BACKLOG_SAFETY_THRESHOLD * 2) {
+            capScale = 4;
+        } else if (totalBacklog > BACKLOG_SAFETY_THRESHOLD) {
+            capScale = 2;
+        }
+
+        long deadlineNs = System.nanoTime() + (FRAME_DRAIN_BUDGET_NS * capScale);
+
+        // Drain in strict FIFO order, running readyOps (e.g. vkDestroyFramebuffer,
+        // vkDestroyAccelerationStructureKHR, and ordered AS+buffer teardown ops) to completion
+        // BEFORE destroying any readyBuffers or readyImages so Vulkan destruction order holds.
+        // Share totalDrained across stages so once >=1 item has drained we respect deadlineNs.
+        int totalDrained = 0;
+        totalDrained += this.drainReadyOps(MAX_OPS_PER_FRAME * capScale, deadlineNs, totalDrained);
+        if (this.readyOps.isEmpty()) {
+            totalDrained += this.drainReadyBuffers(MAX_BUFFERS_PER_FRAME * capScale, deadlineNs, totalDrained);
+            totalDrained += this.drainReadyImages(MAX_IMAGES_PER_FRAME * capScale, deadlineNs, totalDrained);
+        }
+        this.drainReadySegments(MAX_SEGMENTS_PER_FRAME * capScale, deadlineNs, totalDrained);
     }
 
     public void setCurrentFrame(int frame) {
@@ -96,16 +140,191 @@ public class MemoryManager {
         this.currentFrame = frame;
     }
 
-    public void freeAllBuffers() {
-        for (int frame = 0; frame < Frames; ++frame) {
-            this.freeBuffers(frame);
-            this.freeImages(frame);
-            this.doFrameOps(frame);
-            this.freeSegments(frame);
+    public synchronized void freeAllBuffers() {
+        // Move all frame slots into the FIFO ready queues and drain 100% unconditionally.
+        // Loop in case a frameOp enqueues follow-up teardown work during world exit / shutdown.
+        for (int pass = 0; pass < 8; pass++) {
+            for (int frame = 0; frame < Frames; ++frame) {
+                this.enqueueFrameSlot(frame);
+            }
+            if (this.getReadyBacklogSize() == 0) {
+                break;
+            }
+            this.drainAllReadyOps();
+            this.drainAllReadyBuffers();
+            this.drainAllReadyImages();
+            this.drainAllReadySegments();
         }
 
 //        buffers.values().forEach(buffer -> freeBuffer(buffer.getId(), buffer.getAllocation()));
 //        images.values().forEach(image -> image.doFree(this));
+    }
+
+    private int getReadyBacklogSize() {
+        return this.readyOps.size()
+                + this.readyBuffers.size()
+                + this.readyImages.size()
+                + this.readySegmentCount;
+    }
+
+    private void enqueueReadySegment(AreaBuffer areaBuffer, int offset) {
+        int cap = this.readySegmentBuffers.length;
+        if (this.readySegmentCount == cap) {
+            int newCap = cap << 1;
+            AreaBuffer[] newBufs = new AreaBuffer[newCap];
+            int[] newOffs = new int[newCap];
+            int tailLen = cap - this.readySegmentHead;
+            System.arraycopy(this.readySegmentBuffers, this.readySegmentHead, newBufs, 0, tailLen);
+            System.arraycopy(this.readySegmentBuffers, 0, newBufs, tailLen, this.readySegmentHead);
+            System.arraycopy(this.readySegmentOffsets, this.readySegmentHead, newOffs, 0, tailLen);
+            System.arraycopy(this.readySegmentOffsets, 0, newOffs, tailLen, this.readySegmentHead);
+            this.readySegmentBuffers = newBufs;
+            this.readySegmentOffsets = newOffs;
+            this.readySegmentHead = 0;
+            cap = newCap;
+        }
+        int writeIdx = (this.readySegmentHead + this.readySegmentCount) & (cap - 1);
+        this.readySegmentBuffers[writeIdx] = areaBuffer;
+        this.readySegmentOffsets[writeIdx] = offset;
+        this.readySegmentCount++;
+    }
+
+    private void enqueueFrameSlot(int frame) {
+        ObjectArrayList<Runnable> ops = this.frameOps[frame];
+        for (int i = 0, n = ops.size(); i < n; i++) {
+            this.readyOps.addLast(ops.get(i));
+        }
+        ops.clear();
+
+        ObjectArrayList<Buffer.BufferInfo> bufs = this.freeableBuffers[frame];
+        for (int i = 0, n = bufs.size(); i < n; i++) {
+            this.readyBuffers.addLast(bufs.get(i));
+        }
+        bufs.clear();
+        if (DEBUG && this.stackTraces != null) {
+            this.stackTraces[frame].clear();
+        }
+
+        ObjectArrayList<VulkanImage> imgs = this.freeableImages[frame];
+        for (int i = 0, n = imgs.size(); i < n; i++) {
+            this.readyImages.addLast(imgs.get(i));
+        }
+        imgs.clear();
+
+        ObjectArrayList<AreaBuffer> segBufs = this.segmentBuffersToFree[frame];
+        IntArrayList segOffs = this.segmentOffsetsToFree[frame];
+        for (int i = 0, n = segBufs.size(); i < n; i++) {
+            this.enqueueReadySegment(segBufs.get(i), segOffs.getInt(i));
+        }
+        segBufs.clear();
+        segOffs.clear();
+    }
+
+    private int drainReadyOps(int maxCount, long deadlineNs, int totalDrained) {
+        int drained = 0;
+        while (drained < maxCount && !this.readyOps.isEmpty()) {
+            if ((totalDrained + drained) > 0 && System.nanoTime() >= deadlineNs) {
+                break;
+            }
+            Runnable op = this.readyOps.pollFirst();
+            drained++;
+            if (op != null) {
+                op.run();
+            }
+        }
+        return drained;
+    }
+
+    private int drainReadyBuffers(int maxCount, long deadlineNs, int totalDrained) {
+        int drained = 0;
+        while (drained < maxCount && !this.readyBuffers.isEmpty()) {
+            if ((totalDrained + drained) > 0 && System.nanoTime() >= deadlineNs) {
+                break;
+            }
+            Buffer.BufferInfo bufferInfo = this.readyBuffers.pollFirst();
+            drained++;
+            if (bufferInfo != null) {
+                freeBuffer(bufferInfo);
+            }
+        }
+        return drained;
+    }
+
+    private int drainReadyImages(int maxCount, long deadlineNs, int totalDrained) {
+        int drained = 0;
+        while (drained < maxCount && !this.readyImages.isEmpty()) {
+            if ((totalDrained + drained) > 0 && System.nanoTime() >= deadlineNs) {
+                break;
+            }
+            VulkanImage image = this.readyImages.pollFirst();
+            drained++;
+            if (image != null) {
+                image.doFree();
+            }
+        }
+        return drained;
+    }
+
+    private int drainReadySegments(int maxCount, long deadlineNs, int totalDrained) {
+        int drained = 0;
+        while (drained < maxCount && this.readySegmentCount > 0) {
+            if ((totalDrained + drained) > 0 && System.nanoTime() >= deadlineNs) {
+                break;
+            }
+            int head = this.readySegmentHead;
+            AreaBuffer areaBuffer = this.readySegmentBuffers[head];
+            int offset = this.readySegmentOffsets[head];
+            this.readySegmentBuffers[head] = null;
+            this.readySegmentHead = (head + 1) & (this.readySegmentBuffers.length - 1);
+            this.readySegmentCount--;
+            drained++;
+            if (areaBuffer != null) {
+                areaBuffer.setSegmentFree(offset);
+            }
+        }
+        return drained;
+    }
+
+    private void drainAllReadyOps() {
+        while (!this.readyOps.isEmpty()) {
+            Runnable op = this.readyOps.pollFirst();
+            if (op != null) {
+                op.run();
+            }
+        }
+    }
+
+    private void drainAllReadyBuffers() {
+        while (!this.readyBuffers.isEmpty()) {
+            Buffer.BufferInfo bufferInfo = this.readyBuffers.pollFirst();
+            if (bufferInfo != null) {
+                freeBuffer(bufferInfo);
+            }
+        }
+    }
+
+    private void drainAllReadyImages() {
+        while (!this.readyImages.isEmpty()) {
+            VulkanImage image = this.readyImages.pollFirst();
+            if (image != null) {
+                image.doFree();
+            }
+        }
+    }
+
+    private void drainAllReadySegments() {
+        while (this.readySegmentCount > 0) {
+            int head = this.readySegmentHead;
+            AreaBuffer areaBuffer = this.readySegmentBuffers[head];
+            int offset = this.readySegmentOffsets[head];
+            this.readySegmentBuffers[head] = null;
+            this.readySegmentHead = (head + 1) & (this.readySegmentBuffers.length - 1);
+            this.readySegmentCount--;
+            if (areaBuffer != null) {
+                areaBuffer.setSegmentFree(offset);
+            }
+        }
+        this.readySegmentHead = 0;
     }
 
     public void createBuffer(long size, int usage, int properties, LongBuffer pBuffer, PointerBuffer pBufferMemory) {
@@ -330,35 +549,16 @@ public class MemoryManager {
         this.frameOps[currentFrame].add(runnable);
     }
 
-    public void doFrameOps(int frame) {
-        for (Runnable runnable : this.frameOps[frame]) {
-            runnable.run();
+    public synchronized void doFrameOps(int frame) {
+        ObjectArrayList<Runnable> ops = this.frameOps[frame];
+        for (int i = 0, n = ops.size(); i < n; i++) {
+            Runnable runnable = ops.get(i);
+            if (runnable != null) {
+                runnable.run();
+            }
         }
 
-        this.frameOps[frame].clear();
-    }
-
-    private void freeBuffers(int frame) {
-        List<Buffer.BufferInfo> bufferList = freeableBuffers[frame];
-        for (Buffer.BufferInfo bufferInfo : bufferList) {
-
-            freeBuffer(bufferInfo);
-        }
-
-        bufferList.clear();
-
-        if (DEBUG)
-            stackTraces[frame].clear();
-    }
-
-    private void freeImages(int frame) {
-        List<VulkanImage> bufferList = freeableImages[frame];
-        for (VulkanImage image : bufferList) {
-
-            image.doFree();
-        }
-
-        bufferList.clear();
+        ops.clear();
     }
 
     private void checkBuffer(Buffer.BufferInfo bufferInfo) {
@@ -367,17 +567,12 @@ public class MemoryManager {
         }
     }
 
-    private void freeSegments(int frame) {
-        var list = this.segmentsToFree[frame];
-        for (var pair : list) {
-            pair.first.setSegmentFree(pair.second);
+    public synchronized void addToFreeSegment(AreaBuffer areaBuffer, int offset) {
+        if (areaBuffer == null) {
+            return;
         }
-
-        list.clear();
-    }
-
-    public void addToFreeSegment(AreaBuffer areaBuffer, int offset) {
-        this.segmentsToFree[this.currentFrame].add(new Pair<>(areaBuffer, offset));
+        this.segmentBuffersToFree[this.currentFrame].add(areaBuffer);
+        this.segmentOffsetsToFree[this.currentFrame].add(offset);
     }
 
     public int getNativeMemoryMB() {

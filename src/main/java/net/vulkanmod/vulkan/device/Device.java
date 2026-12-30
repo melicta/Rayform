@@ -36,7 +36,9 @@ public class Device {
     public final VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR availablePositionFetchFeatures;
     public final VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR availableRtMaintenance1Features;
     public final VkPhysicalDeviceOpacityMicromapFeaturesEXT availableOmmFeatures;
+    public final VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV availableSerFeatures;
     public final boolean snormAsVertexSupported;
+    public final long deviceLocalVramBytes;
 
     private final int vendorId;
     public final String vendorIdString;
@@ -138,6 +140,13 @@ public class Device {
             this.availableOmmFeatures = null;
         }
 
+        if (this.hasExtension(NVRayTracingInvocationReorder.VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME)) {
+            this.availableSerFeatures = VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV.calloc().sType$Default();
+            this.availableFeatures.pNext(this.availableSerFeatures);
+        } else {
+            this.availableSerFeatures = null;
+        }
+
         vkGetPhysicalDeviceFeatures2(this.physicalDevice, this.availableFeatures);
 
         try (MemoryStack stack = stackPush()) {
@@ -145,6 +154,18 @@ public class Device {
             vkGetPhysicalDeviceFormatProperties(this.physicalDevice, VK_FORMAT_R16G16B16A16_SNORM, fmtProps);
             this.snormAsVertexSupported =
                     (fmtProps.bufferFeatures() & KHRAccelerationStructure.VK_FORMAT_FEATURE_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR) != 0;
+
+            VkPhysicalDeviceMemoryProperties memProps = VkPhysicalDeviceMemoryProperties.calloc(stack);
+            vkGetPhysicalDeviceMemoryProperties(this.physicalDevice, memProps);
+            long vramBytes = 0L;
+            int heapCount = memProps.memoryHeapCount();
+            for (int i = 0; i < heapCount; i++) {
+                VkMemoryHeap heap = memProps.memoryHeaps(i);
+                if ((heap.flags() & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                    vramBytes += heap.size();
+                }
+            }
+            this.deviceLocalVramBytes = vramBytes;
         }
 
         if (this.availableFeatures.features().multiDrawIndirect() && this.availableFeatures11.shaderDrawParameters())
@@ -176,6 +197,9 @@ public class Device {
         boolean omm = this.availableOmmFeatures != null
                 && this.availableOmmFeatures.micromap();
         boolean ommPreferred = RtCapabilities.detectHardwareOmmPreferred(this.vendorId, this.deviceName, omm);
+        boolean ser = this.availableSerFeatures != null
+                && this.availableSerFeatures.rayTracingInvocationReorder();
+        boolean serPreferred = RtCapabilities.detectHardwareSerPreferred(this.vendorId, this.deviceName, ser);
         boolean timelineSem = this.availableFeatures12.timelineSemaphore();
 
         int minScratchAlign = (this.asProperties != null)
@@ -201,7 +225,10 @@ public class Device {
                 maxPrimitives,
                 hasDedicatedCompute,
                 gfxFamily,
-                cmpFamily
+                cmpFamily,
+                ser,
+                serPreferred,
+                this.deviceLocalVramBytes
         );
     }
 

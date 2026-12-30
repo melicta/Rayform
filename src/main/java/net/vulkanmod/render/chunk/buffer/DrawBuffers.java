@@ -12,6 +12,7 @@ import net.vulkanmod.render.chunk.util.StaticQueue;
 import net.vulkanmod.render.vertex.CustomVertexFormat;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
@@ -38,8 +39,43 @@ public class DrawBuffers {
     public static final float POS_OFFSET = CustomVertexFormat.getPositionOffset();
 
     private static final int CMD_STRIDE = 32;
+    private static final int CMD_BUFFER_CAPACITY = ChunkAreaManager.AREA_SIZE * QuadFacing.COUNT * CMD_STRIDE;
+    private static final int SECTION_DATA_BYTES = ChunkAreaManager.AREA_SIZE * 2 * 4;
+    private static final int INITIAL_SHARED_AREA_CAPACITY = 256;
 
-    private static final long cmdBufferPtr = MemoryUtil.nmemAlignedAlloc(CMD_STRIDE, (long) ChunkAreaManager.AREA_SIZE * QuadFacing.COUNT * CMD_STRIDE);
+    private static final long cmdBufferPtr = MemoryUtil.nmemAlignedAlloc(CMD_STRIDE, CMD_BUFFER_CAPACITY);
+    private static final ByteBuffer cmdByteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, CMD_BUFFER_CAPACITY);
+
+    private static UniformBuffer sharedSectionDataBuffer;
+    private static int sharedSectionDataAreaCapacity = 0;
+    private static int sharedSectionDataStride = 0;
+
+    private static final int[] DEFAULT_FACING_ORDER = {
+            QuadFacing.X_POS.ordinal(),
+            QuadFacing.Y_POS.ordinal(),
+            QuadFacing.Z_POS.ordinal(),
+            QuadFacing.X_NEG.ordinal(),
+            QuadFacing.Z_NEG.ordinal(),
+            QuadFacing.UNDEFINED.ordinal(),
+            QuadFacing.Y_NEG.ordinal()
+    };
+    private static final int[] CUTOUT_FACING_ORDER = {
+            QuadFacing.X_POS.ordinal(),
+            QuadFacing.Y_POS.ordinal(),
+            QuadFacing.Z_POS.ordinal(),
+            QuadFacing.X_NEG.ordinal(),
+            QuadFacing.Z_NEG.ordinal(),
+            QuadFacing.Y_NEG.ordinal(),
+            QuadFacing.UNDEFINED.ordinal()
+    };
+
+    private static ByteBuffer uploadCoalesceBuf;
+    private static long uploadCoalesceAddr = 0L;
+    private static int uploadCoalesceCapacity = 0;
+
+    private static ByteBuffer cutoutAlphaScratchBuf;
+    private static long cutoutAlphaScratchAddr = 0L;
+    private static int cutoutAlphaScratchCapacity = 0;
 
     private final int index;
     public final int vertexSize = PipelineManager.getTerrainVertexFormat().getVertexSize();
@@ -50,19 +86,97 @@ public class DrawBuffers {
     AreaBuffer indexBuffer;
     private final EnumMap<TerrainRenderType, AreaBuffer> vertexBuffers = new EnumMap<>(TerrainRenderType.class);
 
-    private UniformBuffer sectionDataBuffer;
-
-    private UniformBuffer ensureSectionDataBuffer() {
-        if (this.sectionDataBuffer == null) {
-            this.sectionDataBuffer = new UniformBuffer(ChunkAreaManager.AREA_SIZE * 2 * 4, MemoryTypes.HOST_MEM);
-            this.lastFadeUpdate = -1;
+    private static UniformBuffer ensureSharedSectionData(int areaIndex) {
+        int stride = sharedSectionDataStride;
+        if (stride == 0) {
+            stride = UniformBuffer.getAlignedSize(SECTION_DATA_BYTES);
+            sharedSectionDataStride = stride;
         }
-        return this.sectionDataBuffer;
+        if (sharedSectionDataBuffer == null || areaIndex >= sharedSectionDataAreaCapacity) {
+            int newCap = Math.max(INITIAL_SHARED_AREA_CAPACITY, sharedSectionDataAreaCapacity);
+            while (newCap <= areaIndex) {
+                newCap <<= 1;
+            }
+            int newBytes = newCap * stride;
+            UniformBuffer newBuf = new UniformBuffer(newBytes, MemoryTypes.HOST_MEM);
+            long newPtr = newBuf.getDataPtr();
+            if (sharedSectionDataBuffer != null) {
+                int oldBytes = sharedSectionDataAreaCapacity * stride;
+                MemoryUtil.memCopy(sharedSectionDataBuffer.getDataPtr(), newPtr, oldBytes);
+                MemoryUtil.memSet(newPtr + oldBytes, 0, newBytes - oldBytes);
+                sharedSectionDataBuffer.scheduleFree();
+            } else {
+                MemoryUtil.memSet(newPtr, 0, newBytes);
+            }
+            sharedSectionDataBuffer = newBuf;
+            sharedSectionDataAreaCapacity = newCap;
+        }
+        return sharedSectionDataBuffer;
+    }
+
+    private long getSectionDataBasePtr() {
+        UniformBuffer buf = ensureSharedSectionData(this.index);
+        return buf.getDataPtr() + (long) this.index * sharedSectionDataStride;
+    }
+
+    private static ByteBuffer ensureUploadCoalesceBuffer(int neededBytes) {
+        if (uploadCoalesceBuf == null || uploadCoalesceCapacity < neededBytes) {
+            int newCap = Math.max(65536, uploadCoalesceCapacity);
+            while (newCap < neededBytes) {
+                newCap <<= 1;
+            }
+            if (uploadCoalesceBuf != null) {
+                MemoryUtil.memFree(uploadCoalesceBuf);
+            }
+            uploadCoalesceBuf = MemoryUtil.memAlloc(newCap);
+            uploadCoalesceAddr = MemoryUtil.memAddress(uploadCoalesceBuf);
+            uploadCoalesceCapacity = newCap;
+        }
+        return uploadCoalesceBuf;
+    }
+
+    private static ByteBuffer ensureCutoutAlphaScratchBuffer(int neededBytes) {
+        if (cutoutAlphaScratchBuf == null || cutoutAlphaScratchCapacity < neededBytes) {
+            int newCap = Math.max(32768, cutoutAlphaScratchCapacity);
+            while (newCap < neededBytes) {
+                newCap <<= 1;
+            }
+            if (cutoutAlphaScratchBuf != null) {
+                MemoryUtil.memFree(cutoutAlphaScratchBuf);
+            }
+            cutoutAlphaScratchBuf = MemoryUtil.memAlloc(newCap);
+            cutoutAlphaScratchAddr = MemoryUtil.memAddress(cutoutAlphaScratchBuf);
+            cutoutAlphaScratchCapacity = newCap;
+        }
+        return cutoutAlphaScratchBuf;
+    }
+
+    public static void cleanUpSharedSectionData() {
+        if (sharedSectionDataBuffer != null) {
+            sharedSectionDataBuffer.scheduleFree();
+            sharedSectionDataBuffer = null;
+        }
+        sharedSectionDataAreaCapacity = 0;
+        sharedSectionDataStride = 0;
+        if (uploadCoalesceBuf != null) {
+            MemoryUtil.memFree(uploadCoalesceBuf);
+            uploadCoalesceBuf = null;
+            uploadCoalesceAddr = 0L;
+            uploadCoalesceCapacity = 0;
+        }
+        if (cutoutAlphaScratchBuf != null) {
+            MemoryUtil.memFree(cutoutAlphaScratchBuf);
+            cutoutAlphaScratchBuf = null;
+            cutoutAlphaScratchAddr = 0L;
+            cutoutAlphaScratchCapacity = 0;
+        }
     }
 
     final long drawParamsPtr;
     final int[] sectionIndices = new int[512];
     final int[] masks = new int[512];
+    private final int[] uploadFacingStartByte = new int[QuadFacing.COUNT];
+    private final int[] uploadFacingByteLen = new int[QuadFacing.COUNT];
 
     final long[] buildTimes = new long[512];
     long latestBuildTime = 0;
@@ -103,6 +217,8 @@ public class DrawBuffers {
 
         int oldOffset = -1;
         int size = 0;
+        int nonNullFacings = 0;
+        ByteBuffer singleFacingBuf = null;
         for (int i = 0; i < QuadFacing.COUNT; i++) {
             long paramPtr = DrawParametersBuffer.getParamsPtr(this.drawParamsPtr, section.inAreaIndex, renderType.ordinal(), i);
             int vertexOffset = DrawParametersBuffer.getVertexOffset(paramPtr);
@@ -114,14 +230,20 @@ public class DrawBuffers {
 
             var vertexBuffer = vertexBuffers[i];
             if (vertexBuffer != null) {
-                size += vertexBuffer.remaining();
-
+                int rem = vertexBuffer.remaining();
+                size += rem;
+                if (rem > 0) {
+                    nonNullFacings++;
+                    singleFacingBuf = vertexBuffer;
+                }
             }
         }
 
         AreaBuffer areaBuffer = null;
         AreaBuffer.Segment segment = null;
         boolean doUpload = false;
+        boolean cutoutPartitioned = false;
+        int opaqueVertCount = size / vertexSize;
         if (size > 0) {
             areaBuffer = this.getAreaBufferOrAlloc(renderType);
             areaBuffer.freeSegment(oldOffset);
@@ -129,6 +251,137 @@ public class DrawBuffers {
             doUpload = true;
             if (buffer.autoIndices) {
                 Renderer.getDrawer().getQuadsIndexBuffer().checkCapacity(size / vertexSize);
+            }
+            if (renderType == TerrainRenderType.CUTOUT && vertexSize == 20 && buffer.autoIndices) {
+                // P1-C: Partition CUTOUT quads into [Geom 0: opaque-cutout (grass_block) | Geom 1: alpha-cutout (leaves/flowers/bars)]
+                // while preserving 6-way QuadFacing culling for opaque-cutout quads and stripping the transient
+                // 0x00 opaque-cutout marker back to MAT_SOLID (0x01) before GPU upload.
+                ByteBuffer coalesced = ensureUploadCoalesceBuffer(size);
+                ensureCutoutAlphaScratchBuffer(size);
+                boolean hasAxisFacing = false;
+                for (int ord = 0; ord < 6; ord++) {
+                    var vb = vertexBuffers[CUTOUT_FACING_ORDER[ord]];
+                    if (vb != null && vb.remaining() > 0) {
+                        hasAxisFacing = true;
+                        break;
+                    }
+                }
+                final int quadBytes = 4 * vertexSize;
+                int opaqueBytes = 0;
+                int alphaBytes = 0;
+                if (hasAxisFacing) {
+                    for (int ord = 0; ord < 6; ord++) {
+                        int f = CUTOUT_FACING_ORDER[ord];
+                        this.uploadFacingStartByte[f] = opaqueBytes;
+                        var vb = vertexBuffers[f];
+                        if (vb != null) {
+                            int rem = vb.remaining();
+                            long srcBase = MemoryUtil.memAddress(vb);
+                            int pos = 0;
+                            while (pos + quadBytes <= rem) {
+                                int packedAttr = MemoryUtil.memGetInt(srcBase + pos + 16L);
+                                int matAttr = (packedAttr >>> 24) & 0xFF;
+                                if (matAttr == 0) {
+                                    long dstPtr = uploadCoalesceAddr + opaqueBytes;
+                                    MemoryUtil.memCopy(srcBase + pos, dstPtr, quadBytes);
+                                    stripOpaqueCutoutTag(dstPtr, vertexSize);
+                                    opaqueBytes += quadBytes;
+                                } else {
+                                    MemoryUtil.memCopy(srcBase + pos, cutoutAlphaScratchAddr + alphaBytes, quadBytes);
+                                    alphaBytes += quadBytes;
+                                }
+                                pos += quadBytes;
+                            }
+                            if (pos < rem) {
+                                int tail = rem - pos;
+                                MemoryUtil.memCopy(srcBase + pos, cutoutAlphaScratchAddr + alphaBytes, tail);
+                                alphaBytes += tail;
+                            }
+                        }
+                        this.uploadFacingByteLen[f] = opaqueBytes - this.uploadFacingStartByte[f];
+                    }
+                    var undefVb = vertexBuffers[UNDEFINED_FACING_IDX];
+                    if (undefVb != null) {
+                        int rem = undefVb.remaining();
+                        if (rem > 0) {
+                            long srcBase = MemoryUtil.memAddress(undefVb);
+                            long dstBase = cutoutAlphaScratchAddr + alphaBytes;
+                            MemoryUtil.memCopy(srcBase, dstBase, rem);
+                            int pos = 0;
+                            while (pos + quadBytes <= rem) {
+                                int packedAttr = MemoryUtil.memGetInt(dstBase + pos + 16L);
+                                if (((packedAttr >>> 24) & 0xFF) == 0) {
+                                    stripOpaqueCutoutTag(dstBase + pos, vertexSize);
+                                }
+                                pos += quadBytes;
+                            }
+                            alphaBytes += rem;
+                        }
+                    }
+                    if (alphaBytes > 0) {
+                        MemoryUtil.memCopy(cutoutAlphaScratchAddr, uploadCoalesceAddr + opaqueBytes, alphaBytes);
+                    }
+                    this.uploadFacingStartByte[UNDEFINED_FACING_IDX] = opaqueBytes;
+                    this.uploadFacingByteLen[UNDEFINED_FACING_IDX] = alphaBytes;
+                } else {
+                    for (int i = 0; i < QuadFacing.COUNT; i++) {
+                        this.uploadFacingStartByte[i] = 0;
+                        this.uploadFacingByteLen[i] = 0;
+                    }
+                    var undefVb = vertexBuffers[UNDEFINED_FACING_IDX];
+                    if (undefVb != null) {
+                        int rem = undefVb.remaining();
+                        long srcBase = MemoryUtil.memAddress(undefVb);
+                        int pos = 0;
+                        while (pos + quadBytes <= rem) {
+                            int packedAttr = MemoryUtil.memGetInt(srcBase + pos + 16L);
+                            int matAttr = (packedAttr >>> 24) & 0xFF;
+                            if (matAttr == 0) {
+                                long dstPtr = uploadCoalesceAddr + opaqueBytes;
+                                MemoryUtil.memCopy(srcBase + pos, dstPtr, quadBytes);
+                                stripOpaqueCutoutTag(dstPtr, vertexSize);
+                                opaqueBytes += quadBytes;
+                            } else {
+                                MemoryUtil.memCopy(srcBase + pos, cutoutAlphaScratchAddr + alphaBytes, quadBytes);
+                                alphaBytes += quadBytes;
+                            }
+                            pos += quadBytes;
+                        }
+                        if (pos < rem) {
+                            int tail = rem - pos;
+                            MemoryUtil.memCopy(srcBase + pos, cutoutAlphaScratchAddr + alphaBytes, tail);
+                            alphaBytes += tail;
+                        }
+                    }
+                    if (alphaBytes > 0) {
+                        MemoryUtil.memCopy(cutoutAlphaScratchAddr, uploadCoalesceAddr + opaqueBytes, alphaBytes);
+                    }
+                    this.uploadFacingStartByte[UNDEFINED_FACING_IDX] = 0;
+                    this.uploadFacingByteLen[UNDEFINED_FACING_IDX] = opaqueBytes + alphaBytes;
+                }
+                coalesced.limit(size).position(0);
+                areaBuffer.upload(segment, coalesced, 0);
+                cutoutPartitioned = true;
+                opaqueVertCount = opaqueBytes / vertexSize;
+            } else if (nonNullFacings == 1) {
+                // P2-1: Coalesce all non-empty quad-facing buffers of this section into a single
+                // contiguous UploadManager.recordUpload call (1 copy cmd instead of up to 7).
+                areaBuffer.upload(segment, singleFacingBuf, 0);
+            } else {
+                ByteBuffer coalesced = ensureUploadCoalesceBuffer(size);
+                int copyOffset = 0;
+                for (int i = 0; i < QuadFacing.COUNT; i++) {
+                    var vb = vertexBuffers[i];
+                    if (vb != null) {
+                        int rem = vb.remaining();
+                        if (rem > 0) {
+                            MemoryUtil.memCopy(MemoryUtil.memAddress(vb), uploadCoalesceAddr + copyOffset, rem);
+                            copyOffset += rem;
+                        }
+                    }
+                }
+                coalesced.limit(size).position(0);
+                areaBuffer.upload(segment, coalesced, 0);
             }
         } else if (oldOffset != -1) {
             areaBuffer = this.getAreaBuffer(renderType);
@@ -150,8 +403,14 @@ public class DrawBuffers {
             var vertexBuffer = vertexBuffers[i];
             int vertexCount = 0;
 
-            if (vertexBuffer != null && doUpload) {
-                areaBuffer.upload(segment, vertexBuffer, offset);
+            if (cutoutPartitioned) {
+                int byteLen = this.uploadFacingByteLen[i];
+                if (byteLen > 0) {
+                    vertexOffset = (segment.offset + this.uploadFacingStartByte[i]) / vertexSize;
+                    vertexCount = byteLen / vertexSize;
+                    indexCount = vertexCount * 6 / 4;
+                }
+            } else if (vertexBuffer != null && doUpload) {
                 vertexOffset = (segment.offset + offset) / vertexSize;
 
                 offset += vertexBuffer.remaining();
@@ -190,6 +449,7 @@ public class DrawBuffers {
                         renderType,
                         gpuBuf.getId(), gpuBuf.getDeviceAddress(), gpuBuf.getBufferSize(),
                         segment.offset / vertexSize, size / vertexSize,
+                        opaqueVertCount,
                         hasColoredGlass, buffer
                 );
             } else {
@@ -200,10 +460,19 @@ public class DrawBuffers {
         buffer.release();
     }
 
+    private static void stripOpaqueCutoutTag(long quadPtr, int vertexSize) {
+        final int solidTag = HybridConfig.MAT_SOLID << 24;
+        for (int v = 0; v < 4; v++) {
+            long attrPtr = quadPtr + (long) v * vertexSize + 16L;
+            int attr = MemoryUtil.memGetInt(attrPtr);
+            MemoryUtil.memPutInt(attrPtr, (attr & 0x00FFFFFF) | solidTag);
+        }
+    }
+
     private void updateUniformData(RenderSection section) {
         int encodedOffset = encodeSectionOffset(section.xOffset(), section.yOffset(), section.zOffset());
         int ptrOffset = section.inAreaIndex * 4;
-        MemoryUtil.memPutInt(ensureSectionDataBuffer().getPointer() + ptrOffset, encodedOffset);
+        MemoryUtil.memPutInt(getSectionDataBasePtr() + ptrOffset, encodedOffset);
 
         if (section.getCompiledSection() == CompiledSection.UNCOMPILED) {
             long buildTime = System.currentTimeMillis();
@@ -217,13 +486,13 @@ public class DrawBuffers {
 
     private void updateFadeUniform(long currentTime, int fadeTimeMs, float fadeTimeInv) {
         if (this.lastFadeUpdate < this.latestBuildTime + fadeTimeMs) {
-            UniformBuffer sectionBuf = ensureSectionDataBuffer();
+            long basePtr = getSectionDataBasePtr();
             int ptrOffset = 512 * 4;
             for (int i = 0; i < 512; i++) {
                 long delta = currentTime - this.buildTimes[i];
                 float fade = fadeTimeMs > 0 ? Mth.clamp(delta * fadeTimeInv, 0.0f, 1.0f) : 1.0f;
 
-                MemoryUtil.memPutFloat(sectionBuf.getPointer() + ptrOffset, fade);
+                MemoryUtil.memPutFloat(basePtr + ptrOffset, fade);
                 ptrOffset += 4;
             }
 
@@ -302,6 +571,10 @@ public class DrawBuffers {
 
             long ptr = bufferPtr;
 
+            final int[] facingOrder = (terrainRenderType == TerrainRenderType.CUTOUT)
+                    ? CUTOUT_FACING_ORDER
+                    : DEFAULT_FACING_ORDER;
+
             for (int j = 0; j < count; ++j) {
                 final int sectionIdx = sectionIndices[j];
 
@@ -314,11 +587,10 @@ public class DrawBuffers {
                 int vertexOffset = 0;
                 int baseInstance = 0;
 
-                for (int i = 0; i < QuadFacing.COUNT; i++) {
+                for (int ord = 0; ord < QuadFacing.COUNT; ord++) {
+                    final int i = facingOrder[ord];
 
-                    if ((mask & 1 << i) == 0) {
-                        drawParamsBasePtr2 += DrawParametersBuffer.STRIDE;
-
+                    if ((mask & (1 << i)) == 0) {
                         // Flush draw cmd
                         if (indexCount > 0) {
                             MemoryUtil.memPutInt(ptr, indexCount);
@@ -339,9 +611,12 @@ public class DrawBuffers {
                         continue;
                     }
 
-                    long drawParamsPtr = drawParamsBasePtr2;
+                    long drawParamsPtr = drawParamsBasePtr2 + (long) i * DrawParametersBuffer.STRIDE;
 
                     final int indexCount_i = DrawParametersBuffer.getIndexCount(drawParamsPtr);
+                    if (indexCount_i <= 0) {
+                        continue;
+                    }
                     final int firstIndex_i = DrawParametersBuffer.getFirstIndex(drawParamsPtr);
                     final int vertexOffset_i = DrawParametersBuffer.getVertexOffset(drawParamsPtr);
                     final int baseInstance_i = DrawParametersBuffer.getBaseInstance(drawParamsPtr);
@@ -352,11 +627,26 @@ public class DrawBuffers {
                         vertexOffset = vertexOffset_i;
                         baseInstance = baseInstance_i;
                     }
-                    else {
+                    else if (firstIndex == 0 && firstIndex_i == 0
+                            && baseInstance == baseInstance_i
+                            && vertexOffset_i == vertexOffset + (indexCount * 2) / 3) {
                         indexCount += indexCount_i;
                     }
+                    else {
+                        MemoryUtil.memPutInt(ptr, indexCount);
+                        MemoryUtil.memPutInt(ptr + 4, 1);
+                        MemoryUtil.memPutInt(ptr + 8, firstIndex);
+                        MemoryUtil.memPutInt(ptr + 12, vertexOffset);
+                        MemoryUtil.memPutInt(ptr + 16, baseInstance);
 
-                    drawParamsBasePtr2 += DrawParametersBuffer.STRIDE;
+                        ptr += CMD_STRIDE;
+                        drawCount++;
+
+                        indexCount = indexCount_i;
+                        firstIndex = firstIndex_i;
+                        vertexOffset = vertexOffset_i;
+                        baseInstance = baseInstance_i;
+                    }
                 }
 
                 if (indexCount > 0) {
@@ -413,8 +703,8 @@ public class DrawBuffers {
             return;
         }
 
-        ByteBuffer byteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, drawCount * CMD_STRIDE);
-        indirectBuffer.recordCopyCmd(byteBuffer.position(0));
+        cmdByteBuffer.limit(drawCount * CMD_STRIDE).position(0);
+        indirectBuffer.recordCopyCmd(cmdByteBuffer);
 
         vkCmdDrawIndexedIndirect(Renderer.getCommandBuffer(), indirectBuffer.getId(), indirectBuffer.getOffset(), drawCount, CMD_STRIDE);
     }
@@ -438,6 +728,10 @@ public class DrawBuffers {
                 count++;
             }
 
+            final int[] facingOrder = (terrainRenderType == TerrainRenderType.CUTOUT)
+                    ? CUTOUT_FACING_ORDER
+                    : DEFAULT_FACING_ORDER;
+
             for (int j = 0; j < count; ++j) {
                 final int sectionIdx = sectionIndices[j];
 
@@ -450,11 +744,10 @@ public class DrawBuffers {
                 int vertexOffset = 0;
                 int baseInstance = 0;
 
-                for (int i = 0; i < QuadFacing.COUNT; i++) {
+                for (int ord = 0; ord < QuadFacing.COUNT; ord++) {
+                    final int i = facingOrder[ord];
 
-                    if ((mask & 1 << i) == 0) {
-                        drawParamsBasePtr2 += DrawParametersBuffer.STRIDE;
-
+                    if ((mask & (1 << i)) == 0) {
                         // Flush draw cmd
                         if (indexCount > 0) {
                             vkCmdDrawIndexed(commandBuffer, indexCount, 1, firstIndex, vertexOffset, baseInstance);
@@ -468,9 +761,12 @@ public class DrawBuffers {
                         continue;
                     }
 
-                    long drawParamsPtr = drawParamsBasePtr2;
+                    long drawParamsPtr = drawParamsBasePtr2 + (long) i * DrawParametersBuffer.STRIDE;
 
                     final int indexCount_i = DrawParametersBuffer.getIndexCount(drawParamsPtr);
+                    if (indexCount_i <= 0) {
+                        continue;
+                    }
                     final int firstIndex_i = DrawParametersBuffer.getFirstIndex(drawParamsPtr);
                     final int vertexOffset_i = DrawParametersBuffer.getVertexOffset(drawParamsPtr);
                     final int baseInstance_i = DrawParametersBuffer.getBaseInstance(drawParamsPtr);
@@ -481,11 +777,18 @@ public class DrawBuffers {
                         vertexOffset = vertexOffset_i;
                         baseInstance = baseInstance_i;
                     }
-                    else {
+                    else if (firstIndex == 0 && firstIndex_i == 0
+                            && baseInstance == baseInstance_i
+                            && vertexOffset_i == vertexOffset + (indexCount * 2) / 3) {
                         indexCount += indexCount_i;
                     }
-
-                    drawParamsBasePtr2 += DrawParametersBuffer.STRIDE;
+                    else {
+                        vkCmdDrawIndexed(commandBuffer, indexCount, 1, firstIndex, vertexOffset, baseInstance);
+                        indexCount   = indexCount_i;
+                        firstIndex   = firstIndex_i;
+                        vertexOffset = vertexOffset_i;
+                        baseInstance = baseInstance_i;
+                    }
                 }
 
                 if (indexCount > 0) {
@@ -564,6 +867,10 @@ public class DrawBuffers {
         long ptr = cmdBufferPtr;
         int drawCount = 0;
 
+        final int[] facingOrder = (terrainRenderType == TerrainRenderType.CUTOUT)
+                ? CUTOUT_FACING_ORDER
+                : DEFAULT_FACING_ORDER;
+
         for (var iterator = queue.iterator(); iterator.hasNext(); ) {
             final RenderSection section = iterator.next();
             long drawParamsBasePtr2 = drawParamsBasePtr + (section.inAreaIndex * facingsStride);
@@ -573,7 +880,8 @@ public class DrawBuffers {
             int vertexOffset = 0;
             int baseInstance = 0;
 
-            for (int i = 0; i < QuadFacing.COUNT; i++) {
+            for (int ord = 0; ord < QuadFacing.COUNT; ord++) {
+                final int i = facingOrder[ord];
                 if ((facingMask & (1 << i)) == 0) {
                     continue;
                 }
@@ -630,8 +938,8 @@ public class DrawBuffers {
             return;
         }
 
-        ByteBuffer byteBuffer = MemoryUtil.memByteBuffer(cmdBufferPtr, drawCount * CMD_STRIDE);
-        indirectBuffer.recordCopyCmd(byteBuffer.position(0));
+        cmdByteBuffer.limit(drawCount * CMD_STRIDE).position(0);
+        indirectBuffer.recordCopyCmd(cmdByteBuffer);
 
         vkCmdDrawIndexedIndirect(Renderer.getCommandBuffer(), indirectBuffer.getId(), indirectBuffer.getOffset(), drawCount, CMD_STRIDE);
     }
@@ -720,8 +1028,8 @@ public class DrawBuffers {
             updateChunkAreaOrigin(commandBuffer, pipeline, camX, camY, camZ, stack);
         }
 
-        UniformBuffer sectionBuf = ensureSectionDataBuffer();
-        sectionData.getBufferSlice().set(sectionBuf, 0, (int) sectionBuf.getBufferSize());
+        UniformBuffer sectionBuf = ensureSharedSectionData(this.index);
+        sectionData.getBufferSlice().set(sectionBuf, (long) this.index * sharedSectionDataStride, SECTION_DATA_BYTES);
 
         if (terrainRenderType == TerrainRenderType.TRANSLUCENT) {
             if (this.indexBuffer != null) {
@@ -744,10 +1052,10 @@ public class DrawBuffers {
             updateChunkAreaOrigin(commandBuffer, pipeline, camX, camY, camZ, stack);
         }
 
-        UniformBuffer sectionBuf = ensureSectionDataBuffer();
+        UniformBuffer sectionBuf = ensureSharedSectionData(this.index);
         this.updateFadeUniform(currentTime, fadeTimeMs, fadeTimeInv);
 
-        sectionData.getBufferSlice().set(sectionBuf, 0, (int) sectionBuf.getBufferSize());
+        sectionData.getBufferSlice().set(sectionBuf, (long) this.index * sharedSectionDataStride, SECTION_DATA_BYTES);
 
         if (terrainRenderType == TerrainRenderType.TRANSLUCENT) {
             if (this.indexBuffer != null) {
@@ -760,11 +1068,7 @@ public class DrawBuffers {
     }
 
     public void releaseBuffers() {
-        if (this.sectionDataBuffer != null) {
-            this.sectionDataBuffer.scheduleFree();
-            this.sectionDataBuffer = null;
-            this.lastFadeUpdate = -1;
-        }
+        this.lastFadeUpdate = -1;
 
         if (!this.allocated)
             return;
@@ -789,10 +1093,6 @@ public class DrawBuffers {
         this.releaseBuffers();
 
         DrawParametersBuffer.freeBuffer(this.drawParamsPtr);
-        if (this.sectionDataBuffer != null) {
-            this.sectionDataBuffer.scheduleFree();
-            this.sectionDataBuffer = null;
-        }
     }
 
     public boolean isAllocated() {

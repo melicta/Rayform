@@ -6,7 +6,7 @@
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (push_constant) uniform ExtractReactivePC {
-    vec4 jitterAndFlags; // xy = currJitterPx - prevJitterPx, z = hasPrevHistory (>0.5), w = camMotionSpeed
+    vec4 jitterAndFlags; // xy = currJitterPx - prevJitterPx, z = 0: reset, 1: prev & no entities, 2: prev & entities, w = camMotionSpeed
 } pc;
 
 layout (binding = 0) uniform sampler2D inHdrColor;
@@ -14,9 +14,28 @@ layout (binding = 1, r8) uniform writeonly image2D outReactiveMask;
 layout (binding = 2) uniform sampler2D gNormalMat;
 layout (binding = 3) uniform sampler2D prevNormalMat;
 layout (binding = 4) uniform sampler2D gMotion;
+layout (binding = 5, r8) uniform writeonly image2D outTransCompMask;
 
 uint readMatId(sampler2D normTex, ivec2 p, ivec2 maxPx) {
-    return unpackMatId(texelFetch(normTex, clamp(p, ivec2(0), maxPx), 0).a);
+    return unpackGNormalMatId(texelFetch(normTex, clamp(p, ivec2(0), maxPx), 0));
+}
+
+void storeMasks(ivec2 px, float reactive, float transComp) {
+    imageStore(outReactiveMask, px, vec4(clamp(reactive, 0.0, 1.0), 0.0, 0.0, 1.0));
+    ivec2 tcSize = imageSize(outTransCompMask);
+    if (tcSize.x > 1 && px.x < tcSize.x && px.y < tcSize.y) {
+        imageStore(outTransCompMask, px, vec4(clamp(transComp, 0.0, 1.0), 0.0, 0.0, 1.0));
+    }
+}
+
+float dampMedTranslucentReactive(float a, vec2 motion, vec2 srcSizeF) {
+    float motionPx = length(motion * srcSizeF);
+    float camMoveW = smoothstep(0.002, 0.03, pc.jitterAndFlags.w);
+    float moveW = max(smoothstep(0.10, 1.40, motionPx), camMoveW);
+    float fastBoost = max(smoothstep(1.20, 4.00, motionPx), smoothstep(0.025, 0.08, pc.jitterAndFlags.w));
+    float fastReactive = max(a, min(a * 1.25, 0.65));
+    float bandW = smoothstep(0.47, 0.51, a) * (1.0 - smoothstep(0.60, 0.64, a));
+    return mix(a, mix(a, fastReactive, fastBoost) * moveW, bandW);
 }
 
 void main() {
@@ -34,24 +53,47 @@ void main() {
         a = 0.0;
     }
     a = clamp(a, 0.0, 1.0);
+    // FSR 3.1.4 transparencyAndComposition mask: captures translucent/glass/water/particle/sign
+    // composition alpha from hdrColor.a while staying cleanly separated from opaque entity
+    // leading silhouettes (0.35) and disocclusion terrain wakes (0.85) added to reactiveMask below.
+    float transComp = a;
 
-    bool hasPrev = (pc.jitterAndFlags.z > 0.5);
+    float histMode = pc.jitterAndFlags.z;
+    bool hasPrev = (histMode > 0.5);
     // Fast early-out when history is unavailable or reactive alpha is already at/above the
     // max disocclusion wake threshold (0.85), skipping gNormalMat, gMotion, and prevNormalMat fetches.
     if (!hasPrev || a >= 0.85) {
-        imageStore(outReactiveMask, px, vec4(a, 0.0, 0.0, 1.0));
+        storeMasks(px, a, transComp);
         return;
     }
 
-    uint currMatId = readMatId(gNormalMat, sPx, srcMax);
-    bool currIsEntity = isEntityMat(currMatId);
     // Medium-band translucent glass/gel reactive (0.47 < a < 0.64; clouds <= 0.25, water <= 0.45,
     // glass/gel 0.54..0.58, emissive 0.85): needs gMotion so static glass/gel gets full DLSS/FSR3
     // temporal AA while moving glass/gel rejects parallax shimmer, with smooth band edges (no cliff).
     bool isMedTranslucentBand = (a > 0.47 && a < 0.64);
+    bool hasEntities = (histMode > 1.5);
+    // T5-U1: When neither the current nor previous frame has entities, skip gNormalMat and
+    // prevNormalMat completely (and skip gMotion outside the medium translucent band).
+    if (!hasEntities) {
+        if (isMedTranslucentBand) {
+            vec2 motion = texelFetch(gMotion, sPx, 0).xy;
+            if (any(isnan(motion)) || any(isinf(motion))) {
+                motion = vec2(0.0);
+            }
+            a = dampMedTranslucentReactive(a, motion, vec2(srcSize));
+        }
+        storeMasks(px, a, transComp);
+        return;
+    }
+
+    uint currMatId = readMatId(gNormalMat, sPx, srcMax);
+    if (currMatId == GBUF_MAT_PARTICLE) {
+        transComp = max(transComp, 0.50);
+    }
+    bool currIsEntity = isEntityMat(currMatId);
     // Entity silhouette disocclusion caps at 0.35; if alpha already meets/exceeds it outside the damped band, early-out.
     if (currIsEntity && a >= 0.35 && !isMedTranslucentBand) {
-        imageStore(outReactiveMask, px, vec4(a, 0.0, 0.0, 1.0));
+        storeMasks(px, a, transComp);
         return;
     }
 
@@ -63,13 +105,7 @@ void main() {
         motion = vec2(0.0);
     }
     if (isMedTranslucentBand) {
-        float motionPx = length(motion * srcSizeF);
-        float camMoveW = smoothstep(0.002, 0.03, pc.jitterAndFlags.w);
-        float moveW = max(smoothstep(0.10, 1.40, motionPx), camMoveW);
-        float fastBoost = max(smoothstep(1.20, 4.00, motionPx), smoothstep(0.025, 0.08, pc.jitterAndFlags.w));
-        float fastReactive = max(a, min(a * 1.25, 0.65));
-        float bandW = smoothstep(0.47, 0.51, a) * (1.0 - smoothstep(0.60, 0.64, a));
-        a = mix(a, mix(a, fastReactive, fastBoost) * moveW, bandW);
+        a = dampMedTranslucentReactive(a, motion, srcSizeF);
     }
     vec2 prevUV = uv - motion + pc.jitterAndFlags.xy * invSize;
     bool prevInBounds = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)));
@@ -144,5 +180,5 @@ void main() {
         }
     }
 
-    imageStore(outReactiveMask, px, vec4(clamp(a, 0.0, 1.0), 0.0, 0.0, 1.0));
+    storeMasks(px, a, transComp);
 }

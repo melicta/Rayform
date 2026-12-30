@@ -35,19 +35,25 @@ void main() {
     vec3 accumScatter = vec3(0.0);
     vec3 accumTrans = vec3(1.0);
     float accumTrans550 = 1.0;
+    float d0 = nearD;
 
     for (int z = 0; z < fSize.z; ++z) {
-        float t0 = float(z) * invZ;
         float tMid = (float(z) + 0.5) * invZ;
         float t1 = float(z + 1) * invZ;
-        float d0 = nearD + (farD - nearD) * (t0 * t0);
         float dMid = nearD + (farD - nearD) * (tMid * tMid);
         float d1 = nearD + (farD - nearD) * (t1 * t1);
-        float len0 = max(dMid - d0, 0.005);
-        float len1 = max(d1 - dMid, 0.005);
 
         vec4 raw = texelFetch(inFroxelRaw, ivec3(xy, z), 0);
         float density = max(raw.a, 0.0);
+        if (density <= 1e-6 && dot(max(raw.rgb, vec3(0.0)), vec3(1.0)) <= 1e-7) {
+            imageStore(outFroxelAccum, ivec3(xy, z), vec4(accumScatter, accumTrans550));
+            d0 = d1;
+            continue;
+        }
+
+        float len0 = max(dMid - d0, 0.005);
+        float len1 = max(d1 - dMid, 0.005);
+        d0 = d1;
 
         // Integrate first half [d0, dMid] so texel z (sampler center (z + 0.5)/N)
         // stores the exact integral at tMid, preventing behind-occluder slices from leaking forward.

@@ -32,6 +32,7 @@ layout (binding = 13) uniform sampler2D GGiHalf;
 layout (binding = 14) uniform sampler2D GSunLight;
 layout (binding = 15) uniform sampler2D GHdrColor;
 layout (binding = 16) uniform sampler2D GUpscaledHdr;
+layout (binding = 17) uniform sampler2D GDenoisedGi;
 
 layout (location = 0) in vec2 inUV;
 layout (location = 0) out vec4 fragColor;
@@ -47,7 +48,7 @@ vec3 acesFilmic(vec3 x) {
 
 vec3 visualizeNormal(vec2 uv) {
     vec4 nm = texture(GNormalMat, uv);
-    return length(nm.rgb) > 0.001 ? (nm.rgb * 0.5 + 0.5) : vec3(0.0);
+    return unpackGNormalMatValid(nm) ? (unpackGNormalMatNormal(nm) * 0.5 + 0.5) : vec3(0.0);
 }
 
 vec3 visualizeMotion(vec2 uv) {
@@ -71,7 +72,7 @@ uint sampleLightGridCount(vec3 posVolumeLocal) {
         (originCell.z + relCell.z) & 63
     );
     uint cellFlat = (uint(toroidalCell.y) * 64u + uint(toroidalCell.z)) * 64u + uint(toroidalCell.x);
-    return cells[cellFlat * 16u];
+    return min(cells[cellFlat * 16u], 15u);
 }
 
 vec3 raymarchVoxelVolume(vec2 uv) {
@@ -157,7 +158,7 @@ vec3 shadeLitPreview(vec2 uv) {
 
 vec3 visualizeGiSplit(vec2 uv) {
     vec3 rawGi = texture(GGiHalf, uv).rgb;
-    vec3 denoised = texture(GDenoisedLight, uv).rgb;
+    vec3 denoised = texture(GDenoisedLight, uv).rgb + texture(GDenoisedGi, uv).rgb;
     vec3 hdr = (uv.x < 0.5) ? rawGi : denoised;
     vec3 ldr = acesFilmic(hdr);
     vec3 col = pow(ldr, vec3(1.0 / 2.2));
@@ -174,8 +175,8 @@ vec3 shadeSunOnly(vec2 uv) {
         return albedoSample.rgb;
     }
     vec4 normalMat = texture(GNormalMat, uv);
-    uint matId = unpackMatId(normalMat.a);
-    if (matId == 0u) {
+    uint matId = unpackGNormalMatId(normalMat);
+    if (matId == GBUF_MAT_SKY || matId == GBUF_MAT_PARTICLE) {
         return albedoSample.rgb;
     }
     vec3 albedoLinear = pow(max(albedoSample.rgb, vec3(0.0)), vec3(2.2));

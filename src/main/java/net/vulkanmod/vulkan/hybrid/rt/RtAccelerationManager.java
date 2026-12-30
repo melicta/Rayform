@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid.rt;
 
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.chunk.build.UploadBuffer;
@@ -27,6 +28,9 @@ public final class RtAccelerationManager {
     private final SectionBlasPool blasPool = new SectionBlasPool();
     private final TlasBuilder tlasBuilder = new TlasBuilder();
     private final ColoredGlassBlasBuffer coloredGlassBuffer = new ColoredGlassBlasBuffer();
+    private final ColoredGlassBlasBuffer waterBuffer = new ColoredGlassBlasBuffer(true);
+    private final IntOpenHashSet areasWithColoredGlass = new IntOpenHashSet(64);
+    private final IntOpenHashSet areasWithWater = new IntOpenHashSet(64);
     private final SectionVertexMetaBuffer sectionVertexMetaBuffer = new SectionVertexMetaBuffer();
 
     private final int[] freeMetaSlots = new int[SectionVertexMetaBuffer.MAX_SLOTS];
@@ -47,9 +51,22 @@ public final class RtAccelerationManager {
         @Override
         public void writeSlot(int slot, int areaIndex, int layer, long vertDevAddr, int firstVert, int flags,
                               int secX, int secY, int secZ) {
-            sectionVertexMetaBuffer.updateSlotWithArea(
-                    slot, areaIndex, layer, vertDevAddr, firstVert, flags, secX, secY, secZ
+            sectionVertexMetaBuffer.updateSlotWithAreaAndExtra(
+                    slot, areaIndex, layer, vertDevAddr, firstVert, flags, secX, secY, secZ, 0
             );
+        }
+
+        @Override
+        public void writeSlotExtra(int slot, int areaIndex, int layer, long vertDevAddr, int firstVert, int flags,
+                                   int secX, int secY, int secZ, int extraW) {
+            sectionVertexMetaBuffer.updateSlotWithAreaAndExtra(
+                    slot, areaIndex, layer, vertDevAddr, firstVert, flags, secX, secY, secZ, extraW
+            );
+        }
+
+        @Override
+        public void writeFarOverflowSlot(int extSlot, int firstVert5, int firstVert6, int firstVert7) {
+            sectionVertexMetaBuffer.updateFarOverflowSlot(extSlot, firstVert5, firstVert6, firstVert7);
         }
     };
 
@@ -69,6 +86,7 @@ public final class RtAccelerationManager {
         }
         resetMetaSlots();
         this.coloredGlassBuffer.init(HybridConfig.useRtAsyncBuild());
+        this.waterBuffer.init(HybridConfig.useRtAsyncBuild());
         this.sectionVertexMetaBuffer.init(framesNum);
         this.blasPool.setSlotHost(this.slotHost);
         this.blasPool.init(framesNum);
@@ -106,6 +124,9 @@ public final class RtAccelerationManager {
         }
         this.blasPool.resetWorldState();
         this.coloredGlassBuffer.clear();
+        this.waterBuffer.clear();
+        this.areasWithColoredGlass.clear();
+        this.areasWithWater.clear();
         this.sectionVertexMetaBuffer.clearAll();
         this.tlasBuilder.resetAnchor();
         this.pendingAsReadBarrier = false;
@@ -128,6 +149,9 @@ public final class RtAccelerationManager {
         this.tlasBuilder.cleanUp();
         this.blasPool.cleanUp();
         this.coloredGlassBuffer.cleanUp();
+        this.waterBuffer.cleanUp();
+        this.areasWithColoredGlass.clear();
+        this.areasWithWater.clear();
         this.sectionVertexMetaBuffer.cleanUp();
         resetMetaSlots();
     }
@@ -147,10 +171,36 @@ public final class RtAccelerationManager {
             boolean hasColoredGlass,
             UploadBuffer uploadBuffer
     ) {
+        onSectionUploaded(
+                areaIndex, inAreaIndex, secX, secY, secZ, renderType,
+                vertBufId, vertDevAddr, vertBufSize, vertexOffset, vertexCount,
+                (renderType == TerrainRenderType.CUTOUT) ? 0 : vertexCount,
+                hasColoredGlass, uploadBuffer
+        );
+    }
+
+    public void onSectionUploaded(
+            int areaIndex,
+            int inAreaIndex,
+            int secX,
+            int secY,
+            int secZ,
+            TerrainRenderType renderType,
+            long vertBufId,
+            long vertDevAddr,
+            long vertBufSize,
+            int vertexOffset,
+            int vertexCount,
+            int opaqueVertexCount,
+            boolean hasColoredGlass,
+            UploadBuffer uploadBuffer
+    ) {
         if (!this.active || renderType == null || renderType == TerrainRenderType.TRIPWIRE) {
             return;
         }
         if (renderType == TerrainRenderType.TRANSLUCENT) {
+            long key = ColoredGlassBlasBuffer.packSectionKey(areaIndex, inAreaIndex);
+            boolean uploadedGlass = false;
             if (hasColoredGlass && uploadBuffer != null) {
                 long beforeAddr = this.coloredGlassBuffer.getCurrentDeviceAddress();
                 ColoredGlassBlasBuffer.Entry entry = this.coloredGlassBuffer.uploadSection(areaIndex, inAreaIndex, uploadBuffer);
@@ -173,15 +223,54 @@ public final class RtAccelerationManager {
                             this.coloredGlassBuffer.getCurrentBufferSize(),
                             firstVert,
                             entry.vertexCount(),
+                            entry.vertexCount(),
                             0x4
                     );
-                    return;
+                    this.areasWithColoredGlass.add(areaIndex);
+                    uploadedGlass = true;
                 }
             }
-            long key = ColoredGlassBlasBuffer.packSectionKey(areaIndex, inAreaIndex);
-            this.coloredGlassBuffer.removeSection(key);
-            int freedSlot = this.blasPool.removeEntry(areaIndex, inAreaIndex, SectionBlasPool.LAYER_COLORED_GLASS);
-            releaseMetaSlot(freedSlot);
+            if (!uploadedGlass) {
+                this.coloredGlassBuffer.removeSection(key);
+                int freedSlot = this.blasPool.removeEntry(areaIndex, inAreaIndex, SectionBlasPool.LAYER_COLORED_GLASS);
+                releaseMetaSlot(freedSlot);
+            }
+
+            boolean uploadedWater = false;
+            if (uploadBuffer != null) {
+                long beforeWaterAddr = this.waterBuffer.getCurrentDeviceAddress();
+                ColoredGlassBlasBuffer.Entry waterEntry = this.waterBuffer.uploadSection(areaIndex, inAreaIndex, uploadBuffer);
+                long afterWaterAddr = this.waterBuffer.getCurrentDeviceAddress();
+                if (afterWaterAddr != 0L && beforeWaterAddr != 0L && afterWaterAddr != beforeWaterAddr) {
+                    long afterWaterSize = this.waterBuffer.getCurrentBufferSize();
+                    this.blasPool.updatePendingLayerAddress(SectionBlasPool.LAYER_WATER, afterWaterAddr, afterWaterSize);
+                    this.sectionVertexMetaBuffer.updateLayerBufferAddress(SectionBlasPool.LAYER_WATER, afterWaterAddr);
+                }
+                if (waterEntry != null && waterEntry.vertexCount() >= 4) {
+                    int firstWaterVert = waterEntry.byteOffset() / RtBufferUtil.TERRAIN_VERTEX_STRIDE;
+                    this.blasPool.enqueueBuild(
+                            areaIndex,
+                            inAreaIndex,
+                            secX,
+                            secY,
+                            secZ,
+                            SectionBlasPool.LAYER_WATER,
+                            waterEntry.deviceAddress(),
+                            this.waterBuffer.getCurrentBufferSize(),
+                            firstWaterVert,
+                            waterEntry.vertexCount(),
+                            waterEntry.vertexCount(),
+                            SectionBlasPool.LAYER_WATER
+                    );
+                    this.areasWithWater.add(areaIndex);
+                    uploadedWater = true;
+                }
+            }
+            if (!uploadedWater) {
+                this.waterBuffer.removeSection(key);
+                int freedWaterSlot = this.blasPool.removeEntry(areaIndex, inAreaIndex, SectionBlasPool.LAYER_WATER);
+                releaseMetaSlot(freedWaterSlot);
+            }
             return;
         }
 
@@ -193,6 +282,9 @@ public final class RtAccelerationManager {
             releaseMetaSlot(freedSlot);
             return;
         }
+        int clampedOpaqueVerts = (layer == SectionBlasPool.LAYER_CUTOUT)
+                ? Math.clamp(opaqueVertexCount & ~3, 0, vertexCount)
+                : vertexCount;
         int flags = (layer & 0x3) | (hasColoredGlass ? 0x4 : 0);
         this.blasPool.enqueueBuild(
                 areaIndex,
@@ -205,6 +297,7 @@ public final class RtAccelerationManager {
                 vertBufSize,
                 vertexOffset,
                 vertexCount,
+                clampedOpaqueVerts,
                 flags
         );
     }
@@ -244,14 +337,17 @@ public final class RtAccelerationManager {
         if (!this.active || renderType == null || renderType == TerrainRenderType.TRIPWIRE) {
             return;
         }
-        int layer = switch (renderType) {
-            case CUTOUT -> SectionBlasPool.LAYER_CUTOUT;
-            case TRANSLUCENT -> {
-                this.coloredGlassBuffer.removeSection(ColoredGlassBlasBuffer.packSectionKey(areaIndex, inAreaIndex));
-                yield SectionBlasPool.LAYER_COLORED_GLASS;
-            }
-            default -> SectionBlasPool.LAYER_SOLID;
-        };
+        if (renderType == TerrainRenderType.TRANSLUCENT) {
+            long key = ColoredGlassBlasBuffer.packSectionKey(areaIndex, inAreaIndex);
+            this.coloredGlassBuffer.removeSection(key);
+            releaseMetaSlot(this.blasPool.removeEntry(areaIndex, inAreaIndex, SectionBlasPool.LAYER_COLORED_GLASS));
+            this.waterBuffer.removeSection(key);
+            releaseMetaSlot(this.blasPool.removeEntry(areaIndex, inAreaIndex, SectionBlasPool.LAYER_WATER));
+            return;
+        }
+        int layer = (renderType == TerrainRenderType.CUTOUT)
+                ? SectionBlasPool.LAYER_CUTOUT
+                : SectionBlasPool.LAYER_SOLID;
         int freedSlot = this.blasPool.removeEntry(areaIndex, inAreaIndex, layer);
         releaseMetaSlot(freedSlot);
     }
@@ -260,7 +356,15 @@ public final class RtAccelerationManager {
         if (!this.active) {
             return;
         }
-        this.coloredGlassBuffer.removeArea(areaIndex);
+        // S2: Only scan coloredGlassBuffer/waterBuffer when this area actually uploaded glass/water,
+        // and invalidate terrain BLAS entries immediately in O(entries in area) via per-area buckets
+        // so freed AreaBuffer device addresses are never retained.
+        if (this.areasWithColoredGlass.remove(areaIndex)) {
+            this.coloredGlassBuffer.removeArea(areaIndex);
+        }
+        if (this.areasWithWater.remove(areaIndex)) {
+            this.waterBuffer.removeArea(areaIndex);
+        }
         this.blasPool.removeAreaEntries(areaIndex, this.releaseSlotConsumer);
     }
 
@@ -357,6 +461,22 @@ public final class RtAccelerationManager {
         return this.active && HybridConfig.isRtActive();
     }
 
+    public long getAsyncTimelineSemaphore() {
+        return (this.active && this.blasPool.isAsyncEnabled())
+                ? this.blasPool.getTimelineSemaphore()
+                : 0L;
+    }
+
+    public long getPendingGraphicsTimelineWaitValue() {
+        return this.active ? this.blasPool.getPendingGraphicsTimelineWaitValue() : 0L;
+    }
+
+    public void markGraphicsTimelineWaited(long value) {
+        if (this.active) {
+            this.blasPool.markGraphicsTimelineWaited(value);
+        }
+    }
+
     public long getCurrentTlasHandle(int frameIndex) {
         return this.active ? this.tlasBuilder.getCurrentTlasHandle(frameIndex) : 0L;
     }
@@ -411,8 +531,11 @@ public final class RtAccelerationManager {
         if (HybridConfig.useRtOmm()) {
             flags |= RtBufferUtil.RT_FLAG_USE_OMM;
         }
-        if (HybridConfig.isRtFullSun()) {
+        if (HybridConfig.isRtFullSun() || HybridConfig.isRtConeSunActive()) {
             flags |= RtBufferUtil.RT_FLAG_FULL_SUN;
+        }
+        if (HybridConfig.isRtConeSunActive()) {
+            flags |= RtBufferUtil.RT_FLAG_SIGMA_SUN;
         }
         if (this.active && this.sharcRuntimeActive) {
             flags |= RtBufferUtil.RT_FLAG_SHARC_ACTIVE;
@@ -429,6 +552,10 @@ public final class RtAccelerationManager {
 
     public int getActiveBlasCount() {
         return this.active ? this.blasPool.getActiveEntryCount() : 0;
+    }
+
+    public int getEffectiveRtRadius() {
+        return this.active ? this.blasPool.getEffectiveRtRadius() : HybridConfig.RT_RADIUS_CHUNKS;
     }
 
     public int getLastTlasInstanceCount() {

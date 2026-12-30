@@ -110,8 +110,8 @@ void main() {
     uint apTenths = (uint(params.atmoFlagsAndFrame.y) >> 16u) & 0xFFFu;
     float aerialScale = (apTenths > 0u) ? (float(apTenths) * 0.1) : ATMO_AERIAL_DIST_SCALE;
     float horizScale = 1.0 - smoothstep(0.25, 0.78, abs(rd.y));
-    float mieOmega0 = mix(0.91, 0.992, rain);
-    float invMieOmega0 = 1.0 / mieOmega0;
+    AtmoSpec8MiePrecomp miePre = makeAtmoSpec8MiePrecomp(turbidity, rain);
+    float invMieOmega0 = 1.0 / miePre.omega0;
     float prevPhysDistM = 0.0;
     for (int z = 0; z < halfSlices; ++z) {
         float tNorm = float(z) / float(max(halfSlices - 1, 1));
@@ -129,7 +129,7 @@ void main() {
             vec3 p = ro + rd * tMid;
             float pR = length(p);
             float alt = max(pR - ATMO_BOTTOM_RADIUS_KM, 0.0);
-            AtmoMediumSpec8 m = sampleAtmoMediumSpec8(alt, turbidity, rain);
+            AtmoMediumSpec8 m = sampleAtmoMediumSpec8Precomp(alt, miePre);
 
             float apMieWeight = mix(clamp(1.0 - 1.0 / max(aerialScale, 1.0), 0.0, 1.0), 1.0, smoothstep(240.0, 320.0, physMidM));
             float dropMieFrac = 1.0 - apMieWeight;
@@ -200,17 +200,19 @@ void main() {
         }
 
         vec3 finalScatter = atmoSpec8ToRgb(accumLo, accumHi);
-        float meanTrans = clamp(atmoSpec8ToLum(transLo, transHi) * invUnitLum, 0.0, 1.0);
+        vec3 transRgbRaw = atmoSpec8ToRgb(transLo, transHi);
+        float meanTrans = clamp(dot(transRgbRaw, vec3(0.2126, 0.7152, 0.0722)) * invUnitLum, 0.0, 1.0);
         imageStore(
             outAerialPerspective,
             ivec3(gid, z),
             vec4(sanitizeRgb(finalScatter, 16.0), sanitizeFloatMax(meanTrans, 1.0))
         );
         if (z + halfSlices < size.z) {
+            vec3 transRgb = clamp(transRgbRaw / ATMO_SPEC_UNIT_RGB, vec3(0.0), vec3(1.0));
             imageStore(
                 outAerialPerspective,
                 ivec3(gid, z + halfSlices),
-                vec4(sanitizeRgb(atmoSpec8ToTransRgb(transLo, transHi), 1.0), 1.0)
+                vec4(sanitizeRgb(transRgb, 1.0), 1.0)
             );
         }
     }

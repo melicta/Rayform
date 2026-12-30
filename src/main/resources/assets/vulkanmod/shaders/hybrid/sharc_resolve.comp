@@ -1,5 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_shader_atomic_int64 : require
+#endif
 
 #define SHARC_KEYS_BINDING 1
 #define SHARC_ACCUM_BINDING 2
@@ -21,35 +25,84 @@ void main() {
     if (idx >= SHARC_CAPACITY) {
         return;
     }
-    uvec2 k = sharcKeys[idx];
-    if (k.x == 0u) {
-        return;
-    }
-    if (k.y == 0u) {
-        sharcKeys[idx] = uvec2(0u);
-        sharcAccum[idx] = uvec4(0u);
-        sharcResolved[idx] = vec4(0.0);
+
+    uint currFrameId = uint(params.tlasAnchorBlock.w) & SHARC_FRAME_MASK;
+
+    // P0-C bandwidth win (~8-12 MiB/f): read sampleCount first and skip idle slots!
+    // A 1/128 rotating GC stripe reclaims expired (> SHARC_MAX_AGE_FRAMES) or incomplete slots
+    // so 4-way buckets never clog over long walks without touching ~99.2% of idle table memory.
+    uint sampleCount = sharcAccum[idx].w;
+    if (sampleCount == 0u) {
+        if ((idx & 127u) != (currFrameId & 127u)) {
+            return;
+        }
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+        if (sharcKeys[idx] == 0ul) {
+            return;
+        }
+#else
+        uvec2 kIdle = sharcKeys[idx];
+        if (kIdle.x == 0u) {
+            return;
+        }
+        if (kIdle.y == 0u) {
+            sharcKeys[idx] = uvec2(0u);
+            sharcResolved[idx] = SharcResolvedEntry(vec3(0.0), 0u);
+            return;
+        }
+#endif
+        SharcResolvedEntry idleEntry = sharcResolved[idx];
+        uint idleConf8 = sharcUnpackConf8(idleEntry.meta);
+        if (idleConf8 == 0u || sharcIsExpired(sharcUnpackFrameId(idleEntry.meta), currFrameId)) {
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+            sharcKeys[idx] = 0ul;
+#else
+            sharcKeys[idx] = uvec2(0u);
+#endif
+            sharcResolved[idx] = SharcResolvedEntry(vec3(0.0), 0u);
+        }
         return;
     }
 
     uvec4 acc = sharcAccum[idx];
     sharcAccum[idx] = uvec4(0u);
-    uint sampleCount = acc.w;
-    vec4 prev = sharcResolved[idx];
 
-    if (sampleCount > 0u) {
-        vec3 newRad = sanitizeRgb(vec3(acc.xyz) / (float(sampleCount) * SHARC_FIXED_SCALE), 60000.0);
-        float prevConf = max(prev.a, 0.0);
-        float alpha = (prevConf <= 0.001) ? 1.0 : max(0.14, 1.0 / (prevConf + 1.0));
-        vec3 merged = sanitizeRgb(mix(prev.rgb, newRad, alpha), 60000.0);
-        sharcResolved[idx] = vec4(merged, min(prevConf + 1.0, 64.0));
-    } else {
-        float nextConf = prev.a * 0.98 - 0.02;
-        if (nextConf <= 0.0) {
-            sharcKeys[idx] = uvec2(0u);
-            sharcResolved[idx] = vec4(0.0);
-        } else {
-            sharcResolved[idx] = vec4(prev.rgb, nextConf);
+#if defined(HYBRID_SHARC_INT64_ATOMICS) && HYBRID_SHARC_INT64_ATOMICS
+    if (sharcKeys[idx] == 0ul) {
+        sharcResolved[idx] = SharcResolvedEntry(vec3(0.0), 0u);
+        return;
+    }
+#else
+    uvec2 k = sharcKeys[idx];
+    if (k.x == 0u || k.y == 0u) {
+        sharcKeys[idx] = uvec2(0u);
+        sharcResolved[idx] = SharcResolvedEntry(vec3(0.0), 0u);
+        return;
+    }
+#endif
+
+    SharcResolvedEntry prev = sharcResolved[idx];
+    uint prevConf8 = sharcUnpackConf8(prev.meta);
+    uint prevFrameId = sharcUnpackFrameId(prev.meta);
+    bool prevValid = (prevConf8 > 0u) && !sharcIsExpired(prevFrameId, currFrameId);
+    float prevConf = prevValid ? float(prevConf8) : 0.0;
+
+    vec3 newRad = sanitizeRgb(vec3(acc.xyz) / (float(sampleCount) * SHARC_FIXED_SCALE), 60000.0);
+    // STAB-6: soft outlier step clamp against converged cache history so a lone bright
+    // 1-spp bounce hit cannot jump a 0.5m SHaRC cell sharply on a stationary camera.
+    if (prevConf >= 2.0) {
+        float prevLum = dot(prev.rad, vec3(0.2126, 0.7152, 0.0722));
+        float newLum = dot(newRad, vec3(0.2126, 0.7152, 0.0722));
+        float maxStepLum = max(prevLum * 3.0 + 0.15, 0.35);
+        if (newLum > maxStepLum) {
+            float excess = newLum - maxStepLum;
+            float clampedLum = maxStepLum + (maxStepLum * excess) / max(maxStepLum + excess, 1e-4);
+            newRad *= (clampedLum / max(newLum, 1e-6));
         }
     }
+
+    float alpha = (prevConf <= 0.001) ? 1.0 : max(0.05, 1.0 / (prevConf + 1.0));
+    vec3 merged = sanitizeRgb(mix(prevValid ? prev.rad : vec3(0.0), newRad, alpha), 60000.0);
+    uint newConf8 = min(prevValid ? (prevConf8 + 1u) : 1u, 64u);
+    sharcResolved[idx] = SharcResolvedEntry(merged, sharcPackMeta(currFrameId, newConf8));
 }

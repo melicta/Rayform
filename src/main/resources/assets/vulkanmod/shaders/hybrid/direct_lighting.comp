@@ -6,6 +6,9 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
+#if defined(HYBRID_RT_POSITION_FETCH) && HYBRID_RT_POSITION_FETCH
+#extension GL_EXT_ray_tracing_position_fetch : require
+#endif
 layout (binding = 17) uniform accelerationStructureEXT tlas;
 #define RT_META_BINDING 20
 layout (binding = 21) uniform sampler2D blockAtlas;
@@ -23,7 +26,17 @@ layout (binding = 21) uniform sampler2D blockAtlas;
 #define HYBRID_DYN_LIGHTS_BINDING 18
 #include "hybrid/entity_lighting.glsl"
 
-layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// P2-A Unified Static+Dynamic lightId ReSTIR DI Spatial Reuse + Visibility Pass:
+//   - Reads temporal unified reservoirs from resState[1]/resStats[1] (bound as resStateTmp/resStatsTmp),
+//     performs O(K) GRIS Pairwise MIS spatial reuse across 4 STBN-rotated neighbors, traces ONE unified
+//     visibility ray per pixel (static EmissiveLightPatch or dynamic DynamicLight), and writes final
+//     spatial reservoirs to resState[0]/resStats[0] (zero separate Tmp textures -> -18.9 MiB VRAM).
+//   - When RT_FLAG_SIGMA_SUN is set (RT Cone-Sun active), skips sun evaluation here because
+//     direct_sun_rt.comp (WinA->WinB overlap) + sigma_sun_denoise.comp (Stage 10) write sunIrradiance.
+//   - When RT_FLAG_SIGMA_SUN is clear (RT_MODE == OFF or rtConeSun=false), runs full 5x5 Tent PCF +
+//     Far CSM + contact shadow sun evaluation 100% intact.
+
+layout (local_size_x = 8, local_size_y = 4, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer DirectLightParams {
     HYBRID_DIRECT_LIGHT_PARAMS_FIELDS
@@ -47,10 +60,17 @@ layout (binding = 14) uniform sampler3D voxelAlbedoEmit;
 layout (binding = 15) uniform sampler2D coloredShadowMap;
 layout (binding = 16) uniform sampler2D shadowMapFar;
 layout (binding = 19) uniform sampler2D transmittanceLUT;
+layout (binding = 22) uniform sampler3D stbnTex;
 
-const ivec2 SPATIAL_OFFSETS[2] = ivec2[](
-    ivec2(-3,  2),
-    ivec2( 2, -3)
+layout (binding = 23, std430) readonly buffer EmissiveLightsBuf {
+    EmissiveLight lights[];
+};
+
+const ivec2 SPATIAL_OFFSETS[4] = ivec2[](
+    ivec2( 3,  1),
+    ivec2(-1,  3),
+    ivec2(-5, -2),
+    ivec2( 2, -6)
 );
 
 vec2 computeShadowRpdb(mat4 vp, vec3 N, int res, float maxSlope) {
@@ -144,9 +164,22 @@ float16_t accumShadowRow(
     return rowVis * wy;
 }
 
+bool isEntityInShadowCell(vec2 baseUV) {
+    uvec2 cell = min(uvec2(max(baseUV, vec2(0.0)) * 8.0), uvec2(7u));
+    uint bitIdx = (cell.y << 3u) | cell.x;
+    uint word = (bitIdx < 32u) ? params.entityShadowMask.x : params.entityShadowMask.y;
+    return ((word >> (bitIdx & 31u)) & 1u) != 0u;
+}
+
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-// Fused single-traversal stained-glass tint (up to 3 stacked panes) + opaque entity occlusion for near-cascade sun rays.
-// Returns false if occluded by an opaque entity (RT_MASK_ENTITY), true otherwise (with glass tint in outTint).
+vec3 computeRtSunOrigTlas(vec3 camRelPos, vec3 N, vec3 sunDir, float dist, bool backlitFoliage, uint matId, out float outTMin) {
+    vec3 toCam = -camRelPos / max(dist, 1e-4);
+    float camPull = clamp(0.015 + dist * 0.0004 + (dist * dist) * 1.6e-6, 0.015, 0.35);
+    float rtNormalBias = isEntityMat(matId) ? max(0.04, dist * 0.0025) : clamp(0.03 + dist * 0.00035, 0.03, 0.12);
+    outTMin = isEntityMat(matId) ? 0.05 : 0.002;
+    return camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
+}
+
 bool rtEvalGlassAndEntitySun(
     vec3 origTlas,
     vec3 sunDir,
@@ -165,22 +198,31 @@ bool rtEvalGlassAndEntitySun(
     ivec3 lastGlassVoxel = ivec3(-999999);
 
     for (int iter = 0; iter < 6; ++iter) {
-        rayQueryEXT rq;
-        rayQueryInitializeEXT(
-            rq, tlas,
-            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-            mask, origTlas, tCur, sunDir, tMax
-        );
-        while (rayQueryProceedEXT(rq)) {}
-        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        bool hasHit = false;
+        uint sbtOffset = 0u;
+        float glassT = 0.0;
+        uint customIndex = 0u;
+        {
+            rayQueryEXT rq;
+            rayQueryInitializeEXT(
+                rq, tlas,
+                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                mask, origTlas, tCur, sunDir, tMax
+            );
+            while (rayQueryProceedEXT(rq)) {}
+            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                hasHit = true;
+                sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+                glassT = rayQueryGetIntersectionTEXT(rq, true);
+                customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+            }
+        }
+        if (!hasHit) {
             return true;
         }
-        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
         if (sbtOffset == 0u) {
             return false;
         }
-        float glassT = rayQueryGetIntersectionTEXT(rq, true);
-        uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
         if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
             vec3 srgb = vec3(
                 float(customIndex & 0x3Fu),
@@ -251,7 +293,7 @@ bool rtEvalGlassAndEntitySun(
     return true;
 }
 
-float evalRtSunWithFade(vec3 camRelPos, vec3 N, vec3 rtSunOrigTlas, vec3 sunDir, float ndotl, float dist, bool backlitFoliage, float rtSunTMin, float rtMaxDist, float rtSunTMax, uint rtFlags, float skyLight, uint matId, float fallback, out vec3 outColorTint) {
+float evalRtSunWithFade(vec3 camRelPos, vec3 N, vec3 rtSunOrigTlas, vec3 sunDir, float ndotl, float dist, bool backlitFoliage, float rtSunTMin, float rtMaxDist, float rtSunTMax, uint rtFlags, float skyLight, uint matId, float fallback, bool allowCutoutAlpha, out vec3 outColorTint) {
     outColorTint = vec3(1.0);
     float rXZ = length(camRelPos.xz);
     float edgeFade = smoothstep(max(rtMaxDist - 40.0, 0.0), rtMaxDist, rXZ);
@@ -264,7 +306,7 @@ float evalRtSunWithFade(vec3 camRelPos, vec3 N, vec3 rtSunOrigTlas, vec3 sunDir,
     }
     float rtVis = rtEvalSunShadowTuring(
         voxelOccupancy, voxelAlbedoEmit, rtSunOrigTlas, sunDir, rtSunTMin, rtSunTMax, rtFlags,
-        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, outColorTint);
+        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, allowCutoutAlpha, outColorTint);
     if (edgeFade > 0.001) {
         outColorTint = mix(outColorTint, vec3(1.0), edgeFade);
     }
@@ -272,7 +314,7 @@ float evalRtSunWithFade(vec3 camRelPos, vec3 N, vec3 rtSunOrigTlas, vec3 sunDir,
 }
 #endif
 
-float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, uint matId, out vec3 outColorTint, out bool outTestedEntityRt) {
+float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, uint matId, vec2 stbnSunJitter, out vec3 outColorTint, out bool outTestedEntityRt) {
     outColorTint = vec3(1.0);
     outTestedEntityRt = false;
     float fallback = smoothstep(0.08, 0.65, skyLight);
@@ -282,17 +324,15 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     bool backlitFoliage = (matId == 2u || matId == 5u) && rawNdotL <= 0.0;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
-    float rtMaxDist = (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0;
-    float rtSunTMax = max(256.0, rtMaxDist * 1.5);
-    vec3 toCam = -camRelPos / max(dist, 1e-4);
-    float camPull = clamp(0.015 + dist * 0.0004 + (dist * dist) * 1.6e-6, 0.015, 0.35);
-    float rtNormalBias = isEntityMat(matId) ? max(0.04, dist * 0.0025) : clamp(0.03 + dist * 0.00035, 0.03, 0.12);
-    float rtSunTMin = isEntityMat(matId) ? 0.05 : 0.002;
-    vec3 rtSunOrigTlas = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
     if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
+        float rtMaxDist = (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0;
+        float rtSunTMax = max(256.0, rtMaxDist * 1.5);
+        float rtSunTMin;
+        vec3 rtSunOrigTlas = computeRtSunOrigTlas(camRelPos, N, sunDir, dist, backlitFoliage, matId, rtSunTMin);
         outTestedEntityRt = true;
         return evalRtSunWithFade(
-            camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax, rtFlags, skyLight, matId, fallback, outColorTint);
+            camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax,
+            rtFlags, skyLight, matId, fallback, dist < 24.0, outColorTint);
     }
 #endif
     float biasDist = (0.035 + 0.0003 * dist) * (1.25 - 0.55 * ndotl);
@@ -304,9 +344,14 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
         if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+            float rtMaxDist = (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0;
+            float rtSunTMax = max(256.0, rtMaxDist * 1.5);
+            float rtSunTMin;
+            vec3 rtSunOrigTlas = computeRtSunOrigTlas(camRelPos, N, sunDir, dist, backlitFoliage, matId, rtSunTMin);
             outTestedEntityRt = true;
             return evalRtSunWithFade(
-                camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax, rtFlags, skyLight, matId, fallback, outColorTint);
+                camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax,
+                rtFlags, skyLight, matId, fallback, false, outColorTint);
         }
 #endif
         return sampleShadowFar3x3(camRelPos, N, sunDir, ndotl, dist, backlitFoliage, skyLight, matId, fallback);
@@ -317,13 +362,10 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     float bias = max(0.00055 * (1.0 - ndotl), 0.00009);
     float refZ = ndc.z - bias;
 
-    // Smooth deterministic 5x5 Tent PCF via 9 tiled 2x2 textureGather calls with analytical RPDB.
-    // Strict C0 tent weights (tentRadius = 2.5 on the integer gather grid) prevent sub-texel discontinuity.
-    vec2 shadowPx = baseUV * float(res) - 0.5;
+    vec2 shadowPx = baseUV * float(res) - 0.5 + (stbnSunJitter - 0.5) * 0.35;
     ivec2 basePx = ivec2(round(shadowPx));
     vec2 f = shadowPx - vec2(basePx);
 
-    // Fast 1-tap early-out for deep cave pixels (skyLight==0) clearly underneath a solid roof.
     if (skyLight <= 0.01) {
         float cZ = texelFetch(shadowMap, clamp(basePx, ivec2(0), ivec2(res - 1)), 0).r;
         if (refZ > cZ + 0.003) {
@@ -351,7 +393,6 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     float16_t wy3 = max(float16_t(0.0), tentRadius - abs(float16_t(1.0) - fh.y));
     float16_t wy4 = max(float16_t(0.0), tentRadius - abs(float16_t(2.0) - fh.y));
 
-    // Row-interleaved 5x5 Tent PCF (3 bands of 3 gathers -> 12 live FP32 regs instead of 36).
     float invRes = 1.0 / float(res);
     float step2 = 2.0 * invRes;
     vec2 uv0 = (vec2(basePx + ivec2(-2, -2)) + 1.0) * invRes;
@@ -393,11 +434,20 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
     float borderTarget = vis;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        bool entityCellActive = isEntityInShadowCell(baseUV);
+        if (!entityCellActive) {
+            outTestedEntityRt = true;
+        }
         bool hasGlassTint = false;
         if (borderBlend > 0.001) {
+            float rtMaxDist = (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0;
+            float rtSunTMax = max(256.0, rtMaxDist * 1.5);
+            float rtSunTMin;
+            vec3 rtSunOrigTlas = computeRtSunOrigTlas(camRelPos, N, sunDir, dist, backlitFoliage, matId, rtSunTMin);
             vec3 borderTint;
             borderTarget = evalRtSunWithFade(
-                camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax, rtFlags, skyLight, matId, fallback, borderTint);
+                camRelPos, N, rtSunOrigTlas, sunDir, ndotl, dist, backlitFoliage, rtSunTMin, rtMaxDist, rtSunTMax,
+                rtFlags, skyLight, matId, fallback, false, borderTint);
             if (borderBlend >= 0.999) {
                 outTestedEntityRt = true;
             }
@@ -407,7 +457,10 @@ float sampleShadowTent5x5(vec3 camRelPos, vec3 N, vec3 sunDir, float skyLight, u
             }
         }
         if (!hasGlassTint && vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
-            bool wantEntityFused = !outTestedEntityRt && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u && dist < 72.0;
+            float rtSunTMin;
+            vec3 rtSunOrigTlas = computeRtSunOrigTlas(camRelPos, N, sunDir, dist, backlitFoliage, matId, rtSunTMin);
+            float rtEntMaxDist = min(72.0, (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0);
+            bool wantEntityFused = !outTestedEntityRt && entityCellActive && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u && dist < rtEntMaxDist;
             if (wantEntityFused) {
                 float fusedTMin = isEntityMat(matId) ? 0.05 : 0.01;
                 outTestedEntityRt = true;
@@ -462,8 +515,6 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
         vec3 rtDir = rayDelta / rayDist;
         vec3 originWin = originCamRel + params.voxelCamOffset.xyz;
         vec3 lightPosWin = lightPosCamRel + params.voxelCamOffset.xyz;
-        // F-04: For surface-positioned area patches, stop 3.5 cm short of the sample point
-        // so opaque casings/cages/brackets inside the emitter's own voxel accurately occlude.
         float tMax = isAreaPatch
                 ? rtClipTMaxToAreaSample(rayDist, true)
                 : rtClipTMaxToTargetVoxel(originWin, rtDir, lightPosWin, rayDist - 0.05);
@@ -473,9 +524,10 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
         vec3 originTlas = originCamRel + params.tlasCamOffset.xyz;
         return rtTraceVisibilityTuring(
             voxelOccupancy, voxelAlbedoEmit, originTlas, rtDir, tMin, tMax,
-            rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+            rtFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, false);
     }
-#endif
+    return vec3(1.0);
+#else
     float targetDist = totalDist - (isAreaPatch ? 0.04 : 0.10);
     ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));
     vec3 targetPosWin = lightPosCamRel
@@ -528,21 +580,17 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
             if (occ != 0u) {
                 uint vtype = occ >> 28u;
                 if (vtype == 2u) {
-                    // LEAVES attenuate light softly rather than hard-blocking.
                     transmittance *= 0.45;
                     if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                         return vec3(0.0);
                     }
                 } else if (vtype == 7u) {
-                    // COLORED_GLASS filters transmitted light by stained glass color.
                     vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, texCoord, 0).rgb);
                     transmittance *= mix(vec3(1.0), glassCol, 0.82);
                     if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                         return vec3(0.0);
                     }
                 } else if (vtype == 5u || vtype == 6u) {
-                    // F-12: Intervening PARTIAL_EMISSIVE (6) blocks occlude against their packed sub-voxel AABB
-                    // for other lights (targetVoxel already returned early above).
                     float subT;
                     if (intersectSubVoxelAabb(p, invDir, vCoord, occ, subT) && (t + subT < targetDist)) {
                         return vec3(0.0);
@@ -553,7 +601,6 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
                         return vec3(0.0);
                     }
                 } else if (vtype != 3u) {
-                    // SOLID or intervening EMISSIVE blocks visibility (TRANSPARENT=3 passes through).
                     return vec3(0.0);
                 }
             }
@@ -567,6 +614,7 @@ vec3 traceVoxelVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCam
     }
 
     return transmittance;
+#endif
 }
 
 vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 lightPosCamRel, bool skipEntitySelfShadow, bool allowColoredGlass) {
@@ -594,27 +642,22 @@ vec3 traceDynamicLightVisibility(vec3 startCamRel, vec3 N, uint matId, vec3 ligh
         }
         vec3 rtDir = rayDelta / max(rayDist, 1e-4);
         vec3 originTlas = originCamRel + params.tlasCamOffset.xyz;
-        // Fast 1-shot hardware opaque any-hit when no colored glass is nearby (or secondary shadow ray):
-        // terminates on first hit with 0 candidate iterations.
         if (!allowColoredGlass || (rtFlags & RT_FLAG_HAS_COLORED_GLASS) == 0u) {
             uint occMask = RT_MASK_SOLID | RT_MASK_LEAVES
                     | ((!skipEntitySelfShadow && (rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
             return rtIsOccludedOpaque(originTlas, rtDir, tMin, tMax, occMask) ? vec3(0.0) : vec3(1.0);
         }
-        // Single fused traversal: clear RT_FLAG_HAS_ENTITIES so held torches and self-lit mobs cast
-        // crisp terrain/leaves/glass shadows without self-shadowing against their own ModelPart OBBs.
         uint visFlags = skipEntitySelfShadow ? (rtFlags & ~RT_FLAG_HAS_ENTITIES) : rtFlags;
         return rtTraceVisibilityTuring(
             voxelOccupancy, voxelAlbedoEmit, originTlas, rtDir, tMin, tMax,
-            visFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
+            visFlags, params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, false);
     }
-#endif
+    return vec3(1.0);
+#else
     return traceVoxelVisibility(startCamRel, N, matId, lightPosCamRel - rayDir * 0.15, vec3(0.0), EMISSIVE_FLAG_OMNI_SMALL);
+#endif
 }
 
-// Watertight voxel shadow check invoked ONLY for deep-cave pixels (skyLight==0) that still
-// passed ShadowMap PCF, eliminating grazing-angle thin-corner/bias/unloaded-roof leaks while
-// preserving real diagonal sunbeams through open cavern skylights.
 bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
@@ -629,7 +672,8 @@ bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
             voxelOccupancy, originTlas, sunDir, 0.001, rtSunTMax, RT_MASK_SOLID | RT_MASK_ENTITY,
             params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
-#endif
+    return true;
+#else
     ivec3 startVoxel = ivec3(floor(startCamRel - N * 0.02 + params.voxelCamOffset.xyz));
     vec3 p = startCamRel + N * 0.05 + sunDir * 0.04 + params.voxelCamOffset.xyz;
     vec3 invDir = safeInvDir(sunDir);
@@ -681,9 +725,9 @@ bool isSunBlockedInVoxels(vec3 startCamRel, vec3 N, vec3 sunDir) {
         p += sunDir * dt;
     }
     return false;
+#endif
 }
 
-// Frostbite (Lagarde & de Rousiers 2014) renormalized Disney/Burley diffuse multiplier (Lambert = 1.0).
 float evalBurleyDiffuseFactor(float NdotV, float NdotL, float LdotH, float linearRoughness) {
     float energyBias = mix(0.0, 0.5, linearRoughness);
     float energyFactor = mix(1.0, 1.0 / 1.51, linearRoughness);
@@ -697,53 +741,94 @@ float evalBurleyDiffuseFactor(float NdotV, float NdotL, float LdotH, float linea
     return fl * fv * energyFactor;
 }
 
-shared vec3 sSgMin[16];
-shared vec3 sSgMax[16];
-shared uint sTileDynMask;
+vec4 evalUnifiedLightContribAndPdf(
+    vec3 surfPos,
+    vec3 N,
+    uint matId,
+    uint lightId,
+    vec2 patchUV,
+    vec3 gridOriginToCam,
+    int totalStaticLights,
+    uint dynCnt,
+    out vec3 outLightPosCamRel,
+    out vec3 outPatchNormal,
+    out uint outPatchFlags,
+    out vec3 outColorRgb
+) {
+    outLightPosCamRel = vec3(0.0);
+    outPatchNormal = vec3(0.0);
+    outPatchFlags = EMISSIVE_FLAG_OMNI_SMALL;
+    outColorRgb = vec3(0.0);
+    if (lightId == RESTIR_LIGHT_INVALID) {
+        return vec4(0.0);
+    }
+    if ((lightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
+        uint dIdx = lightId & 0x7FFFFFFFu;
+        if (dIdx >= dynCnt) {
+            return vec4(0.0);
+        }
+        DynamicLight dl = dynLights.lights[dIdx];
+        outLightPosCamRel = dl.posCamRelAndRadius.xyz;
+        outColorRgb = dl.colorAndPower.rgb;
+        uint rawDlFlags = uint(dl.fogAndFlags.w + 0.5);
+        bool skipEnt = (rawDlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
+        outPatchFlags = skipEnt ? 2u : 0u;
+
+        vec3 toL = outLightPosCamRel - surfPos;
+        float dist2 = dot(toL, toL);
+        float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
+        if (atten <= 0.0) {
+            return vec4(0.0);
+        }
+        vec3 L = toL * inversesqrt(max(dist2, 1e-6));
+        float ndotl = evalDynamicLightNdotL(N, L, matId);
+        if (ndotl <= 0.0) {
+            return vec4(0.0);
+        }
+        if (matId == GBUF_MAT_ENTITY) {
+            float dSurf = length(surfPos);
+            vec3 Vsurf = -surfPos / max(dSurf, 1e-4);
+            float nv = max(dot(N, Vsurf), 1e-4);
+            vec3 hRaw = Vsurf + L;
+            float hLen2 = dot(hRaw, hRaw);
+            float lh = (hLen2 > 1e-8) ? max(dot(L, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
+            ndotl *= evalBurleyDiffuseFactor(nv, clamp(max(dot(N, L), 0.05), 0.0, 1.0), lh, 0.78);
+        }
+        vec3 rad = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
+        float pdf = max(dot(rad, vec3(0.2126, 0.7152, 0.0722)), max(rad.r, max(rad.g, rad.b)) * 0.25);
+        return vec4(rad, pdf);
+    }
+    if (int(lightId) >= totalStaticLights) {
+        return vec4(0.0);
+    }
+    EmissiveLight l = lights[lightId];
+    outLightPosCamRel = sampleEmissivePatchPoint(l, patchUV) - gridOriginToCam;
+    outPatchNormal = l.normalAndArea.xyz;
+    outPatchFlags = getEmissiveLightFlags(l);
+    outColorRgb = l.colorAndPower.rgb;
+    return evalRestirLightContribAndPdf(
+            surfPos, N, matId, outLightPosCamRel,
+            outPatchNormal, l.normalAndArea.w, outPatchFlags,
+            outColorRgb, l.colorAndPower.w, l.posAndRadius.w
+    );
+}
+
+shared vec3 sTransRef;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = params.renderSize.xy;
     bool inBounds = (px.x < size.x && px.y < size.y);
 
-    vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    float depth = inBounds ? texelFetch(gDepth, px, 0).r : 1.0;
-    bool isValidPixel = inBounds && (depth < 0.999999);
-    vec3 camRelPos = isValidPixel ? reconstructCamRelPos(params.invCurrMVP, uv, depth) : vec3(0.0);
-
-    // Uniform workgroup tile AABB culling for dynamic entity lights (2 barriers, executed before any return).
-    uint dynCnt = min(dynLights.meta.x, 32u);
-    if (dynCnt > 0u) {
-        vec3 sgMin = subgroupMin(isValidPixel ? camRelPos : vec3(1e30));
-        vec3 sgMax = subgroupMax(isValidPixel ? camRelPos : vec3(-1e30));
-        if (subgroupElect()) {
-            sSgMin[gl_SubgroupID] = sgMin;
-            sSgMax[gl_SubgroupID] = sgMax;
-        }
-        if (gl_LocalInvocationIndex == 0u) {
-            sTileDynMask = 0u;
-        }
-        barrier();
-
-        if (gl_LocalInvocationIndex < dynCnt) {
-            vec3 tMin = sSgMin[0];
-            vec3 tMax = sSgMax[0];
-            for (uint s = 1u; s < gl_NumSubgroups; ++s) {
-                tMin = min(tMin, sSgMin[s]);
-                tMax = max(tMax, sSgMax[s]);
-            }
-            if (tMin.x <= tMax.x) {
-                vec4 lPosRad = dynLights.lights[gl_LocalInvocationIndex].posCamRelAndRadius;
-                float r = lPosRad.w;
-                if (r > 0.0) {
-                    vec3 closest = clamp(lPosRad.xyz, tMin, tMax);
-                    vec3 d = lPosRad.xyz - closest;
-                    if (dot(d, d) <= r * r) {
-                        atomicOr(sTileDynMask, 1u << gl_LocalInvocationIndex);
-                    }
-                }
-            }
-        }
+    uint rtFlagsAll = uint(params.tlasCamOffset.w + 0.5);
+    bool sigmaSunActive = (rtFlagsAll & RT_FLAG_SIGMA_SUN) != 0u;
+    bool needTransRef = !sigmaSunActive && (params.sunColorAndIntensity.w > 0.001 && params.sunDirAndElev.w > 0.002);
+    if (gl_LocalInvocationIndex == 0u) {
+        sTransRef = needTransRef
+                ? max(atmoSampleTransmittance(transmittanceLUT, ATMO_BOTTOM_RADIUS_KM + 0.20, clamp(params.sunDirAndElev.w, 0.005, 1.0)), vec3(1e-3))
+                : vec3(1.0);
+    }
+    if (needTransRef) {
         barrier();
     }
 
@@ -751,62 +836,129 @@ void main() {
         return;
     }
 
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    float depth = texelFetch(gDepth, px, 0).r;
     if (depth >= 0.999999) {
         imageStore(outBlockIrradiance, px, vec4(0.0));
-        imageStore(outSunIrradiance, px, vec4(0.0));
+        if (!sigmaSunActive) {
+            imageStore(outSunIrradiance, px, vec4(0.0));
+        }
         imageStore(outResStateCurr, px, uvec4(0u));
-        imageStore(outResStatsCurr, px, uvec4(0u));
+        imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
         imageStore(outPrevDistHistory, px, vec4(1e9, 0.0, 0.0, 0.0));
         return;
     }
 
     vec4 nm = texelFetch(gNormalMat, px, 0);
-    vec3 N = length(nm.rgb) > 0.001 ? normalize(nm.rgb) : vec3(0.0, 1.0, 0.0);
-    uint matId = unpackMatId(nm.a);
-    float skyLight = unpackSkyLight(nm.a);
+    uint matId = unpackGNormalMatId(nm);
+    if (matId == GBUF_MAT_SKY) {
+        imageStore(outBlockIrradiance, px, vec4(0.0));
+        if (!sigmaSunActive) {
+            imageStore(outSunIrradiance, px, vec4(0.0));
+        }
+        imageStore(outResStateCurr, px, uvec4(0u));
+        imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
+        imageStore(outPrevDistHistory, px, vec4(1e9, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
     float camDist = length(camRelPos);
 
-    // 1. Spatial ReSTIR DI reuse (2 neighbors from temporal output)
+    int totalStaticLights = int(params.cameraDeltaAndLightCnt.w + 0.5);
+    uint dynCnt = min(dynLights.meta.x, 32u);
+
+    // G7 Daylight / zero-block-light fast-path: skip normal/skyLight unpack, STBN fetches,
+    // ReSTIR DI spatial reuse, and block visibility rays completely.
+    if (totalStaticLights <= 0 && dynCnt == 0u) {
+        imageStore(outResStateCurr, px, uvec4(0u));
+        imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
+        imageStore(outBlockIrradiance, px, vec4(0.0));
+        imageStore(outPrevDistHistory, px, vec4(camDist, 0.0, 0.0, 0.0));
+        if (sigmaSunActive) {
+            return;
+        }
+    }
+
+    vec3 N = unpackGNormalMatNormal(nm);
+    float skyLight = unpackGNormalMatSky(nm);
+
+    // 1. Unified Static+Dynamic lightId Spatial ReSTIR DI reuse (O(K) GRIS Pairwise MIS, 4 STBN-rotated neighbors)
     vec3 blockIrradiance = vec3(0.0);
     float blockVis = 0.0;
-    if (params.cameraDeltaAndLightCnt.w > 0.5) {
-        uvec4 cState = texelFetch(resStateTmp, px, 0);
-        uvec2 cStats = texelFetch(resStatsTmp, px, 0).xy;
-        vec4 cColorM = unpackUnorm4x8(cStats.x);
+    bool hasAnyLights = (totalStaticLights > 0 || dynCnt > 0u);
+    if (hasAnyLights) {
+        vec3 gridOriginToCam = params.lightGridCamOffset.xyz;
+        vec3 posGridLocal = camRelPos + gridOriginToCam;
+        bool inLightDomain = (dynCnt > 0u)
+                || (all(greaterThanEqual(posGridLocal, vec3(-72.0, -104.0, -72.0)))
+                    && all(lessThan(posGridLocal, vec3(200.0, 168.0, 200.0))));
 
-        vec3 selPosCamRel;
-        float selPower;
-        bool cValid = unpackResState(cState, ivec3(0), params.lightGridCamOffset.xyz, selPosCamRel, selPower);
-        float M = cColorM.w * 255.0;
-        vec3 selColor = cColorM.rgb;
+        if (inLightDomain) {
+            vec4 stbn = sampleStbn4(stbnTex, px, uint(params.voxelOriginMod.w));
+            uvec4 cStateRaw = texelFetch(resStateTmp, px, 0);
+        uvec2 cStatsRaw = texelFetch(resStatsTmp, px, 0).xy;
+        uint cLightId;
         float cW;
-        vec3 selNormal;
-        float selArea;
-        uint selFlags;
-        unpackRestirStatsY(cStats.y, cW, selNormal, selArea, selFlags);
+        vec2 cPatchUV;
+        float cM;
+        uint cFlags;
+        vec3 cColor;
+        bool cValid = unpackUnifiedReservoir(cStateRaw, cStatsRaw, cLightId, cW, cPatchUV, cM, cFlags, cColor);
 
-        float sunElev = params.sunDirAndElev.w;
-        float maxLightRange = mix(48.0, 18.0, smoothstep(0.45, 0.75, skyLight) * smoothstep(0.05, 0.25, sunElev));
-
-        vec4 selEval = (cValid && selPower > 0.0)
-                ? evalRestirLightContribAndPdf(
-                        camRelPos, N, matId, selPosCamRel,
-                        selNormal, selArea, selFlags,
-                        selColor, selPower, min(evalEmissiveLightRadius(selPower), maxLightRange))
+        vec3 cPosCamRel, cNormal, cResolvedColor;
+        uint cPatchFlags;
+        vec4 cEval = cValid
+                ? evalUnifiedLightContribAndPdf(
+                        camRelPos, N, matId, cLightId, cPatchUV, gridOriginToCam,
+                        totalStaticLights, dynCnt,
+                        cPosCamRel, cNormal, cPatchFlags, cResolvedColor)
                 : vec4(0.0);
-        vec3 selRad = selEval.rgb;
-        float selPdf = selEval.w;
-        float wSum = selPdf * cW * M;
+        if (cEval.w <= 1e-6) {
+            cValid = false;
+        }
 
-        uint rng = hashUint(uint(px.x) * 3571u ^ uint(px.y) * 8191u ^ uint(params.voxelOriginMod.w) * 14293u ^ 0x517cc1b7u);
-        float rotAng = nextRand(rng) * 6.2831853;
+        uint selLightId = cValid ? cLightId : RESTIR_LIGHT_INVALID;
+        vec2 selPatchUV = cPatchUV;
+        vec3 selColor = cValid ? cResolvedColor : cColor;
+        uint selFlags = cValid ? cFlags : 0u;
+        vec3 selPosCamRel = cPosCamRel;
+        vec3 selNormal = cNormal;
+        uint selPatchFlags = cPatchFlags;
+        vec3 selRad = cEval.rgb;
+        float selPdf = cEval.w;
+        float cPdf = cEval.w;
+
+        uint rng = hashUint(uint(px.x) * 3571u ^ uint(px.y) * 8191u ^ uint(params.voxelOriginMod.w) * 14293u
+                ^ uint(round(stbn.a * 65535.0)) ^ 0x517cc1b7u);
+        float rotAng = stbn.r * 6.2831853;
         float rs = sin(rotAng);
         float rc = cos(rotAng);
 
-        for (int i = 0; i < 2; ++i) {
+        float validNbCount = 0.0;
+        float mSum = cM;
+        float wCanonMisSum = 0.0;
+        float wNbTotal = 0.0;
+        bool pickedNb = false;
+        uint nbBestLightId = RESTIR_LIGHT_INVALID;
+        vec2 nbBestPatchUV = vec2(0.5);
+        vec3 nbBestColor = vec3(0.0);
+        uint nbBestFlags = 0u;
+        vec3 nbBestPos = vec3(0.0);
+        vec3 nbBestNormal = vec3(0.0);
+        uint nbBestPatchFlags = EMISSIVE_FLAG_OMNI_SMALL;
+        vec3 nbBestRad = vec3(0.0);
+        float nbBestPdf = 0.0;
+
+        int maxNeighbors = (cM >= 16.0) ? 2 : 3;
+        for (int i = 0; i < maxNeighbors; ++i) {
             vec2 off = vec2(SPATIAL_OFFSETS[i]);
             ivec2 nbPx = px + ivec2(round(vec2(off.x * rc - off.y * rs, off.x * rs + off.y * rc)));
             if (nbPx.x < 0 || nbPx.y < 0 || nbPx.x >= size.x || nbPx.y >= size.y) {
+                continue;
+            }
+            uvec4 nStateRaw = texelFetch(resStateTmp, nbPx, 0);
+            if ((nStateRaw.y & 0xFFu) == 0u) {
                 continue;
             }
             float nbDepth = texelFetch(gDepth, nbPx, 0).r;
@@ -814,8 +966,11 @@ void main() {
                 continue;
             }
             vec4 nbNm = texelFetch(gNormalMat, nbPx, 0);
-            vec3 nbN = length(nbNm.rgb) > 0.001 ? normalize(nbNm.rgb) : vec3(0.0);
-            uint nbMatId = unpackMatId(nbNm.a);
+            uint nbMatId = unpackGNormalMatId(nbNm);
+            if (nbMatId == GBUF_MAT_SKY) {
+                continue;
+            }
+            vec3 nbN = unpackGNormalMatNormal(nbNm);
             if (dot(N, nbN) < 0.85 || !sameMatClass(matId, nbMatId)) {
                 continue;
             }
@@ -825,56 +980,96 @@ void main() {
                 continue;
             }
 
-            uvec2 nStats = texelFetch(resStatsTmp, nbPx, 0).xy;
-            vec4 nColorM = unpackUnorm4x8(nStats.x);
-            float nbM = min(nColorM.w * 255.0, 8.0);
-            if (nbM <= 0.0) {
-                continue;
-            }
-            // Always account for valid-geometry neighbor M (even when occluded / nState.w == 0u / nbW <= 0)
-            // to eliminate occluded-reservoir survivorship bias on faint unoccluded emitters.
-            M += nbM;
-
-            uvec4 nState = texelFetch(resStateTmp, nbPx, 0);
-            if (nState.w == 0u) {
-                continue;
-            }
-            vec3 nbPosCamRel;
-            float nbPower;
+            uvec2 nStatsRaw = texelFetch(resStatsTmp, nbPx, 0).xy;
+            uint nbLightId;
             float nbW;
-            vec3 nbNormal;
-            float nbArea;
+            vec2 nbPatchUV;
+            float nbMRaw;
             uint nbFlags;
-            unpackRestirStatsY(nStats.y, nbW, nbNormal, nbArea, nbFlags);
+            vec3 nbColor;
+            bool nbValid = unpackUnifiedReservoir(nStateRaw, nStatsRaw, nbLightId, nbW, nbPatchUV, nbMRaw, nbFlags, nbColor);
+            float nbM = min(nbMRaw, 12.0);
+            validNbCount += 1.0;
+            mSum += nbM;
 
-            if (nbW > 0.0 && unpackResState(nState, ivec3(0), params.lightGridCamOffset.xyz, nbPosCamRel, nbPower) && nbPower > 0.0) {
-                float nbRad = min(evalEmissiveLightRadius(nbPower), maxLightRange);
-                vec4 nbEval = evalRestirLightContribAndPdf(
-                        camRelPos, N, matId, nbPosCamRel,
-                        nbNormal, nbArea, nbFlags,
-                        nColorM.rgb, nbPower, nbRad);
-                float pHatNb = nbEval.w;
-                float wNb = pHatNb * nbW * nbM;
-                wSum += wNb;
-                if (wNb > 0.0 && nextRand(rng) * wSum < wNb) {
-                    selPosCamRel = nbPosCamRel;
-                    selPower = nbPower;
-                    selColor = nColorM.rgb;
-                    selNormal = nbNormal;
-                    selArea = nbArea;
-                    selFlags = nbFlags;
-                    selRad = nbEval.rgb;
-                    selPdf = pHatNb;
+            // GRIS Pairwise MIS: canonical sample evaluated at neighbor i
+            if (cValid && cPdf > 1e-6 && cM > 0.0) {
+                vec3 dummyP, dummyN, dummyC;
+                uint dummyF;
+                float pHatCanonAtNb = evalUnifiedLightContribAndPdf(
+                        nbPos, nbN, nbMatId, cLightId, cPatchUV, gridOriginToCam,
+                        totalStaticLights, dynCnt, dummyP, dummyN, dummyF, dummyC).w;
+                float denomC = cM * cPdf + nbM * pHatCanonAtNb;
+                wCanonMisSum += (denomC > 1e-7) ? ((cM * cPdf) / denomC) : 1.0;
+            } else {
+                wCanonMisSum += 1.0;
+            }
+
+            if (nbValid && nbW > 0.0) {
+                vec3 nPosCamRel, nNormal, nResolvedColor;
+                uint nPatchFlags;
+                vec4 nbEvalAtC = evalUnifiedLightContribAndPdf(
+                        camRelPos, N, matId, nbLightId, nbPatchUV, gridOriginToCam,
+                        totalStaticLights, dynCnt, nPosCamRel, nNormal, nPatchFlags, nResolvedColor);
+                float pHatNbAtC = nbEvalAtC.w;
+                if (pHatNbAtC > 1e-6) {
+                    vec3 dummyP, dummyN, dummyC;
+                    uint dummyF;
+                    float pHatNbAtNb = evalUnifiedLightContribAndPdf(
+                            nbPos, nbN, nbMatId, nbLightId, nbPatchUV, gridOriginToCam,
+                            totalStaticLights, dynCnt, dummyP, dummyN, dummyF, dummyC).w;
+                    float denomNb = nbM * pHatNbAtNb + cM * pHatNbAtC;
+                    float mNb = (denomNb > 1e-7) ? ((nbM * pHatNbAtNb) / denomNb) : 1.0;
+                    float wNb = mNb * pHatNbAtC * nbW;
+                    wNbTotal += wNb;
+                    if (wNb > 0.0 && nextRand(rng) * wNbTotal < wNb) {
+                        pickedNb = true;
+                        nbBestLightId = nbLightId;
+                        nbBestPatchUV = nbPatchUV;
+                        nbBestColor = nResolvedColor;
+                        nbBestFlags = nbFlags;
+                        nbBestPos = nPosCamRel;
+                        nbBestNormal = nNormal;
+                        nbBestPatchFlags = nPatchFlags;
+                        nbBestRad = nbEvalAtC.rgb;
+                        nbBestPdf = pHatNbAtC;
+                    }
                 }
             }
         }
 
-        float finalW = (selPdf > 1e-6 && M > 0.0) ? min(wSum / (M * selPdf), 16.0) : 0.0;
+        float invK = (cM > 0.0) ? (1.0 / (validNbCount + 1.0)) : (1.0 / max(validNbCount, 1.0));
+        float wCanon = (cValid && cW > 0.0 && cPdf > 1e-6 && cM > 0.0)
+                ? (invK * (1.0 + wCanonMisSum) * cPdf * cW)
+                : 0.0;
+        float wNbScaled = invK * wNbTotal;
+        float wSum = wCanon + wNbScaled;
+        if (pickedNb && wNbScaled > 0.0 && (wCanon <= 0.0 || stbn.g * wSum < wNbScaled)) {
+            selLightId = nbBestLightId;
+            selPatchUV = nbBestPatchUV;
+            selColor = nbBestColor;
+            selFlags = nbBestFlags;
+            selPosCamRel = nbBestPos;
+            selNormal = nbBestNormal;
+            selPatchFlags = nbBestPatchFlags;
+            selRad = nbBestRad;
+            selPdf = nbBestPdf;
+        }
+        float M = mSum;
+        float finalW = (selLightId != RESTIR_LIGHT_INVALID && selPdf > 1e-6 && wSum > 0.0)
+                ? clamp(sanitizeFloat(wSum / selPdf), 0.0, 1024.0)
+                : 0.0;
 
-        // 2. Final 1-ray Voxel DDA / exact area-patch RT visibility to the selected emissive patch
+        // 2. Single unified visibility ray per pixel (static patch OR dynamic entity light)
         bool selOccluded = false;
-        if (finalW > 0.0 && selPower > 0.0 && selPdf > 1e-6) {
-            vec3 visRgb = traceVoxelVisibility(camRelPos, N, matId, selPosCamRel, selNormal, selFlags);
+        if (finalW > 0.0 && selLightId != RESTIR_LIGHT_INVALID && selPdf > 1e-6) {
+            vec3 visRgb;
+            if ((selLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
+                bool skipEnt = (selPatchFlags & 2u) != 0u;
+                visRgb = traceDynamicLightVisibility(camRelPos, N, matId, selPosCamRel, skipEnt, true);
+            } else {
+                visRgb = traceVoxelVisibility(camRelPos, N, matId, selPosCamRel, selNormal, selPatchFlags);
+            }
             blockIrradiance = selRad * (finalW * visRgb);
             blockVis = max(visRgb.r, max(visRgb.g, visRgb.b));
             if (blockVis <= 0.0) {
@@ -883,211 +1078,149 @@ void main() {
             }
         }
 
-        uint finalPackedColorM = packUnorm4x8(vec4(clamp(selColor, 0.0, 1.0), min(M, 24.0) * (1.0 / 255.0)));
-        imageStore(outResStateCurr, px, selOccluded ? uvec4(0u) : packResState(selPosCamRel, selPower, params.lightGridCamOffset.xyz));
-        imageStore(outResStatsCurr, px, uvec4(finalPackedColorM, packRestirStatsY(finalW, selNormal, selArea, selFlags), 0u, 0u));
-    } else {
-        imageStore(outResStateCurr, px, uvec4(0u));
-        imageStore(outResStatsCurr, px, uvec4(0u));
-    }
-
-    // 2b. Dynamic entity lights (held torches/lanterns, burning mobs, Blazes, fireballs, dropped items)
-    // Route ALL dynamic lights with candLum > 0.0005 through the 1-ray/px RIS pool (never add unshadowed!).
-    vec3 V = -camRelPos / max(camDist, 1e-4);
-    float NdotV = max(dot(N, V), 1e-4);
-    if (dynCnt > 0u) {
-        uint maxShadowDyn = min(dynLights.meta.y, 2u);
-        if (maxShadowDyn > 0u) {
-            uint mask = sTileDynMask;
-            uint dynShadowCandCount = 0u;
-            vec3 selDynCand = vec3(0.0);
-            vec3 selDynPos = vec3(0.0);
-            bool selDynSkipEnt = false;
-            float selDynW = 0.0;
-            float dynWSum = 0.0;
-            uint dynRng = 0u;
-            while (mask != 0u) {
-                uint i = uint(findLSB(mask));
-                mask &= mask - 1u;
-                DynamicLight dl = dynLights.lights[i];
-                vec3 toL = dl.posCamRelAndRadius.xyz - camRelPos;
-                float dist2 = dot(toL, toL);
-                float atten = evalDynamicLightAtten(dist2, dl.posCamRelAndRadius.w);
-                if (atten <= 0.0) {
-                    continue;
-                }
-                vec3 L = toL * inversesqrt(max(dist2, 1e-6));
-                float ndotl = evalDynamicLightNdotL(N, L, matId);
-                if (ndotl <= 0.0) {
-                    continue;
-                }
-                if (matId == 8u) {
-                    vec3 hRaw = V + L;
-                    float hLen2 = dot(hRaw, hRaw);
-                    float LdotH = (hLen2 > 1e-8) ? max(dot(L, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
-                    ndotl *= evalBurleyDiffuseFactor(NdotV, clamp(max(dot(N, L), 0.05), 0.0, 1.0), LdotH, 0.78);
-                }
-                vec3 cand = dl.colorAndPower.rgb * (dl.colorAndPower.w * atten * ndotl);
-                float candLum = max(dot(cand, vec3(0.2126, 0.7152, 0.0722)), max(cand.r, max(cand.g, cand.b)) * 0.25);
-                if (candLum <= 0.0005) {
-                    continue;
-                }
-                uint dlFlags = uint(dl.fogAndFlags.w + 0.5);
-                bool skipEntitySelfShadow = (dlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
-                dynWSum += candLum;
-                if (dynShadowCandCount == 0u) {
-                    selDynCand = cand;
-                    selDynPos = dl.posCamRelAndRadius.xyz;
-                    selDynSkipEnt = skipEntitySelfShadow;
-                    selDynW = candLum;
-                    dynRng = hashUint(uint(px.x) * 4099u ^ uint(px.y) * 9103u ^ uint(params.voxelOriginMod.w) * 16381u ^ 0x27d4eb2du);
-                } else if (nextRand(dynRng) * dynWSum < candLum) {
-                    selDynCand = cand;
-                    selDynPos = dl.posCamRelAndRadius.xyz;
-                    selDynSkipEnt = skipEntitySelfShadow;
-                    selDynW = candLum;
-                }
-                dynShadowCandCount++;
-            }
-            if (dynShadowCandCount > 0u) {
-                vec3 dynVis = traceDynamicLightVisibility(camRelPos, N, matId, selDynPos, selDynSkipEnt, dynShadowCandCount == 1u);
-                float risScale = (dynShadowCandCount == 1u) ? 1.0 : min(dynWSum / max(selDynW, 1e-6), 16.0);
-                blockIrradiance += selDynCand * (risScale * dynVis);
-            }
+        if (selOccluded || selLightId == RESTIR_LIGHT_INVALID || finalW <= 0.0) {
+            imageStore(outResStateCurr, px, packUnifiedResState(vec2(0.5), min(M, 28.0), 0u, vec3(0.0)));
+            imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
+        } else {
+            imageStore(outResStateCurr, px, packUnifiedResState(selPatchUV, min(M, 28.0), selFlags, selColor));
+            imageStore(outResStatsCurr, px, packUnifiedResStats(selLightId, finalW));
+        }
+        } else {
+            imageStore(outResStateCurr, px, uvec4(0u));
+            imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
         }
     }
 
-    // 3. Directional Sun/Moon ShadowMap deterministic 5x5 Tent PCF + LEAVES/FOLIAGE & Entity PBR BRDF
-    // Evaluate sunTerm BEFORE sampling ShadowMap so backfaces, deep caves, and night skip PCF completely.
-    vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    float rawSunNdotL = dot(N, sunDir);
-    float sunNdotL = max(rawSunNdotL, 0.0);
-    float sunTerm = sunNdotL;
+    // 3. Directional Sun/Moon ShadowMap path (RT-OFF or rtConeSun=false).
+    // When sigmaSunActive is true, direct_sun_rt.comp (WinA->WinB overlap) + sigma_sun_denoise.comp (Stage 10)
+    // own sunIrradiance exclusively, avoiding any duplicate trace or storage-image alias.
+    if (!sigmaSunActive) {
+        vec4 stbnStatic = sampleStbn4(stbnTex, px, 0u);
+        vec3 V = -camRelPos / max(camDist, 1e-4);
+        float NdotV = max(dot(N, V), 1e-4);
+        vec3 sunDir = normalize(params.sunDirAndElev.xyz);
+        float rawSunNdotL = dot(N, sunDir);
+        float sunNdotL = max(rawSunNdotL, 0.0);
+        float sunTerm = sunNdotL;
 
-    if (matId == 2u || matId == 5u) {
-        float backDot = max(dot(V, -sunDir), 0.0);
-        float backDot2 = backDot * backDot;
-        float backlit = (backDot2 * backDot2) * 0.28;
-        sunTerm = max(sunNdotL, backlit * (1.0 - sunNdotL));
-    } else if (matId == 8u) {
-        // Organic entity PBR: Frostbite renormalized Burley diffuse + energy-conserving wrap (0.25)
-        // + view-dependent backlit subsurface scatter for soft lifelike faces, ears, fur, and wings.
-        vec3 hRaw = V + sunDir;
-        float hLen2 = dot(hRaw, hRaw);
-        float sunLdotH = (hLen2 > 1e-8) ? max(dot(sunDir, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
-        float burley = evalBurleyDiffuseFactor(NdotV, max(sunNdotL, 0.05), sunLdotH, 0.78);
-        float wrapDiffuse = clamp((rawSunNdotL + 0.25) / 1.5625, 0.0, 1.0);
-        vec3 hBackRaw = sunDir + N * 0.45;
-        float hBackLen2 = dot(hBackRaw, hBackRaw);
-        vec3 H_back = (hBackLen2 > 1e-8) ? (hBackRaw * inversesqrt(hBackLen2)) : sunDir;
-        float backDot = clamp(dot(V, -H_back), 0.0, 1.0);
-        float backDot2 = backDot * backDot;
-        float backScatter = (backDot2 * backDot2) * 0.16;
-        sunTerm = wrapDiffuse * burley + backScatter;
-    }
+        if (matId == 2u || matId == 5u) {
+            float backDot = max(dot(V, -sunDir), 0.0);
+            float backDot2 = backDot * backDot;
+            float backlit = (backDot2 * backDot2) * 0.28;
+            sunTerm = max(sunNdotL, backlit * (1.0 - sunNdotL));
+        } else if (matId == 8u) {
+            vec3 hRaw = V + sunDir;
+            float hLen2 = dot(hRaw, hRaw);
+            float sunLdotH = (hLen2 > 1e-8) ? max(dot(sunDir, hRaw * inversesqrt(hLen2)), 0.0) : 0.0;
+            float burley = evalBurleyDiffuseFactor(NdotV, max(sunNdotL, 0.05), sunLdotH, 0.78);
+            float wrapDiffuse = clamp((rawSunNdotL + 0.25) / 1.5625, 0.0, 1.0);
+            vec3 hBackRaw = sunDir + N * 0.45;
+            float hBackLen2 = dot(hBackRaw, hBackRaw);
+            vec3 H_back = (hBackLen2 > 1e-8) ? (hBackRaw * inversesqrt(hBackLen2)) : sunDir;
+            float backDot = clamp(dot(V, -H_back), 0.0, 1.0);
+            float backDot2 = backDot * backDot;
+            float backScatter = (backDot2 * backDot2) * 0.16;
+            sunTerm = wrapDiffuse * burley + backScatter;
+        }
 
-    float sunVis = 0.0;
-    vec3 sunIrradiance = vec3(0.0);
-    float sunInt = params.sunColorAndIntensity.w;
-    if (sunTerm > 0.0 && sunInt > 0.001) {
-        vec3 sunColorTint;
-        bool testedEntityRt = false;
-        sunVis = sampleShadowTent5x5(camRelPos, N, sunDir, skyLight, matId, sunColorTint, testedEntityRt);
+        float sunVis = 0.0;
+        vec3 sunIrradiance = vec3(0.0);
+        float sunInt = params.sunColorAndIntensity.w;
+        if (sunTerm > 0.0 && sunInt > 0.001) {
+            vec3 sunColorTint;
+            bool testedEntityRt = false;
+            sunVis = sampleShadowTent5x5(camRelPos, N, sunDir, skyLight, matId, stbnStatic.rg, sunColorTint, testedEntityRt);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-        uint rtFlagsSun = uint(params.tlasCamOffset.w + 0.5);
-        if (!testedEntityRt && camDist < 48.0 && sunInt > 0.12 && sunVis > 0.01 && (rtFlagsSun & RT_FLAG_ACTIVE) != 0u
-                && (rtFlagsSun & RT_FLAG_FULL_SUN) == 0u && (rtFlagsSun & RT_FLAG_HAS_ENTITIES) != 0u) {
-            bool backlitLeaf = (matId == 2u || matId == 5u) && dot(N, sunDir) <= 0.0;
-            vec3 entRayOrigin = camRelPos + params.tlasCamOffset.xyz
-                    + (backlitLeaf ? sunDir : N) * max(0.035, camDist * 0.002)
-                    + sunDir * 0.025;
-            float entTMin = isEntityMat(matId) ? 0.05 : 0.02;
-            if (rtIsEntityOccluded(entRayOrigin, sunDir, entTMin, 96.0)) {
+            uint rtFlagsSun = uint(params.tlasCamOffset.w + 0.5);
+            float rtEntMaxDistSun = min(72.0, (params.prevLightGridOriginDelta.w > 0) ? max(float(params.prevLightGridOriginDelta.w), 64.0) : 256.0);
+            if (!testedEntityRt && camDist < rtEntMaxDistSun && sunInt > 0.12 && sunVis > 0.01 && (rtFlagsSun & RT_FLAG_ACTIVE) != 0u
+                    && (rtFlagsSun & RT_FLAG_FULL_SUN) == 0u && (rtFlagsSun & RT_FLAG_HAS_ENTITIES) != 0u) {
+                bool backlitLeaf = (matId == 2u || matId == 5u) && dot(N, sunDir) <= 0.0;
+                vec3 entRayOrigin = camRelPos + params.tlasCamOffset.xyz
+                        + (backlitLeaf ? sunDir : N) * max(0.035, camDist * 0.002)
+                        + sunDir * 0.025;
+                float entTMin = isEntityMat(matId) ? 0.05 : 0.02;
+                if (rtIsEntityOccluded(entRayOrigin, sunDir, entTMin, 96.0)) {
+                    sunVis = 0.0;
+                }
+            }
+#endif
+            if (skyLight <= 0.01 && sunVis > 0.001 && isSunBlockedInVoxels(camRelPos, N, sunDir)) {
                 sunVis = 0.0;
             }
-        }
-#endif
-        if (skyLight <= 0.01 && sunVis > 0.001 && isSunBlockedInVoxels(camRelPos, N, sunDir)) {
-            sunVis = 0.0;
-        }
-        vec3 altSpectralFilter = vec3(1.0);
-        if (sunVis > 0.001) {
-            float worldY = float(params.lightGridOriginCell.y * 2) + params.lightGridCamOffset.y + camRelPos.y;
-            if (params.cloudShadowBounds.w > 0.5) {
-                float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldY);
-                if (bsmAltGate > 0.001) {
-                    sunVis *= mix(1.0, sampleBeerShadowMap(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds), bsmAltGate);
-                }
-            }
-            if (sunVis > 0.001 && params.sunDirAndElev.w > 0.002) {
-                float muSunRaw = clamp(params.sunDirAndElev.w, 0.005, 1.0);
-                float rRefKm = ATMO_BOTTOM_RADIUS_KM + 0.20;
-                float rSurfKm = ATMO_BOTTOM_RADIUS_KM + clamp((worldY - 62.0) * 0.001 + 0.20, 0.02, 2.0);
-                vec3 tRef = atmoSampleTransmittance(transmittanceLUT, rRefKm, muSunRaw);
-                vec3 tSurf = atmoSampleTransmittance(transmittanceLUT, rSurfKm, muSunRaw);
-                altSpectralFilter = clamp(tSurf / max(tRef, vec3(1e-3)), vec3(0.5), vec3(2.0));
-            }
-        }
-        // 5-tap screen-space contact shadows for crisp foot/corner grounding (zero silhouette halos or flat-floor acne).
-        // Skip on entities (matId 8u/9u): sunIrradiance bypasses SVGF, so temporally jittered 1-spp contact
-        // shadows flicker on moving limbs/feet, while terrain pixels (matId == 1u) still receive crisp foot shadows.
-        if (sunVis > 0.01 && sunInt > 0.12 && camDist < 24.0 && matId != 2u && matId != 5u && !isEntityMat(matId) && sunNdotL > 0.05) {
-            // Deterministic spatial dither (no frame-varying offset) because sunIrradiance bypasses SVGF.
-            float contactJitter = ignHash(vec2(px));
-            float minDiff = max(0.015, camDist * 0.0015);
-            vec3 cStart = camRelPos + N * minDiff;
-            float distFade = 1.0 - smoothstep(16.0, 24.0, camDist);
-            vec4 clipStart = params.currJitteredVP * vec4(cStart, 1.0);
-            vec4 clipDir = params.currJitteredVP * vec4(sunDir, 0.0);
-            float invZ23 = params.invCurrMVP[2][3];
-            float invZ33 = params.invCurrMVP[3][3];
-            float maxOcc = 0.0;
-            for (int s = 0; s < 5; ++s) {
-                float frac = (float(s) + 0.35 + 0.65 * contactJitter) * 0.2;
-                float t = mix(0.03, 0.30, frac);
-                vec4 clip = clipStart + clipDir * t;
-                if (clip.w <= 0.001) {
-                    break;
-                }
-                vec3 ndc = clip.xyz / clip.w;
-                vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                if (any(lessThan(sUV, vec2(0.0))) || any(greaterThanEqual(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
-                    break;
-                }
-                ivec2 sPx = clamp(ivec2(sUV * vec2(size)), ivec2(0), size - 1);
-                if (sPx == px) {
-                    continue;
-                }
-                float sDepth = texelFetch(gDepth, sPx, 0).r;
-                if (sDepth >= 0.999999 || ndc.z <= sDepth) {
-                    continue;
-                }
-                // Fast linear-Z rejection of distant foreground occluders before full mat4 reconstruction.
-                float hitInvW = invZ23 * sDepth + invZ33;
-                if (hitInvW > 1e-6 && (clip.w - (1.0 / hitInvW)) > 0.24) {
-                    continue;
-                }
-                vec3 sp = cStart + sunDir * t;
-                vec3 hitPos = reconstructCamRelPos(params.invCurrMVP, (vec2(sPx) + 0.5) / vec2(size), sDepth);
-                float diff = length(sp) - length(hitPos);
-                float heightAbovePlane = dot(hitPos - camRelPos, N);
-                if (diff > minDiff && diff < 0.18 && heightAbovePlane > 0.012) {
-                    vec2 edgeDist = min(sUV, vec2(1.0) - sUV);
-                    float edgeFade = smoothstep(0.0, 0.06, min(edgeDist.x, edgeDist.y));
-                    float thickFade = 1.0 - smoothstep(0.11, 0.18, diff);
-                    maxOcc = max(maxOcc, edgeFade * thickFade);
-                    if (maxOcc >= 0.999) {
-                        break;
+            vec3 altSpectralFilter = vec3(1.0);
+            if (sunVis > 0.001) {
+                float worldY = float(params.lightGridOriginCell.y * 2) + params.lightGridCamOffset.y + camRelPos.y;
+                if (params.cloudShadowBounds.w > 0.5) {
+                    float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldY);
+                    if (bsmAltGate > 0.001) {
+                        sunVis *= mix(1.0, sampleBeerShadowMap(beerShadowMap, params.cloudShadowVP, camRelPos, params.cloudShadowBounds), bsmAltGate);
                     }
                 }
+                if (sunVis > 0.001 && needTransRef) {
+                    float muSunRaw = clamp(params.sunDirAndElev.w, 0.005, 1.0);
+                    float rSurfKm = ATMO_BOTTOM_RADIUS_KM + clamp((worldY - 62.0) * 0.001 + 0.20, 0.02, 2.0);
+                    vec3 tSurf = atmoSampleTransmittance(transmittanceLUT, rSurfKm, muSunRaw);
+                    altSpectralFilter = clamp(tSurf / sTransRef, vec3(0.5), vec3(2.0));
+                }
             }
-            sunVis *= (1.0 - maxOcc * 0.85 * distFade);
+            if (sunVis > 0.01 && sunInt > 0.12 && camDist < 24.0 && matId != 2u && matId != 5u && !isEntityMat(matId) && sunNdotL > 0.05) {
+                float contactJitter = stbnStatic.b;
+                float minDiff = max(0.015, camDist * 0.0015);
+                vec3 cStart = camRelPos + N * minDiff;
+                float distFade = 1.0 - smoothstep(16.0, 24.0, camDist);
+                vec4 clipStart = params.currJitteredVP * vec4(cStart, 1.0);
+                vec4 clipDir = params.currJitteredVP * vec4(sunDir, 0.0);
+                float invZ23 = params.invCurrMVP[2][3];
+                float invZ33 = params.invCurrMVP[3][3];
+                float maxOcc = 0.0;
+                for (int s = 0; s < 5; ++s) {
+                    float frac = (float(s) + 0.35 + 0.65 * contactJitter) * 0.2;
+                    float t = mix(0.03, 0.30, frac);
+                    vec4 clip = clipStart + clipDir * t;
+                    if (clip.w <= 0.001) {
+                        break;
+                    }
+                    vec3 ndc = clip.xyz / clip.w;
+                    vec2 sUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                    if (any(lessThan(sUV, vec2(0.0))) || any(greaterThanEqual(sUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+                        break;
+                    }
+                    ivec2 sPx = clamp(ivec2(sUV * vec2(size)), ivec2(0), size - 1);
+                    if (sPx == px) {
+                        continue;
+                    }
+                    float sDepth = texelFetch(gDepth, sPx, 0).r;
+                    if (sDepth >= 0.999999 || ndc.z <= sDepth) {
+                        continue;
+                    }
+                    float hitInvW = invZ23 * sDepth + invZ33;
+                    if (hitInvW > 1e-6 && (clip.w - (1.0 / hitInvW)) > 0.24) {
+                        continue;
+                    }
+                    vec3 sp = cStart + sunDir * t;
+                    vec3 hitPos = reconstructCamRelPos(params.invCurrMVP, (vec2(sPx) + 0.5) / vec2(size), sDepth);
+                    float diff = length(sp) - length(hitPos);
+                    float heightAbovePlane = dot(hitPos - camRelPos, N);
+                    if (diff > minDiff && diff < 0.18 && heightAbovePlane > 0.012) {
+                        vec2 edgeDist = min(sUV, vec2(1.0) - sUV);
+                        float edgeFade = smoothstep(0.0, 0.06, min(edgeDist.x, edgeDist.y));
+                        float thickFade = 1.0 - smoothstep(0.11, 0.18, diff);
+                        maxOcc = max(maxOcc, edgeFade * thickFade);
+                        if (maxOcc >= 0.999) {
+                            break;
+                        }
+                    }
+                }
+                sunVis *= (1.0 - maxOcc * 0.85 * distFade);
+            }
+            sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * altSpectralFilter * (params.sunColorAndIntensity.w * sunTerm * sunVis);
         }
-        sunIrradiance = params.sunColorAndIntensity.rgb * sunColorTint * altSpectralFilter * (params.sunColorAndIntensity.w * sunTerm * sunVis);
+        imageStore(outSunIrradiance, px, vec4(sanitizeRgb(sunIrradiance, B10G11R11_MAX_SAFE), sunVis));
     }
 
-    // B10G11R11_UFLOAT: sanitize NaN/Inf/negatives and clamp below the 10-bit B max finite (64512).
-    imageStore(outBlockIrradiance, px, vec4(sanitizeRgb(blockIrradiance, B10G11R11_MAX_SAFE), blockVis));
-    imageStore(outSunIrradiance, px, vec4(sanitizeRgb(sunIrradiance, B10G11R11_MAX_SAFE), sunVis));
-    imageStore(outPrevDistHistory, px, vec4(camDist, 0.0, 0.0, 0.0));
+    if (hasAnyLights) {
+        imageStore(outBlockIrradiance, px, vec4(sanitizeRgb(blockIrradiance, B10G11R11_MAX_SAFE), blockVis));
+        imageStore(outPrevDistHistory, px, vec4(camDist, 0.0, 0.0, 0.0));
+    }
 }

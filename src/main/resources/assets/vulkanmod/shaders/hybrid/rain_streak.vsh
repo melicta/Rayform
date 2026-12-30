@@ -1,11 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-#extension GL_EXT_ray_query : require
-layout (binding = 11) uniform accelerationStructureEXT tlas;
-#endif
 
-#include "hybrid/rt_common.glsl"
 #include "hybrid/params.glsl"
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
@@ -29,10 +24,7 @@ layout (binding = 2, std430) readonly buffer VisibleRainIndicesBuf {
     uint visibleRainIndices[];
 };
 
-layout (binding = 4) uniform sampler2D ShadowMap;
-layout (binding = 5) uniform sampler3D InIrc;
 layout (binding = 6) uniform sampler3D FroxelAccum;
-layout (binding = 9) uniform sampler2D ShadowMapFar;
 layout (binding = 10) uniform usampler3D VoxelOccupancy;
 layout (binding = 13) uniform sampler3D BlockFogVolume;
 layout (binding = 14) uniform sampler2D skyCloudEnvLUT;
@@ -66,13 +58,14 @@ const vec2 QUAD_CORNERS[6] = vec2[6](
     vec2(-1.0, 1.0)
 );
 
-vec3 sampleIrcAirLod(vec3 posCamRel) {
-    vec3 winPos = posCamRel + params.voxelCamOffset.xyz;
-    if (any(lessThan(winPos, vec3(0.0))) || any(greaterThanEqual(winPos, vec3(128.0)))) {
-        return vec3(0.0);
-    }
-    vec4 val = textureLod(InIrc, (winPos + vec3(params.voxelOriginMod.xyz)) / 128.0, 0.0);
-    return (val.a > 0.02) ? (val.rgb / val.a) : vec3(0.0);
+void unpackRainDropLight(float packedBitsF, out vec3 outIndirectRgb, out float outSunVis) {
+    uint packed = floatBitsToUint(packedBitsF);
+    outIndirectRgb = vec3(
+        float(packed & 0xFFu),
+        float((packed >> 8u) & 0xFFu),
+        float((packed >> 16u) & 0xFFu)
+    ) * (4.0 / 255.0);
+    outSunVis = float((packed >> 24u) & 0x7Fu) * (1.0 / 126.0);
 }
 
 vec3 sampleBlockFogFieldLod(vec3 bfAnchor, vec3 posCamRel) {
@@ -177,58 +170,6 @@ float evalVoxelLightVis(vec3 startCamRel, vec3 endCamRel, bool fastOneTap) {
         }
     }
     return vis;
-}
-
-float evalRainFarShadow(vec3 posCamRel, vec3 sunDir) {
-    if (params.farShadowCamOffset.w > 0.5) {
-        vec4 sc = params.shadowVP_far * vec4(posCamRel + params.farShadowCamOffset.xyz, 1.0);
-        if (sc.w > 1e-4) {
-            vec3 ndc = sc.xyz / sc.w;
-            if (max(abs(ndc.x), abs(ndc.y)) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
-                vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                float mapZ = textureLod(ShadowMapFar, suv, 0.0).r;
-                if (mapZ < 0.99999) {
-                    return (ndc.z - 0.00065 <= mapZ) ? 1.0 : 0.0;
-                }
-            }
-        }
-    }
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
-        return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
-    }
-#endif
-    return 0.50;
-}
-
-// Accurate sun/moon shadow visibility across all LODs and RT modes (RT FULL, RT HYBRID, CSM-only).
-float evalRainSunVis(vec3 posCamRel, vec3 sunDir) {
-    if (params.sunColorAndIntensity.w <= 0.001) {
-        return 0.0;
-    }
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
-        return rtIsOccludedOpaque(
-            posCamRel + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
-    }
-#endif
-    if (params.flagsAndFrame.y != 0) {
-        vec4 sc = params.shadowVP * vec4(posCamRel, 1.0);
-        if (sc.w > 1e-4) {
-            vec3 ndc = sc.xyz / sc.w;
-            if (max(abs(ndc.x), abs(ndc.y)) < 0.99 && ndc.z > 0.0 && ndc.z < 1.0) {
-                vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                float mapZ = textureLod(ShadowMap, suv, 0.0).r;
-                if (mapZ < 0.99999) {
-                    return (ndc.z - 0.00085 <= mapZ) ? 1.0 : 0.0;
-                }
-            }
-        }
-    }
-    return evalRainFarShadow(posCamRel, sunDir);
 }
 
 // 3-lobe LightGrid illumination with body/glint split, dominant light direction, and hue-preserving knee.
@@ -517,7 +458,9 @@ void main() {
         vec3 nightSkyAmb = vec3(0.068, 0.095, 0.160) * (0.40 + 0.60 * eyeSky);
         vec3 skyAmb = mix(nightSkyAmb, skyDayAmb, dayFactor);
 
-        float sunVis = evalRainSunVis(centerPos, sunDir);
+        vec3 ircCol;
+        float sunVis;
+        unpackRainDropLight(p.auxAndState.x, ircCol, sunVis);
         float cosFwd = dot(dirCamToDrop, sunDir);
 
         // p=1 forward Mie transmission lobe
@@ -533,7 +476,6 @@ void main() {
         float perpSpec = sqrt(max(1.0 - alignProj * alignProj, 0.10));
         float motionGlint = mix(0.92, 1.22, clamp(speed / 12.0, 0.0, 1.0));
 
-        vec3 ircCol = sampleIrcAirLod(centerPos);
         int lightChecks = isFar ? 2 : (isMid ? 4 : 6);
         vec3 localBody;
         vec3 localGlint;

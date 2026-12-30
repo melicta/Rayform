@@ -1,7 +1,6 @@
 package net.vulkanmod.vulkan.hybrid.rt;
 
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -40,6 +39,7 @@ public final class ColoredGlassBlasBuffer {
     public static final int QUAD_BYTES = RtBufferUtil.TERRAIN_VERTEX_STRIDE * 4;
     private static final int INITIAL_SCRATCH_BYTES = 64 * 1024;
     private static final int INITIAL_FREE_BLOCKS = 256;
+    private static final int INITIAL_SLOT_CAPACITY = 256;
 
     private static final TagKey<Block> C_GLASS_BLOCKS =
             TagKey.create(Registries.BLOCK, Identifier.fromNamespaceAndPath("c", "glass_blocks"));
@@ -81,16 +81,78 @@ public final class ColoredGlassBlasBuffer {
                 || matId == HybridConfig.MAT_SOLID;
     }
 
+    /**
+     * Returns {@code true} for water surface quads ({@link HybridConfig#MAT_WATER}) extracted
+     * into the separate {@code LAYER_WATER} ({@code RT_MASK_WATER = 0x10u}) RT BLAS.
+     */
+    public static boolean isWaterMaterial(int matId) {
+        return matId == HybridConfig.MAT_WATER;
+    }
+
     private static final int BUFFER_USAGE =
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
                     | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                     | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
-    public record Entry(long bufferId, long deviceAddress, int byteOffset, int vertexCount) {}
+    /** Reusable view returned by {@link #uploadSection} and {@link #getEntry} (zero per-upload allocation). */
+    public static final class Entry {
+        private long bufferId;
+        private long deviceAddress;
+        private int byteOffset;
+        private int vertexCount;
 
-    private final Long2ObjectOpenHashMap<Entry> entries = new Long2ObjectOpenHashMap<>();
+        void set(long bufferId, long deviceAddress, int byteOffset, int vertexCount) {
+            this.bufferId = bufferId;
+            this.deviceAddress = deviceAddress;
+            this.byteOffset = byteOffset;
+            this.vertexCount = vertexCount;
+        }
+
+        public long bufferId() {
+            return this.bufferId;
+        }
+
+        public long deviceAddress() {
+            return this.deviceAddress;
+        }
+
+        public int byteOffset() {
+            return this.byteOffset;
+        }
+
+        public int vertexCount() {
+            return this.vertexCount;
+        }
+    }
+
+    private final Long2IntOpenHashMap keyToSlot = new Long2IntOpenHashMap(INITIAL_SLOT_CAPACITY);
+    private long[] slotKeys = new long[INITIAL_SLOT_CAPACITY];
+    private int[] slotByteOffsets = new int[INITIAL_SLOT_CAPACITY];
+    private int[] slotVertexCounts = new int[INITIAL_SLOT_CAPACITY];
+    private boolean[] slotOccupied = new boolean[INITIAL_SLOT_CAPACITY];
+    private int[] freeSlots = new int[INITIAL_SLOT_CAPACITY];
+    private int freeSlotTop = 0;
+    private int slotHighWater = 0;
+    private final Entry scratchEntry = new Entry();
     private final LongArrayList tempRemoveKeys = new LongArrayList();
+
+    private final boolean waterMode;
+    private final String bufferName;
+
+    public ColoredGlassBlasBuffer() {
+        this(false);
+    }
+
+    public ColoredGlassBlasBuffer(boolean waterMode) {
+        this.waterMode = waterMode;
+        this.bufferName = waterMode ? "Hybrid RtWaterVB" : "Hybrid RtColoredGlassVB";
+        this.keyToSlot.defaultReturnValue(-1);
+    }
+
+    public boolean isWaterMode() {
+        return this.waterMode;
+    }
 
     private Buffer gpuBuffer;
     private int capacityBytes = 0;
@@ -120,7 +182,7 @@ public final class ColoredGlassBlasBuffer {
     }
 
     public boolean hasAnyGlass() {
-        return !this.entries.isEmpty();
+        return !this.keyToSlot.isEmpty();
     }
 
     public long getCurrentDeviceAddress() {
@@ -132,7 +194,17 @@ public final class ColoredGlassBlasBuffer {
     }
 
     public Entry getEntry(long sectionKey) {
-        return this.entries.get(sectionKey);
+        int slot = this.keyToSlot.get(sectionKey);
+        if (slot < 0 || this.gpuBuffer == null) {
+            return null;
+        }
+        this.scratchEntry.set(
+                this.gpuBuffer.getId(),
+                this.gpuBuffer.getDeviceAddress(),
+                this.slotByteOffsets[slot],
+                this.slotVertexCounts[slot]
+        );
+        return this.scratchEntry;
     }
 
     /**
@@ -140,7 +212,7 @@ public final class ColoredGlassBlasBuffer {
      * {@code uploadBuffer} and uploads them, lazy-allocating the GPU vertex buffer on first quad.
      * Removes any prior entry for the section if no matching quads remain.
      *
-     * @return the updated {@link Entry}, or {@code null} if this section has no colored glass/slime/honey
+     * @return the updated {@link Entry} (reused view; read immediately), or {@code null} if none
      */
     public Entry uploadSection(int areaIndex, int inAreaIndex, UploadBuffer uploadBuffer) {
         long key = packSectionKey(areaIndex, inAreaIndex);
@@ -161,16 +233,17 @@ public final class ColoredGlassBlasBuffer {
             return null;
         }
 
-        Entry oldEntry = this.entries.remove(key);
-        if (oldEntry != null) {
-            deferFreeSlice(oldEntry.byteOffset, oldEntry.vertexCount * RtBufferUtil.TERRAIN_VERTEX_STRIDE);
+        int oldSlot = this.keyToSlot.remove(key);
+        if (oldSlot >= 0) {
+            deferFreeSlice(this.slotByteOffsets[oldSlot], this.slotVertexCounts[oldSlot] * RtBufferUtil.TERRAIN_VERTEX_STRIDE);
+            releaseSlot(oldSlot);
         }
 
         int alignedSize = (int) RtBufferUtil.alignUp(extractedBytes, QUAD_BYTES);
         if (this.gpuBuffer == null) {
             int initialCap = (int) RtBufferUtil.alignUp(Math.max(INITIAL_CAPACITY_BYTES, alignedSize), QUAD_BYTES);
             this.gpuBuffer = RtBufferUtil.createRtBuffer(
-                    "Hybrid RtColoredGlassVB",
+                    this.bufferName,
                     initialCap,
                     BUFFER_USAGE,
                     MemoryTypes.GPU_MEM,
@@ -195,27 +268,35 @@ public final class ColoredGlassBlasBuffer {
         UploadManager.INSTANCE.recordUpload(this.gpuBuffer, dstOffset, extractedBytes, this.scratch);
 
         int vertexCount = extractedBytes / RtBufferUtil.TERRAIN_VERTEX_STRIDE;
-        Entry entry = new Entry(this.gpuBuffer.getId(), this.gpuBuffer.getDeviceAddress(), dstOffset, vertexCount);
-        this.entries.put(key, entry);
-        return entry;
+        int slot = acquireSlot();
+        this.slotKeys[slot] = key;
+        this.slotByteOffsets[slot] = dstOffset;
+        this.slotVertexCounts[slot] = vertexCount;
+        this.slotOccupied[slot] = true;
+        this.keyToSlot.put(key, slot);
+
+        this.scratchEntry.set(this.gpuBuffer.getId(), this.gpuBuffer.getDeviceAddress(), dstOffset, vertexCount);
+        return this.scratchEntry;
     }
 
     public void removeSection(long sectionKey) {
-        Entry oldEntry = this.entries.remove(sectionKey);
-        if (oldEntry != null && this.alive) {
-            deferFreeSlice(oldEntry.byteOffset, oldEntry.vertexCount * RtBufferUtil.TERRAIN_VERTEX_STRIDE);
+        int oldSlot = this.keyToSlot.remove(sectionKey);
+        if (oldSlot >= 0) {
+            if (this.alive) {
+                deferFreeSlice(this.slotByteOffsets[oldSlot], this.slotVertexCounts[oldSlot] * RtBufferUtil.TERRAIN_VERTEX_STRIDE);
+            }
+            releaseSlot(oldSlot);
         }
     }
 
     public void removeArea(int areaIndex) {
-        if (this.entries.isEmpty()) {
+        if (this.keyToSlot.isEmpty()) {
             return;
         }
         this.tempRemoveKeys.clear();
-        for (Long2ObjectMap.Entry<Entry> e : this.entries.long2ObjectEntrySet()) {
-            long key = e.getLongKey();
-            if ((int) (key >>> 16) == areaIndex) {
-                this.tempRemoveKeys.add(key);
+        for (int s = 0; s < this.slotHighWater; s++) {
+            if (this.slotOccupied[s] && (int) (this.slotKeys[s] >>> 16) == areaIndex) {
+                this.tempRemoveKeys.add(this.slotKeys[s]);
             }
         }
         for (int i = 0; i < this.tempRemoveKeys.size(); i++) {
@@ -225,7 +306,7 @@ public final class ColoredGlassBlasBuffer {
     }
 
     public void clear() {
-        this.entries.clear();
+        clearSlots();
         this.epoch++;
         if (this.gpuBuffer != null) {
             retireBuffer(this.gpuBuffer);
@@ -238,7 +319,7 @@ public final class ColoredGlassBlasBuffer {
     public void cleanUp() {
         this.alive = false;
         this.epoch++;
-        this.entries.clear();
+        clearSlots();
         this.freeCount = 0;
         this.capacityBytes = 0;
         if (this.gpuBuffer != null) {
@@ -250,6 +331,38 @@ public final class ColoredGlassBlasBuffer {
             this.scratch = null;
             this.scratchAddr = 0L;
         }
+    }
+
+    private int acquireSlot() {
+        if (this.freeSlotTop > 0) {
+            return this.freeSlots[--this.freeSlotTop];
+        }
+        int slot = this.slotHighWater++;
+        if (slot >= this.slotKeys.length) {
+            int newCap = this.slotKeys.length * 2;
+            this.slotKeys = Arrays.copyOf(this.slotKeys, newCap);
+            this.slotByteOffsets = Arrays.copyOf(this.slotByteOffsets, newCap);
+            this.slotVertexCounts = Arrays.copyOf(this.slotVertexCounts, newCap);
+            this.slotOccupied = Arrays.copyOf(this.slotOccupied, newCap);
+        }
+        return slot;
+    }
+
+    private void releaseSlot(int slot) {
+        this.slotOccupied[slot] = false;
+        if (this.freeSlotTop >= this.freeSlots.length) {
+            this.freeSlots = Arrays.copyOf(this.freeSlots, this.freeSlots.length * 2);
+        }
+        this.freeSlots[this.freeSlotTop++] = slot;
+    }
+
+    private void clearSlots() {
+        this.keyToSlot.clear();
+        if (this.slotHighWater > 0) {
+            Arrays.fill(this.slotOccupied, 0, this.slotHighWater, false);
+        }
+        this.slotHighWater = 0;
+        this.freeSlotTop = 0;
     }
 
     private int extractGlassQuads(ByteBuffer[] vertexBuffers) {
@@ -268,7 +381,10 @@ public final class ColoredGlassBlasBuffer {
                 long qPtr = srcBase + (long) q * QUAD_BYTES;
                 int packedAttr = MemoryUtil.memGetInt(qPtr + 16L);
                 int matId = (packedAttr >>> 24) & 0xF;
-                if (!isColoredTranslucentMaterial(matId)) {
+                boolean matches = this.waterMode
+                        ? isWaterMaterial(matId)
+                        : isColoredTranslucentMaterial(matId);
+                if (!matches) {
                     continue;
                 }
                 ensureScratchCapacity(outBytes + QUAD_BYTES);
@@ -302,7 +418,7 @@ public final class ColoredGlassBlasBuffer {
         int alignedNewCap = (int) RtBufferUtil.alignUp(newCapacity, QUAD_BYTES);
         Buffer oldBuffer = this.gpuBuffer;
         Buffer newBuffer = RtBufferUtil.createRtBuffer(
-                "Hybrid RtColoredGlassVB",
+                this.bufferName,
                 alignedNewCap,
                 BUFFER_USAGE,
                 MemoryTypes.GPU_MEM,
@@ -318,13 +434,6 @@ public final class ColoredGlassBlasBuffer {
         this.gpuBuffer = newBuffer;
         this.capacityBytes = alignedNewCap;
         freeSliceNow(oldCapacity, alignedNewCap - oldCapacity);
-
-        long newBufId = newBuffer.getId();
-        long newDevAddr = newBuffer.getDeviceAddress();
-        for (Long2ObjectMap.Entry<Entry> e : this.entries.long2ObjectEntrySet()) {
-            Entry prev = e.getValue();
-            e.setValue(new Entry(newBufId, newDevAddr, prev.byteOffset, prev.vertexCount));
-        }
     }
 
     private static void retireBuffer(Buffer buffer) {

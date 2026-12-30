@@ -260,20 +260,23 @@ public class BuildTask extends ChunkTask {
                             } else if (isClassifiedEmissive && !isSculkExcluded) {
                                 // Non-model emissive (lava, Blocks.LIGHT, END_PORTAL, BER-only glowing block without baked quads)
                                 boolean modelProducedQuads = renderedModel && blockRenderer.emittedAnyQuadForBlock();
+                                boolean isLava = blockState.is(Blocks.LAVA);
+                                boolean occPosX = false, occNegX = false, occPosY = false, occNegY = false, occPosZ = false, occNegZ = false;
                                 boolean occludedEmitter = false;
                                 if (blockState.getBlock() instanceof net.minecraft.world.level.block.AbstractFurnaceBlock) {
                                     var facing = blockState.getValue(net.minecraft.world.level.block.AbstractFurnaceBlock.FACING);
                                     occludedEmitter = this.region.getBlockState(neighborPos.setWithOffset(blockPos, facing)).isSolidRender();
-                                } else if (blockState.is(Blocks.LAVA) || blockState.isSolidRender()) {
+                                } else if (isLava || blockState.isSolidRender()) {
                                     int bx = blockPos.getX();
                                     int by = blockPos.getY();
                                     int bz = blockPos.getZ();
-                                    occludedEmitter = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx + 1, by, bz))
-                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx - 1, by, bz))
-                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by + 1, bz))
-                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by - 1, bz))
-                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz + 1))
-                                            && isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz - 1));
+                                    occPosX = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx + 1, by, bz));
+                                    occNegX = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx - 1, by, bz));
+                                    occPosY = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by + 1, bz));
+                                    occNegY = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by - 1, bz));
+                                    occPosZ = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz + 1));
+                                    occNegZ = isEmitterOccludingNeighbor(blockState, neighborPos.set(bx, by, bz - 1));
+                                    occludedEmitter = occPosX && occNegX && occPosY && occNegY && occPosZ && occNegZ;
                                 }
 
                                 // If a model DID emit quads on unculled faces yet 0 quads survived emissive filtering
@@ -288,43 +291,137 @@ public class BuildTask extends ChunkTask {
                                     emissiveBuf[emissiveIntCount++] = rgb24;
                                     emissiveBuf[emissiveIntCount++] = voxelExtra[2];
 
-                                    // Also synthesize a fallback OMNI_SMALL patch for fluid / BER / Blocks.LIGHT emitters
-                                    if (patchFloatBuf == null) {
-                                        patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
-                                        patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
-                                    } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
-                                        patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
-                                        patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
-                                    }
-                                    int sub = voxelExtra[1];
-                                    boolean hasSub = (sub & (1 << 28)) != 0;
-                                    float offX = hasSub ? (((sub >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                                    float offY = hasSub ? (((sub >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                                    float offZ = hasSub ? (((sub >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
-                                    float halfExt = blockState.is(Blocks.LAVA) ? 0.45f : 0.30f;
-                                    float area = 4.0f * halfExt * halfExt;
-                                    int pfOff = patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE;
-                                    patchFloatBuf[pfOff] = x + offX;
-                                    patchFloatBuf[pfOff + 1] = y + offY;
-                                    patchFloatBuf[pfOff + 2] = z + offZ;
-                                    patchFloatBuf[pfOff + 3] = 0.0f;
-                                    patchFloatBuf[pfOff + 4] = 0.0f;
-                                    patchFloatBuf[pfOff + 5] = 0.0f;
-                                    patchFloatBuf[pfOff + 6] = 1.0f;
-                                    patchFloatBuf[pfOff + 7] = 0.0f;
-                                    patchFloatBuf[pfOff + 8] = 0.0f;
-                                    patchFloatBuf[pfOff + 9] = halfExt;
-                                    patchFloatBuf[pfOff + 10] = halfExt;
-                                    patchFloatBuf[pfOff + 11] = (float) Math.PI * area * emission;
-                                    patchFloatBuf[pfOff + 12] = VoxelSectionData.unpackFogStrength(voxelExtra[2]);
-                                    patchFloatBuf[pfOff + 13] = VoxelSectionData.unpackFogRadius(voxelExtra[2]);
-                                    int piOff = patchCount * VoxelSectionData.PATCH_INT_STRIDE;
-                                    patchIntBuf[piOff] = rgb24;
-                                    patchIntBuf[piOff + 1] = VoxelSectionData.packPatchMeta(vIdx, emission, VoxelSectionData.PATCH_FLAG_OMNI_SMALL);
-                                    patchCount++;
+                                    float fogStr = VoxelSectionData.unpackFogStrength(voxelExtra[2]);
+                                    float fogRad = VoxelSectionData.unpackFogRadius(voxelExtra[2]);
 
-                                    if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
-                                        aux24 = VoxelSectionData.packEmissiveVoxelAux(VoxelSectionData.FACE_MASK_ALL, 0);
+                                    if (isLava) {
+                                        // Emit oriented PLANAR_ONE_SIDED patches for each unoccluded lava face
+                                        // (never collapsing lava into OMNI_SMALL with area=0.81 < 0.90).
+                                        float lavaTopY = occPosY ? 1.0f : Math.clamp(fluidState.getOwnHeight(), 0.125f, 1.0f);
+                                        int lavaFaceMask = 0;
+                                        for (int face = 0; face < 6; face++) {
+                                            boolean occ = switch (face) {
+                                                case 0 -> occPosX;
+                                                case 1 -> occNegX;
+                                                case 2 -> occPosY;
+                                                case 3 -> occNegY;
+                                                case 4 -> occPosZ;
+                                                default -> occNegZ;
+                                            };
+                                            if (occ) {
+                                                continue;
+                                            }
+                                            lavaFaceMask |= (1 << face);
+                                            if (patchFloatBuf == null) {
+                                                patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
+                                                patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
+                                            } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                                patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
+                                                patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                            }
+                                            float px, py, pz, nx, ny, nz, tx, ty, tz, hx, hy;
+                                            switch (face) {
+                                                case 0 -> { // +X
+                                                    px = x + 0.995f; py = y + 0.5f * lavaTopY; pz = z + 0.5f;
+                                                    nx = 1.0f; ny = 0.0f; nz = 0.0f;
+                                                    tx = 0.0f; ty = 0.0f; tz = -1.0f;
+                                                    hx = 0.5f; hy = 0.5f * lavaTopY;
+                                                }
+                                                case 1 -> { // -X
+                                                    px = x + 0.005f; py = y + 0.5f * lavaTopY; pz = z + 0.5f;
+                                                    nx = -1.0f; ny = 0.0f; nz = 0.0f;
+                                                    tx = 0.0f; ty = 0.0f; tz = 1.0f;
+                                                    hx = 0.5f; hy = 0.5f * lavaTopY;
+                                                }
+                                                case 2 -> { // +Y
+                                                    px = x + 0.5f; py = y + lavaTopY; pz = z + 0.5f;
+                                                    nx = 0.0f; ny = 1.0f; nz = 0.0f;
+                                                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                                                    hx = 0.5f; hy = 0.5f;
+                                                }
+                                                case 3 -> { // -Y
+                                                    px = x + 0.5f; py = y + 0.005f; pz = z + 0.5f;
+                                                    nx = 0.0f; ny = -1.0f; nz = 0.0f;
+                                                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                                                    hx = 0.5f; hy = 0.5f;
+                                                }
+                                                case 4 -> { // +Z
+                                                    px = x + 0.5f; py = y + 0.5f * lavaTopY; pz = z + 0.995f;
+                                                    nx = 0.0f; ny = 0.0f; nz = 1.0f;
+                                                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                                                    hx = 0.5f; hy = 0.5f * lavaTopY;
+                                                }
+                                                default -> { // -Z
+                                                    px = x + 0.5f; py = y + 0.5f * lavaTopY; pz = z + 0.005f;
+                                                    nx = 0.0f; ny = 0.0f; nz = -1.0f;
+                                                    tx = -1.0f; ty = 0.0f; tz = 0.0f;
+                                                    hx = 0.5f; hy = 0.5f * lavaTopY;
+                                                }
+                                            }
+                                            float faceArea = 4.0f * hx * hy;
+                                            int pfOff = patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE;
+                                            patchFloatBuf[pfOff] = px;
+                                            patchFloatBuf[pfOff + 1] = py;
+                                            patchFloatBuf[pfOff + 2] = pz;
+                                            patchFloatBuf[pfOff + 3] = nx;
+                                            patchFloatBuf[pfOff + 4] = ny;
+                                            patchFloatBuf[pfOff + 5] = nz;
+                                            patchFloatBuf[pfOff + 6] = tx;
+                                            patchFloatBuf[pfOff + 7] = ty;
+                                            patchFloatBuf[pfOff + 8] = tz;
+                                            patchFloatBuf[pfOff + 9] = hx;
+                                            patchFloatBuf[pfOff + 10] = hy;
+                                            patchFloatBuf[pfOff + 11] = (float) Math.PI * faceArea * emission;
+                                            patchFloatBuf[pfOff + 12] = fogStr;
+                                            patchFloatBuf[pfOff + 13] = fogRad;
+                                            int piOff = patchCount * VoxelSectionData.PATCH_INT_STRIDE;
+                                            patchIntBuf[piOff] = rgb24;
+                                            patchIntBuf[piOff + 1] = VoxelSectionData.packPatchMeta(vIdx, emission, VoxelSectionData.PATCH_FLAG_PLANAR_ONE_SIDED);
+                                            patchCount++;
+                                        }
+                                        if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                                            aux24 = VoxelSectionData.packEmissiveVoxelAux(lavaFaceMask, 0);
+                                        }
+                                    } else {
+                                        // Synthesize OMNI_SMALL patch ONLY for truly non-model emitters (Blocks.LIGHT, BER beacons/conduits, END_PORTAL).
+                                        if (patchFloatBuf == null) {
+                                            patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
+                                            patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
+                                        } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                            patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
+                                            patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                        }
+                                        int sub = voxelExtra[1];
+                                        boolean hasSub = (sub & (1 << 28)) != 0;
+                                        float offX = hasSub ? (((sub >> 16) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                        float offY = hasSub ? (((sub >> 20) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                        float offZ = hasSub ? (((sub >> 24) & 0xF) + 0.5f) / 16.0f : 0.5f;
+                                        float halfExt = 0.30f;
+                                        float area = 4.0f * halfExt * halfExt;
+                                        int pfOff = patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE;
+                                        patchFloatBuf[pfOff] = x + offX;
+                                        patchFloatBuf[pfOff + 1] = y + offY;
+                                        patchFloatBuf[pfOff + 2] = z + offZ;
+                                        patchFloatBuf[pfOff + 3] = 0.0f;
+                                        patchFloatBuf[pfOff + 4] = 0.0f;
+                                        patchFloatBuf[pfOff + 5] = 0.0f;
+                                        patchFloatBuf[pfOff + 6] = 1.0f;
+                                        patchFloatBuf[pfOff + 7] = 0.0f;
+                                        patchFloatBuf[pfOff + 8] = 0.0f;
+                                        patchFloatBuf[pfOff + 9] = halfExt;
+                                        patchFloatBuf[pfOff + 10] = halfExt;
+                                        // Full 4*PI omni radiant flux so LightGridManager.calibratePatchPower divides by 4*PI cleanly.
+                                        patchFloatBuf[pfOff + 11] = 4.0f * (float) Math.PI * area * emission;
+                                        patchFloatBuf[pfOff + 12] = fogStr;
+                                        patchFloatBuf[pfOff + 13] = fogRad;
+                                        int piOff = patchCount * VoxelSectionData.PATCH_INT_STRIDE;
+                                        patchIntBuf[piOff] = rgb24;
+                                        patchIntBuf[piOff + 1] = VoxelSectionData.packPatchMeta(vIdx, emission, VoxelSectionData.PATCH_FLAG_OMNI_SMALL);
+                                        patchCount++;
+
+                                        if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                                            aux24 = VoxelSectionData.packEmissiveVoxelAux(VoxelSectionData.FACE_MASK_ALL, 0);
+                                        }
                                     }
                                 } else if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
                                     // Occluded / non-emitting back-face block: mark 0 emitting faces in uVoxelOccupancy

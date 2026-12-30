@@ -37,6 +37,8 @@ public final class PostProcessManager {
 
     public static final int PARAMS_BYTES = 48; // HYBRID_UPSCALER_PARAMS_FIELDS
     private static final float EXPOSURE_SCALE = 0.85f;
+    private static final float MIN_EXPOSURE = 0.04f;
+    private static final float MAX_EXPOSURE_OVERWORLD = 16.0f;
 
     private int renderWidth;
     private int renderHeight;
@@ -48,6 +50,7 @@ public final class PostProcessManager {
     private VulkanImage bloomMip2;
     private VulkanImage bloomUp1;
     private VulkanImage bloomUp0;
+    private VulkanImage bloomMetering;
 
     private PerFrameParamBuffer paramsBuffers;
     private StorageBuffer exposureStateBuffer;
@@ -55,12 +58,13 @@ public final class PostProcessManager {
 
     private ComputePipeline exposurePipeline;
     private StorageBufferDescriptor eParamsDesc;
-    private ImageDescriptor eInHdrDesc;
+    private ImageDescriptor eInMeterDesc;
     private StorageBufferDescriptor eStateDesc;
 
     private ComputePipeline bloomDownPipeline;
     private ImageDescriptor bdInDesc;
     private ImageDescriptor bdOutDesc;
+    private ImageDescriptor bdMeterDesc;
 
     private ComputePipeline bloomUpPipeline;
     private ImageDescriptor buLowDesc;
@@ -72,9 +76,6 @@ public final class PostProcessManager {
     private StorageBufferDescriptor presentExposureDesc;
     private int bakedColorFormat = VK_FORMAT_UNDEFINED;
     private int bakedDepthFormat = VK_FORMAT_UNDEFINED;
-
-    private final VulkanImage[] bloomReadBatch = new VulkanImage[1];
-    private final VulkanImage[] bloomWriteBatch = new VulkanImage[1];
 
     private boolean pendingExposureReset = true;
     private long lastFrameNs = 0L;
@@ -100,11 +101,15 @@ public final class PostProcessManager {
         int bh1 = Math.max(1, bh0 / 2);
         int bw2 = Math.max(1, bw1 / 2);
         int bh2 = Math.max(1, bh1 / 2);
+        int mw = Math.max(1, HybridResourceUtil.divUp(bw0, 8));
+        int mh = Math.max(1, HybridResourceUtil.divUp(bh0, 8));
         this.bloomMip0 = createBloomTarget("Hybrid BloomMip0", bw0, bh0);
         this.bloomMip1 = createBloomTarget("Hybrid BloomMip1", bw1, bh1);
         this.bloomMip2 = createBloomTarget("Hybrid BloomMip2", bw2, bh2);
         this.bloomUp1 = createBloomTarget("Hybrid BloomUp1", bw1, bh1);
         this.bloomUp0 = createBloomTarget("Hybrid BloomUp0", bw0, bh0);
+        this.bloomMetering = HybridResourceUtil.createComputeTarget2D(
+                "Hybrid BloomMetering", mw, mh, VK_FORMAT_R16G16_SFLOAT, true, true);
     }
 
     private static VulkanImage createBloomTarget(String name, int w, int h) {
@@ -119,29 +124,31 @@ public final class PostProcessManager {
             MemoryUtil.memPutFloat(ptr, EXPOSURE_SCALE);
             MemoryUtil.memPutFloat(ptr + 4L, 0.26f);
             MemoryUtil.memPutFloat(ptr + 8L, 0.0f);
-            MemoryUtil.memPutFloat(ptr + 12L, 2.35f);
+            MemoryUtil.memPutFloat(ptr + 12L, MAX_EXPOSURE_OVERWORLD);
         }
     }
 
     private void createComputePipelines() {
         this.eParamsDesc = new StorageBufferDescriptor(0, "ExposureParams", VK_SHADER_STAGE_COMPUTE_BIT);
-        this.eInHdrDesc = new ImageDescriptor(1, "sampler2D", "inUpscaledHdr", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.eInMeterDesc = new ImageDescriptor(1, "sampler2D", "inMetering", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.eStateDesc = new StorageBufferDescriptor(2, "ExposureState", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.exposurePipeline = ComputePipeline.builder("exposure_adapt")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/exposure_adapt.comp")
                 .addStorageBuffer(this.eParamsDesc)
-                .addImageDescriptor(this.eInHdrDesc)
+                .addImageDescriptor(this.eInMeterDesc)
                 .addStorageBuffer(this.eStateDesc)
                 .build();
 
         this.bdInDesc = new ImageDescriptor(0, "sampler2D", "inSrc", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.bdOutDesc = new ImageDescriptor(1, "image2D", "outDst", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.bdMeterDesc = new ImageDescriptor(2, "image2D", "outMetering", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.bloomDownPipeline = ComputePipeline.builder("bloom_down")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/bloom_downsample.comp")
                 .setPushConstantSize(16)
                 .addImageDescriptor(this.bdInDesc)
                 .addImageDescriptor(this.bdOutDesc)
+                .addImageDescriptor(this.bdMeterDesc)
                 .build();
 
         this.buLowDesc = new ImageDescriptor(0, "sampler2D", "inLowMip", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -295,7 +302,7 @@ public final class PostProcessManager {
         StorageBuffer paramsBuf = getParamsBuffer(frameIndex);
         if (paramsBuf == null || this.exposureStateBuffer == null || upscaledHdr == null
                 || this.bloomMip0 == null || this.bloomMip1 == null || this.bloomMip2 == null
-                || this.bloomUp1 == null || this.bloomUp0 == null) {
+                || this.bloomUp1 == null || this.bloomUp0 == null || this.bloomMetering == null) {
             return;
         }
 
@@ -314,26 +321,19 @@ public final class PostProcessManager {
         try (MemoryStack stack = stackPush()) {
             ensureComputeReadLayout(stack, cmd, upscaledHdr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-            // Barrier 1: transition bloomMip0 -> GENERAL before bloom_down0 dispatch.
+            // Barrier 1: transition bloomMip0 + bloomMetering (UNDEFINED -> GENERAL) before bloom_down0 dispatch.
             {
-                VkImageMemoryBarrier2.Buffer imgBarrier = VkImageMemoryBarrier2.calloc(1, stack);
-                VulkanImage.appendTransition(
-                        imgBarrier, 0, this.bloomMip0,
-                        VK_IMAGE_LAYOUT_GENERAL,
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR
-                );
-
-                VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
-                depInfo.sType$Default();
-                depInfo.pImageMemoryBarriers(imgBarrier);
-                vkCmdPipelineBarrier2KHR(cmd, depInfo);
+                VkImageMemoryBarrier2.Buffer imgBarriers = VkImageMemoryBarrier2.calloc(2, stack);
+                appendDiscardToComputeWrite(imgBarriers, 0, this.bloomMip0);
+                appendDiscardToComputeWrite(imgBarriers, 1, this.bloomMetering);
+                VulkanImage.flushImageBarriers(stack, cmd, imgBarriers, 2);
             }
 
             // 1. Half/quarter/eighth-res linear optical PSF bloom pyramid sourced from native
-            // upscaledHdr (pass 0 uses partial Karis weighting; passes 1..2 are linear 13-tap).
+            // upscaledHdr (pass 0 uses 4-tap bilinear Karis + non-Karis RG16F metering; passes 1..2 are linear 13-tap).
             this.bdInDesc.setImage(upscaledHdr);
             this.bdOutDesc.setImage(this.bloomMip0);
+            this.bdMeterDesc.setImage(this.bloomMetering);
             this.bloomDownPipeline.bind(cmd, frameIndex);
             this.bloomDownPipeline.pushConstantsInt4(cmd, upscaledHdr.width, upscaledHdr.height, this.bloomMip0.width, 1);
             this.bloomDownPipeline.dispatch(
@@ -343,12 +343,11 @@ public final class PostProcessManager {
                     1
             );
 
-            // Barrier 2: down0 -> down1
-            this.bloomReadBatch[0] = this.bloomMip0;
-            this.bloomWriteBatch[0] = this.bloomMip1;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
+            // Barrier 2: down0 -> SRO, down1 UNDEFINED -> GENERAL (bloomMetering stays GENERAL, untouched by passes 1..2)
+            transitionBloomStep(stack, cmd, this.bloomMip0, this.bloomMip1);
             this.bdInDesc.setImage(this.bloomMip0);
             this.bdOutDesc.setImage(this.bloomMip1);
+            this.bdMeterDesc.setImage(this.bloomMetering);
             this.bloomDownPipeline.bind(cmd, frameIndex);
             this.bloomDownPipeline.pushConstantsInt4(cmd, this.bloomMip0.width, this.bloomMip0.height, this.bloomMip1.width, 0);
             this.bloomDownPipeline.dispatch(
@@ -358,12 +357,11 @@ public final class PostProcessManager {
                     1
             );
 
-            // Barrier 3: down1 -> down2
-            this.bloomReadBatch[0] = this.bloomMip1;
-            this.bloomWriteBatch[0] = this.bloomMip2;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
+            // Barrier 3: down1 -> SRO, down2 UNDEFINED -> GENERAL
+            transitionBloomStep(stack, cmd, this.bloomMip1, this.bloomMip2);
             this.bdInDesc.setImage(this.bloomMip1);
             this.bdOutDesc.setImage(this.bloomMip2);
+            this.bdMeterDesc.setImage(this.bloomMetering);
             this.bloomDownPipeline.bind(cmd, frameIndex);
             this.bloomDownPipeline.pushConstantsInt4(cmd, this.bloomMip1.width, this.bloomMip1.height, this.bloomMip2.width, 0);
             this.bloomDownPipeline.dispatch(
@@ -373,10 +371,10 @@ public final class PostProcessManager {
                     1
             );
 
-            // Barrier 4: down2 -> SRO + bloomUp1 -> GENERAL + WAR/WAW barrier on exposureStateBuffer
-            // so 1-WG exposure_adapt can meter area-averaged linear bloomMip2 in parallel with bloom_up.
+            // Barrier 4: down2 -> SRO + bloomMetering -> SRO + bloomUp1 UNDEFINED -> GENERAL + WAR/WAW barrier on
+            // exposureStateBuffer so 1-WG exposure_adapt meters non-Karis RG16F bloomMetering in parallel with bloom_up.
             {
-                VkImageMemoryBarrier2.Buffer imgBarriers = VkImageMemoryBarrier2.calloc(2, stack);
+                VkImageMemoryBarrier2.Buffer imgBarriers = VkImageMemoryBarrier2.calloc(3, stack);
                 VulkanImage.appendTransition(
                         imgBarriers, 0, this.bloomMip2,
                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -384,11 +382,12 @@ public final class PostProcessManager {
                         VK_ACCESS_2_SHADER_READ_BIT_KHR
                 );
                 VulkanImage.appendTransition(
-                        imgBarriers, 1, this.bloomUp1,
-                        VK_IMAGE_LAYOUT_GENERAL,
+                        imgBarriers, 1, this.bloomMetering,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
-                        VK_ACCESS_2_SHADER_WRITE_BIT_KHR
+                        VK_ACCESS_2_SHADER_READ_BIT_KHR
                 );
+                appendDiscardToComputeWrite(imgBarriers, 2, this.bloomUp1);
 
                 VkDependencyInfo depInfo = VkDependencyInfo.calloc(stack);
                 depInfo.sType$Default();
@@ -412,11 +411,11 @@ public final class PostProcessManager {
                 vkCmdPipelineBarrier2KHR(cmd, depInfo);
             }
 
-            // 2. Kick off 1-WG area-averaged exposure reduction on linear bloomMip2 in parallel
-            // with bloom_up1 and bloom_up0 (zero descriptor churn, 100% area coverage).
+            // 2. Kick off 1-WG area-averaged exposure reduction on non-Karis RG16F bloomMetering in parallel
+            // with bloom_up1 and bloom_up0 (zero Karis bias, zero extra read of 37.8 MiB upscaledHdr).
             if (this.exposurePipeline != null) {
                 this.eParamsDesc.setBuffer(paramsBuf);
-                this.eInHdrDesc.setImage(this.bloomMip2);
+                this.eInMeterDesc.setImage(this.bloomMetering);
                 this.eStateDesc.setBuffer(this.exposureStateBuffer);
                 this.exposurePipeline.dispatch(cmd, frameIndex, 1, 1, 1);
             }
@@ -432,10 +431,8 @@ public final class PostProcessManager {
                     1
             );
 
-            // Barrier 5: up1 -> up0 (bloomMip0 is already SHADER_READ_ONLY_OPTIMAL)
-            this.bloomReadBatch[0] = this.bloomUp1;
-            this.bloomWriteBatch[0] = this.bloomUp0;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.bloomReadBatch, this.bloomWriteBatch);
+            // Barrier 5: up1 -> SRO, up0 UNDEFINED -> GENERAL (bloomMip0 is already SHADER_READ_ONLY_OPTIMAL)
+            transitionBloomStep(stack, cmd, this.bloomUp1, this.bloomUp0);
             this.buLowDesc.setImage(this.bloomUp1);
             this.buHighDesc.setImage(this.bloomMip0);
             this.buOutDesc.setImage(this.bloomUp0);
@@ -539,13 +536,46 @@ public final class PostProcessManager {
             return EXPOSURE_SCALE;
         }
         float v = MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr());
-        return Float.isFinite(v) ? v : EXPOSURE_SCALE;
+        return Float.isFinite(v) ? Math.clamp(v, MIN_EXPOSURE, MAX_EXPOSURE_OVERWORLD) : EXPOSURE_SCALE;
     }
 
     public float getLastAvgLum() {
         return this.exposureStateBuffer != null
                 ? MemoryUtil.memGetFloat(this.exposureStateBuffer.getDataPtr() + 4L)
                 : 0.0f;
+    }
+
+    private static int appendDiscardToComputeWrite(VkImageMemoryBarrier2.Buffer barriers, int count, VulkanImage img) {
+        int cur = img.getCurrentLayout();
+        long srcStage = (cur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VulkanImage.srcStageForLayout(cur);
+        long srcAccess = VulkanImage.srcAccessForLayout(cur);
+        VulkanImage.fillBarrier2(
+                barriers.get(count), img,
+                srcStage, srcAccess,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL
+        );
+        img.setCurrentLayout(VK_IMAGE_LAYOUT_GENERAL);
+        return count + 1;
+    }
+
+    private static void transitionBloomStep(MemoryStack stack, VkCommandBuffer cmd, VulkanImage readImg, VulkanImage writeImg) {
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(2, stack);
+        int count = 0;
+        if (readImg.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            count = VulkanImage.appendTransition(
+                    barriers, count, readImg,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                    VK_ACCESS_2_SHADER_READ_BIT_KHR
+            );
+        }
+        count = appendDiscardToComputeWrite(barriers, count, writeImg);
+        VulkanImage.flushImageBarriers(stack, cmd, barriers, count);
     }
 
     private static void ensureComputeReadLayout(MemoryStack stack, VkCommandBuffer cmd, VulkanImage img, int targetLayout) {
@@ -564,6 +594,7 @@ public final class PostProcessManager {
         this.bloomMip2 = HybridResourceUtil.freeImage(this.bloomMip2);
         this.bloomUp1 = HybridResourceUtil.freeImage(this.bloomUp1);
         this.bloomUp0 = HybridResourceUtil.freeImage(this.bloomUp0);
+        this.bloomMetering = HybridResourceUtil.freeImage(this.bloomMetering);
     }
 
     public void cleanUp() {

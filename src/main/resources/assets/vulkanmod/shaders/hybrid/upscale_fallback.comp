@@ -13,14 +13,134 @@ layout (binding = 0, std430) readonly buffer UpscaleParams {
 layout (binding = 1) uniform sampler2D inHdrColor;
 layout (binding = 2, rgba16f) uniform writeonly image2D outUpscaledHdr;
 
+// 10x10 cooperative tile (8x8 workgroup + 1px display border) for single-pass FidelityFX-style RCAS.
+shared vec3 sTile[100];
+
+vec3 sampleCatmullRom5(vec2 uv, vec2 srcSizeF, vec2 invSrcSize) {
+    vec2 samplePos = uv * srcSizeF;
+    vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - texPos1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 texPos0  = clamp((texPos1 - 1.0) * invSrcSize, vec2(0.0), vec2(1.0));
+    vec2 texPos3  = clamp((texPos1 + 2.0) * invSrcSize, vec2(0.0), vec2(1.0));
+    vec2 texPos12 = clamp((texPos1 + offset12) * invSrcSize, vec2(0.0), vec2(1.0));
+
+    vec3 c0 = sanitizeRgb(textureLod(inHdrColor, vec2(texPos12.x, texPos0.y),  0.0).rgb, 65000.0);
+    vec3 c1 = sanitizeRgb(textureLod(inHdrColor, vec2(texPos0.x,  texPos12.y), 0.0).rgb, 65000.0);
+    vec3 c2 = sanitizeRgb(textureLod(inHdrColor, vec2(texPos12.x, texPos12.y), 0.0).rgb, 65000.0);
+    vec3 c3 = sanitizeRgb(textureLod(inHdrColor, vec2(texPos3.x,  texPos12.y), 0.0).rgb, 65000.0);
+    vec3 c4 = sanitizeRgb(textureLod(inHdrColor, vec2(texPos12.x, texPos3.y),  0.0).rgb, 65000.0);
+
+    float cw0 = w12.x * w0.y;
+    float cw1 = w0.x  * w12.y;
+    float cw2 = w12.x * w12.y;
+    float cw3 = w3.x  * w12.y;
+    float cw4 = w12.x * w3.y;
+    float wSum = cw0 + cw1 + cw2 + cw3 + cw4;
+
+    vec3 cr = (c0 * cw0 + c1 * cw1 + c2 * cw2 + c3 * cw3 + c4 * cw4) / max(wSum, 1e-5);
+    // Anti-ringing clamp to local 5-tap neighborhood prevents negative HDR lobes & dark halos.
+    vec3 minC = min(c2, min(min(c0, c1), min(c3, c4)));
+    vec3 maxC = max(c2, max(max(c0, c1), max(c3, c4)));
+    return clamp(cr, minC, maxC);
+}
+
+vec3 applyRcasHdr(vec3 b, vec3 d, vec3 e, vec3 f, vec3 h, float sharpness) {
+    // Normalize by local peak so RCAS operates in [0, 1] with full FP32 precision across HDR [1e-4 .. 65000].
+    const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
+    float bL = dot(b, LUMA_W);
+    float dL = dot(d, LUMA_W);
+    float eL = dot(e, LUMA_W);
+    float fL = dot(f, LUMA_W);
+    float hL = dot(h, LUMA_W);
+    float maxL = max(max(max(bL, dL), max(eL, fL)), hL);
+    float minL = min(min(min(bL, dL), min(eL, fL)), hL);
+    float maxCh = max(max(max(max(b.r, b.g), b.b), max(max(d.r, d.g), d.b)),
+                  max(max(max(e.r, e.g), e.b), max(max(max(f.r, f.g), f.b), max(max(h.r, h.g), h.b))));
+    if (maxCh <= 1e-5) {
+        return e;
+    }
+
+    float invPeak = 1.0 / maxCh;
+    vec3 bn = b * invPeak;
+    vec3 dn = d * invPeak;
+    vec3 en = e * invPeak;
+    vec3 fn = f * invPeak;
+    vec3 hn = h * invPeak;
+
+    // FidelityFX RCAS noise damping
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    nz = clamp(abs(nz) / max(maxL - minL, 1e-5), 0.0, 1.0);
+    nz = -0.5 * nz + 1.0;
+
+    // Robust per-channel sharpening lobe bound (FSR_RCAS_LIMIT = 0.1875)
+    vec3 mn4 = min(min(bn, dn), min(fn, hn));
+    vec3 mx4 = max(max(bn, dn), max(fn, hn));
+    vec3 hitMin = -mn4 / max(4.0 * mx4, vec3(1e-5));
+    vec3 hitMax = -(1.0 - mx4) / max(4.0 * (1.0 - mn4), vec3(1e-5));
+    vec3 lobeRGB = max(hitMin, hitMax);
+    float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+    float w = lobe * sharpness * nz;
+
+    vec3 sharpN = (en + w * (bn + dn + fn + hn)) / (1.0 + 4.0 * w);
+    return sanitizeRgb(sharpN * maxCh, 65000.0);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 dispSize = params.displayAndRenderSize.xy;
+    ivec2 dispSize = max(params.displayAndRenderSize.xy, ivec2(1));
+    vec2 dispSizeF = vec2(dispSize);
+    vec2 srcSizeF = vec2(max(params.displayAndRenderSize.zw, ivec2(1)));
+    vec2 invSrcSize = 1.0 / srcSizeF;
+    float sharpness = clamp(sanitizeFloat(params.exposureParams.x), 0.0, 1.0);
+
+    if (sharpness <= 0.001) {
+        if (px.x >= dispSize.x || px.y >= dispSize.y) {
+            return;
+        }
+        vec2 uv = (vec2(px) + 0.5) / dispSizeF;
+        vec3 hdr = sampleCatmullRom5(uv, srcSizeF, invSrcSize);
+        imageStore(outUpscaledHdr, px, vec4(hdr, 1.0));
+        return;
+    }
+
+    // Cooperative 10x10 Catmull-Rom tile fill (100% uniform control flow across all 64 threads).
+    ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    ivec2 dispMax = dispSize - ivec2(1);
+    uint lid = gl_LocalInvocationIndex;
+    for (uint i = lid; i < 100u; i += 64u) {
+        uint ly = i / 10u;
+        uint lx = i - ly * 10u;
+        ivec2 p = clamp(tileOrigin + ivec2(int(lx), int(ly)), ivec2(0), dispMax);
+        vec2 uv = (vec2(p) + 0.5) / dispSizeF;
+        sTile[i] = sampleCatmullRom5(uv, srcSizeF, invSrcSize);
+    }
+    memoryBarrierShared();
+    barrier();
+
     if (px.x >= dispSize.x || px.y >= dispSize.y) {
         return;
     }
 
-    vec2 uv = (vec2(px) + 0.5) / vec2(dispSize);
-    vec3 hdr = sanitizeRgb(texture(inHdrColor, uv).rgb, 65000.0);
+    int tx = int(gl_LocalInvocationID.x) + 1;
+    int ty = int(gl_LocalInvocationID.y) + 1;
+    int cIdx = ty * 10 + tx;
+    vec3 b = sTile[cIdx - 10];
+    vec3 d = sTile[cIdx - 1];
+    vec3 e = sTile[cIdx];
+    vec3 f = sTile[cIdx + 1];
+    vec3 h = sTile[cIdx + 10];
+
+    vec3 hdr = applyRcasHdr(b, d, e, f, h, sharpness);
     imageStore(outUpscaledHdr, px, vec4(hdr, 1.0));
 }

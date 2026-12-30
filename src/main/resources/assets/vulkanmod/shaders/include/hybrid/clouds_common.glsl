@@ -168,6 +168,21 @@ float evalCloudPhaseMulti(float cosTheta, vec3 g) {
          + 0.25 * phaseHG(mu, -g.z);
 }
 
+#ifdef HYBRID_CLOUDS_FP16
+float16_t phaseHG16(float16_t mu, float16_t g) {
+    float16_t g2 = g * g;
+    float16_t denom = max(1.0hf + g2 - 2.0hf * g * mu, 1e-3hf);
+    float16_t invS = inversesqrt(denom);
+    return (1.0hf - g2) * (invS * invS * invS) * float16_t(1.0 / (4.0 * 3.14159265));
+}
+
+float16_t evalCloudPhaseMulti16(float16_t mu, f16vec3 g) {
+    return 0.65hf * phaseHG16(mu, g.x)
+         + 0.10hf * phaseHG16(mu, g.y)
+         + 0.25hf * phaseHG16(mu, -g.z);
+}
+#endif
+
 // Strictly energy-conserving Nubis-style powder suppression factor in [0.0, 1.0].
 float evalCloudPowder(float dEff, float cosTheta) {
     float d = max(dEff, 0.0);
@@ -234,6 +249,55 @@ vec2 evalCloudScattering8OctPrecomp(
 
         float wOct = r * invGeom1to7;
         float msNegExtLog2 = negExtLog2 * extDecay;
+#ifdef HYBRID_CLOUDS_FP16
+        float16_t mu16 = float16_t(mu);
+        float16_t omega0_16 = float16_t(omega0);
+        float16_t r16 = float16_t(r);
+        float16_t anisoDecay16 = float16_t(anisoDecay);
+        float16_t directW16 = float16_t(directWeight);
+        float16_t groundW16 = float16_t(groundWeight);
+        float16_t skyShadW16 = float16_t(skyShadowWeight);
+        float16_t wOct16 = float16_t(wOct);
+        f16vec3 msGate16 = f16vec3(msGateLKG);
+        f16vec3 phaseG16 = f16vec3(exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + min(tLKG.x, 32.0))));
+        float16_t phase16 = evalCloudPhaseMulti16(mu16, phaseG16);
+        float16_t pDir16 = float16_t(powder);
+        float16_t pAmb16 = float16_t(ambPowder);
+        f16vec2 msAccum16 = f16vec2(0.0hf);
+
+        for (int i = 1; i < 5; ++i) {
+            f16vec3 expArg16 = f16vec3(max(msNegExtLog2 * tLKG, vec3(-14.0)));
+            f16vec3 eLKG16 = exp2(expArg16) * msGate16;
+            float16_t dirW16 = wOct16 * omega0_16 * pDir16;
+            float16_t ambW16 = wOct16 * omega0_16 * pAmb16;
+            msAccum16.x += dirW16 * (eLKG16.x * phase16 * directW16
+                                   + eLKG16.z * groundW16
+                                   + eLKG16.y * skyShadW16);
+            msAccum16.y += ambW16 * eLKG16.y;
+
+            wOct16 *= r16;
+            msNegExtLog2 *= extDecay;
+            pDir16 = mix(pDir16, sqrt(max(pDir16, 0.0hf)), 0.5hf);
+            pAmb16 = mix(pAmb16, sqrt(max(pAmb16, 0.0hf)), 0.5hf);
+            if (i < 4) {
+                phaseG16 *= anisoDecay16;
+                phase16 = evalCloudPhaseMulti16(mu16, phaseG16);
+            }
+        }
+
+        // Closed-form tail folding octaves 5..7 (exact geometric complement of octaves 1..4).
+        float tailGeom = 1.0 + r + r2;
+        float rExt = r * extDecay;
+        float tailExtScale = (1.0 + rExt + rExt * rExt) / max(tailGeom, 1e-6);
+        f16vec3 eTail16 = exp2(f16vec3(max((msNegExtLog2 * tailExtScale) * tLKG, vec3(-14.0)))) * msGate16;
+        float16_t tailWeight16 = wOct16 * float16_t(tailGeom) * omega0_16;
+        float16_t tailPhase16 = mix(float16_t(isoPhase), phase16, anisoDecay16 * 0.85hf);
+        msAccum16.x += (tailWeight16 * pDir16) * (eTail16.x * tailPhase16 * directW16
+                                                + eTail16.z * groundW16
+                                                + eTail16.y * skyShadW16);
+        msAccum16.y += (tailWeight16 * pAmb16) * eTail16.y;
+        scattering += vec2(msAccum16);
+#else
         vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
         float phase = evalCloudPhaseMulti(mu, phaseG);
         float pDir = powder;
@@ -269,6 +333,7 @@ vec2 evalCloudScattering8OctPrecomp(
                                              + eTail.z * groundWeight
                                              + eTail.y * skyShadowWeight);
         scattering.y += (tailWeight * pAmb) * eTail.y;
+#endif
     }
 
     scattering.y *= isoPhase;
@@ -788,12 +853,14 @@ float evalAltocumulusShadowDensityTap(
 
     float dAc = 0.0;
     if (pre.sb < 0.999) {
-        float nDet = textureLod(noise2D, fract((cloudRot2D(pXZ, -15.0 / 17.0, 8.0 / 17.0) * vec2(1.5, 0.75)) * 0.0000510 + 0.60), 0.0).a; // exact M=4e6 wrap (-270,144; -135,72)
         dAc = cloudLinearStep(pre.acEdge0, 1.0, nAR.x);
-        float oneMinusDet = 1.0 - nDet;
-        dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
-        dAc -= pre.acAltSub;
-        dAc *= pre.acAltMul;
+        if (dAc > 1e-4) {
+            float nDet = textureLod(noise2D, fract((cloudRot2D(pXZ, -15.0 / 17.0, 8.0 / 17.0) * vec2(1.5, 0.75)) * 0.0000510 + 0.60), 0.0).a; // exact M=4e6 wrap (-270,144; -135,72)
+            float oneMinusDet = 1.0 - nDet;
+            dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
+            dAc -= pre.acAltSub;
+            dAc *= pre.acAltMul;
+        }
     }
 
     float dAs = 0.0;
@@ -1251,15 +1318,17 @@ float evalAltocumulusBaseDensity(
     // Altocumulus
     float dAc = 0.0;
     if (sb < 0.999) {
-        float nDet = textureLod(noise2D, fract((cloudRot2D(pXZ, -15.0 / 17.0, 8.0 / 17.0) * vec2(1.5, 0.75)) * 0.0000510 + 0.60), 0.0).a; // exact M=4e6 wrap (-270,144; -135,72)
         dAc = mix(l1Params.x, l1Params.y, cloudDampen(nCov));
         float oneMinusD = 1.0 - dAc;
         dAc = cloudLinearStep(oneMinusD * oneMinusD, 1.0, nAR.x);
-        float oneMinusDet = 1.0 - nDet;
-        dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
-        dAc -= smoothstep(0.2, 1.0, altFrac) * 0.6;
-        dAc *= smoothstep(0.0, 0.2, altFrac);
-        dAc *= (1.0 - smoothstep(0.74, 1.0, altFrac));
+        if (dAc > 1e-4) {
+            float nDet = textureLod(noise2D, fract((cloudRot2D(pXZ, -15.0 / 17.0, 8.0 / 17.0) * vec2(1.5, 0.75)) * 0.0000510 + 0.60), 0.0).a; // exact M=4e6 wrap (-270,144; -135,72)
+            float oneMinusDet = 1.0 - nDet;
+            dAc -= 1.9 * (oneMinusDet * oneMinusDet) * cloudDampen(clamp(1.0 - dAc, 0.0, 1.0));
+            dAc -= smoothstep(0.2, 1.0, altFrac) * 0.6;
+            dAc *= smoothstep(0.0, 0.2, altFrac);
+            dAc *= (1.0 - smoothstep(0.74, 1.0, altFrac));
+        }
     }
 
     // Altostratus
@@ -1654,15 +1723,17 @@ vec3 evalCloudAerialPerspective(
     float turb = clamp(turbidity, 0.30, 6.0);
     float rainC = clamp(rain, 0.0, 1.0);
 
+    AtmoSpec8MiePrecomp miePre = makeAtmoSpec8MiePrecomp(turb, rainC);
+
     vec4 tauLo = vec4(0.0);
     vec4 tauHi = vec4(0.0);
     if (abs(h1Km - h0Km) <= 10.0) {
         // Exact symmetric 3-point 8-band Simpson chord (error < 0.004 across L0/L1/Cong/L2, grazing & r0 > r1).
         float rMidKm = max(length(0.5 * (roCloudM + rayEndCloudM)) * 0.001, ATMO_BOTTOM_RADIUS_KM);
         float hMidKm = max(rMidKm - ATMO_BOTTOM_RADIUS_KM, 0.0);
-        AtmoMediumSpec8 m0 = sampleAtmoMediumSpec8(h0Km, turb, rainC);
-        AtmoMediumSpec8 mM = sampleAtmoMediumSpec8(hMidKm, turb, rainC);
-        AtmoMediumSpec8 m1 = sampleAtmoMediumSpec8(h1Km, turb, rainC);
+        AtmoMediumSpec8 m0 = sampleAtmoMediumSpec8Precomp(h0Km, miePre);
+        AtmoMediumSpec8 mM = sampleAtmoMediumSpec8Precomp(hMidKm, miePre);
+        AtmoMediumSpec8 m1 = sampleAtmoMediumSpec8Precomp(h1Km, miePre);
         tauLo = (m0.extinction.lo + 4.0 * mM.extinction.lo + m1.extinction.lo) * (distKm / 6.0);
         tauHi = (m0.extinction.hi + 4.0 * mM.extinction.hi + m1.extinction.hi) * (distKm / 6.0);
     } else {
@@ -1677,7 +1748,7 @@ vec3 evalCloudAerialPerspective(
             float dsKm = (s1 - s0) * distKm;
             vec3 pMid = pLow + pDelta * (0.5 * (s0 + s1));
             float hMidKm = max(length(pMid) * 0.001 - ATMO_BOTTOM_RADIUS_KM, 0.0);
-            AtmoMediumSpec8 m = sampleAtmoMediumSpec8(hMidKm, turb, rainC);
+            AtmoMediumSpec8 m = sampleAtmoMediumSpec8Precomp(hMidKm, miePre);
             tauLo += m.extinction.lo * dsKm;
             tauHi += m.extinction.hi * dsKm;
         }

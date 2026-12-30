@@ -293,12 +293,23 @@ class HybridConfigTest {
         assertEquals(HybridConfig.RtOmmMode.OFF, HybridConfig.RtOmmMode.parse("OFF"));
         assertEquals(HybridConfig.RtOmmMode.OFF, HybridConfig.RtOmmMode.parse("disabled"));
 
+        assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RtPosFetchMode.parse(null));
+        assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RtPosFetchMode.parse(""));
+        assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RtPosFetchMode.parse("auto"));
+        assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RtPosFetchMode.parse("unknown"));
+        assertEquals(HybridConfig.RtPosFetchMode.ON, HybridConfig.RtPosFetchMode.parse("on"));
+        assertEquals(HybridConfig.RtPosFetchMode.ON, HybridConfig.RtPosFetchMode.parse("true"));
+        assertEquals(HybridConfig.RtPosFetchMode.ON, HybridConfig.RtPosFetchMode.parse("force"));
+        assertEquals(HybridConfig.RtPosFetchMode.OFF, HybridConfig.RtPosFetchMode.parse("off"));
+        assertEquals(HybridConfig.RtPosFetchMode.OFF, HybridConfig.RtPosFetchMode.parse("false"));
+        assertEquals(HybridConfig.RtPosFetchMode.OFF, HybridConfig.RtPosFetchMode.parse("disabled"));
+
         Config config = new Config();
         assertEquals("hybrid", config.hybridRtMode);
         assertEquals(12, config.hybridRtRadius);
         assertTrue(config.hybridRtPositionFetch);
         assertEquals("auto", config.hybridRtOmm);
-        assertFalse(config.hybridRtAsyncBuild);
+        assertTrue(config.hybridRtAsyncBuild);
         assertTrue(config.hybridRtSpecular);
         assertTrue(config.hybridRtSharc);
         assertTrue(config.hybridRtRainPuddles);
@@ -309,6 +320,7 @@ class HybridConfigTest {
         int prevRadius = HybridConfig.RT_RADIUS_CHUNKS;
         boolean prevPuddles = HybridConfig.RT_RAIN_PUDDLES_ENABLED;
         boolean prevPosFetch = HybridConfig.RT_POSITION_FETCH;
+        HybridConfig.RtPosFetchMode prevPosFetchMode = HybridConfig.RT_POS_FETCH_MODE;
         HybridConfig.RtOmmMode prevOmm = HybridConfig.RT_OMM_MODE;
         boolean prevAsync = HybridConfig.RT_ASYNC_BUILD;
         try {
@@ -326,8 +338,19 @@ class HybridConfigTest {
 
             HybridConfig.setRtPositionFetch(false);
             assertFalse(HybridConfig.RT_POSITION_FETCH);
+            assertEquals(HybridConfig.RtPosFetchMode.OFF, HybridConfig.RT_POS_FETCH_MODE);
             HybridConfig.setRtPositionFetch(true);
             assertTrue(HybridConfig.RT_POSITION_FETCH);
+            assertEquals(HybridConfig.RtPosFetchMode.ON, HybridConfig.RT_POS_FETCH_MODE);
+
+            HybridConfig.setRtPosFetchMode(HybridConfig.RtPosFetchMode.AUTO);
+            assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RT_POS_FETCH_MODE);
+            assertTrue(HybridConfig.RT_POSITION_FETCH);
+            HybridConfig.setRtPosFetchMode(HybridConfig.RtPosFetchMode.OFF);
+            assertEquals(HybridConfig.RtPosFetchMode.OFF, HybridConfig.RT_POS_FETCH_MODE);
+            assertFalse(HybridConfig.RT_POSITION_FETCH);
+            HybridConfig.setRtPosFetchMode(null);
+            assertEquals(HybridConfig.RtPosFetchMode.AUTO, HybridConfig.RT_POS_FETCH_MODE);
 
             HybridConfig.setRtOmmMode(HybridConfig.RtOmmMode.ON);
             assertEquals(HybridConfig.RtOmmMode.ON, HybridConfig.RT_OMM_MODE);
@@ -344,8 +367,53 @@ class HybridConfigTest {
             HybridConfig.RT_RADIUS_CHUNKS = prevRadius;
             HybridConfig.RT_RAIN_PUDDLES_ENABLED = prevPuddles;
             HybridConfig.RT_POSITION_FETCH = prevPosFetch;
+            HybridConfig.RT_POS_FETCH_MODE = prevPosFetchMode;
             HybridConfig.RT_OMM_MODE = prevOmm;
             HybridConfig.RT_ASYNC_BUILD = prevAsync;
+        }
+    }
+
+    @Test
+    void rtPositionFetchAutoDisablesBelow12GiBAndEnablesAtOrAbove12GiB() {
+        boolean prevEnabled = HybridConfig.ENABLED;
+        boolean prevRayQuery = DeviceManager.rayQuerySupported;
+        net.vulkanmod.vulkan.hybrid.rt.RtCapabilities prevCaps = DeviceManager.rtCapabilities;
+        HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
+        boolean prevPosFetch = HybridConfig.RT_POSITION_FETCH;
+        HybridConfig.RtPosFetchMode prevPosFetchMode = HybridConfig.RT_POS_FETCH_MODE;
+        try {
+            HybridConfig.ENABLED = true;
+            DeviceManager.rayQuerySupported = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
+            DeviceManager.rtCapabilities = new net.vulkanmod.vulkan.hybrid.rt.RtCapabilities(
+                    true, true, true, false, false, true, true,
+                    256, 16_777_216L, 16_777_216L, false, 0, 0,
+                    false, false, 8L * 1024L * 1024L * 1024L
+            );
+
+            final long gib = 1024L * 1024L * 1024L;
+            HybridConfig.setRtPosFetchMode(HybridConfig.RtPosFetchMode.AUTO);
+            assertFalse(HybridConfig.useRtPositionFetch(0L));
+            assertFalse(HybridConfig.useRtPositionFetch(8L * gib));
+            assertFalse(HybridConfig.useRtPositionFetch(12L * gib - 1L));
+            assertTrue(HybridConfig.useRtPositionFetch(12L * gib));
+            assertTrue(HybridConfig.useRtPositionFetch(16L * gib));
+            assertTrue(HybridConfig.useRtPositionFetch(24L * gib));
+
+            HybridConfig.setRtPosFetchMode(HybridConfig.RtPosFetchMode.ON);
+            assertTrue(HybridConfig.useRtPositionFetch(8L * gib));
+            assertTrue(HybridConfig.useRtPositionFetch(0L));
+
+            HybridConfig.setRtPosFetchMode(HybridConfig.RtPosFetchMode.OFF);
+            assertFalse(HybridConfig.useRtPositionFetch(24L * gib));
+            assertFalse(HybridConfig.useRtPositionFetch(12L * gib));
+        } finally {
+            HybridConfig.ENABLED = prevEnabled;
+            DeviceManager.rayQuerySupported = prevRayQuery;
+            DeviceManager.rtCapabilities = prevCaps;
+            HybridConfig.RT_MODE = prevMode;
+            HybridConfig.RT_POSITION_FETCH = prevPosFetch;
+            HybridConfig.RT_POS_FETCH_MODE = prevPosFetchMode;
         }
     }
 
@@ -422,14 +490,20 @@ class HybridConfigTest {
         boolean prevRayQuery = DeviceManager.rayQuerySupported;
         HybridConfig.RtMode prevMode = HybridConfig.RT_MODE;
         boolean prevFarInRt = HybridConfig.FAR_SHADOWS_IN_RT;
+        boolean prevConeSun = HybridConfig.RT_CONE_SUN;
         try {
             HybridConfig.ENABLED = true;
             DeviceManager.rayQuerySupported = true;
             HybridConfig.FAR_SHADOWS_IN_RT = false;
+            assertEquals(16384, HybridConfig.MAX_EMISSIVE_LIGHTS);
+
+            // Legacy RT_CONE_SUN = false behavior
+            HybridConfig.RT_CONE_SUN = false;
 
             HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
             assertFalse(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.isRtConeSunActive());
             assertFalse(HybridConfig.skipFarShadowMap());
             assertFalse(HybridConfig.skipColoredShadowMap());
             assertFalse(HybridConfig.skipFarAndColoredShadows());
@@ -438,6 +512,7 @@ class HybridConfigTest {
             HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
             assertTrue(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.isRtConeSunActive());
             assertTrue(HybridConfig.skipFarShadowMap());
             assertTrue(HybridConfig.skipColoredShadowMap());
             assertTrue(HybridConfig.skipFarAndColoredShadows());
@@ -463,9 +538,31 @@ class HybridConfigTest {
             assertTrue(HybridConfig.skipFarAndColoredShadows());
             assertTrue(HybridConfig.skipNearShadowMap());
 
+            // P2-A RT_CONE_SUN = true (default): skips Near CSM & Colored SM, keeps 1/8-amortized Far CSM
+            HybridConfig.RT_CONE_SUN = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
+            assertTrue(HybridConfig.isRtConeSunActive());
+            assertTrue(HybridConfig.skipNearShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
+            assertFalse(HybridConfig.skipFarShadowMap());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.FULL;
+            assertTrue(HybridConfig.isRtConeSunActive());
+            assertTrue(HybridConfig.skipNearShadowMap());
+            assertTrue(HybridConfig.skipColoredShadowMap());
+            assertFalse(HybridConfig.skipFarShadowMap());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.OFF;
+            assertFalse(HybridConfig.isRtConeSunActive());
+            assertFalse(HybridConfig.skipNearShadowMap());
+            assertFalse(HybridConfig.skipColoredShadowMap());
+            assertFalse(HybridConfig.skipFarShadowMap());
+
+            HybridConfig.RT_MODE = HybridConfig.RtMode.FULL;
             DeviceManager.rayQuerySupported = false;
             assertFalse(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.isRtConeSunActive());
             assertFalse(HybridConfig.skipFarAndColoredShadows());
             assertFalse(HybridConfig.skipNearShadowMap());
 
@@ -473,6 +570,7 @@ class HybridConfigTest {
             HybridConfig.ENABLED = false;
             assertFalse(HybridConfig.isRtActive());
             assertFalse(HybridConfig.isRtFullSun());
+            assertFalse(HybridConfig.isRtConeSunActive());
             assertFalse(HybridConfig.skipFarAndColoredShadows());
             assertFalse(HybridConfig.skipNearShadowMap());
         } finally {
@@ -480,6 +578,7 @@ class HybridConfigTest {
             DeviceManager.rayQuerySupported = prevRayQuery;
             HybridConfig.RT_MODE = prevMode;
             HybridConfig.FAR_SHADOWS_IN_RT = prevFarInRt;
+            HybridConfig.RT_CONE_SUN = prevConeSun;
         }
     }
 
@@ -536,18 +635,51 @@ class HybridConfigTest {
     @Test
     void autoShadowResolutionAndArtFlagDefaultsMatchContract() {
         Config autoCfg = new Config();
-        assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION,
-                HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.HYBRID));
-        assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
-                HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.OFF));
-
-        Config overrideCfg = new Config();
-        overrideCfg.hybridShadowResolution = 4096;
-        assertEquals(4096, HybridConfig.parseShadowResolution(overrideCfg, HybridConfig.RtMode.HYBRID));
-
+        boolean prevRayQuery = DeviceManager.rayQuerySupported;
+        boolean prevAuto = HybridConfig.SHADOW_RESOLUTION_AUTO;
+        int prevShadowRes = HybridConfig.SHADOW_RESOLUTION;
+        HybridConfig.RtMode prevRtMode = HybridConfig.RT_MODE;
         boolean prevScenic = HybridConfig.SCENIC_TONEMAP;
         boolean prevPhysCelestial = HybridConfig.PHYSICAL_CELESTIAL_SCALE;
         try {
+            // RT-capable GPU: Auto resolves to 2048 when RT is active, 4096 when RT is OFF.
+            DeviceManager.rayQuerySupported = true;
+            assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.HYBRID));
+            assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.FULL));
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.OFF));
+
+            // Non-RT GPU: Auto MUST keep 4096 even when config hybridRtMode is HYBRID/FULL.
+            DeviceManager.rayQuerySupported = false;
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.HYBRID));
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.FULL));
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.parseShadowResolution(autoCfg, HybridConfig.RtMode.OFF));
+
+            // Runtime re-resolution after DeviceManager sets rayQuerySupported.
+            HybridConfig.SHADOW_RESOLUTION_AUTO = true;
+            HybridConfig.RT_MODE = HybridConfig.RtMode.HYBRID;
+            DeviceManager.rayQuerySupported = false;
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.resolveEffectiveShadowResolution());
+            assertEquals(HybridConfig.LEGACY_DEFAULT_SHADOW_RESOLUTION, HybridConfig.SHADOW_RESOLUTION);
+            DeviceManager.rayQuerySupported = true;
+            assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION,
+                    HybridConfig.resolveEffectiveShadowResolution());
+            assertEquals(HybridConfig.RT_DEFAULT_SHADOW_RESOLUTION, HybridConfig.SHADOW_RESOLUTION);
+
+            // Explicit overrides win regardless of rayQuerySupported.
+            Config overrideCfg = new Config();
+            overrideCfg.hybridShadowResolution = 4096;
+            assertEquals(4096, HybridConfig.parseShadowResolution(overrideCfg, HybridConfig.RtMode.HYBRID));
+            overrideCfg.hybridShadowResolution = 2048;
+            DeviceManager.rayQuerySupported = false;
+            assertEquals(2048, HybridConfig.parseShadowResolution(overrideCfg, HybridConfig.RtMode.HYBRID));
+
             HybridConfig.setScenicTonemap(true);
             assertTrue(HybridConfig.SCENIC_TONEMAP);
             HybridConfig.setScenicTonemap(false);
@@ -557,7 +689,13 @@ class HybridConfigTest {
             assertFalse(HybridConfig.PHYSICAL_CELESTIAL_SCALE);
             HybridConfig.setPhysicalCelestialScale(true);
             assertTrue(HybridConfig.PHYSICAL_CELESTIAL_SCALE);
+            assertEquals(0.2666f, HybridConfig.PHYSICAL_SUN_ANGULAR_RADIUS_DEG, 1e-6f);
+            assertEquals(0.2590f, HybridConfig.PHYSICAL_MOON_ANGULAR_RADIUS_DEG, 1e-6f);
         } finally {
+            DeviceManager.rayQuerySupported = prevRayQuery;
+            HybridConfig.SHADOW_RESOLUTION_AUTO = prevAuto;
+            HybridConfig.SHADOW_RESOLUTION = prevShadowRes;
+            HybridConfig.RT_MODE = prevRtMode;
             HybridConfig.SCENIC_TONEMAP = prevScenic;
             HybridConfig.PHYSICAL_CELESTIAL_SCALE = prevPhysCelestial;
         }

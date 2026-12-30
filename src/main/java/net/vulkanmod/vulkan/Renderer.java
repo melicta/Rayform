@@ -5,8 +5,10 @@ import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import net.minecraft.client.Minecraft;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.config.Platform;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.mixin.window.WindowAccessor;
+import net.vulkanmod.render.engine.VkCommandEncoder;
 import net.vulkanmod.render.shader.PipelineManager;
 import net.vulkanmod.render.chunk.WorldRenderer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
@@ -21,6 +23,7 @@ import net.vulkanmod.vulkan.framebuffer.RenderPass;
 import net.vulkanmod.vulkan.framebuffer.SwapChain;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
+import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.pass.DefaultMainPass;
 import net.vulkanmod.vulkan.pass.MainPass;
@@ -32,6 +35,7 @@ import net.vulkanmod.vulkan.shader.Uniforms;
 import net.vulkanmod.vulkan.shader.layout.PushConstants;
 import net.vulkanmod.vulkan.texture.VTextureSelector;
 import net.vulkanmod.vulkan.texture.VulkanImage;
+import net.vulkanmod.vulkan.util.ScreenshotUtil;
 import net.vulkanmod.vulkan.util.VUtil;
 import net.vulkanmod.vulkan.util.VkResult;
 import org.lwjgl.PointerBuffer;
@@ -56,6 +60,7 @@ import static org.lwjgl.vulkan.EXTDebugUtils.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
 import static org.lwjgl.vulkan.KHRSwapchain.*;
 import static org.lwjgl.vulkan.VK10.*;
+import static org.lwjgl.vulkan.VK12.VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
 
 public class Renderer {
     private static Renderer INSTANCE;
@@ -73,7 +78,12 @@ public class Renderer {
     private static final float PACING_NEAR_ZERO_FENCE_MS = 0.75f;
     private static final float PACING_NEAR_ZERO_BACKOFF_GAIN = 0.50f;
     private static final float PACING_MIN_SLEEP_MS = 0.15f;
-    private static final long PACING_SPIN_RESERVE_NS = 250_000L;
+    private static final float PACING_CPU_SPIKE_IGNORE_MS = 50.0f;
+    private static final float PACING_EMA_ALPHA = 0.15f;
+    // Windows LockSupport.parkNanos wakes on ~1ms system ticks even under timeBeginPeriod(1),
+    // so reserve 1.35ms of spin tail on Windows to prevent wake overshoot while keeping 0.25ms on Linux.
+    private static final long PACING_SPIN_RESERVE_NS =
+            Platform.isWindows() ? 1_350_000L : 250_000L;
 
     public static void initRenderer() {
         INSTANCE = new Renderer();
@@ -189,6 +199,7 @@ public class Renderer {
     }
 
     private void init() {
+        ScreenshotUtil.resetShutdownState();
         MemoryManager.createInstance(Renderer.getFramesNum());
         Vulkan.createStagingBuffers();
 
@@ -321,9 +332,6 @@ public class Renderer {
         boolean isTopLevel = (this.recursion == 1);
         boolean begun = false;
         try {
-            if (isTopLevel) {
-                CpuFrameTimings.getInstance().beginFrameWall();
-            }
             // In case this is a recursive call end prev frame before handling swapchain updates
             if (this.recursion > 1) {
                 this.endFrame();
@@ -364,10 +372,18 @@ public class Renderer {
                 gpuPassProfiler.onFrameFenceCompleted(currentFrame);
 
                 if (isTopLevel && attempt == 0) {
+                    // Close the previous frame's HUD wall-clock window right AFTER vkWaitForFences so
+                    // GPU-bound FIF=2 wall cadence reflects true GPU completion cadence (Δg) rather
+                    // than differentiating periodic CPU tick pulses (C_k - C_{k-1}) into a sawtooth.
+                    // All spans (PACING, ACQUIRE, active CPU, and the closing FENCE_WAIT) still reconcile 1:1.
+                    CpuFrameTimings.getInstance().beginFrameWall();
+
                     this.currentFrameWaitMs += fenceWaitMs;
                     updateGpuPacingEma();
                     applyLowLatencyPacing(fenceWaitMs);
                     this.currentFrameWaitMs += this.lastPacingSleepMs;
+
+                    VkCommandEncoder.pollPendingReadbacks();
 
                     if (!swapChainUpdate) {
                         GLFW.glfwPollEvents();
@@ -450,7 +466,12 @@ public class Renderer {
 
             submitUploads();
 
-            MemoryManager.getInstance().initFrame(currentFrame);
+            CpuFrameTimings.getInstance().beginSpan(CpuFrameTimings.CpuSpan.UPLOADS);
+            try {
+                MemoryManager.getInstance().initFrame(currentFrame);
+            } finally {
+                CpuFrameTimings.getInstance().endSpan(CpuFrameTimings.CpuSpan.UPLOADS);
+            }
             drawer.setCurrentFrame(currentFrame);
             Vulkan.getStagingBuffers().beginFrame(currentFrame);
 
@@ -536,7 +557,7 @@ public class Renderer {
         if (this.recursion == 0) {
             recordCpuActiveWorkSample();
         }
-        if (capturingScreenshot) {
+        if (capturingScreenshot || (hybridWorldRenderer != null && hybridWorldRenderer.hasPendingHdrDump())) {
             hybridWorldRenderer.finalizeScreenshotAndQuitIfRequested(submittedFence, swapChain);
         }
         recordingCmds = false;
@@ -560,7 +581,15 @@ public class Renderer {
             // Submitted commands waited before main command buffer
             int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
             boolean waitAcquire = swapChain.isAcquired() && !this.imageAcquireWaited;
-            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0);
+            RtAccelerationManager rtMgr = (this.hybridWorldRenderer != null)
+                    ? this.hybridWorldRenderer.getRtAccelerationManager()
+                    : null;
+            long asyncRtTimelineSem = (rtMgr != null) ? rtMgr.getAsyncTimelineSemaphore() : VK_NULL_HANDLE;
+            long asyncRtTimelineVal = (asyncRtTimelineSem != VK_NULL_HANDLE)
+                    ? rtMgr.getPendingGraphicsTimelineWaitValue()
+                    : 0L;
+            boolean waitAsyncRtTimeline = (asyncRtTimelineSem != VK_NULL_HANDLE && asyncRtTimelineVal > 0L);
+            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0) + (waitAsyncRtTimeline ? 1 : 0);
 
             LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
             IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
@@ -572,9 +601,27 @@ public class Renderer {
                 waitDstStageMask.put(i, uploadWaitStageMask);
             }
 
+            int nextWaitIdx = waitSemaphoreCount;
             if (waitAcquire) {
-                waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
-                waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                waitSemaphores.put(nextWaitIdx, imageAvailableSemaphores.get(currentFrame));
+                waitDstStageMask.put(nextWaitIdx, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                nextWaitIdx++;
+            }
+            if (waitAsyncRtTimeline) {
+                waitSemaphores.put(nextWaitIdx, asyncRtTimelineSem);
+                waitDstStageMask.put(nextWaitIdx,
+                        VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                LongBuffer waitValues = stack.callocLong(totalWaitSemaphores);
+                waitValues.put(nextWaitIdx, asyncRtTimelineVal);
+                waitValues.position(0).limit(totalWaitSemaphores);
+
+                VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                        .pWaitSemaphoreValues(waitValues)
+                        .signalSemaphoreValueCount(0);
+                submitInfo.pNext(timelineInfo);
             }
 
             waitSemaphores.position(0);
@@ -597,6 +644,9 @@ public class Renderer {
                     Vulkan.handleDeviceLost("Renderer.submitFrame.vkQueueSubmit", vkResult);
                 }
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
+            }
+            if (waitAsyncRtTimeline) {
+                rtMgr.markGraphicsTimelineWaited(asyncRtTimelineVal);
             }
 
             long submittedSerial = nextFrameSerial++;
@@ -679,7 +729,15 @@ public class Renderer {
 
             int waitSemaphoreCount = Synchronization.INSTANCE.getWaitSemaphoreCount();
             boolean waitAcquire = swapChain.isAcquired() && !this.imageAcquireWaited;
-            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0);
+            RtAccelerationManager rtMgr = (this.hybridWorldRenderer != null)
+                    ? this.hybridWorldRenderer.getRtAccelerationManager()
+                    : null;
+            long asyncRtTimelineSem = (rtMgr != null) ? rtMgr.getAsyncTimelineSemaphore() : VK_NULL_HANDLE;
+            long asyncRtTimelineVal = (asyncRtTimelineSem != VK_NULL_HANDLE)
+                    ? rtMgr.getPendingGraphicsTimelineWaitValue()
+                    : 0L;
+            boolean waitAsyncRtTimeline = (asyncRtTimelineSem != VK_NULL_HANDLE && asyncRtTimelineVal > 0L);
+            int totalWaitSemaphores = waitSemaphoreCount + (waitAcquire ? 1 : 0) + (waitAsyncRtTimeline ? 1 : 0);
             if (totalWaitSemaphores > 0) {
                 LongBuffer waitSemaphores = stack.mallocLong(totalWaitSemaphores);
                 IntBuffer waitDstStageMask = stack.mallocInt(totalWaitSemaphores);
@@ -689,9 +747,27 @@ public class Renderer {
                 for (int i = 0; i < waitSemaphoreCount; i++) {
                     waitDstStageMask.put(i, uploadWaitStageMask);
                 }
+                int nextWaitIdx = waitSemaphoreCount;
                 if (waitAcquire) {
-                    waitSemaphores.put(totalWaitSemaphores - 1, imageAvailableSemaphores.get(currentFrame));
-                    waitDstStageMask.put(totalWaitSemaphores - 1, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                    waitSemaphores.put(nextWaitIdx, imageAvailableSemaphores.get(currentFrame));
+                    waitDstStageMask.put(nextWaitIdx, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+                    nextWaitIdx++;
+                }
+                if (waitAsyncRtTimeline) {
+                    waitSemaphores.put(nextWaitIdx, asyncRtTimelineSem);
+                    waitDstStageMask.put(nextWaitIdx,
+                            VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                                    | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                    | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                    LongBuffer waitValues = stack.callocLong(totalWaitSemaphores);
+                    waitValues.put(nextWaitIdx, asyncRtTimelineVal);
+                    waitValues.position(0).limit(totalWaitSemaphores);
+
+                    VkTimelineSemaphoreSubmitInfo timelineInfo = VkTimelineSemaphoreSubmitInfo.calloc(stack)
+                            .sType(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+                            .pWaitSemaphoreValues(waitValues)
+                            .signalSemaphoreValueCount(0);
+                    submitInfo.pNext(timelineInfo);
                 }
                 waitSemaphores.position(0);
                 waitSemaphores.limit(totalWaitSemaphores);
@@ -707,6 +783,9 @@ public class Renderer {
                     Vulkan.handleDeviceLost("Renderer.flushCmds.vkQueueSubmit", vkResult);
                 }
                 throw new RuntimeException("Failed to submit draw command buffer: %s".formatted(VkResult.decode(vkResult)));
+            }
+            if (waitAsyncRtTimeline) {
+                rtMgr.markGraphicsTimelineWaited(asyncRtTimelineVal);
             }
             if (waitAcquire) {
                 this.imageAcquireWaited = true;
@@ -1131,6 +1210,7 @@ public class Renderer {
         int mask = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT
                 | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
                 | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                 | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 | VK_PIPELINE_STAGE_TRANSFER_BIT;
         if (DeviceManager.rayQuerySupported) {
@@ -1165,12 +1245,13 @@ public class Renderer {
         if (wallNs > 50_000L && wallNs < 200_000_000L) {
             float wallMs = (float) (wallNs * 1e-6);
             float cpuFrameMs = Math.max(0.0f, wallMs - this.prevPacingTotalWaitMs);
-            if (!this.hasCpuFrameEma) {
-                this.emaCpuFrameMs = cpuFrameMs;
-                this.hasCpuFrameEma = true;
-            } else {
-                float alpha = (cpuFrameMs > this.emaCpuFrameMs) ? 0.30f : 0.15f;
-                this.emaCpuFrameMs += alpha * (cpuFrameMs - this.emaCpuFrameMs);
+            if (cpuFrameMs <= PACING_CPU_SPIKE_IGNORE_MS) {
+                if (!this.hasCpuFrameEma) {
+                    this.emaCpuFrameMs = cpuFrameMs;
+                    this.hasCpuFrameEma = true;
+                } else {
+                    this.emaCpuFrameMs += PACING_EMA_ALPHA * (cpuFrameMs - this.emaCpuFrameMs);
+                }
             }
         }
     }
@@ -1192,8 +1273,7 @@ public class Renderer {
                 this.emaGpuMs = gpuMs;
                 this.hasGpuEma = true;
             } else {
-                float alpha = (gpuMs < this.emaGpuMs) ? 0.30f : 0.15f;
-                this.emaGpuMs += alpha * (gpuMs - this.emaGpuMs);
+                this.emaGpuMs += PACING_EMA_ALPHA * (gpuMs - this.emaGpuMs);
             }
         }
     }
@@ -1204,14 +1284,17 @@ public class Renderer {
         }
         long activeNs = System.nanoTime() - this.frameActiveWorkStartNs;
         this.frameActiveWorkStartNs = 0L;
-        if (activeNs > 0L && activeNs < 5_000_000_000L) {
+        if (activeNs > 0L) {
             float activeMs = (float) (activeNs * 1e-6);
-            if (!this.hasCpuActiveEma) {
-                this.emaCpuActiveMs = activeMs;
-                this.hasCpuActiveEma = true;
-            } else {
-                float alpha = (activeMs > this.emaCpuActiveMs) ? 0.35f : 0.15f;
-                this.emaCpuActiveMs += alpha * (activeMs - this.emaCpuActiveMs);
+            // Ignore transient >50ms stalls (e.g., GC/screenshot/IO hitches) so a single hitch
+            // never blasts emaCpuActiveMs and collapses low-latency pacing for 16+ subsequent frames.
+            if (activeMs <= PACING_CPU_SPIKE_IGNORE_MS) {
+                if (!this.hasCpuActiveEma) {
+                    this.emaCpuActiveMs = activeMs;
+                    this.hasCpuActiveEma = true;
+                } else {
+                    this.emaCpuActiveMs += PACING_EMA_ALPHA * (activeMs - this.emaCpuActiveMs);
+                }
             }
         }
     }
@@ -1259,8 +1342,7 @@ public class Renderer {
             this.emaPacingSleepMs = idealSteadySleepMs;
             this.hasPacingSleepEma = true;
         } else {
-            float alpha = (idealSteadySleepMs < this.emaPacingSleepMs) ? 0.25f : 0.15f;
-            this.emaPacingSleepMs += alpha * (idealSteadySleepMs - this.emaPacingSleepMs);
+            this.emaPacingSleepMs += PACING_EMA_ALPHA * (idealSteadySleepMs - this.emaPacingSleepMs);
             this.emaPacingSleepMs = Math.max(0.0f, Math.min(this.emaPacingSleepMs, maxSleepCapMs));
         }
 
@@ -1354,6 +1436,8 @@ public class Renderer {
         submitUploads();
         waitFences();
         Vulkan.waitIdle();
+        Synchronization.INSTANCE.clearAfterDeviceIdle();
+        VkCommandEncoder.drainPendingReadbacks();
         markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
         resetPacingState();
@@ -1392,6 +1476,7 @@ public class Renderer {
 
             framesNum = newFramesNum;
             initUsedPipelines(framesNum);
+            ScreenshotUtil.awaitIdle();
             MemoryManager.getInstance().freeAllBuffers();
             MemoryManager.createInstance(newFramesNum);
             createStagingBuffers();
@@ -1420,6 +1505,9 @@ public class Renderer {
 
     public void cleanUpResources() {
         Vulkan.waitIdle();
+        ScreenshotUtil.beginShutdownAndAwaitIdle();
+        Synchronization.INSTANCE.clearAfterDeviceIdle();
+        VkCommandEncoder.drainPendingReadbacks();
 
         if (WorldRenderer.getInstance() != null) {
             WorldRenderer.getInstance().cleanUp();

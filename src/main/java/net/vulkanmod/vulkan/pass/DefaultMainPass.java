@@ -30,6 +30,7 @@ public class DefaultMainPass implements MainPass {
 
     private RenderPass mainRenderPass;
     private RenderPass auxRenderPass;
+    private RenderPass tonemapRenderPass;
 
     private GpuTexture[] colorAttachmentTextures;
     private GpuTextureView[] colorAttachmentTextureViews;
@@ -49,6 +50,9 @@ public class DefaultMainPass implements MainPass {
 
             this.mainRenderPass.cleanUp();
             this.auxRenderPass.cleanUp();
+            if (this.tonemapRenderPass != null) {
+                this.tonemapRenderPass.cleanUp();
+            }
         }
 
         Framebuffer framebuffer;
@@ -81,6 +85,15 @@ public class DefaultMainPass implements MainPass {
         builder.getColorAttachmentInfo().setFinalLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
         this.auxRenderPass = builder.build();
+
+        // Dedicated tonemap RenderPass: full-screen tonemap overwrites every color pixel
+        // (LOAD_OP_DONT_CARE) and clears SwapChain depth to 1.0f in the render-pass loadOp.
+        builder = RenderPass.builder(this.mainFramebuffer);
+        builder.getColorAttachmentInfo().setOps(VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE);
+        builder.getColorAttachmentInfo().setFinalLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        builder.getDepthAttachmentInfo().setOps(VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+
+        this.tonemapRenderPass = builder.build();
     }
 
     @Override
@@ -129,6 +142,10 @@ public class DefaultMainPass implements MainPass {
             this.auxRenderPass.cleanUp();
             this.auxRenderPass = null;
         }
+        if (this.tonemapRenderPass != null) {
+            this.tonemapRenderPass.cleanUp();
+            this.tonemapRenderPass = null;
+        }
     }
 
     @Override
@@ -152,11 +169,18 @@ public class DefaultMainPass implements MainPass {
 
         // Do not rebind if the framebuffer is already bound
         RenderPass boundRenderPass = renderer.getBoundRenderPass();
-        if (boundRenderPass == this.mainRenderPass || boundRenderPass == this.auxRenderPass)
+        if (boundRenderPass == this.mainRenderPass || boundRenderPass == this.auxRenderPass || boundRenderPass == this.tonemapRenderPass)
             return;
 
         renderer.endRenderPass(commandBuffer);
         renderer.beginRenderPass(this.auxRenderPass, this.mainFramebuffer);
+    }
+
+    public void rebindForTonemap(VkCommandBuffer commandBuffer) {
+        Renderer renderer = Renderer.getInstance();
+        VkCommandBuffer cmd = (commandBuffer != null) ? commandBuffer : Renderer.getCommandBuffer();
+        renderer.endRenderPass(cmd);
+        renderer.beginRenderPass(this.tonemapRenderPass, this.mainFramebuffer);
     }
 
     @Override
@@ -165,7 +189,7 @@ public class DefaultMainPass implements MainPass {
 
         // Check if render pass is using the framebuffer
         RenderPass boundRenderPass = Renderer.getInstance().getBoundRenderPass();
-        if (boundRenderPass == this.mainRenderPass || boundRenderPass == this.auxRenderPass)
+        if (boundRenderPass == this.mainRenderPass || boundRenderPass == this.auxRenderPass || boundRenderPass == this.tonemapRenderPass)
             Renderer.getInstance().endRenderPass(commandBuffer);
 
         try (MemoryStack stack = MemoryStack.stackPush()) {

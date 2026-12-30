@@ -6,13 +6,14 @@ import java.util.Arrays;
 
 /**
  * Zero-allocation per-frame CPU phase timing accumulator and EMA smoother.
- * Feeds wall frame time, active CPU time, fence wait, acquire wait, and VRAM usage
+ * Feeds wall frame time, active CPU time, fence wait, pacing sleep, acquire wait, and VRAM usage
  * into {@link FrameMetricsRing} when {@link PerfHudConfig#isCollecting()} is enabled.
  */
 public final class CpuFrameTimings {
 
     public enum CpuSpan {
         FENCE_WAIT("Fence Wait", false),
+        PACING("Pacing", false),
         ACQUIRE("Acquire", false),
         UPLOADS("Uploads", true),
         TICK_AND_CULL("Tick/Cull", true),
@@ -113,6 +114,7 @@ public final class CpuFrameTimings {
                         wallMs,
                         cpuActive,
                         this.lastMs[CpuSpan.FENCE_WAIT.ordinal()],
+                        this.lastMs[CpuSpan.PACING.ordinal()],
                         this.lastMs[CpuSpan.ACQUIRE.ordinal()],
                         this.cachedVramUsedMb
                 );
@@ -178,9 +180,10 @@ public final class CpuFrameTimings {
     }
 
     /**
-     * Records low-latency pacing sleep into both {@link #lastPacingSleepMs} and the non-active
-     * {@link CpuSpan#FENCE_WAIT} wait bucket so Perf HUD {@code Act + Wait} reconciles with
-     * wall-clock {@code Avg Frm}.
+     * Records low-latency pacing sleep into both {@link #lastPacingSleepMs} and the dedicated
+     * non-active {@link CpuSpan#PACING} wait bucket so the Perf HUD separates intentional
+     * Reflex JIT pacing sleep from true {@code vkWaitForFences} stalls while keeping
+     * {@code Act + Wait} reconciled with wall-clock {@code Avg Frm}.
      */
     public void recordPacingSleepNs(long sleepNs) {
         if (sleepNs <= 0L) {
@@ -188,7 +191,7 @@ public final class CpuFrameTimings {
             return;
         }
         this.lastPacingSleepMs = (float) (sleepNs * 1e-6);
-        addSpanNs(CpuSpan.FENCE_WAIT, sleepNs);
+        addSpanNs(CpuSpan.PACING, sleepNs);
     }
 
     public void clear() {

@@ -1,9 +1,18 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
+#include "hybrid/light_common.glsl"
 #include "hybrid/params.glsl"
+
+// Split SVGF temporal pass (Wave 1C):
+//   SVGF_STREAM == 0: Full-Res ReLAX Direct (blockIrradiance -> short responsive history 12..16, crisp lagReset)
+//   SVGF_STREAM == 1: Half-Res ReBLUR GI   (giPrefilteredHalf -> native half-res 48f history, CAVE-3/4 + STAB-1)
+#ifndef SVGF_STREAM
+#define SVGF_STREAM 0
+#endif
 
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -14,36 +23,25 @@ layout (binding = 0, std430) readonly buffer SvgfParams {
 layout (binding = 1) uniform sampler2D gDepth;
 layout (binding = 2) uniform sampler2D gNormalMat;
 layout (binding = 3) uniform sampler2D gMotion;
-layout (binding = 4) uniform sampler2D directIrradiance;
-layout (binding = 5) uniform sampler2D giDiffuseHalf;
-layout (binding = 6) uniform sampler2D currDistHistory;
-layout (binding = 7) uniform sampler2D prevDistHistory;
-layout (binding = 8) uniform sampler2D prevNormalHistory;
-layout (binding = 9) uniform sampler2D svgfHistoryPrev;
-layout (binding = 10) uniform sampler2D svgfMomentsPrev;
+layout (binding = 4) uniform sampler2D inSignal;
+layout (binding = 5) uniform sampler2D currDistHistory;
+layout (binding = 6) uniform sampler2D prevDistHistory;
+layout (binding = 7) uniform sampler2D prevNormalHistory;
+layout (binding = 8) uniform sampler2D svgfHistoryPrev;
+layout (binding = 9) uniform sampler2D svgfMomentsPrev;
 
-layout (binding = 11, rgba16f) uniform writeonly image2D outHistoryCurr;
-layout (binding = 12, rgba16f) uniform writeonly image2D outMomentsCurr;
+layout (binding = 10, rgba16f) uniform writeonly image2D outHistoryCurr;
+layout (binding = 11, rgba16f) uniform writeonly image2D outMomentsCurr;
 
-// Exact 6x6 half-res shared-memory tile for lockstep 2x2 rotating sub-pixel jointBilateralUpsampleGi:
-// For px = wg * 8 + lid (lid in 0..7) and subOff in [0..1]^2:
-// posInHalf = (px - subOff) * 0.5 = wg * 4 + (lid - subOff) * 0.5, so floor(posInHalf) in [wg*4-1 .. wg*4+3].
-// With wgGiOrigin = wg * 4 - 1, localBase = gBase - wgGiOrigin is ALWAYS in [0..4],
-// so localBase + (dx, dy) for dx, dy in [0..1] is ALWAYS in [0..5] (6x6 = 36 half-res texels, zero OOB).
-shared f16vec3 sGi[36];
-shared float sGiDist[36];
-shared f16vec3 sGiNorm[36];
+const uint MAT_CLASS_FOLIAGE = 1u;
 
-float16_t luminance16(f16vec3 c) {
-    return dot(c, f16vec3(0.2126hf, 0.7152hf, 0.0722hf));
-}
+shared uint sHasGeo; // Workgroup-uniform sky/particle early-out flag
 
 vec3 sanitizeVec3(vec3 v) {
     return vec3(sanitizeFloat(v.x), sanitizeFloat(v.y), sanitizeFloat(v.z));
 }
 
-// ReBLUR dual-history RGBA16F moments: vec4(mainM1, fastM1, sigma, histLen).
-// Stored directly in FP16 (8 B/px, zero bit-packing, zero m2 - m1^2 cancellation).
+// ReBLUR / ReLAX dual-history RGBA16F moments: vec4(mainM1, fastM1, sigma, histLen).
 vec4 sanitizeMoments(vec4 raw) {
     if (any(isnan(raw)) || any(isinf(raw))) {
         return vec4(0.0);
@@ -56,31 +54,52 @@ vec4 sanitizeMoments(vec4 raw) {
     );
 }
 
-// Gather stride-2 current-frame neighborhood (4-tap cross when !full8Taps, 8-tap 3x3 ring when full8Taps)
-// strictly in the current frame for firefly trimming, constant-luma color-change verification, and
-// history-to-current neighborhood clamping on disocclusion / lighting changes.
+float colorEnergy(vec3 c, float lum) {
+    return max(lum, max(c.r, max(c.g, c.b)) * 0.5);
+}
+
+ivec2 streamFullPx(ivec2 sp, ivec2 renderSize, ivec2 subOff) {
+#if SVGF_STREAM == 0
+    return clamp(sp, ivec2(0), renderSize - 1);
+#else
+    return clamp(sp * 2 + subOff, ivec2(0), renderSize - 1);
+#endif
+}
+
+// Gather uncorrelated current-frame spatial neighborhood (4-tap cross when !full8Taps, 8-tap 3x3 ring
+// when full8Taps) strictly in the current frame for firefly trimming, chroma-shift verification, and
+// history-to-current clamping on disocclusion / lighting changes.
+// Stride +-2 in stream space: +-2 full-res for Direct, +-2 half-res (= +-4 full-res, uncorrelated
+// with 3x3 gi_prefilter) for Half-Res GI.
 void gatherCurrentNeighborhood(
     ivec2 px,
+    ivec2 streamSize,
     ivec2 renderSize,
-    ivec2 giSize,
+    ivec2 subOff,
     float currDist,
     f16vec3 N,
+    uint centerMatClass,
     bool currIsEntity,
     bool full8Taps,
     out vec3 nbSumM1,
     out vec3 nbSumM2,
     out float nbLumSum,
     out float nbLumSqSum,
-    out float nbLumMax,
+    out float nbEnergySum,
+    out float nbEnergySqSum,
+    out float nbEnergyMax,
     out float nbCount
 ) {
     nbSumM1 = vec3(0.0);
     nbSumM2 = vec3(0.0);
     nbLumSum = 0.0;
     nbLumSqSum = 0.0;
-    nbLumMax = 0.0;
+    nbEnergySum = 0.0;
+    nbEnergySqSum = 0.0;
+    nbEnergyMax = 0.0;
     nbCount = 0.0;
 
+    bool isFoliage = (centerMatClass == MAT_CLASS_FOLIAGE);
     float clampDistTol = max(currDist * 0.10, 0.15);
     const ivec2 CLAMP_OFFSETS[8] = ivec2[8](
         ivec2(-2,  0), ivec2( 2,  0), ivec2( 0, -2), ivec2( 0,  2),
@@ -88,135 +107,116 @@ void gatherCurrentNeighborhood(
     );
     int tapCount = full8Taps ? 8 : 4;
     for (int i = 0; i < tapCount; ++i) {
-        ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), renderSize - 1);
-        float nbDist = texelFetch(currDistHistory, np, 0).r;
+        ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), streamSize - 1);
+        ivec2 nFullPx = streamFullPx(np, renderSize, subOff);
+        float nbDist = texelFetch(currDistHistory, nFullPx, 0).r;
         if (nbDist > 1e8 || abs(nbDist - currDist) > clampDistTol) {
             continue;
         }
-        vec4 nbNm = texelFetch(gNormalMat, np, 0);
-        uint nbMatId = unpackMatId(nbNm.a);
-        if (nbMatId == 0u || isEntityMat(nbMatId) != currIsEntity) {
+        vec4 nbNm = texelFetch(gNormalMat, nFullPx, 0);
+        uint nbMatId = unpackGNormalMatId(nbNm);
+        if (nbMatId == GBUF_MAT_SKY || nbMatId == GBUF_MAT_PARTICLE || isEntityMat(nbMatId) != currIsEntity) {
             continue;
         }
-        f16vec3 nbNRaw = f16vec3(nbNm.rgb);
-        float16_t nbNLen2 = dot(nbNRaw, nbNRaw);
-        f16vec3 nbN = (nbNLen2 > 1e-4hf) ? (nbNRaw * inversesqrt(nbNLen2)) : f16vec3(0.0hf);
-        if (dot(N, nbN) <= 0.80hf) {
-            continue;
+        uint nbMatClass = matClassOf(nbMatId);
+        if (isFoliage) {
+            if (nbMatClass != centerMatClass) {
+                continue;
+            }
+            f16vec3 nbN = f16vec3(unpackGNormalMatNormal(nbNm));
+            if (dot(N, nbN) < 0.36hf) {
+                continue;
+            }
+        } else {
+            if (nbMatClass == MAT_CLASS_FOLIAGE) {
+                continue;
+            }
+            f16vec3 nbN = f16vec3(unpackGNormalMatNormal(nbNm));
+            if (dot(N, nbN) <= 0.80hf) {
+                continue;
+            }
         }
-        vec3 nIrrad = max(sanitizeVec3(
-                texelFetch(directIrradiance, np, 0).rgb
-                + texelFetch(giDiffuseHalf, clamp(np >> 1, ivec2(0), giSize - 1), 0).rgb
-        ), vec3(0.0));
+        vec3 nIrrad = max(sanitizeVec3(texelFetch(inSignal, np, 0).rgb), vec3(0.0));
         nIrrad = min(nIrrad, vec3(65504.0));
         nbSumM1 += nIrrad;
         nbSumM2 += nIrrad * nIrrad;
         float nLum = min(max(dot(nIrrad, vec3(0.2126, 0.7152, 0.0722)), 0.0), 250.0);
+        float nEnergy = min(colorEnergy(nIrrad, nLum), 250.0);
         nbLumSum += nLum;
         nbLumSqSum += nLum * nLum;
-        nbLumMax = max(nbLumMax, nLum);
+        nbEnergySum += nEnergy;
+        nbEnergySqSum += nEnergy * nEnergy;
+        nbEnergyMax = max(nbEnergyMax, nEnergy);
         nbCount += 1.0;
     }
-}
-
-f16vec3 jointBilateralUpsampleGi(ivec2 px, float centerDist, f16vec3 centerN, ivec2 subOff) {
-    // Half-res texel gPx is anchored at full-res pixel gPx * 2 + subOff (lockstep with diffuse_gi_dda & gi_prefilter).
-    vec2 posInHalf = (vec2(px) - vec2(subOff)) * 0.5;
-    ivec2 gBase = ivec2(floor(posInHalf));
-    ivec2 localBase = gBase - (ivec2(gl_WorkGroupID.xy) * 4 - 1);
-    f16vec2 f = f16vec2(posInHalf - vec2(gBase));
-
-    f16vec3 sumGi = f16vec3(0.0hf);
-    float16_t sumW = 0.0hf;
-    f16vec3 fallbackGi = f16vec3(0.0hf);
-    float bestDistDiff = 1e9;
-    float invPhiDist = -1.44269504 / max(0.06 * centerDist, 0.03);
-
-    for (int dy = 0; dy <= 1; ++dy) {
-        float16_t fy = (dy == 0) ? (1.0hf - f.y) : f.y;
-        int row = (localBase.y + dy) * 6 + localBase.x;
-        for (int dx = 0; dx <= 1; ++dx) {
-            int sIdx = row + dx;
-            f16vec3 giSample = sGi[sIdx];
-            float sDist = sGiDist[sIdx];
-            f16vec3 sN = sGiNorm[sIdx];
-
-            float distDiff = abs(centerDist - sDist);
-            if (distDiff < bestDistDiff) {
-                bestDistDiff = distDiff;
-                fallbackGi = giSample;
-            }
-
-            float16_t bilinearW = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
-            float16_t wDist = float16_t(exp2(distDiff * invPhiDist));
-            float16_t nd = max(dot(centerN, sN), 0.0hf);
-            float16_t nd2 = nd * nd;
-            float16_t nd4 = nd2 * nd2;
-            float16_t nd8 = nd4 * nd4;
-            float16_t wNorm = nd8 * nd8;
-            float16_t w = max(bilinearW, 0.05hf) * wDist * wNorm;
-
-            sumGi += giSample * w;
-            sumW += w;
-        }
-    }
-
-    return (sumW > 1e-4hf) ? (sumGi / sumW) : fallbackGi;
 }
 
 void main() {
     ivec2 renderSize = params.renderAndGiSize.xy;
     ivec2 giSize = params.renderAndGiSize.zw;
     ivec2 subOff = ivec2(params.flags.w & 1, (params.flags.w >> 1) & 1);
-
-    // Cooperatively load the 6x6 half-res GI tile BEFORE any bounds/sky return (100% uniform barrier).
-    int localIdx = int(gl_LocalInvocationIndex);
-    if (localIdx < 36) {
-        ivec2 wgGiOrigin = ivec2(gl_WorkGroupID.xy) * 4 - 1;
-        int ty = localIdx / 6;
-        int tx = localIdx - ty * 6;
-        ivec2 gPx = clamp(wgGiOrigin + ivec2(tx, ty), ivec2(0), giSize - 1);
-        ivec2 fullSamplePx = clamp(gPx * 2 + subOff, ivec2(0), renderSize - 1);
-        float d = texelFetch(currDistHistory, fullSamplePx, 0).r;
-        sGiDist[localIdx] = d;
-        if (d > 1e8) {
-            sGi[localIdx] = f16vec3(0.0hf);
-            sGiNorm[localIdx] = f16vec3(0.0hf);
-        } else {
-            sGi[localIdx] = f16vec3(texelFetch(giDiffuseHalf, gPx, 0).rgb);
-            sGiNorm[localIdx] = f16vec3(texelFetch(gNormalMat, fullSamplePx, 0).rgb);
-        }
-    }
-    barrier();
+    ivec2 prevSubOff = ivec2((params.flags.w - 1) & 1, ((params.flags.w - 1) >> 1) & 1);
+#if SVGF_STREAM == 0
+    ivec2 streamSize = renderSize;
+#else
+    ivec2 streamSize = giSize;
+#endif
 
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= renderSize.x || px.y >= renderSize.y) {
+    bool inBounds = (px.x < streamSize.x && px.y < streamSize.y);
+    ivec2 fullPx = inBounds ? streamFullPx(px, renderSize, subOff) : ivec2(0);
+    float currDist = inBounds ? texelFetch(currDistHistory, fullPx, 0).r : 1e9;
+    bool isValidGeo = (currDist <= 1e8);
+
+    // Workgroup-uniform pure-sky early-out before history fetches.
+    if (gl_LocalInvocationIndex == 0u) {
+        sHasGeo = 0u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (subgroupAny(isValidGeo)) {
+        if (subgroupElect()) {
+            atomicOr(sHasGeo, 1u);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    if (sHasGeo == 0u) {
         return;
     }
 
-    float currDist = texelFetch(currDistHistory, px, 0).r;
-    if (currDist > 1e8) {
-        // Every reader of svgfHistoryPrev / svgfMomentsPrev / inAtrous guards on dist > 1e8 first,
-        // and final A-Trous pass writes 0.0 on sky pixels for clean debug views.
+    if (!inBounds || !isValidGeo) {
+        if (inBounds) {
+            imageStore(outHistoryCurr, px, vec4(0.0));
+            imageStore(outMomentsCurr, px, vec4(0.0));
+        }
         return;
     }
 
-    vec4 centerNm = texelFetch(gNormalMat, px, 0);
-    uint currMatId = unpackMatId(centerNm.a);
-    if (currMatId == 0u) {
+    vec4 centerNm = texelFetch(gNormalMat, fullPx, 0);
+    uint currMatId = unpackGNormalMatId(centerNm);
+    if (currMatId == GBUF_MAT_SKY || currMatId == GBUF_MAT_PARTICLE) {
         imageStore(outHistoryCurr, px, vec4(0.0));
         imageStore(outMomentsCurr, px, vec4(0.0));
         return;
     }
-    vec2 uv = (vec2(px) + 0.5) / vec2(renderSize);
-    f16vec3 nRaw = f16vec3(centerNm.rgb);
-    bool currIsEntity = isEntityMat(currMatId);
-    float16_t nLen2 = dot(nRaw, nRaw);
-    f16vec3 N = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
 
-    f16vec3 direct = f16vec3(max(sanitizeVec3(texelFetch(directIrradiance, px, 0).rgb), vec3(0.0)));
-    f16vec3 gi = jointBilateralUpsampleGi(px, currDist, N, subOff);
-    vec3 currIrradF = max(sanitizeVec3(vec3(direct) + vec3(gi)), vec3(0.0));
+    float currDepth = texelFetch(gDepth, fullPx, 0).r;
+    if (currDepth >= 0.999999) {
+        imageStore(outHistoryCurr, px, vec4(0.0));
+        imageStore(outMomentsCurr, px, vec4(0.0));
+        return;
+    }
+
+    vec2 uv = (vec2(fullPx) + 0.5) / vec2(renderSize);
+    uint centerMatClass = matClassOf(currMatId);
+    bool isFoliage = (centerMatClass == MAT_CLASS_FOLIAGE);
+    bool currIsEntity = isEntityMat(currMatId);
+    vec3 currNF = unpackGNormalMatNormal(centerNm);
+    float currSkyLight = unpackGNormalMatSky(centerNm);
+    f16vec3 N = f16vec3(currNF);
+
+    vec3 currIrradF = max(sanitizeVec3(texelFetch(inSignal, px, 0).rgb), vec3(0.0));
     f16vec3 currIrrad = f16vec3(min(currIrradF, vec3(65504.0)));
     float currLum = min(max(dot(currIrradF, vec3(0.2126, 0.7152, 0.0722)), 0.0), 250.0);
 
@@ -236,54 +236,79 @@ void main() {
     float motionPx = 0.0;
 
     if (params.flags.y != 0) {
-        motion = texelFetch(gMotion, px, 0).xy;
+        motion = texelFetch(gMotion, fullPx, 0).xy;
         motionPx = length(motion * vec2(renderSize));
-        // HybridWorldRenderer applies ndcJitter = (-2*jx/W, +2*jy/H) with inverted-Y viewport
-        // (uv.x = 0.5*ndc.x + 0.5, uv.y = 0.5 - 0.5*ndc.y), so jittered screen UV is shifted by
-        // (-j/size): s_curr = u_curr - j_curr/size, s_prev = u_prev - j_prev/size.
-        // With motion = u_curr - u_prev and params.jitterDelta.xy = currJitterPx - prevJitterPx:
-        // s_prev = s_curr - motion + params.jitterDelta.xy / vec2(renderSize).
+        // Inverted-Y Vulkan viewport + verified '+' jitter delta compensation.
         vec2 prevUV = uv - motion + params.jitterDelta.xy / vec2(renderSize);
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-            vec2 prevPos = prevUV * vec2(renderSize) - 0.5;
-            ivec2 prevBase = ivec2(floor(prevPos));
-            f16vec2 pf = f16vec2(prevPos - vec2(prevBase));
+            // Exact point-to-plane disocclusion geometry:
+            // P_prev lies along ray R_prev = normalize(currPos + cameraDelta) at distance prevDist,
+            // so |(P_prev_curr - currPos) . N| = |prevDist - expectedPrevDist| * |dot(R_prev, N)|.
+            // Rejects foreground occluders on perpendicular walls while preserving grazing floors!
+            vec3 currPos = reconstructCamRelPos(params.invCurrMVP, uv, currDepth);
+            vec3 expPrevVec = currPos + params.cameraDelta.xyz;
+            float expectedPrevDist = length(expPrevVec);
+            vec3 expPrevDir = (expectedPrevDist > 1e-4) ? (expPrevVec / expectedPrevDist) : vec3(0.0, 0.0, -1.0);
+            float planeCos = max(abs(dot(expPrevDir, currNF)), 0.08);
+            vec3 viewDir = -currPos / max(length(currPos), 1e-4);
+            float grazing = 1.0 - clamp(abs(dot(currNF, viewDir)), 0.0, 1.0);
 
-            f16vec3 prevIrradSum = f16vec3(0.0hf);
-            vec4 prevMomSum = vec4(0.0);
-            float16_t validWeightSum = 0.0hf;
-            float expectedPrevDist = currDist;
-            if (dot(params.cameraDelta.xyz, params.cameraDelta.xyz) > 1e-8) {
-                float depth = texelFetch(gDepth, px, 0).r;
-                vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, depth);
-                expectedPrevDist = length(camRelPos + params.cameraDelta.xyz);
-            }
-            float entDistTol = max(max(expectedPrevDist, 0.5) * clamp(0.10 + motionPx * 0.025, 0.10, 0.30), 0.15);
-            float distTol = currIsEntity ? entDistTol : (max(expectedPrevDist, 1.0) * 0.10);
-            float16_t minNormDot = currIsEntity ? 0.78hf : 0.85hf;
+#if SVGF_STREAM == 0
+            float planeThresh = currIsEntity
+                    ? max(0.12 + motionPx * 0.02, expectedPrevDist * (0.030 + 0.040 * grazing))
+                    : max(0.085, expectedPrevDist * (0.020 + 0.045 * grazing));
+            float maxDistDiff = currIsEntity
+                    ? max(max(expectedPrevDist, 0.5) * clamp(0.18 + motionPx * 0.03 + 0.10 * grazing, 0.18, 0.42), 0.25)
+                    : (max(expectedPrevDist, 1.0) * (0.30 + 0.20 * grazing));
+            vec2 prevStreamPos = prevUV * vec2(renderSize) - 0.5;
+#else
+            float planeThresh = currIsEntity
+                    ? max(0.16 + motionPx * 0.025, expectedPrevDist * (0.038 + 0.065 * grazing))
+                    : max(0.12, expectedPrevDist * (0.024 + 0.065 * grazing));
+            float maxDistDiff = currIsEntity
+                    ? max(max(expectedPrevDist, 0.5) * clamp(0.20 + motionPx * 0.03 + 0.15 * grazing, 0.20, 0.48), 0.28)
+                    : (max(expectedPrevDist, 1.0) * (0.35 + 0.25 * grazing));
+            vec2 prevFullPos = prevUV * vec2(renderSize) - 0.5;
+            vec2 prevStreamPos = (prevFullPos - vec2(prevSubOff)) * 0.5;
+#endif
+            // Strict foliage normal dot check (> 0.35, NEVER -1.0!) prevents backface leaf/grass ghosting.
+            float16_t minNormDot = isFoliage ? 0.36hf : (currIsEntity ? 0.78hf : 0.85hf);
 
-            // Static/near-static exact-pixel snap: test exact `px` FIRST so Halton jitterDelta in [-1,+1]
-            // never teleports GI history by +-1 px on stationary cameras; fall back to jitter-compensated
-            // `nearestPx` (and then 2x2 bilinear) only if `px` fails depth/normal/material validation
-            // (e.g., sub-pixel edge flip under Halton jitter).
+            ivec2 prevBase = ivec2(floor(prevStreamPos));
+            f16vec2 pf = f16vec2(prevStreamPos - vec2(prevBase));
+
+            // Static/near-static exact-pixel snap: test exact `px` FIRST to prevent Halton/subOff
+            // bilinear feedback smear on stationary cameras, falling back to jitter-compensated
+            // nearest texel and then 2x2 bilateral gather on edges/disocclusions.
             if (motionPx < 0.15) {
-                ivec2 nearestPx = clamp(ivec2(floor(prevUV * vec2(renderSize))), ivec2(0), renderSize - 1);
+                ivec2 nearestPx = clamp(ivec2(round(prevStreamPos)), ivec2(0), streamSize - 1);
                 for (int attempt = 0; attempt < 2; ++attempt) {
                     ivec2 snapPx = (attempt == 0) ? px : nearestPx;
                     if (attempt == 1 && nearestPx == px) {
                         break;
                     }
-                    float prevDist = texelFetch(prevDistHistory, snapPx, 0).r;
-                    if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
+                    ivec2 snapFullPx = streamFullPx(snapPx, renderSize, prevSubOff);
+                    float prevDist = texelFetch(prevDistHistory, snapFullPx, 0).r;
+                    float distDiff = abs(expectedPrevDist - prevDist);
+                    float planeErr = distDiff * planeCos;
+                    if (prevDist > 1e8 || planeErr > planeThresh || distDiff > maxDistDiff) {
                         continue;
                     }
-                    vec4 prevNm = texelFetch(prevNormalHistory, snapPx, 0);
-                    uint prevMatId = unpackMatId(prevNm.a);
-                    if (prevMatId == 0u || isEntityMat(prevMatId) != currIsEntity) {
+                    vec4 prevNm = texelFetch(prevNormalHistory, snapFullPx, 0);
+                    uint prevMatId = unpackGNormalMatId(prevNm);
+                    if (prevMatId == GBUF_MAT_SKY || prevMatId == GBUF_MAT_PARTICLE || isEntityMat(prevMatId) != currIsEntity) {
                         continue;
                     }
-                    f16vec3 prevN = f16vec3(prevNm.rgb);
+                    uint prevMatClass = matClassOf(prevMatId);
+                    if ((isFoliage || prevMatClass == MAT_CLASS_FOLIAGE) && prevMatClass != centerMatClass) {
+                        continue;
+                    }
+                    f16vec3 prevN = f16vec3(unpackGNormalMatNormal(prevNm));
                     if (dot(N, prevN) < minNormDot) {
+                        continue;
+                    }
+                    float prevSkyLight = unpackGNormalMatSky(prevNm);
+                    if ((currSkyLight <= 0.02) != (prevSkyLight <= 0.02) && abs(currSkyLight - prevSkyLight) > 0.15) {
                         continue;
                     }
                     vec4 mPrev = sanitizeMoments(texelFetch(svgfMomentsPrev, snapPx, 0));
@@ -302,24 +327,39 @@ void main() {
             }
 
             if (!validHistory) {
+                f16vec3 prevIrradSum = f16vec3(0.0hf);
+                vec4 prevMomSum = vec4(0.0);
+                float16_t validWeightSum = 0.0hf;
+
                 for (int dy = 0; dy <= 1; ++dy) {
                     float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
                     for (int dx = 0; dx <= 1; ++dx) {
                         ivec2 pp = prevBase + ivec2(dx, dy);
-                        if (pp.x < 0 || pp.y < 0 || pp.x >= renderSize.x || pp.y >= renderSize.y) {
+                        if (pp.x < 0 || pp.y < 0 || pp.x >= streamSize.x || pp.y >= streamSize.y) {
                             continue;
                         }
-                        float prevDist = texelFetch(prevDistHistory, pp, 0).r;
-                        if (prevDist > 1e8 || abs(expectedPrevDist - prevDist) > distTol) {
+                        ivec2 ppFullPx = streamFullPx(pp, renderSize, prevSubOff);
+                        float prevDist = texelFetch(prevDistHistory, ppFullPx, 0).r;
+                        float distDiff = abs(expectedPrevDist - prevDist);
+                        float planeErr = distDiff * planeCos;
+                        if (prevDist > 1e8 || planeErr > planeThresh || distDiff > maxDistDiff) {
                             continue;
                         }
-                        vec4 prevNm = texelFetch(prevNormalHistory, pp, 0);
-                        uint prevMatId = unpackMatId(prevNm.a);
-                        if (prevMatId == 0u || isEntityMat(prevMatId) != currIsEntity) {
+                        vec4 prevNm = texelFetch(prevNormalHistory, ppFullPx, 0);
+                        uint prevMatId = unpackGNormalMatId(prevNm);
+                        if (prevMatId == GBUF_MAT_SKY || prevMatId == GBUF_MAT_PARTICLE || isEntityMat(prevMatId) != currIsEntity) {
                             continue;
                         }
-                        f16vec3 prevN = f16vec3(prevNm.rgb);
+                        uint prevMatClass = matClassOf(prevMatId);
+                        if ((isFoliage || prevMatClass == MAT_CLASS_FOLIAGE) && prevMatClass != centerMatClass) {
+                            continue;
+                        }
+                        f16vec3 prevN = f16vec3(unpackGNormalMatNormal(prevNm));
                         if (dot(N, prevN) < minNormDot) {
+                            continue;
+                        }
+                        float prevSkyLight = unpackGNormalMatSky(prevNm);
+                        if ((currSkyLight <= 0.02) != (prevSkyLight <= 0.02) && abs(currSkyLight - prevSkyLight) > 0.15) {
                             continue;
                         }
                         vec4 mPrev = sanitizeMoments(texelFetch(svgfMomentsPrev, pp, 0));
@@ -337,11 +377,10 @@ void main() {
                     }
                 }
 
-                if (validWeightSum > 0.01hf) {
+                if (validWeightSum > 1e-4hf) {
                     validHistory = true;
-                    float16_t invValid16 = 1.0hf / validWeightSum;
-                    float invValid = float(invValid16);
-                    prevIrradF = max(sanitizeVec3(vec3(prevIrradSum * invValid16)), vec3(0.0));
+                    float invValid = 1.0 / float(validWeightSum);
+                    prevIrradF = max(sanitizeVec3(vec3(prevIrradSum) * invValid), vec3(0.0));
                     vec4 avgMom = sanitizeMoments(prevMomSum * invValid);
                     prevM1 = avgMom.x;
                     prevFastM1 = avgMom.y;
@@ -352,23 +391,26 @@ void main() {
         }
     }
 
-    // Current-frame spatial stats (lazy: never runs on steady-state converged pixels).
+    // Lazy current-frame spatial stats (never runs on steady-state converged pixels).
     bool hasSpat = false;
     vec3 nbSumM1 = vec3(0.0);
     vec3 nbSumM2 = vec3(0.0);
     float nbLumSum = 0.0;
     float nbLumSqSum = 0.0;
-    float nbLumMax = 0.0;
+    float nbEnergySum = 0.0;
+    float nbEnergySqSum = 0.0;
+    float nbEnergyMax = 0.0;
     float nbCount = 0.0;
 
     f16vec3 filteredCurr = currIrrad;
     float filteredCurrLum = currLum;
 
     float maxLum = max(currLum, prevM1);
+    float currEnergy = colorEnergy(currIrradF, currLum);
+    float prevEnergy = colorEnergy(prevIrradF, prevM1);
+    float trimFloor = clamp(prevEnergy * 0.5, 0.025, 0.15);
     bool needDisoccStats = !validHistory || prevLen < 4.0;
-    bool needFireflyTrim = validHistory && (currLum > 2.5 * prevM1 + 0.15);
-    // Fire needColorCheck ONLY on genuine constant-luma chromaticity shifts (e.g. orange torch -> soul lantern),
-    // never on ordinary 1-spp luminance noise (luminance jumps already trigger fastM1/lumShift lagReset).
+    bool needFireflyTrim = validHistory && (currEnergy > 2.5 * prevEnergy + trimFloor);
     bool needColorCheck = false;
     if (validHistory && maxLum > 0.08 && abs(currLum - prevM1) < 0.35 * maxLum + 0.04) {
         vec3 currNormRgb = currIrradF / max(currLum, 0.04);
@@ -378,29 +420,30 @@ void main() {
 
     if (needDisoccStats || needFireflyTrim || needColorCheck) {
         gatherCurrentNeighborhood(
-            px, renderSize, giSize, currDist, N, currIsEntity, needDisoccStats,
-            nbSumM1, nbSumM2, nbLumSum, nbLumSqSum, nbLumMax, nbCount);
+            px, streamSize, renderSize, subOff, currDist, N, centerMatClass, currIsEntity,
+            needDisoccStats || needColorCheck,
+            nbSumM1, nbSumM2, nbLumSum, nbLumSqSum, nbEnergySum, nbEnergySqSum, nbEnergyMax, nbCount);
         hasSpat = true;
 
-        // Strictly current-frame spatial firefly trim (NEVER clamps current down to stale history!).
-        // Multi-pixel light-ON transitions have bright neighbors so currLum passes through 100%;
-        // isolated 1-pixel fireflies have dark neighbors and get trimmed cleanly.
+        // CAVE-4: Strictly current-frame spatial firefly trim on max-channel energy
+        // (NEVER clamps current down to stale history!).
         if ((needDisoccStats || needFireflyTrim) && nbCount >= 1.0) {
             float statCnt = nbCount;
-            float statSum = nbLumSum;
-            float statSqSum = nbLumSqSum;
+            float statSum = nbEnergySum;
+            float statSqSum = nbEnergySqSum;
             if (nbCount >= 3.0) {
                 statCnt = nbCount - 1.0;
-                statSum = max(nbLumSum - nbLumMax, 0.0);
-                statSqSum = max(nbLumSqSum - nbLumMax * nbLumMax, 0.0);
+                statSum = max(nbEnergySum - nbEnergyMax, 0.0);
+                statSqSum = max(nbEnergySqSum - nbEnergyMax * nbEnergyMax, 0.0);
             }
-            float nbMeanLum = statSum / statCnt;
-            float nbStdLum = sqrt(max(statSqSum / statCnt - nbMeanLum * nbMeanLum, 0.0));
-            float maxSpatLum = max(nbMeanLum * 2.5, nbMeanLum + 2.5 * nbStdLum) + 0.05;
-            if (currLum > maxSpatLum) {
-                float s = maxSpatLum / max(currLum, 1e-4);
+            float nbMeanEnergy = statSum / statCnt;
+            float nbStdEnergy = sqrt(max(statSqSum / statCnt - nbMeanEnergy * nbMeanEnergy, 0.0));
+            float spatFloor = clamp(nbMeanEnergy * 0.5, 0.015, 0.05);
+            float maxSpatEnergy = max(nbMeanEnergy * 2.5, nbMeanEnergy + 2.5 * nbStdEnergy) + spatFloor;
+            if (currEnergy > maxSpatEnergy) {
+                float s = maxSpatEnergy / max(currEnergy, 1e-4);
                 filteredCurr = f16vec3(min(currIrradF * s, vec3(65504.0)));
-                filteredCurrLum = maxSpatLum;
+                filteredCurrLum = currLum * s;
             }
         }
     }
@@ -412,45 +455,78 @@ void main() {
         float invCount = 1.0 / sampleCount;
         float meanLum = (nbLumSum + filteredCurrLum) * invCount;
         spatialLumVar = max(0.0, (nbLumSqSum + filteredCurrLum * filteredCurrLum) * invCount - meanLum * meanLum);
-        accumIrrad = filteredCurr;
-        m1 = filteredCurrLum;
-        fastM1 = filteredCurrLum;
+#if SVGF_STREAM == 0
+        // ReLAX Direct: keep exact sharp current-frame shadow on disocclusion (no 9-tap mean blur).
+        vec3 seedIrrad = filtCurrF;
+        float initLum = filteredCurrLum;
+        spatialLumVar = max(spatialLumVar, initLum * initLum * 0.12);
+#else
+        // CAVE-3 (ReBLUR Half-Res GI): seed disoccluded pixels from same-surface 9-tap mean
+        // with variance floor so step=4 never early-skips unconverged dark edges.
+        vec3 seedIrrad = filtCurrF;
+        float initLum = filteredCurrLum;
+        if (nbCount >= 2.0) {
+            seedIrrad = (nbSumM1 + filtCurrF) * invCount;
+            initLum = clamp(dot(seedIrrad, vec3(0.2126, 0.7152, 0.0722)), 0.0, 250.0);
+        }
+        spatialLumVar = max(spatialLumVar, max(initLum * initLum * 0.25, 2e-5));
+#endif
+        accumIrrad = f16vec3(min(seedIrrad, vec3(65504.0)));
+        m1 = initLum;
+        fastM1 = initLum;
         var = spatialLumVar;
         historyLen = 1.0;
     } else {
-        // ReBLUR dual-history Fast EMA (alphaFast=0.25 -> stationary Std(fastM1-prevM1) = 0.331*sigma).
-        // Z-score calibrated denominator (0.38*prevSigma + symmetric relative/abs floor) with
-        // smoothstep(2.4, 3.8) yields <0.01% false triggers on stationary 1-spp daytime GI while
-        // preserving 1-2 frame convergence on BOTH Light ON and Light OFF / shadow flips.
-        float alphaFast = max(1.0 / (prevLen + 1.0), 0.25);
+#if SVGF_STREAM == 0
+        // Full-Res ReLAX Direct: Z-score calibrated fast EMA + lagReset (never dark-damped so dark-room torch toggles stay instant).
+        float alphaFast = max(1.0 / (prevLen + 1.0), 0.28);
         fastM1 = mix(prevFastM1, filteredCurrLum, alphaFast);
         float refMean = 0.5 * (prevM1 + fastM1);
         float lumShift = abs(fastM1 - prevM1)
-                / max(0.38 * prevSigma + 0.025 * refMean + 0.015, 1e-4);
-        float lagReset = smoothstep(2.4, 3.8, lumShift);
+                / max(0.45 * prevSigma + 0.03 * refMean + 0.015, 1e-4);
+        float lagReset = smoothstep(2.2, 3.6, lumShift);
+#else
+        // Half-Res ReBLUR GI: Z-score calibrated dual-history fast EMA (<0.01% false resets on emissive GI).
+        float alphaFast = max(1.0 / (prevLen + 1.0), 0.22);
+        fastM1 = mix(prevFastM1, filteredCurrLum, alphaFast);
+        float refMean = 0.5 * (prevM1 + fastM1);
+        float lumShift = abs(fastM1 - prevM1)
+                / max(0.50 * prevSigma + 0.035 * refMean + 0.025, 1e-4);
+        float lagReset = smoothstep(2.8, 4.4, lumShift);
+        // Dampen false lagReset spikes in noisy dark rooms strictly on GI (Stream 1) with responsive 0.45 floor.
+        float darkDamp = smoothstep(0.01, 0.10, max(prevM1, fastM1));
+        lagReset *= mix(0.45, 1.0, darkDamp);
+#endif
 
-        // Constant-luminance color-change detection via 5-tap current neighborhood mean.
-        if (needColorCheck && nbCount >= 1.0) {
+        // STAB-1: Constant-luminance color-change detection via variance-normalized 9-tap chroma z-test.
+        if (needColorCheck && nbCount >= 2.0) {
             vec3 currSpatMean = (nbSumM1 + filtCurrF) / (nbCount + 1.0);
-            float colorRelDiff = length(currSpatMean - prevIrradF)
-                    / max(max(filteredCurrLum, prevM1) + 0.05, 0.05);
-            if (colorRelDiff > 0.35) {
-                lagReset = max(lagReset, smoothstep(0.30, 0.65, colorRelDiff));
+            float spatMeanLum = max(dot(currSpatMean, vec3(0.2126, 0.7152, 0.0722)), 0.04);
+            float prevRefLum = max(prevM1, 0.04);
+            vec3 spatNormRgb = currSpatMean / spatMeanLum;
+            vec3 prevNormRgb = prevIrradF / prevRefLum;
+            float chromaDiff = length(spatNormRgb - prevNormRgb);
+            float relSigma = prevSigma / prevRefLum;
+            float chromaThresh = 0.50 + 0.90 * relSigma;
+            if (chromaDiff > chromaThresh) {
+                lagReset = max(lagReset, smoothstep(chromaThresh, chromaThresh * 1.6 + 0.15, chromaDiff));
             }
         }
 
-        // Instant harmonic history decay (blends in alpha = 1/N space so partial resets accelerate cleanly).
         float resetLen = min(prevLen, 1.5);
         float effPrevLen = 1.0 / mix(1.0 / max(prevLen, 1.0), 1.0 / max(resetLen, 1.0), lagReset);
 
-        // Whenever effPrevLen < 4.0 (disocclusion OR lighting change), clamp HISTORY to current
-        // spatial neighborhood (currSpatMean +- 3.0 * currSpatStd) — NEVER current to history!
+        // Clamp stale HISTORY to current spatial neighborhood on disocclusion / lighting change.
         f16vec3 prevIrrad = f16vec3(min(prevIrradF, vec3(65504.0)));
+#if SVGF_STREAM == 0
         if (effPrevLen < 4.0) {
+#else
+        if (effPrevLen < 6.0 || lagReset > 0.35) {
+#endif
             if (!hasSpat) {
                 gatherCurrentNeighborhood(
-                    px, renderSize, giSize, currDist, N, currIsEntity, false,
-                    nbSumM1, nbSumM2, nbLumSum, nbLumSqSum, nbLumMax, nbCount);
+                    px, streamSize, renderSize, subOff, currDist, N, centerMatClass, currIsEntity, false,
+                    nbSumM1, nbSumM2, nbLumSum, nbLumSqSum, nbEnergySum, nbEnergySqSum, nbEnergyMax, nbCount);
                 hasSpat = true;
             }
             float sampleCount = nbCount + 1.0;
@@ -472,11 +548,22 @@ void main() {
         }
 
         float entSpeedT = smoothstep(0.5, 5.0, motionPx);
-        float maxHist = currIsEntity ? mix(14.0, 6.0, entSpeedT) : 32.0;
+        float moveT = smoothstep(0.15, 4.0, motionPx);
+#if SVGF_STREAM == 0
+        // Stream 1 (Full-Res ReLAX Direct): responsive 12..24 history & 0.045..0.14 minAlpha.
+        float maxHist = currIsEntity ? mix(10.0, 4.0, entSpeedT) : mix(24.0, 12.0, moveT);
+        historyLen = min(effPrevLen + 1.0, maxHist);
+        float minAlpha = currIsEntity
+                ? mix(0.14, 0.24, entSpeedT)
+                : mix(0.045, 0.14, moveT);
+#else
+        // Stream 2 (Half-Res ReBLUR GI): smooth 48..24 history & CAVE-3 minAlpha ramp.
+        float maxHist = currIsEntity ? mix(14.0, 6.0, entSpeedT) : mix(48.0, 24.0, moveT);
         historyLen = min(effPrevLen + 1.0, maxHist);
         float minAlpha = currIsEntity
                 ? mix(0.10, 0.18, entSpeedT)
-                : ((motionPx < 0.15) ? 0.04 : 0.09);
+                : mix(0.025, 0.048, moveT);
+#endif
         float alphaF = max(1.0 / historyLen, minAlpha);
         float16_t alpha = float16_t(alphaF);
 

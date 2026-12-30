@@ -1,6 +1,7 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.client.DeltaTracker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -30,6 +31,17 @@ public final class MovingEntityTracker {
     private static final double AABB_PAD_Y_MIN = 0.25;
     private static final double AABB_PAD_Y_MAX = 0.45;
     private static final int INITIAL_POS_POOL = 64;
+    /** Shared per-frame entity snapshot radius (72 m covers 64 m proxy/part trackers + interpolation margin). */
+    private static final double FRAME_SNAPSHOT_MAX_DIST_SQ = 72.0 * 72.0;
+
+    // T5-T1: Unified zero-alloc per-frame entity snapshot populated once in update() and reused by
+    // ModelPartMotionTracker, EntityPartProxyCollector, and DynamicEntityLightManager.
+    private static final ObjectArrayList<Entity> FRAME_ENTITIES = new ObjectArrayList<>(256);
+    private static ClientLevel cachedEntitiesLevel = null;
+    private static double cachedEntitiesCamX = Double.NaN;
+    private static double cachedEntitiesCamY = Double.NaN;
+    private static double cachedEntitiesCamZ = Double.NaN;
+    private static boolean cachedEntitiesValid = false;
 
     private static final class PrevState {
         double x;
@@ -104,6 +116,71 @@ public final class MovingEntityTracker {
     public void reset() {
         releasePrevAll();
         releaseCurrAll();
+        invalidateFrameEntities();
+    }
+
+    /** Clears the shared per-frame entity snapshot so no Entity/Level references linger across resets. */
+    static void invalidateFrameEntities() {
+        FRAME_ENTITIES.clear();
+        cachedEntitiesLevel = null;
+        cachedEntitiesValid = false;
+    }
+
+    /**
+     * Populates the shared zero-alloc {@link #FRAME_ENTITIES} list once per frame from
+     * {@code level.entitiesForRendering()}, filtering out null/removed entities and those
+     * strictly beyond {@code 72 m} (while retaining {@code cameraEntity} unconditionally).
+     */
+    static ObjectArrayList<Entity> refreshFrameEntities(
+            ClientLevel level,
+            double camX, double camY, double camZ,
+            Entity cameraEntity
+    ) {
+        FRAME_ENTITIES.clear();
+        if (level == null) {
+            cachedEntitiesLevel = null;
+            cachedEntitiesValid = false;
+            return FRAME_ENTITIES;
+        }
+        for (Entity entity : level.entitiesForRendering()) {
+            if (entity == null || entity.isRemoved()) {
+                continue;
+            }
+            if (entity != cameraEntity) {
+                double dx = entity.getX() - camX;
+                double dy = entity.getY() - camY;
+                double dz = entity.getZ() - camZ;
+                if (dx * dx + dy * dy + dz * dz > FRAME_SNAPSHOT_MAX_DIST_SQ) {
+                    continue;
+                }
+            }
+            FRAME_ENTITIES.add(entity);
+        }
+        cachedEntitiesLevel = level;
+        cachedEntitiesCamX = camX;
+        cachedEntitiesCamY = camY;
+        cachedEntitiesCamZ = camZ;
+        cachedEntitiesValid = true;
+        return FRAME_ENTITIES;
+    }
+
+    /**
+     * Returns the current frame's shared entity list if already populated for {@code (level, camX, camY, camZ)},
+     * otherwise falls back to populating it safely (e.g. if called out of order or in isolation).
+     */
+    static ObjectArrayList<Entity> getFrameEntities(
+            ClientLevel level,
+            double camX, double camY, double camZ,
+            Entity cameraEntity
+    ) {
+        if (cachedEntitiesValid
+                && cachedEntitiesLevel == level
+                && cachedEntitiesCamX == camX
+                && cachedEntitiesCamY == camY
+                && cachedEntitiesCamZ == camZ) {
+            return FRAME_ENTITIES;
+        }
+        return refreshFrameEntities(level, camX, camY, camZ, cameraEntity);
     }
 
     public void update(
@@ -151,7 +228,9 @@ public final class MovingEntityTracker {
         int farthestIdx = 0;
         double farthestDist2 = -1.0;
 
-        for (Entity entity : level.entitiesForRendering()) {
+        ObjectArrayList<Entity> frameEntities = refreshFrameEntities(level, camX, camY, camZ, cameraEntity);
+        for (int ei = 0, en = frameEntities.size(); ei < en; ei++) {
+            Entity entity = frameEntities.get(ei);
             if (EntityVisualTraits.isExcludedFromTracking(entity, firstPerson, cameraEntity)) {
                 continue;
             }
