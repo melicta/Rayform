@@ -484,7 +484,7 @@ void main() {
         float refMean = 0.5 * (prevM1 + fastM1);
         float lumShift = abs(fastM1 - prevM1)
                 / max(0.45 * prevSigma + 0.03 * refMean + 0.015, 1e-4);
-        float lagReset = smoothstep(2.2, 3.6, lumShift);
+        float lagReset = smoothstep(2.6, 4.2, lumShift);
 #else
         // Half-Res ReBLUR GI: Z-score calibrated dual-history fast EMA (<0.01% false resets on emissive GI).
         float alphaFast = max(1.0 / (prevLen + 1.0), 0.22);
@@ -550,12 +550,12 @@ void main() {
         float entSpeedT = smoothstep(0.5, 5.0, motionPx);
         float moveT = smoothstep(0.15, 4.0, motionPx);
 #if SVGF_STREAM == 0
-        // Stream 1 (Full-Res ReLAX Direct): responsive 12..24 history & 0.045..0.14 minAlpha.
-        float maxHist = currIsEntity ? mix(10.0, 4.0, entSpeedT) : mix(24.0, 12.0, moveT);
+        // Stream 1 (Full-Res ReLAX Direct): stable 22..24 history & 0.045..0.085 minAlpha during movement.
+        float maxHist = currIsEntity ? mix(10.0, 4.0, entSpeedT) : mix(24.0, 22.0, moveT);
         historyLen = min(effPrevLen + 1.0, maxHist);
         float minAlpha = currIsEntity
                 ? mix(0.14, 0.24, entSpeedT)
-                : mix(0.045, 0.14, moveT);
+                : mix(0.045, 0.085, moveT);
 #else
         // Stream 2 (Half-Res ReBLUR GI): smooth 48..24 history & CAVE-3 minAlpha ramp.
         float maxHist = currIsEntity ? mix(14.0, 6.0, entSpeedT) : mix(48.0, 24.0, moveT);

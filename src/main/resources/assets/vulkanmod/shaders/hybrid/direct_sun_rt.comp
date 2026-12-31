@@ -169,9 +169,10 @@ float traceConeSunRt(
     float vis = 1.0;
     int glassHits = 0;
     ivec3 lastGlassVoxel = ivec3(-999999);
-    const float cutoutAlphaMaxDist = 24.0;
+    ivec3 lastLeafVoxel = ivec3(-999999);
+    const float cutoutAlphaMaxDist = 32.0;
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < 8; ++iter) {
         bool hasHit = false;
         float hitT = tMax;
         uint sbtOffset = 0u;
@@ -294,27 +295,74 @@ float traceConeSunRt(
                     outHitDist = min(outHitDist, hitT);
                     return 0.0;
                 }
-                if (vtype == 2u) {
+                if (vtype == 0u || vtype == 3u) {
+                    vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
+                    if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
+                        uint backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + originMod) & 127, 0).r >> 28u;
+                        if (backType == 1u || backType == 4u || backType == 5u || backType == 8u) {
+                            outHitDist = min(outHitDist, hitT);
+                            return 0.0;
+                        }
+                    }
+                }
+                if (vtype == 0u) {
+                    tCur = hitT + 0.004;
+                } else {
+                    if (vtype == 2u) {
+                        outHitDist = min(outHitDist, hitT);
+                        if (vCoord != lastLeafVoxel) {
+                            vis *= 0.35;
+                            lastLeafVoxel = vCoord;
+                            if (vis < 0.05) {
+                                return 0.0;
+                            }
+                        }
+                    } else if (vtype == 7u && vCoord != lastGlassVoxel) {
+                        vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, tc, 0).rgb);
+                        outGlassTint *= mix(vec3(1.0), glassCol, 0.85);
+                        lastGlassVoxel = vCoord;
+                        glassHits++;
+                    }
+                    vec3 nextPlane = vec3(vCoord) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                    float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+                    float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+                    float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+                    float tExit = max(min(tx, min(ty, tz)), 0.0);
+                    float tStepPast = hitT + 0.001 + tExit + 0.001;
+                    if (tStepPast >= tMax) {
+                        return vis;
+                    }
+                    vec3 nextWin = originWin + dir * tStepPast;
+                    if (all(greaterThanEqual(nextWin, vec3(0.0))) && all(lessThan(nextWin, vec3(128.0)))) {
+                        uint nextType = texelFetch(voxelOccupancy, (ivec3(floor(nextWin)) + originMod) & 127, 0).r >> 28u;
+                        if (nextType == 1u || nextType == 4u) {
+                            outHitDist = min(outHitDist, hitT + 0.001 + tExit);
+                            return 0.0;
+                        } else if (nextType == 0u || tExit <= 0.003) {
+                            tCur = tStepPast;
+                        } else {
+                            tCur = hitT + 0.001 + max(tExit - 0.002, 0.001);
+                        }
+                    } else {
+                        tCur = tStepPast;
+                    }
+                }
+            } else {
+                if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
                     outHitDist = min(outHitDist, hitT);
-                    vis *= 0.42;
+                    return 0.0;
+                }
+                if (hitT < 96.0) {
+                    outHitDist = min(outHitDist, hitT);
+                    vis *= 0.65;
                     if (vis < 0.05) {
                         return 0.0;
                     }
-                } else if (vtype == 7u) {
-                    vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, tc, 0).rgb);
-                    outGlassTint *= mix(vec3(1.0), glassCol, 0.85);
+                    tCur = hitT + 0.55;
+                } else {
+                    mask &= ~RT_MASK_LEAVES;
+                    tCur = hitT + 0.01;
                 }
-                tCur = hitT + 0.12;
-            } else {
-                outHitDist = min(outHitDist, hitT);
-                if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
-                    return 0.0;
-                }
-                vis *= 0.45;
-                if (vis < 0.05) {
-                    return 0.0;
-                }
-                tCur = hitT + 0.55;
             }
         } else {
             // sbtOffset == 2u: stained glass terrain or translucent entity (Slime)
@@ -330,6 +378,7 @@ float traceConeSunRt(
                     ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
                     : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
                 glassHits = 3;
+                tCur = hitT + 0.015;
             } else {
                 vec3 hitWin = originWin + dir * (hitT + 0.001);
                 if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
@@ -343,11 +392,34 @@ float traceConeSunRt(
                             glassHits++;
                         }
                     }
+                    vec3 nextPlane = vec3(gv) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                    float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+                    float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+                    float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+                    float tExit = max(min(tx, min(ty, tz)), 0.0);
+                    float tStepPast = hitT + 0.001 + tExit + 0.001;
+                    if (tStepPast >= tMax) {
+                        return vis;
+                    }
+                    vec3 nextWin = originWin + dir * tStepPast;
+                    if (all(greaterThanEqual(nextWin, vec3(0.0))) && all(lessThan(nextWin, vec3(128.0)))) {
+                        uint nextType = texelFetch(voxelOccupancy, (ivec3(floor(nextWin)) + originMod) & 127, 0).r >> 28u;
+                        if (nextType == 1u || nextType == 4u) {
+                            outHitDist = min(outHitDist, hitT + 0.001 + tExit);
+                            return 0.0;
+                        } else if (nextType == 0u || tExit <= 0.003) {
+                            tCur = tStepPast;
+                        } else {
+                            tCur = hitT + 0.001 + max(tExit - 0.002, 0.001);
+                        }
+                    } else {
+                        tCur = tStepPast;
+                    }
                 } else {
                     glassHits++;
+                    tCur = hitT + 0.015;
                 }
             }
-            tCur = hitT + 0.015;
             if (glassHits >= 3) {
                 mask &= ~RT_MASK_GLASS;
             }
@@ -356,7 +428,110 @@ float traceConeSunRt(
             return vis;
         }
     }
+    if (tCur < tMax && rtIsOccludedOpaque(origTlas, dir, tCur, tMax, mask & ~(RT_MASK_GLASS | RT_MASK_LEAVES))) {
+        outHitDist = min(outHitDist, tCur);
+        return 0.0;
+    }
     return vis;
+}
+
+// Temporally stable stained-glass / translucent-entity tint along the unjittered solar direction
+// using voxel exit-plane stepping so stacked glass panes never flicker or burn extra iterations.
+vec3 evalSunGlassTintStable(
+    vec3 origTlas,
+    vec3 dir,
+    float tMin,
+    float tMax
+) {
+    if (any(isnan(origTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return vec3(1.0);
+    }
+    vec3 originWin = (origTlas - params.tlasCamOffset.xyz) + params.voxelCamOffset.xyz;
+    ivec3 originMod = params.voxelOriginMod.xyz;
+    float tCur = tMin;
+    vec3 totalTrans = vec3(1.0);
+    int glassHits = 0;
+    ivec3 lastGlassVoxel = ivec3(-999999);
+
+    for (int iter = 0; iter < 6 && glassHits < 3; ++iter) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+            RT_MASK_GLASS, origTlas, tCur, dir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            break;
+        }
+        float glassT = rayQueryGetIntersectionTEXT(rq, true);
+        uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
+            vec3 srgb = vec3(
+                float(customIndex & 0x3Fu),
+                float((customIndex >> 6u) & 0x3Fu),
+                float((customIndex >> 12u) & 0x3Fu)
+            ) * (1.0 / 63.0);
+            vec3 entColLin = srgbToLinear(srgb);
+            bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
+            vec3 trans = denseCore
+                ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
+                : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
+            float tInnerMin = glassT + 0.02;
+            float tInnerMax = min(tMax, glassT + 2.2);
+            if (!denseCore && tInnerMax > tInnerMin) {
+                rayQueryEXT rqInner;
+                rayQueryInitializeEXT(
+                    rqInner, tlas,
+                    gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                    RT_MASK_GLASS, origTlas, tInnerMin, dir, tInnerMax
+                );
+                while (rayQueryProceedEXT(rqInner)) {}
+                if (rayQueryGetIntersectionTypeEXT(rqInner, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                    uint innerIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqInner, true);
+                    if ((innerIdx & RT_ENTITY_INDEX_BIT) != 0u && ((innerIdx >> 22u) & 1u) != 0u) {
+                        vec3 coreSrgb = vec3(
+                            float(innerIdx & 0x3Fu),
+                            float((innerIdx >> 6u) & 0x3Fu),
+                            float((innerIdx >> 12u) & 0x3Fu)
+                        ) * (1.0 / 63.0);
+                        trans *= mix(vec3(1.0), srgbToLinear(coreSrgb), 0.45) * 0.68;
+                    }
+                }
+            }
+            totalTrans *= trans;
+            break;
+        }
+        vec3 hitWin = originWin + dir * (glassT + 0.001);
+        if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+            ivec3 gv = ivec3(floor(hitWin));
+            if (gv != lastGlassVoxel) {
+                ivec3 gtc = (gv + originMod) & 127;
+                if ((texelFetch(voxelOccupancy, gtc, 0).r >> 28u) == 7u) {
+                    vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, gtc, 0).rgb);
+                    totalTrans *= mix(vec3(1.0), glassCol, 0.85);
+                    lastGlassVoxel = gv;
+                    glassHits++;
+                    if (max(totalTrans.r, max(totalTrans.g, totalTrans.b)) < 0.04) {
+                        break;
+                    }
+                }
+            }
+            vec3 nextPlane = vec3(gv) + vec3(greaterThanEqual(dir, vec3(0.0)));
+            float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+            float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+            float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+            float tExit = max(min(tx, min(ty, tz)), 0.0);
+            tCur = glassT + 0.001 + ((tExit > 0.003) ? (tExit - 0.002) : (tExit + 0.001));
+        } else {
+            glassHits++;
+            tCur = glassT + 0.015;
+        }
+        if (tCur >= tMax) {
+            break;
+        }
+    }
+    return totalTrans;
 }
 #endif
 
@@ -449,6 +624,7 @@ void main() {
     }
 
     bool backlitFoliage = (matId == 2u || matId == 5u) && rawSunNdotL <= 0.0;
+    float worldY = float(params.lightGridOriginCell.y * 2) + params.lightGridCamOffset.y + camRelPos.y;
     float sunVis = 0.0;
     float hitDist = SIGMA_HIT_DIST_NORM_M;
     vec3 glassTint = vec3(1.0);
@@ -460,17 +636,18 @@ void main() {
     float edgeFade = smoothstep(max(rtMaxDist - 32.0, 0.0), rtMaxDist, rXZ);
 
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u && rXZ < rtMaxDist) {
+        const float rtSunTMax = 320.0;
         vec3 toCam = -camRelPos / max(camDist, 1e-4);
-        float camPull = clamp(0.015 + camDist * 0.0004 + (camDist * camDist) * 1.6e-6, 0.015, 0.35);
-        float rtNormalBias = isEntityMat(matId) ? max(0.04, camDist * 0.0025) : clamp(0.03 + camDist * 0.00035, 0.03, 0.12);
+        float camPull = clamp(0.008 + camDist * 0.00025, 0.008, 0.08);
+        float rtNormalBias = isEntityMat(matId) ? max(0.04, camDist * 0.0025) : clamp(0.02 + camDist * 0.00025, 0.02, 0.08);
         float tMin = isEntityMat(matId) ? 0.05 : 0.002;
 
         if (skyLight <= 0.01) {
-            // Dark-room / sealed-cave perf fast-path: single-shot opaque any-hit ray (no 4-iter glass/leaf loop).
+            // Dark-room / sealed-cave perf fast-path: single-shot opaque any-hit ray (no glass/leaf loop).
             vec3 origTlas = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
             uint occMask = RT_MASK_SOLID | RT_MASK_LEAVES
                     | (((rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
-            bool blocked = rtIsOccludedOpaque(origTlas, sunDir, tMin, 320.0, occMask);
+            bool blocked = rtIsOccludedOpaque(origTlas, sunDir, tMin, rtSunTMax, occMask);
             sunVis = blocked ? 0.0 : 1.0;
             hitDist = blocked ? 1.0 : SIGMA_HIT_DIST_NORM_M;
         } else {
@@ -490,12 +667,36 @@ void main() {
 
             vec3 origTlas = camRelPos + (backlitFoliage ? coneDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
 
-            // Crisp dappled leaf/cutout alpha-test up to camDist < 32.0 (single fast opaque ray for >= 32 m).
-            sunVis = traceConeSunRt(origTlas, coneDir, tMin, 320.0, rtFlags, camDist < 32.0, hitDist, glassTint);
+            // Crisp dappled leaf/cutout alpha-test up to camDist < 48.0 (exclude RT_MASK_GLASS from the
+            // STBN-jittered cone ray so unfiltered stained-glass tint never flickers at beam edges).
+            uint coneFlags = rtFlags & ~RT_FLAG_HAS_COLORED_GLASS;
+            sunVis = traceConeSunRt(origTlas, coneDir, tMin, rtSunTMax, coneFlags, camDist < 48.0, hitDist, glassTint);
+
+            if (sunVis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                vec3 origTlasGlass = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
+                glassTint *= evalSunGlassTintStable(origTlasGlass, sunDir, tMin, rtSunTMax);
+            }
+        }
+
+        // TLAS-exit Far CSM handoff: catch tall mountains/towers beyond the RT cylinder before world ceiling Y=320.
+        bool farActive = (params.farShadowCamOffset.w >= 0.5);
+        float farVis = 1.0;
+        bool hasFarVis = false;
+        if (farActive && sunVis > 0.01) {
+            float tWorldTop = (sunDir.y > 0.02) ? max((320.0 - worldY) / sunDir.y, 0.0) : 512.0;
+            vec2 exitXZ = camRelPos.xz + sunDir.xz * min(tWorldTop, rtSunTMax);
+            float exitRad = max(rtMaxDist - 16.0, 0.0);
+            if (dot(exitXZ, exitXZ) >= exitRad * exitRad) {
+                farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
+                hasFarVis = true;
+                sunVis = min(sunVis, farVis);
+            }
         }
 
         if (edgeFade > 0.001) {
-            float farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
+            if (!hasFarVis) {
+                farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
+            }
             sunVis = mix(sunVis, farVis, edgeFade);
             glassTint = mix(glassTint, vec3(1.0), edgeFade);
             hitDist = mix(hitDist, SIGMA_HIT_DIST_NORM_M, edgeFade);
@@ -516,7 +717,6 @@ void main() {
 
     float bsmAtten = 1.0;
     vec3 altSpectralFilter = vec3(1.0);
-    float worldY = float(params.lightGridOriginCell.y * 2) + params.lightGridCamOffset.y + camRelPos.y;
     if (params.cloudShadowBounds.w > 0.5) {
         float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldY);
         if (bsmAltGate > 0.001) {

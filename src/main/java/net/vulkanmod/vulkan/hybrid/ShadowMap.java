@@ -79,6 +79,7 @@ public class ShadowMap {
     private static final float FAR_Z_NEAR = -320.0f;
     private static final float FAR_Z_FAR = 280.0f;
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
+    private static final float FAR_SUN_STEP_COS = 0.99988f; // cos(0.0155 rad) ~= 0.89 deg (~3.0 s)
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 48; // 3 vec4 rows (row-major 3x4 OBB transform)
 
@@ -90,7 +91,9 @@ public class ShadowMap {
     private final Matrix4f farShadowVP = new Matrix4f();
     private final Vector3f sunDirection = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
     private final Vector3f shadowSunDir = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
+    private final Vector3f lastFarShadowSunDir = new Vector3f(0.3f, 0.9f, 0.2f).normalize();
     private boolean shadowSunInitialized = false;
+    private boolean farShadowSunInitialized = false;
     private boolean shadowSunStepped = true;
     private boolean shadowElevSignFlipped = false;
     private float prevShadowRawElevSign = 1.0f;
@@ -103,7 +106,7 @@ public class ShadowMap {
     private int farFrameCounter = 0;
     private boolean farSunDirty = true;
     private boolean farElevSignDirty = false;
-    private int lastFarRenderFrame = -32;
+    private int lastFarRenderFrame = -90;
     private long farRenderedVoxelChangeGen = Long.MIN_VALUE;
     private long farLastSeenVoxelChangeGen = Long.MIN_VALUE;
     private int farVoxelStableFrames = 0;
@@ -327,6 +330,7 @@ public class ShadowMap {
             clearFarCache();
             invalidateNearRendered();
             this.farInitialized = false;
+            this.farShadowSunInitialized = false;
             this.farSunDirty = true;
             clearShadowImagesIfNeeded(!this.clearedForNoSky);
             this.clearedForNoSky = true;
@@ -353,6 +357,7 @@ public class ShadowMap {
             this.lastProxyDataPtr = 0L;
             if (this.sunIntensity <= 0.001f) {
                 this.farInitialized = false;
+                this.farShadowSunInitialized = false;
                 this.farSunDirty = true;
                 clearFarCache();
                 invalidateNearRendered();
@@ -398,7 +403,8 @@ public class ShadowMap {
                 && this.bakedSkipNear
                 && HybridConfig.isFarShadowCoveredByRt(effectiveRenderDist, effectiveRtRadius);
 
-        if (this.shadowSunStepped) {
+        if (!this.farShadowSunInitialized
+                || this.sunDirection.dot(this.lastFarShadowSunDir) < FAR_SUN_STEP_COS) {
             this.farSunDirty = true;
         }
         if (this.shadowElevSignFlipped) {
@@ -414,9 +420,11 @@ public class ShadowMap {
             this.farActive = false;
             this.farCamOffset.zero();
             this.farInitialized = false;
+            this.farShadowSunInitialized = false;
             this.farSunDirty = true;
             refreshFar = false;
         } else {
+            float farCamMoveSq = this.farCamOffset.lengthSquared();
             boolean farMandatory = !this.farInitialized
                     || this.farElevSignDirty
                     || (this.farDepthImage != null && this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -424,15 +432,17 @@ public class ShadowMap {
                     || this.farRenderedLevelMinY != levelMinY
                     || this.farRenderedRenderDistance != curRenderDist
                     || this.farRenderedExtended != extendedFar
-                    || this.farCamOffset.lengthSquared() > 4096.0f;
+                    || farCamMoveSq > 4096.0f;
             boolean farOnlyRtSun = rtConeSun || (rtActive && this.bakedSkipNear);
             float farCamMoveThresholdSq = farOnlyRtSun ? 576.0f : 64.0f; // 24m in RT Cone-Sun vs 8m in legacy CSM
             boolean farVoxelDirty = curVoxelChangeGen != this.farRenderedVoxelChangeGen
                     && (!farOnlyRtSun || this.farVoxelStableFrames >= 16);
             boolean farDirty = this.farSunDirty
-                    || this.farCamOffset.lengthSquared() > farCamMoveThresholdSq
+                    || farCamMoveSq > farCamMoveThresholdSq
                     || farVoxelDirty;
-            int farCooldownFrames = farOnlyRtSun ? 32 : 4;
+            int farCooldownFrames = farOnlyRtSun
+                    ? (farCamMoveSq > 256.0f ? 12 : 90)
+                    : 4;
             boolean farCooldownReady = (this.farFrameCounter - this.lastFarRenderFrame) >= farCooldownFrames;
             refreshFar = !this.bakedSkipFar
                     && this.farDepthImage != null
@@ -529,6 +539,8 @@ public class ShadowMap {
                     }
                     transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
                 }
+                this.lastFarShadowSunDir.set(this.shadowSunDir);
+                this.farShadowSunInitialized = true;
                 this.farSunDirty = false;
                 this.farElevSignDirty = false;
                 this.lastFarRenderFrame = this.farFrameCounter - 1;
@@ -738,6 +750,7 @@ public class ShadowMap {
         this.celestialState.reset();
         this.lastMatrixUpdateNs = 0L;
         this.shadowSunInitialized = false;
+        this.farShadowSunInitialized = false;
         this.shadowSunStepped = true;
         this.shadowElevSignFlipped = false;
         this.hasAnchor = false;
@@ -746,7 +759,7 @@ public class ShadowMap {
         this.farFrameCounter = 0;
         this.farSunDirty = true;
         this.farElevSignDirty = false;
-        this.lastFarRenderFrame = -32;
+        this.lastFarRenderFrame = -90;
         this.farRenderedVoxelChangeGen = Long.MIN_VALUE;
         this.farLastSeenVoxelChangeGen = Long.MIN_VALUE;
         this.farVoxelStableFrames = 0;
@@ -889,6 +902,7 @@ public class ShadowMap {
             this.anchorZ = Math.floor(camZ / 64.0) * 64.0;
             this.hasAnchor = true;
             this.farInitialized = false;
+            this.farShadowSunInitialized = false;
             this.farSunDirty = true;
             clearFarCache();
             invalidateNearRendered();

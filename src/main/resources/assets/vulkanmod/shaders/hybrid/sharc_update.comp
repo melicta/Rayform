@@ -387,10 +387,10 @@ vec3 shadeHitOutgoing(
             if (isEntity || !insideVoxelWin || (rtFlags & RT_FLAG_FULL_SUN) != 0u) {
                 vec3 sunOrigTlas = hitPosTlas + surfN * (insideVoxelWin ? 0.06 : 0.10);
                 float sunTMin = isEntity ? 0.02 : (insideVoxelWin ? 0.005 : 0.01);
-                vis = rtIsSolidOrOpaqueCutoutOccluded(
+                vis = rtEvalSecondarySunVis(
                     voxelOccupancy, sunOrigTlas, sunDir, sunTMin, 192.0,
                     RT_MASK_SOLID | RT_MASK_ENTITY,
-                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod) ? 0.0 : 1.0;
+                    params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                 if (vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
                     sunTint = rtEvalColoredGlassTransmittance(
                         voxelOccupancy, voxelAlbedoEmit, sunOrigTlas, sunDir, sunTMin, 192.0,

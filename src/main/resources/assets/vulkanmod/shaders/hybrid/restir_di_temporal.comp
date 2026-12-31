@@ -11,9 +11,9 @@
 //   - Zero-cell-correlation O(1) hybrid candidate generation (active regardless of RT-ON/OFF):
 //       * Mode A (inLightGrid && rawCellCount <= 15u): exact deterministic RIS over all LightGridBuf emitters.
 //       * Mode B (inLightGrid && rawCellCount > 15u): Disjoint 2-Stratum Unbiased RIS (S_local U S_rest):
-//           - Stratum 1 (S_local): 8 STBN-stratified picks across Top-15 LightGridBuf lights (15/8 unbiased scaling,
+//           - Stratum 1 (S_local): deterministic all-15 LightGridBuf sweep (L1-cached, 0% local miss rate,
 //             zero localIds[15] register spill!).
-//           - Stratum 2 (S_rest): K_ALIAS = 2 (1 on converged stationary pixels) O(1) Vose Alias Table draws
+//           - Stratum 2 (S_rest): K_ALIAS = 1 (when locWSum > 0.05) or 2 O(1) Vose Alias Table draws
 //             excluding S_local via exact L1-cached cells[cellBase+1..15] check only when pHat > 0.0.
 //       * Mode C (!inLightGrid && aliasValid, far field >64m): K_ALIAS = 4 O(1) Vose Alias Table draws.
 //   - Streams DynamicLightsBuf into the SAME unified reservoir (bit 31 = RESTIR_LIGHT_DYNAMIC_BIT)
@@ -257,24 +257,20 @@ void main() {
         }
     } else if (inLightGrid && rawCellCount > 15u && totalLights > 0) {
         // Mode B: Disjoint 2-Stratum Unbiased RIS (S_local U S_rest).
-        // Stratum 1 (S_local): 8 STBN-stratified picks across Top-15 LightGrid slots (exact 15/8 unbiased scaling,
-        // halving EmissiveLight loads and eliminating the 15-register localIds array!).
+        // Stratum 1 (S_local): deterministic all-15 LightGrid sweep (L1-cached, 0% miss rate on the room's
+        // visible lantern, zero localIds[15] register spill!).
         uint locLightId = RESTIR_LIGHT_INVALID;
         vec2 locPatchUV = vec2(0.5);
         vec3 locColor = vec3(0.0);
         float locPHat = 0.0;
         float locWSum = 0.0;
-        const uint K_LOCAL = 8u;
-        const float LOCAL_STRIDE = 15.0 / float(K_LOCAL);
-        float uLocal = fract(stbn.b + 0.5 + nextRand(rng) * (1.0 / 255.0));
-        for (uint k = 0u; k < K_LOCAL; ++k) {
-            uint slot = min(uint(floor((float(k) + uLocal) * LOCAL_STRIDE)), 14u);
-            uint lightIdx = cells[cellBase + 1u + slot];
+        for (uint k = 0u; k < 15u; ++k) {
+            uint lightIdx = cells[cellBase + 1u + k];
             if (int(lightIdx) >= totalLights) {
                 continue;
             }
             EmissiveLight l = lights[lightIdx];
-            vec2 patchXi = fract(stbn.rg + float(slot) * vec2(0.75487767, 0.56984029));
+            vec2 patchXi = fract(stbn.rg + float(k) * vec2(0.75487767, 0.56984029));
             vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
             float pHat = evalRestirLightContribAndPdf(
                     camRelPos, N, matId, lPosCamRel,
@@ -292,28 +288,22 @@ void main() {
             }
         }
         float locW = (locLightId != RESTIR_LIGHT_INVALID && locPHat > 1e-6)
-                ? clamp(sanitizeFloat((locWSum * LOCAL_STRIDE) / locPHat), 0.0, 1024.0)
+                ? clamp(sanitizeFloat(locWSum / locPHat), 0.0, 1024.0)
                 : 0.0;
 
-        // Stratum 2 (S_rest = AllLights \ S_local): K_ALIAS = 2 (1 on converged stationary pixels) STBN-stratified
-        // O(1) Alias Table draws. Exact L1-cached exclusion against cells[cellBase+1..15] runs ONLY when pHat > 0.0
-        // (zero registers, zero false positives, 100% unbiased!).
+        // Stratum 2 (S_rest = AllLights \ S_local): K_ALIAS = 1 when S_local already sees light (locWSum > 0.05)
+        // else 2 STBN-stratified O(1) Alias Table draws, with candInvPdf capped at min(aliasCount * 2, 256)
+        // so occluded neighbor-room lamps never hijack a single-lantern room. Exact L1-cached exclusion against
+        // cells[cellBase+1..15] runs ONLY when pHat > 0.0 (zero registers, zero false positives, 100% unbiased!).
         uint restLightId = RESTIR_LIGHT_INVALID;
         vec2 restPatchUV = vec2(0.5);
         vec3 restColor = vec3(0.0);
         float restPHat = 0.0;
         float restW = 0.0;
         if (aliasValid) {
-            uint kAlias = 2u;
-            if (params.lightGridOriginCell.w != 0) {
-                vec2 mProbe = texelFetch(gMotion, px, 0).xy;
-                if (length(mProbe * vec2(size)) < 0.15
-                        && (texelFetch(resStatePrev, px, 0).y & 0xFFu) >= 16u) {
-                    kAlias = 1u;
-                }
-            }
+            uint kAlias = (locWSum > 0.05) ? 1u : 2u;
             float invKAlias = 1.0 / float(kAlias);
-            float maxInvPdf = clamp(float(aliasCount) * 4.0, 64.0, 1024.0);
+            float maxInvPdf = min(float(aliasCount) * 2.0, 256.0);
             float restWSum = 0.0;
             for (uint c = 0u; c < kAlias; ++c) {
                 float uAlias = fract(stbn.b + (float(c) + nextRand(rng)) * invKAlias);
@@ -488,34 +478,70 @@ void main() {
         vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
         vec2 prevUV = uv - motion + jitterDeltaUV;
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-            ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
-            float prevDist = texelFetch(prevDistHistory, prevPx, 0).r;
-            vec4 prevNm = texelFetch(prevNormalHistory, prevPx, 0);
-            uint prevMatId = unpackGNormalMatId(prevNm);
-            vec3 prevN = (prevMatId != GBUF_MAT_SKY) ? unpackGNormalMatNormal(prevNm) : vec3(0.0);
-
             float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
-            float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
             float motionPx = length(motion * vec2(size));
-            if (motionPx < 0.15) {
-                // Static camera: test exact pixel first to avoid Halton-jitter texel oscillation
-                float snapDist = texelFetch(prevDistHistory, px, 0).r;
-                if (snapDist > 0.0 && snapDist < 1e6 && abs(expectedPrevDist - snapDist) / max(expectedPrevDist, 1.0) < 0.08) {
-                    prevPx = px;
-                    prevDist = snapDist;
-                    prevNm = texelFetch(prevNormalHistory, px, 0);
-                    prevMatId = unpackGNormalMatId(prevNm);
-                    prevN = (prevMatId != GBUF_MAT_SKY) ? unpackGNormalMatNormal(prevNm) : vec3(0.0);
-                    relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
-                }
-            }
             float maxRelDistErr = isEntityMat(matId)
                     ? mix(0.14, 0.30, smoothstep(0.5, 5.0, motionPx))
                     : 0.12;
             float minNormDot = isEntityMat(matId) ? 0.78 : 0.80;
 
-            if (prevMatId != GBUF_MAT_SKY && prevDist > 0.0 && prevDist < 1e6
-                    && relDistErr < maxRelDistErr && dot(N, prevN) > minNormDot && sameMatClass(matId, prevMatId)) {
+            vec2 prevPosF = prevUV * vec2(size);
+            ivec2 primaryPx = clamp(ivec2(floor(prevPosF)), ivec2(0), size - 1);
+            if (motionPx < 0.15) {
+                // Static camera: test exact pixel first to avoid Halton-jitter texel oscillation
+                float snapDist = texelFetch(prevDistHistory, px, 0).r;
+                if (snapDist > 0.0 && snapDist < 1e6 && abs(expectedPrevDist - snapDist) / max(expectedPrevDist, 1.0) < 0.08) {
+                    primaryPx = px;
+                }
+            }
+
+            // 2x2 bilinear-neighborhood reprojection fallback: test primary tap first (0 extra fetches on hit),
+            // then remaining 3 taps of the 2x2 footprint sorted by proximity before declaring disocclusion.
+            vec2 subFrac = prevPosF - (vec2(primaryPx) + 0.5);
+            ivec2 stepXY = ivec2(subFrac.x >= 0.0 ? 1 : -1, subFrac.y >= 0.0 ? 1 : -1);
+            bool xCloser = (abs(subFrac.x) >= abs(subFrac.y));
+            ivec2 tapOffsets[4] = ivec2[4](
+                ivec2(0, 0),
+                xCloser ? ivec2(stepXY.x, 0) : ivec2(0, stepXY.y),
+                xCloser ? ivec2(0, stepXY.y) : ivec2(stepXY.x, 0),
+                ivec2(stepXY.x, stepXY.y)
+            );
+
+            ivec2 prevPx = primaryPx;
+            uint prevMatId = GBUF_MAT_SKY;
+            vec3 prevN = vec3(0.0);
+            bool foundPrev = false;
+
+            for (int tap = 0; tap < 4; ++tap) {
+                ivec2 candPx = primaryPx + tapOffsets[tap];
+                if (candPx.x < 0 || candPx.y < 0 || candPx.x >= size.x || candPx.y >= size.y) {
+                    continue;
+                }
+                float candDist = texelFetch(prevDistHistory, candPx, 0).r;
+                if (candDist <= 0.0 || candDist >= 1e6) {
+                    continue;
+                }
+                float candRelErr = abs(expectedPrevDist - candDist) / max(expectedPrevDist, 1.0);
+                if (candRelErr >= maxRelDistErr) {
+                    continue;
+                }
+                vec4 candNm = texelFetch(prevNormalHistory, candPx, 0);
+                uint candMatId = unpackGNormalMatId(candNm);
+                if (candMatId == GBUF_MAT_SKY || !sameMatClass(matId, candMatId)) {
+                    continue;
+                }
+                vec3 candN = unpackGNormalMatNormal(candNm);
+                if (dot(N, candN) <= minNormDot) {
+                    continue;
+                }
+                prevPx = candPx;
+                prevMatId = candMatId;
+                prevN = candN;
+                foundPrev = true;
+                break;
+            }
+
+            if (foundPrev) {
                 uvec4 pStateRaw = texelFetch(resStatePrev, prevPx, 0);
                 uvec2 pStatsRaw = texelFetch(resStatsPrev, prevPx, 0).xy;
                 uint prevLightId;

@@ -376,7 +376,7 @@ public class TranslucentPassManager {
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
         boolean effectiveRippleActive = rippleGridActive && (rippleGridBuf != null);
         boolean effectiveCloudsEnabled = cloudsEnabled && (cloudResolved != null) && (cloudMeta != null);
-        updateUniformBuffers(shadowMap, hasColoredShadow, rtManager, sharcCache, camX, camY, camZ, timeSec, eyeSkyLight,
+        updateUniformBuffers(voxelWorld, shadowMap, hasColoredShadow, rtManager, sharcCache, camX, camY, camZ, timeSec, eyeSkyLight,
                 blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
                 effectiveRippleActive, rainLevel, effectiveCloudsEnabled, jitterUvX, jitterUvY);
 
@@ -782,6 +782,7 @@ public class TranslucentPassManager {
     }
 
     private void updateUniformBuffers(
+            VoxelWorldManager voxelWorld,
             ShadowMap shadowMap, boolean hasColoredGlass, RtAccelerationManager rtManager,
             SharcRadianceCache sharcCache,
             double camX, double camY, double camZ, float timeSec, float eyeSkyLight,
@@ -854,8 +855,17 @@ public class TranslucentPassManager {
 
         HybridUniformBank.putVec4(HybridUniformBank.getTranslucentEnvFog4(), envR, envG, envB, nightVisionScale);
 
+        int camSkyFlags = (voxelWorld != null)
+                ? voxelWorld.evaluateCameraSkyColumnFlags(camX, camY, camZ)
+                : VoxelWorldManager.FLAG_CAM_AIR_SKY_OPEN;
+        boolean camAirSkyOpen = (camSkyFlags & VoxelWorldManager.FLAG_CAM_AIR_SKY_OPEN) != 0;
+        boolean camOverburdenGe6 = (camSkyFlags & VoxelWorldManager.FLAG_CAM_OVERBURDEN_GE6) != 0;
+        int packedEnvMeta0 = (dimMode & 0xF)
+                | (camAirSkyOpen ? 16 : 0)
+                | (camOverburdenGe6 ? 32 : 0);
+
         HybridUniformBank.putVec4(HybridUniformBank.getTranslucentEnvMeta4(),
-                (float) dimMode,
+                (float) packedEnvMeta0,
                 (float) fogMode,
                 hasSkyLight ? 1.0f : 0.0f,
                 renderDistBlocks);

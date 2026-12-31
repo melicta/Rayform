@@ -18,6 +18,7 @@ const uint GI_FLAG_CAVE_LOCKED = 4u;
 const uint GI_FLAG_REUSED      = 8u;
 const uint GI_FLAG_BACKLIT     = 16u;
 const uint GI_FLAG_SKIPPED     = 32u;
+const uint GI_FLAG_MOVING      = 64u;
 
 // Exact 32 B/pixel std430 ReSTIR GI Reservoir.
 struct GiReservoir {
@@ -174,6 +175,9 @@ void main() {
     bool currCave = (dimMode == 0 && skyLight <= 0.02);
 
     vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
+    float motionPx = length(motion * vec2(renderSize));
+    bool isMoving = (motionPx >= 0.15);
+    uint movingFlag = isMoving ? GI_FLAG_MOVING : 0u;
     vec2 prevUV = fullUV - motion + restir.jitterDeltaAndTlasRad.xy / vec2(renderSize);
     if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThanEqual(prevUV, vec2(1.0)))) {
         if (isSkipped) {
@@ -181,8 +185,11 @@ void main() {
             cRes.octNorm16_M16 = 0u;
             cRes.rad_R9G9B9E5 = 0u;
             cRes.W = 0.0;
-            cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | (currSurfDist16 << 16u);
+            cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | movingFlag | (currSurfDist16 << 16u);
             cRes.hitDist = 0.0;
+            currRes[idx] = cRes;
+        } else if (isMoving) {
+            cRes.flags_age |= GI_FLAG_MOVING;
             currRes[idx] = cRes;
         }
         return;
@@ -201,18 +208,19 @@ void main() {
     float maxRelDistErr = isEnt ? 0.22 : (0.14 + 0.12 * grazing);
 
     // Exact half-res sub-pixel reprojection accounting for -0.5 texel center and prevSubOff
-    // (matches svgf_temporal.comp). Test exact giPx first on stationary cameras, then STBN
-    // stochastic bilinear tap selection + 5-tap cardinal cross neighbor fallback for thin edges.
+    // (matches svgf_temporal.comp). Test exact giPx on stationary cameras, or exact nearest
+    // round(prevGiExact) during movement (avoiding STBN random-walk shredding of floor lighting),
+    // falling back across the distance-sorted 2x2 neighborhood + 5th cardinal tap on failure.
     vec4 stbn = sampleStbn4(stbnTex, giPx, uint(restir.flagsAndFrame.x));
     bool rtActive = (uint(restir.tlasCamOffset.w + 0.5) & 1u) != 0u;
-    float motionPx = length(motion * vec2(renderSize));
     vec2 prevFullPos = prevUV * vec2(renderSize) - 0.5;
     vec2 prevGiExact = (prevFullPos - vec2(prevSubOff)) * 0.5;
     ivec2 basePrevGi = (motionPx < 0.15)
             ? giPx
-            : clamp(ivec2(floor(prevGiExact + stbn.rg)), ivec2(0), giSize - 1);
+            : clamp(ivec2(round(prevGiExact)), ivec2(0), giSize - 1);
     vec2 fracGi = prevGiExact - vec2(basePrevGi);
     ivec2 stepGi = ivec2(fracGi.x >= 0.0 ? 1 : -1, fracGi.y >= 0.0 ? 1 : -1);
+    bool xCloserGi = (abs(fracGi.x) >= abs(fracGi.y));
 
     GiReservoir pRes;
     vec3 prevPosInCurrCam = vec3(0.0);
@@ -223,10 +231,10 @@ void main() {
 
     ivec2 candOffsets[5] = ivec2[5](
         ivec2(0, 0),
-        ivec2(stepGi.x, 0),
-        ivec2(0, stepGi.y),
-        ivec2(-stepGi.x, 0),
-        ivec2(0, -stepGi.y)
+        xCloserGi ? ivec2(stepGi.x, 0) : ivec2(0, stepGi.y),
+        xCloserGi ? ivec2(0, stepGi.y) : ivec2(stepGi.x, 0),
+        ivec2(stepGi.x, stepGi.y),
+        xCloserGi ? ivec2(-stepGi.x, 0) : ivec2(0, -stepGi.y)
     );
     for (int attempt = 0; attempt < 5; ++attempt) {
         ivec2 candGi = basePrevGi + candOffsets[attempt];
@@ -299,8 +307,11 @@ void main() {
             cRes.octNorm16_M16 = 0u;
             cRes.rad_R9G9B9E5 = 0u;
             cRes.W = 0.0;
-            cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | (currSurfDist16 << 16u);
+            cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | movingFlag | (currSurfDist16 << 16u);
             cRes.hitDist = 0.0;
+            currRes[idx] = cRes;
+        } else if (isMoving) {
+            cRes.flags_age |= GI_FLAG_MOVING;
             currRes[idx] = cRes;
         }
         return;
@@ -393,13 +404,15 @@ void main() {
                 | (prevIsSky ? GI_FLAG_IS_SKY : 0u)
                 | (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
                 | GI_FLAG_REUSED
-                | (currBacklit ? GI_FLAG_BACKLIT : 0u);
+                | (currBacklit ? GI_FLAG_BACKLIT : 0u)
+                | movingFlag;
         outR.flags_age = outFlags | (newAge << 8u) | (currSurfDist16 << 16u);
         outR.hitDist = prevIsSky ? 10000.0 : length(prevHitInCurr - camRelPos);
     } else if (wCurr > 0.0) {
         outR = cRes;
         outR.octNorm16_M16 = (cRes.octNorm16_M16 & 0xFFFFu) | (mergedM << 16u);
         outR.W = clamp(sanitizeFloat(wTotal / max(pHatC_atC, 1e-7)), 0.0, 12.0);
+        outR.flags_age = (cRes.flags_age & ~GI_FLAG_MOVING) | movingFlag;
     } else {
         outR.hitPos = vec3(0.0);
         outR.octNorm16_M16 = mergedM << 16u;
@@ -407,6 +420,7 @@ void main() {
         outR.W = 0.0;
         outR.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
                 | (currBacklit ? GI_FLAG_BACKLIT : 0u)
+                | movingFlag
                 | (currSurfDist16 << 16u);
         outR.hitDist = 0.0;
     }

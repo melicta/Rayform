@@ -392,6 +392,140 @@ bool rtIsSolidOrOpaqueCutoutOccluded(
     return !cleared;
 }
 
+// Secondary sun-shadow visibility query with translucent foliage/leaf attenuation:
+//   - Solid terrain/entities (sbtOffset != 1u) and solid cutouts (vtype 1, 4, 5, 8) hard-block (0.0).
+//   - Leaves (vtype == 2u) attenuate vis *= 0.30 once per 1 m voxel, advancing cleanly past tExit.
+//   - Transparent/glass/air cutouts (vtype 0, 3, 7) advance past the voxel without blocking.
+//   - Distant cutout/leaves hits outside [0, 128)^3 attenuate vis *= 0.35 and step +0.35 m.
+//   - If the 6-iteration loop exhausts while tCur < tMax, runs a final 1-shot solidMask check so
+//     solid walls behind thick canopies never leak sunlight.
+float rtEvalSecondarySunVis(
+    usampler3D voxelOccupancy,
+    vec3 origTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint solidMask,
+    vec3 tlasToVoxelOffset,
+    ivec3 voxelOriginMod
+) {
+    if (any(isnan(origTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return 1.0;
+    }
+    uint mask = solidMask | RT_MASK_LEAVES;
+    vec3 originWin = origTlas + tlasToVoxelOffset;
+    float tCur = tMin;
+    float vis = 1.0;
+    ivec3 lastLeafVoxel = ivec3(-999999);
+    bool cleared = false;
+
+    for (int iter = 0; iter < 6; ++iter) {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(
+            rq, tlas,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+            mask, origTlas, tCur, dir, tMax
+        );
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+            cleared = true;
+            break;
+        }
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
+        if (sbtOffset != 1u) {
+            // Solid terrain or entity hit -> immediate occlusion.
+            return 0.0;
+        }
+
+        vec3 hitWin = originWin + dir * (hitT + 0.001);
+        if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+            ivec3 vCoord = ivec3(floor(hitWin));
+            uint occ = texelFetch(voxelOccupancy, (vCoord + voxelOriginMod) & 127, 0).r;
+            uint vtype = occ >> 28u;
+            if (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u) {
+                return 0.0;
+            }
+            if (vtype == 0u || vtype == 3u) {
+                vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
+                if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
+                    uint backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (backType == 1u || backType == 4u || backType == 5u || backType == 8u) {
+                        return 0.0;
+                    }
+                }
+            }
+            if (vtype == 2u && vCoord != lastLeafVoxel) {
+                vis *= 0.30;
+                lastLeafVoxel = vCoord;
+                if (vis < 0.08) {
+                    return 0.0;
+                }
+            }
+            if (vtype == 0u) {
+                tCur = hitT + 0.004;
+            } else {
+                vec3 nextPlane = vec3(vCoord) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWin.x) / dir.x) : 1e6;
+                float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWin.y) / dir.y) : 1e6;
+                float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWin.z) / dir.z) : 1e6;
+                float tExit = max(min(tx, min(ty, tz)), 0.0);
+                float tStepPast = hitT + 0.001 + tExit + 0.001;
+                if (tStepPast >= tMax) {
+                    cleared = true;
+                    break;
+                }
+                vec3 nextWin = originWin + dir * tStepPast;
+                if (all(greaterThanEqual(nextWin, vec3(0.0))) && all(lessThan(nextWin, vec3(128.0)))) {
+                    uint nextType = texelFetch(voxelOccupancy, (ivec3(floor(nextWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (nextType == 1u || nextType == 4u) {
+                        return 0.0;
+                    } else if (nextType == 0u || tExit <= 0.003) {
+                        tCur = tStepPast;
+                    } else {
+                        tCur = hitT + 0.001 + max(tExit - 0.002, 0.001);
+                    }
+                } else {
+                    tCur = tStepPast;
+                }
+            }
+        } else {
+            // Distant cutout/leaves hit outside [0, 128)^3: attenuate and step forward.
+            vis *= 0.35;
+            if (vis < 0.08) {
+                return 0.0;
+            }
+            tCur = hitT + 0.35;
+        }
+        if (tCur >= tMax) {
+            cleared = true;
+            break;
+        }
+    }
+
+    if (!cleared && tCur < tMax) {
+        return rtIsOccludedOpaque(origTlas, dir, tCur, tMax, solidMask) ? 0.0 : vis;
+    }
+    return vis;
+}
+
+float rtEvalSecondarySunVis(
+    usampler3D voxelOccupancy,
+    vec3 origTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint solidMask,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod
+) {
+    return rtEvalSecondarySunVis(
+        voxelOccupancy, origTlas, dir, tMin, tMax, solidMask,
+        voxelCamOffset - tlasCamOffset, voxelOriginMod);
+}
+
 // Evaluates transmittance through up to 3 stacked RT_MASK_GLASS hits (stained glass terrain OR
 // translucent entity OBBs such as Slimes). For entity hits (bit 23 set in customIndex),
 // unpacks RGB666 directly from customIndex without touching voxelAlbedoEmit.

@@ -950,7 +950,7 @@ void main() {
         vec3 nbBestRad = vec3(0.0);
         float nbBestPdf = 0.0;
 
-        int maxNeighbors = (cM >= 16.0) ? 2 : 3;
+        int maxNeighbors = (cW <= 0.0 || cM < 12.0) ? 4 : 3;
         for (int i = 0; i < maxNeighbors; ++i) {
             vec2 off = vec2(SPATIAL_OFFSETS[i]);
             ivec2 nbPx = px + ivec2(round(vec2(off.x * rc - off.y * rs, off.x * rs + off.y * rc)));
@@ -1078,7 +1078,12 @@ void main() {
             }
         }
 
-        if (selOccluded || selLightId == RESTIR_LIGHT_INVALID || finalW <= 0.0) {
+        if (selOccluded) {
+            // Cap occluded outM at 3.0 (never 28.0!) so a 1-frame behind-wall draw never creates a
+            // 0.04x (25x-too-dark) multi-frame crater in next frame's temporal MIS merge.
+            imageStore(outResStateCurr, px, packUnifiedResState(vec2(0.5), min(M, 3.0), 0u, vec3(0.0)));
+            imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
+        } else if (selLightId == RESTIR_LIGHT_INVALID || finalW <= 0.0) {
             imageStore(outResStateCurr, px, packUnifiedResState(vec2(0.5), min(M, 28.0), 0u, vec3(0.0)));
             imageStore(outResStatsCurr, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
         } else {

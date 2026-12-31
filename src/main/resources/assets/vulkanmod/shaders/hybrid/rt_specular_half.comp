@@ -1476,9 +1476,10 @@ void main() {
                 if (hasSun) {
                     float ndotl = max(dot(surfN, sunDir), 0.0);
                     if (ndotl > 0.0) {
-                        float vis = rtIsOccludedOpaque(
-                            hitTlas + surfN * 0.06, sunDir,
-                            0.02, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                        float vis = rtEvalSecondarySunVis(
+                            voxelOccupancy, hitTlas + surfN * 0.06, sunDir,
+                            0.02, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+                            params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                         if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                             vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                         }
@@ -1534,9 +1535,10 @@ void main() {
                         ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
                         : max(dot(surfN, sunDir), 0.0);
                     if (ndotl > 0.0) {
-                        float vis = rtIsOccludedOpaque(
-                            hitTlas + surfN * 0.06, sunDir,
-                            0.005, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                        float vis = rtEvalSecondarySunVis(
+                            voxelOccupancy, hitTlas + surfN * 0.06, sunDir,
+                            0.005, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+                            params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                         if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                             vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                         }
@@ -1582,10 +1584,10 @@ void main() {
                         ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
                         : max(dot(surfN, sunDir), 0.0);
                     if (ndotl > 0.0) {
-                        bool sunOcc = rtIsOccludedOpaque(
-                            hitTlas + surfN * 0.10, sunDir,
-                            0.01, 192.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY);
-                        float vis = sunOcc ? 0.0 : 1.0;
+                        float vis = rtEvalSecondarySunVis(
+                            voxelOccupancy, hitTlas + surfN * 0.10, sunDir,
+                            0.01, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
+                            params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                         if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                             vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                         }

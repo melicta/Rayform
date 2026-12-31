@@ -141,36 +141,40 @@ void main() {
     }
 
     if (subgroupAll(isUniformLit) || subgroupAll(isUniformDark)) {
-        if (laneValid) {
-            float uVis = (centerVis >= 0.999) ? 1.0 : 0.0;
-            float maxHist = isEntityMat(matId) ? 4.0 : 12.0;
-            float histLen = 1.0;
-            bool histAllowed = (params.lightGridOriginCell.w != 0)
-                    && ((params.entityShadowMask.z & RESTIR_FLAG_SIGMA_HISTORY_VALID) != 0u);
-            if (histAllowed) {
-                vec2 motion = texelFetch(gMotion, px, 0).xy;
-                if (any(isnan(motion)) || any(isinf(motion))) {
-                    motion = vec2(0.0);
-                }
-                vec2 uv = (vec2(px) + 0.5) / vec2(size);
-                vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
-                vec2 prevUV = uv - motion + jitterDeltaUV;
-                if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-                    vec2 prevSample = texture(sigmaSunHistPrev, prevUV).rg;
-                    float prevVis = clamp(sanitizeFloat(prevSample.r), 0.0, 1.0);
-                    float prevHist = clamp(sanitizeFloat(prevSample.g), 0.0, 16.0);
-                    if (prevHist > 0.5 && abs(prevVis - uVis) < 0.02) {
-                        histLen = maxHist;
-                    } else if (prevHist > 0.5) {
-                        histLen = min(prevHist + 1.0, 4.0);
-                    }
+        bool histAllowed = (params.lightGridOriginCell.w != 0)
+                && ((params.entityShadowMask.z & RESTIR_FLAG_SIGMA_HISTORY_VALID) != 0u);
+        bool prevAgrees = !laneValid || !histAllowed;
+        float uVis = (centerVis >= 0.999) ? 1.0 : 0.0;
+        float maxHist = isEntityMat(matId) ? 4.0 : 12.0;
+        float histLen = 1.0;
+
+        if (laneValid && histAllowed) {
+            vec2 motion = texelFetch(gMotion, px, 0).xy;
+            if (any(isnan(motion)) || any(isinf(motion))) {
+                motion = vec2(0.0);
+            }
+            vec2 uv = (vec2(px) + 0.5) / vec2(size);
+            vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
+            vec2 prevUV = uv - motion + jitterDeltaUV;
+            if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+                vec2 prevSample = texture(sigmaSunHistPrev, prevUV).rg;
+                float prevVis = clamp(sanitizeFloat(prevSample.r), 0.0, 1.0);
+                float prevHist = clamp(sanitizeFloat(prevSample.g), 0.0, 16.0);
+                if (prevHist > 0.5 && abs(prevVis - uVis) < 0.02) {
+                    prevAgrees = true;
+                    histLen = maxHist;
                 }
             }
-            vec3 safeSun = sanitizeRgb(unshadowed * uVis, B10G11R11_MAX_SAFE);
-            imageStore(outSigmaSunHistCurr, px, vec4(uVis, histLen, 0.0, 0.0));
-            imageStore(sunIrradiance, px, vec4(safeSun, uVis));
         }
-        return;
+
+        if (subgroupAll(prevAgrees)) {
+            if (laneValid) {
+                vec3 safeSun = sanitizeRgb(unshadowed * uVis, B10G11R11_MAX_SAFE);
+                imageStore(outSigmaSunHistCurr, px, vec4(uVis, histLen, 0.0, 0.0));
+                imageStore(sunIrradiance, px, vec4(safeSun, uVis));
+            }
+            return;
+        }
     }
 
     if (!laneValid) {

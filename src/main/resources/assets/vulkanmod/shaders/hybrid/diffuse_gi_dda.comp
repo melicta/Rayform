@@ -430,10 +430,8 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     uint selFlags = EMISSIVE_FLAG_OMNI_SMALL;
     float selW = 0.0;
     float wSum = 0.0;
-    uint checks = min(count, 8u);
-    uint startSlot = (count <= 8u) ? 0u : min(uint(nextRand(rng) * float(count)), count - 1u);
-    for (uint i = 0u; i < checks; ++i) {
-        uint slot = (count <= 8u) ? i : ((startSlot + (i * count) / checks) % count);
+    // Sweep ALL min(count, 15u) L1-cached slots deterministically (0% miss rate, still 1 visibility ray).
+    for (uint slot = 0u; slot < count; ++slot) {
         uint lightIdx = cells[cellBase + 1u + slot];
         if (int(lightIdx) >= totalLights) {
             continue;
@@ -477,8 +475,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
     if (selW <= 0.0 || wSum <= 0.02) {
         return vec3(0.0);
     }
-    float energyScale = min(float(count), 15.0) / float(checks);
-    float risScale = min((wSum / max(selW, 1e-4)) * energyScale, 10.0);
+    float risScale = min(wSum / max(selW, 1e-4), 10.0);
     ivec3 startVoxel = ivec3(floor(winPos - hitNormal * 0.02));
     vec3 vis = traceWinVisibility(winPos + hitNormal * 0.01, startVoxel, selPosWin, selNormal, selFlags);
     return selRad * (risScale * vis);
@@ -576,7 +573,7 @@ float evalDistantSourceSunVis(
     if (length(hitCamRel.xz) < tlasRadius - 16.0) {
         return rtIsOccludedOpaque(
             originTlas + rayDir * hitT + surfN * 0.12, sunDir,
-            0.05, 96.0, RT_MASK_SOLID) ? 0.0 : 1.0;
+            0.05, 96.0, RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
     }
     if (skyLight <= 0.01) {
         return 0.0;
@@ -869,19 +866,21 @@ vec3 traceDiffuseRay(
                 vis = evalDistantSourceSunVis(originTlas, rayDir, hit.hitT, surfN, hitCamRel, N, sunDir, skyLight, tlasRadius);
             } else if (insideVoxelWin) {
 #if HYBRID_RT_FULL_SUN
-                vis = rtIsSolidOrOpaqueCutoutOccluded(
+                // Issue #3-GI: Attenuate bounce-1 RT sun shadow through foliage (RT_MASK_LEAVES)
+                // using rtEvalSecondarySunVis so oak canopies never leak 100% sunlight into GI.
+                vis = rtEvalSecondarySunVis(
                     voxelOccupancy, hitPosTlas + surfN * 0.06, sunDir,
                     isEntity ? 0.02 : 0.005, 384.0, RT_MASK_SOLID | RT_MASK_ENTITY,
-                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod) ? 0.0 : 1.0;
+                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod);
 #else
                 // GI-3: In RT:HYB, both terrain and entity bounce hits inside ±64m use 1-tap CSM.
                 vis = isPointLitInShadowMap(shadowMap, params.shadowVP, dimMode, params.sunColorAndIntensity.w, hitCamRel, surfN, min(skyLight, 0.25), true);
 #endif
             } else {
-                // GI-3: Distant >64m hits sit outside voxelOccupancy [0,128)^3; 1-shot opaque RT avoids wasted leaf loops.
+                // GI-3 + Issue #3-GI: Distant >64m hits outside voxelOccupancy [0,128)^3 include RT_MASK_LEAVES.
                 vis = rtIsOccludedOpaque(
                     hitPosTlas + surfN * 0.10, sunDir, 0.01, 192.0,
-                    RT_MASK_SOLID | RT_MASK_ENTITY) ? 0.0 : 1.0;
+                    RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
             }
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                 vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);

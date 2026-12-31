@@ -75,8 +75,8 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool
     float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
     // Open-sky outdoor froxels outside the +-64m voxel box skip the 192m upward RT ray
     // (handled cleanly by the zero-fetch analytical sky gate below); inside +-64m or whenever
-    // eyeSkyLight < 0.85 or worldY < 63.0, keep full RT ceiling verification (0% cave_leak).
-    bool skipFarOpenSkyRt = isDryAir && (eyeSkyLight >= 0.85) && (worldY >= 63.0) && !inVoxWin;
+    // eyeSkyLight < 0.85 or worldY < 62.0, keep full RT ceiling verification (0% cave_leak).
+    bool skipFarOpenSkyRt = isDryAir && (eyeSkyLight >= 0.85) && (worldY >= 62.0) && !inVoxWin;
     if (!skipFarOpenSkyRt
             && ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u)
             && (length(camRelPos.xz) < rtMaxDist)) {
@@ -90,13 +90,16 @@ float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool
 #endif
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
-        if (worldY < 60.0) {
+        if (worldY >= 320.0) {
+            return 1.0;
+        }
+        if (eyeSkyLight >= 0.85 && worldY >= 62.0) {
+            return 1.0;
+        }
+        if (worldY < 54.0) {
             return 0.0;
         }
-        if (worldY < 320.0) {
-            return smoothstep(60.0, 68.0, worldY) * smoothstep(0.80, 0.96, eyeSkyLight);
-        }
-        return 1.0;
+        return smoothstep(54.0, 62.0, worldY) * smoothstep(0.50, 0.85, eyeSkyLight);
     }
     ivec3 originMod = params.voxelOriginMod.xyz;
     int vx = int(floor(p.x));
@@ -227,11 +230,11 @@ float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
         if (fallback <= 0.0) {
             return 0.0;
         }
-        return rtIsSolidOrOpaqueCutoutOccluded(
+        return fallback * rtEvalSecondarySunVis(
             voxelOccupancy,
             camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
             RT_MASK_SOLID | RT_MASK_ENTITY,
-            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? 0.0 : fallback;
+            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz);
     }
 #endif
     vec4 sc = params.shadowVP * vec4(camRelPos, 1.0);
@@ -708,6 +711,10 @@ void main() {
         if (sampleWorldY < 62.0 || eyeSkyLight < 0.35) {
             sunVis *= float(skyOpen);
         }
+        // Issue #9: Keep outdoor ambient haze density continuous beneath high floating islands/overhangs
+        // while keeping direct sun shafts accurately shadowed by sunVis and sealed caves strictly 0.0 (eyeSkyLight == 0.0).
+        float outdoorMediaFloor = smoothstep(0.45, 0.80, eyeSkyLight) * smoothstep(58.0, 64.0, sampleWorldY);
+        float16_t mediaSkyOpen = max(skyOpen, float16_t(outdoorMediaFloor));
 
         bool sunOwnsShadow = (visSunElev >= -0.025);
         float16_t visSun = sunOwnsShadow ? (float16_t(sunVis) * bsmVis) : (skyOpen * bsmVis);
@@ -723,9 +730,9 @@ void main() {
         float dMistProf = mistDecay * mistNoise;
 
         // Physically-grounded dawn radiative cooling valley mist near water level (Y ~ 65):
-        float morningValley = morningBase * mistNoise * float(skyOpen);
-        float sigmaMist = mistBase * dMistProf * float(skyOpen) + morningValley;
-        float sigmaSubCloud = sigmaSubCloudCoeff * subCloudProfBase * float(skyOpen);
+        float morningValley = morningBase * mistNoise * float(mediaSkyOpen);
+        float sigmaMist = mistBase * dMistProf * float(mediaSkyOpen) + morningValley;
+        float sigmaSubCloud = sigmaSubCloudCoeff * subCloudProfBase * float(mediaSkyOpen);
 
         float sigmaT = sigmaMist + sigmaSubCloud;
         float omega0 = mix(0.91, 0.992, rain);

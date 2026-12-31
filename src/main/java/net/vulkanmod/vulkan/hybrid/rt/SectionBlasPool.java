@@ -73,13 +73,14 @@ public final class SectionBlasPool {
     private static final int DORMANT_INITIAL_CAPACITY = 16384;
     private static final int DORMANT_MAX_CAPACITY = 1 << 18;
 
-    // P2-C / S1: 2x2x2 Far BLAS clustering with widened hysteresis (SPLIT=4, MERGE=8, MAX_MIGRATIONS=2)
+    // P2-C / S1: 2x2x2 Far BLAS clustering (LAYER_SOLID only) with widened hysteresis (SPLIT=6, MERGE=12)
     private static final int MAX_CLUSTERS = 4096;
-    private static final int FAR_CLUSTER_MERGE_DIST = 8;
+    private static final int FAR_CLUSTER_MERGE_DIST = 12;
     private static final int FAR_CLUSTER_MERGE_DIST_SQ = FAR_CLUSTER_MERGE_DIST * FAR_CLUSTER_MERGE_DIST;
-    private static final int FAR_CLUSTER_SPLIT_DIST = 4;
+    private static final int FAR_CLUSTER_SPLIT_DIST = 6;
     private static final int FAR_CLUSTER_SPLIT_DIST_SQ = FAR_CLUSTER_SPLIT_DIST * FAR_CLUSTER_SPLIT_DIST;
-    private static final int MAX_CLUSTER_MIGRATIONS_PER_UPDATE = 2;
+    private static final int MAX_CLUSTER_SPLITS_PER_UPDATE = 4;
+    private static final int MAX_CLUSTER_MERGES_PER_UPDATE = 2;
     private static final int TRANSFORM_MATRIX_BYTES = 48; // 3x4 float row-major (16-byte aligned)
 
     // S1: Near-camera (<= 32m = 2 chunks) immediate BLAS promotion vs 4-frame batched distant promotion
@@ -270,6 +271,7 @@ public final class SectionBlasPool {
     private int residencyCamSecZ = 0;
     private int lastResidencyRadius = -1;
     private long lastResidencyFrame = 0L;
+    private boolean hasPendingNearClusterSplits = false;
     private boolean loggedDormantFull = false;
 
     // VRAM budget guard (zero-alloc reusable stats struct)
@@ -406,6 +408,8 @@ public final class SectionBlasPool {
     // Reusable per-frame selection & cluster scratch arrays (zero GC alloc)
     private final int[] selectedBuildIndices = new int[MAX_BLAS_BUILDS_PER_FRAME];
     private final double[] selectedBuildDistSq = new double[MAX_BLAS_BUILDS_PER_FRAME];
+    private final int[] selectedSplitEntries = new int[MAX_CLUSTER_SPLITS_PER_UPDATE];
+    private final int[] selectedSplitDistSq = new int[MAX_CLUSTER_SPLITS_PER_UPDATE];
     private final int[] selectedCompactSlots = new int[MAX_COMPACTIONS_PER_FRAME];
     private final long[] selectedCompactSizes = new long[MAX_COMPACTIONS_PER_FRAME];
     private final int[] batchBuiltEntries = new int[MAX_BLAS_BUILDS_PER_FRAME];
@@ -613,6 +617,7 @@ public final class SectionBlasPool {
         resetEntryArrays();
         this.lastCamSecValid = false;
         this.residencyValid = false;
+        this.hasPendingNearClusterSplits = false;
         this.vramRadiusPenalty = 0;
         this.lastVramPressureFrame = 0L;
         this.lastCompactSwapFrame = 0L;
@@ -1302,6 +1307,7 @@ public final class SectionBlasPool {
         this.asyncEnabled = false;
         this.lastCamSecValid = false;
         this.residencyValid = false;
+        this.hasPendingNearClusterSplits = false;
         this.lastResidencyRadius = -1;
         this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
         this.latestInRadiusFirstBuildTimeline = 0L;
@@ -2154,7 +2160,7 @@ public final class SectionBlasPool {
             double dx = (this.entrySecX[e] * 16.0 + 8.0) - camX;
             double dy = (this.entrySecY[e] * 16.0 + 8.0) - camY;
             double dz = (this.entrySecZ[e] * 16.0 + 8.0) - camZ;
-            double distSq = dx * dx + dy * dy + dz * dz;
+            double distSq = dx * dx + dz * dz + (dy * dy) / 6.0;
 
             if (selected < MAX_BLAS_BUILDS_PER_FRAME) {
                 this.selectedBuildIndices[selected] = e;
@@ -2909,7 +2915,7 @@ public final class SectionBlasPool {
     }
 
     private boolean shouldUseFarCluster(int secX, int secZ, int layer) {
-        if (!this.lastCamSecValid || layer == LAYER_COLORED_GLASS || layer == LAYER_WATER || this.farTransformDevAddr == 0L) {
+        if (!this.lastCamSecValid || layer != LAYER_SOLID || this.farTransformDevAddr == 0L) {
             return false;
         }
         return clusterCenterDistSq(secX, secZ) > FAR_CLUSTER_MERGE_DIST_SQ;
@@ -2954,29 +2960,49 @@ public final class SectionBlasPool {
                 && this.dormantCount > 0
                 && this.freeEntryTop > 0
                 && (this.frameCounter - this.lastResidencyFrame) >= RESIDENCY_RETRY_FRAMES;
-        if (!camMoved && !retryRestore) {
+        if (!camMoved && !retryRestore && !this.hasPendingNearClusterSplits) {
             return;
         }
-        this.residencyValid = true;
-        this.residencyCamSecX = this.lastCamSecX;
-        this.residencyCamSecZ = this.lastCamSecZ;
-        this.lastResidencyRadius = rtRadius;
-        this.lastResidencyFrame = this.frameCounter;
+        if (camMoved || retryRestore) {
+            this.residencyValid = true;
+            this.residencyCamSecX = this.lastCamSecX;
+            this.residencyCamSecZ = this.lastCamSecZ;
+            this.lastResidencyRadius = rtRadius;
+            this.lastResidencyFrame = this.frameCounter;
+        }
 
         int evictRadSq = getEvictRadiusSq();
-        int migrations = 0;
+        int merges = 0;
+        int splitCandidateCount = 0;
+        int totalSplitEligible = 0;
         for (int i = this.activeEntryCount - 1; i >= 0; i--) {
             int e = this.activeEntries[i];
             if (this.entryIsCluster[e]) {
                 int cDistSq = clusterCenterDistSq(this.entrySecX[e], this.entrySecZ[e]);
                 if (cDistSq > evictRadSq) {
                     evictClusterToDormant(e);
-                } else if (cDistSq <= FAR_CLUSTER_SPLIT_DIST_SQ && migrations < MAX_CLUSTER_MIGRATIONS_PER_UPDATE) {
-                    if (splitClusterToNear(e)) {
-                        migrations++;
+                } else if (cDistSq <= FAR_CLUSTER_SPLIT_DIST_SQ) {
+                    totalSplitEligible++;
+                    if (splitCandidateCount < MAX_CLUSTER_SPLITS_PER_UPDATE) {
+                        this.selectedSplitEntries[splitCandidateCount] = e;
+                        this.selectedSplitDistSq[splitCandidateCount] = cDistSq;
+                        splitCandidateCount++;
+                    } else {
+                        int worstPos = 0;
+                        int worstDist = this.selectedSplitDistSq[0];
+                        for (int s = 1; s < splitCandidateCount; s++) {
+                            if (this.selectedSplitDistSq[s] > worstDist) {
+                                worstDist = this.selectedSplitDistSq[s];
+                                worstPos = s;
+                            }
+                        }
+                        if (cDistSq < worstDist) {
+                            this.selectedSplitEntries[worstPos] = e;
+                            this.selectedSplitDistSq[worstPos] = cDistSq;
+                        }
                     }
                 }
-            } else {
+            } else if (camMoved || retryRestore) {
                 int dx = this.entrySecX[e] - this.lastCamSecX;
                 int dz = this.entrySecZ[e] - this.lastCamSecZ;
                 int distSq = dx * dx + dz * dz;
@@ -3004,16 +3030,38 @@ public final class SectionBlasPool {
                     if (this.slotHost != null && freedSlot >= 0) {
                         this.slotHost.releaseSlot(freedSlot);
                     }
-                } else if (migrations < MAX_CLUSTER_MIGRATIONS_PER_UPDATE
+                } else if (merges < MAX_CLUSTER_MERGES_PER_UPDATE
                         && shouldUseFarCluster(this.entrySecX[e], this.entrySecZ[e], this.entryLayer[e])) {
                     if (mergeNearToCluster(e)) {
-                        migrations++;
+                        merges++;
                     }
                 }
             }
         }
 
-        if (this.dormantCount == 0 || this.freeEntryTop == 0) {
+        // Split closest eligible clusters first and keep draining across frames even while stationary.
+        for (int s = 1; s < splitCandidateCount; s++) {
+            int keyEntry = this.selectedSplitEntries[s];
+            int keyDist = this.selectedSplitDistSq[s];
+            int j = s - 1;
+            while (j >= 0 && this.selectedSplitDistSq[j] > keyDist) {
+                this.selectedSplitEntries[j + 1] = this.selectedSplitEntries[j];
+                this.selectedSplitDistSq[j + 1] = this.selectedSplitDistSq[j];
+                j--;
+            }
+            this.selectedSplitEntries[j + 1] = keyEntry;
+            this.selectedSplitDistSq[j + 1] = keyDist;
+        }
+        int splitsDone = 0;
+        for (int s = 0; s < splitCandidateCount; s++) {
+            int se = this.selectedSplitEntries[s];
+            if (this.entryActive[se] && this.entryIsCluster[se] && splitClusterToNear(se)) {
+                splitsDone++;
+            }
+        }
+        this.hasPendingNearClusterSplits = (totalSplitEligible > splitsDone) && (splitsDone > 0);
+
+        if ((!camMoved && !retryRestore) || this.dormantCount == 0 || this.freeEntryTop == 0) {
             return;
         }
         int restoreRadSq = getRestoreRadiusSq();

@@ -281,6 +281,22 @@ public class GpuPassProfiler {
             recordedAny = true;
         }
 
+        if ((recordedThisFrameMask & (1 << Pass.FRAME_TOTAL.ordinal())) != 0) {
+            for (Pass pass : PASSES) {
+                if (pass == Pass.FRAME_TOTAL) {
+                    continue;
+                }
+                int idx = pass.ordinal();
+                int bit = 1 << idx;
+                if ((completedMask & bit) != 0) {
+                    continue;
+                }
+                if (this.sampleCount[idx] > 0 && (nextFrameNumber - this.lastRecordedFrame[idx]) <= ROLLING_WINDOW) {
+                    recordSkippedRollingSample(idx);
+                }
+            }
+        }
+
         if (recordedAny) {
             long nowNs = System.nanoTime();
             if (this.lastWallNs != 0L) {
@@ -476,6 +492,23 @@ public class GpuPassProfiler {
         this.benchPassCount[passIdx]++;
     }
 
+    private void recordSkippedRollingSample(int passIdx) {
+        int cursor = this.sampleCursor[passIdx];
+        if (this.sampleCount[passIdx] == ROLLING_WINDOW) {
+            this.rollingSum[passIdx] -= this.samples[passIdx][cursor];
+            if (this.rollingSum[passIdx] < 1e-9) {
+                this.rollingSum[passIdx] = 0.0;
+            }
+        } else {
+            this.sampleCount[passIdx]++;
+        }
+
+        this.samples[passIdx][cursor] = 0.0;
+        this.sampleCursor[passIdx] = (cursor + 1) % ROLLING_WINDOW;
+        this.rollingAvgMs[passIdx] = this.rollingSum[passIdx] / this.sampleCount[passIdx];
+        this.lastSampleMs[passIdx] = 0.0;
+    }
+
     private float freshPassMs(Pass pass, int recordedMask) {
         int idx = pass.ordinal();
         return ((recordedMask & (1 << idx)) != 0) ? (float) this.lastSampleMs[idx] : 0.0f;
@@ -557,13 +590,17 @@ public class GpuPassProfiler {
         } else {
             sb.append("frames=0");
         }
+        int benchFrames = this.benchPassCount[Pass.FRAME_TOTAL.ordinal()];
         for (Pass pass : PASSES) {
             int idx = pass.ordinal();
             if (this.benchPassCount[idx] > 0) {
+                int denom = (benchFrames > 0)
+                        ? Math.max(benchFrames, this.benchPassCount[idx])
+                        : this.benchPassCount[idx];
                 sb.append(String.format(
                         Locale.ROOT,
                         ", %s=%.2fms",
-                        pass.name(), this.benchPassSumMs[idx] / this.benchPassCount[idx]
+                        pass.name(), this.benchPassSumMs[idx] / denom
                 ));
             }
         }
@@ -574,7 +611,9 @@ public class GpuPassProfiler {
         StringBuilder sb = new StringBuilder(128);
         for (Pass pass : PASSES) {
             int idx = pass.ordinal();
-            if (this.sampleCount[idx] > 0 && (this.completedFrames - this.lastRecordedFrame[idx]) <= ROLLING_WINDOW) {
+            if (this.sampleCount[idx] > 0
+                    && this.rollingAvgMs[idx] > 0.0
+                    && (this.completedFrames - this.lastRecordedFrame[idx]) <= ROLLING_WINDOW) {
                 if (!sb.isEmpty()) {
                     sb.append(", ");
                 }

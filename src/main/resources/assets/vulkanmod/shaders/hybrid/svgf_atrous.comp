@@ -388,9 +388,8 @@ void main() {
     float nbMeanLum = max(0.0, lumSum / max(varWsum, 1e-4));
 
 #if SVGF_STREAM == 0
-    // ReLAX Direct: histLen-tightened phiLum keeps converged torch shadows sharp, while ReBLUR
-    // Disocclusion History-Fix relaxes phiLum on fresh disocclusions (normal/depth stay strict!).
-    float phiScale = mix(3.2, 1.8, smoothstep(2.0, 12.0, histLen));
+    // ReLAX Direct: relaxed phiLum smooths single-lantern floor noise while keeping normal/depth/matClass strict.
+    float phiScale = mix(3.2, 2.8, smoothstep(2.0, 12.0, histLen));
     float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010, float(centerLum) * 0.045);
     if (disocc > 0.01) {
         phiLum = mix(phiLum, max(phiLum * 10.0, 0.30 + nbMeanLum * 3.5), disocc);
@@ -468,10 +467,12 @@ void main() {
 
 #if SVGF_STREAM == 0
     // ReLAX Direct Pass 1 (final): skip completely on dark/daytime outdoor tiles (lum==0 && var==0 && converged)
-    // and on well-converged low-variance torch shadows (histLen >= 10) for crisp contact edges!
+    // and only skip converged bright tiles (histLen >= 18 && centerLum > 0.15) — never skip dim lantern falloffs!
     bool hasDirectSignal = (centerLumF > 1e-4) || (float(mySample.a) > 1e-5) || (myHistLen < 4.0);
-    bool needsFilter = isGeo && hasDirectSignal
-            && (myHistLen < 10.0 || float(mySample.a) >= max(2.0e-5, centerLumF * centerLumF * 0.0025));
+    bool canSkipConverged = (myHistLen >= 18.0)
+            && (float(mySample.a) < max(2.0e-5, centerLumF * centerLumF * 0.0025))
+            && (centerLumF > 0.15);
+    bool needsFilter = isGeo && hasDirectSignal && !canSkipConverged;
 #else
     bool needsFilter = isGeo;
 #endif
@@ -686,7 +687,7 @@ void main() {
 
 #if SVGF_STREAM == 0
     float disocc = clamp((4.0 - myHistLen) / 3.0, 0.0, 1.0);
-    float phiScale = mix(2.8, 1.5, smoothstep(2.0, 10.0, myHistLen));
+    float phiScale = mix(2.8, 2.4, smoothstep(2.0, 10.0, myHistLen));
     float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010, centerLumF * 0.045);
     if (disocc > 0.01) {
         phiLum = mix(phiLum, max(phiLum * 10.0, 0.30 + nbMeanLum * 3.5), disocc);

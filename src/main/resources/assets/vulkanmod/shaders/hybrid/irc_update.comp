@@ -425,10 +425,10 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
             if (hasSun) {
                 float ndotl = max(dot(surfN, sunDir), 0.0);
                 if (ndotl > 0.0) {
-                    float vis = rtIsSolidOrOpaqueCutoutOccluded(
+                    float vis = rtEvalSecondarySunVis(
                         voxelOccupancy, originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
                         0.02, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
-                        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod) ? 0.0 : 1.0;
+                        params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                     if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                         vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                     }
@@ -458,10 +458,10 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
                 if (ndotl > 0.0) {
                     float vis;
                     if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
-                        vis = rtIsSolidOrOpaqueCutoutOccluded(
+                        vis = rtEvalSecondarySunVis(
                             voxelOccupancy, originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
                             0.005, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
-                            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod) ? 0.0 : 1.0;
+                            params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                     } else {
                         vis = isPointLitInShadowMap(shadowMap, params.shadowVP, dimMode, params.sunColorAndIntensity.w, hitCamRel, surfN, 0.0, false);
                     }

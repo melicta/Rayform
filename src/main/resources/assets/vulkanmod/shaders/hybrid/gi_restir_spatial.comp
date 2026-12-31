@@ -25,6 +25,7 @@ const uint GI_FLAG_CAVE_LOCKED = 4u;
 const uint GI_FLAG_REUSED      = 8u;
 const uint GI_FLAG_BACKLIT     = 16u;
 const uint GI_FLAG_SKIPPED     = 32u;
+const uint GI_FLAG_MOVING      = 64u;
 const uint GI_SKY_DIST_SENTINEL = 0x7BFFu;
 
 // Exact 32 B/pixel std430 ReSTIR GI Reservoir.
@@ -370,6 +371,7 @@ void main() {
     float cMFloat = float(cMInt);
     uint currSurfDistBits = cRes.flags_age & 0xFFFF0000u;
     bool currBacklit = (cRes.flags_age & GI_FLAG_BACKLIT) != 0u;
+    bool isMoving = (cRes.flags_age & GI_FLAG_MOVING) != 0u;
 
     // G1: Zero-RT fast-path for whole-warp skipped converged tiles.
     // The carried-forward reservoir was already RT-visibility-validated last frame on this exact
@@ -403,8 +405,8 @@ void main() {
         }
 
         GiReservoir fbRes = cRes;
-        // Clear GI_FLAG_SKIPPED for next frame's histResBuf while preserving GI_FLAG_CAVE_LOCKED & surfDist16.
-        fbRes.flags_age = (cRes.flags_age & ~(GI_FLAG_SKIPPED | GI_FLAG_IS_SKY | GI_FLAG_VALID))
+        // Clear GI_FLAG_SKIPPED & GI_FLAG_MOVING for next frame's histResBuf while preserving GI_FLAG_CAVE_LOCKED & surfDist16.
+        fbRes.flags_age = (cRes.flags_age & ~(GI_FLAG_SKIPPED | GI_FLAG_MOVING | GI_FLAG_IS_SKY | GI_FLAG_VALID))
                 | (cValid ? GI_FLAG_VALID : 0u)
                 | (cIsSky ? GI_FLAG_IS_SKY : 0u)
                 | (currCave ? GI_FLAG_CAVE_LOCKED : 0u);
@@ -429,11 +431,10 @@ void main() {
     uint rng = hashUint(uint(giPx.x) * 4099u ^ uint(giPx.y) * 7919u
             ^ uint(restir.flagsAndFrame.x) * 19421u ^ uint(round(stbn.a * 65535.0)) ^ 0x85ebca6bu);
 
-    // Scale spatial search radius & W cap by temporal confidence M:
-    // On fresh/moving pixels (M <= 3), keep spatial radius at 5.0..6.5 half-res px to break up
-    // reservoir grain while preserving the firefly-safe W cap (6.0..12.0).
-    float distRadius = mix(8.0, 4.0, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
-    float freshRadius = mix(6.5, 5.0, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
+    // Tighten spatial search radius to 3.5..4.5 half-res px (7..9 full-res px) so sparse lantern hits
+    // never clone into 30px mottled clouds during movement, while keeping firefly-safe W cap (6.0..12.0).
+    float distRadius = mix(4.5, 3.5, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
+    float freshRadius = mix(4.0, 3.5, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
     float confScale = smoothstep(1.0, 6.0, cMFloat);
     float baseRadius = mix(freshRadius, distRadius, confScale);
     float maxAllowedW = mix(6.0, 12.0, confScale);
@@ -590,7 +591,11 @@ void main() {
                 | currSurfDistBits;
         fbRes.hitDist = 0.0;
     } else if (selValid && selFinalW > 0.0) {
-        uint outM = min(cMInt + uint(min(nbCount, 2)), 16u);
+        // Conservative spatial->temporal M feedback prevents cloned spatial hits from locking in
+        // as 16-frame blotches, especially during camera/entity movement (motionPx >= 0.15 -> M <= 8).
+        uint maxOutM = isMoving ? 8u : (selReused ? 12u : 16u);
+        uint addM = (selReused || isMoving) ? 1u : uint(min(nbCount, 2));
+        uint outM = min(cMInt + addM, maxOutM);
         fbRes.hitPos = selHitPos;
         fbRes.octNorm16_M16 = (selOctNorm16 & 0xFFFFu) | (outM << 16u);
         fbRes.rad_R9G9B9E5 = packR9G9B9E5(softClampGiRadiance(selRad));
@@ -604,7 +609,7 @@ void main() {
         fbRes.hitDist = selIsSky ? 10000.0 : length(selHitPos - camRelPos);
     } else {
         // Genuine unoccluded dark sample: preserve M with W = 0 so dark corners stay unbiased.
-        uint outM = min(cMInt, 16u);
+        uint outM = min(cMInt, isMoving ? 8u : 16u);
         fbRes.hitPos = vec3(0.0);
         fbRes.octNorm16_M16 = outM << 16u;
         fbRes.rad_R9G9B9E5 = 0u;
