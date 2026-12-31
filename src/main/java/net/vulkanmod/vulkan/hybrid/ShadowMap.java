@@ -10,6 +10,7 @@ import net.minecraft.util.Mth;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.gl.VkGlFramebuffer;
 import net.vulkanmod.render.chunk.ChunkArea;
+import net.vulkanmod.render.chunk.ChunkAreaManager;
 import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
 import net.vulkanmod.render.chunk.WorldRenderer;
@@ -41,6 +42,7 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
+import org.joml.Vector3i;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -79,7 +81,7 @@ public class ShadowMap {
     private static final float FAR_Z_NEAR = -320.0f;
     private static final float FAR_Z_FAR = 280.0f;
     private static final float SHADOW_SUN_STEP_COS = 0.9999968f; // cos(0.0025 rad) ~= 0.14 deg
-    private static final float FAR_SUN_STEP_COS = 0.99988f; // cos(0.0155 rad) ~= 0.89 deg (~3.0 s)
+    private static final float FAR_SUN_STEP_COS = 0.999985f; // cos(0.00548 rad) ~= 0.31 deg (~1.0 s)
     private static final int MAX_PROXIES = 512;
     private static final int PROXY_STRIDE_BYTES = 48; // 3 vec4 rows (row-major 3x4 OBB transform)
 
@@ -103,6 +105,7 @@ public class ShadowMap {
     private final Vector3f farCamOffset = new Vector3f();
     private boolean farInitialized = false;
     private boolean farActive = false;
+    private boolean farPendingCutoutPass = false;
     private int farFrameCounter = 0;
     private boolean farSunDirty = true;
     private boolean farElevSignDirty = false;
@@ -413,6 +416,7 @@ public class ShadowMap {
 
         boolean clearFarForCoverageSkip = false;
         boolean refreshFar;
+        boolean runFarCutoutPass = false;
         if (farCoveredByRt) {
             if (this.farActive) {
                 clearFarForCoverageSkip = true;
@@ -420,6 +424,7 @@ public class ShadowMap {
             this.farActive = false;
             this.farCamOffset.zero();
             this.farInitialized = false;
+            this.farPendingCutoutPass = false;
             this.farShadowSunInitialized = false;
             this.farSunDirty = true;
             refreshFar = false;
@@ -433,25 +438,43 @@ public class ShadowMap {
                     || this.farRenderedRenderDistance != curRenderDist
                     || this.farRenderedExtended != extendedFar
                     || farCamMoveSq > 4096.0f;
-            boolean farOnlyRtSun = rtConeSun || (rtActive && this.bakedSkipNear);
-            float farCamMoveThresholdSq = farOnlyRtSun ? 576.0f : 64.0f; // 24m in RT Cone-Sun vs 8m in legacy CSM
-            boolean farVoxelDirty = curVoxelChangeGen != this.farRenderedVoxelChangeGen
-                    && (!farOnlyRtSun || this.farVoxelStableFrames >= 16);
-            boolean farDirty = this.farSunDirty
-                    || farCamMoveSq > farCamMoveThresholdSq
-                    || farVoxelDirty;
-            int farCooldownFrames = farOnlyRtSun
-                    ? (farCamMoveSq > 256.0f ? 12 : 90)
-                    : 4;
-            boolean farCooldownReady = (this.farFrameCounter - this.lastFarRenderFrame) >= farCooldownFrames;
-            refreshFar = !this.bakedSkipFar
+            boolean canFinishSplitCutout = this.farPendingCutoutPass
+                    && !farMandatory
+                    && rtActive
+                    && !this.bakedSkipFar
                     && this.farDepthImage != null
-                    && (farMandatory || (farDirty && farCooldownReady));
+                    && this.farDepthImage.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    && this.farCacheValid
+                    && this.farCacheSectionGrid == sectionGrid
+                    && this.farCacheLevelMinY == levelMinY
+                    && this.farCacheRenderDistance == curRenderDist
+                    && this.farCacheExtended == extendedFar
+                    && !TerrainRenderType.useCompactOpaqueLayer();
+            if (canFinishSplitCutout) {
+                runFarCutoutPass = true;
+                refreshFar = false;
+            } else {
+                this.farPendingCutoutPass = false;
+                boolean farOnlyRtSun = rtConeSun || (rtActive && this.bakedSkipNear);
+                float farCamMoveThresholdSq = farOnlyRtSun ? 576.0f : 64.0f; // 24m in RT Cone-Sun vs 8m in legacy CSM
+                boolean farVoxelDirty = curVoxelChangeGen != this.farRenderedVoxelChangeGen
+                        && (!farOnlyRtSun || this.farVoxelStableFrames >= 16);
+                boolean farDirty = this.farSunDirty
+                        || farCamMoveSq > farCamMoveThresholdSq
+                        || farVoxelDirty;
+                int farCooldownFrames = farOnlyRtSun
+                        ? (farCamMoveSq > 256.0f ? 12 : 30)
+                        : 4;
+                boolean farCooldownReady = (this.farFrameCounter - this.lastFarRenderFrame) >= farCooldownFrames;
+                refreshFar = !this.bakedSkipFar
+                        && this.farDepthImage != null
+                        && (farMandatory || (farDirty && farCooldownReady));
+            }
         }
         this.farFrameCounter++;
 
-        // Idle frame with Near CSM skipped and no Far CSM refresh: skip profiler bracket cleanly (0.00 ms).
-        if (!refreshFar && this.bakedSkipNear) {
+        // Idle frame with Near CSM skipped and no Far CSM refresh/split pass: skip profiler bracket cleanly (0.00 ms).
+        if (!refreshFar && !runFarCutoutPass && this.bakedSkipNear) {
             invalidateNearRendered();
             this.lastProxyCount = 0;
             this.lastProxyDataPtr = 0L;
@@ -472,8 +495,10 @@ public class ShadowMap {
         Renderer.pushDebugSection("Hybrid_ShadowMap");
         try {
             // Cascade 1 (Far, dirty-gated 2048^2 with >=4f cooldown during movement; up to +-256m in CSM,
-            // up to +-512m when optional RT Far CSM is enabled)
+            // up to +-512m when optional RT Far CSM is enabled). In hybrid RT mode, periodic refreshes
+            // split SOLID (Frame N, LOAD_OP_CLEAR) and CUTOUT (Frame N+1, LOAD_OP_LOAD) across 2 frames.
             if (refreshFar) {
+                boolean wasFarInitialized = this.farInitialized;
                 float maxFarDist = extendedFar ? FAR_DISTANCE_EXTENDED : FAR_DISTANCE;
                 float minFarDist = extendedFar ? FAR_DISTANCE : 96.0f;
                 float renderDistBlocks = (mc != null && mc.options != null)
@@ -523,13 +548,18 @@ public class ShadowMap {
                     this.farCacheVoxelChangeGen = curVoxelChangeGen;
                     this.farCacheValid = true;
                 }
+                boolean splitFarAcrossTwoFrames = rtActive
+                        && wasFarInitialized
+                        && !TerrainRenderType.useCompactOpaqueLayer();
+                TerrainRenderType farPassLayer = splitFarAcrossTwoFrames ? TerrainRenderType.SOLID : null;
+
                 this.farShadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
                 try (MemoryStack stack = stackPush()) {
                     boolean prevDyn = renderer.isDynamicRenderingActive();
-                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width);
+                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width, true);
                     try {
                         drawShadowGeometry(renderer, cmd, camX, camY, camZ, getFarIndirectBuffer(frameIndex),
-                                this.activeAreas, this.activeAreaCount, this.areaQueues);
+                                this.activeAreas, this.activeAreaCount, this.areaQueues, farPassLayer);
                     } finally {
                         try {
                             vkCmdEndRenderingKHR(cmd);
@@ -539,6 +569,7 @@ public class ShadowMap {
                     }
                     transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
                 }
+                this.farPendingCutoutPass = splitFarAcrossTwoFrames;
                 this.lastFarShadowSunDir.set(this.shadowSunDir);
                 this.farShadowSunInitialized = true;
                 this.farSunDirty = false;
@@ -549,6 +580,28 @@ public class ShadowMap {
                 this.farRenderedLevelMinY = levelMinY;
                 this.farRenderedRenderDistance = curRenderDist;
                 this.farRenderedExtended = extendedFar;
+                this.shadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
+            } else if (runFarCutoutPass) {
+                // Pass 2 of 2-frame split Far CSM: preserve SOLID depth via LOAD_OP_LOAD + Sync2
+                // SHADER_READ_ONLY_OPTIMAL -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL barrier, then rasterize CUTOUT.
+                this.farShadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
+                try (MemoryStack stack = stackPush()) {
+                    boolean prevDyn = renderer.isDynamicRenderingActive();
+                    beginDepthDynamicRendering(cmd, stack, this.farDepthImage, this.farDepthImage.width, false);
+                    try {
+                        drawShadowGeometry(renderer, cmd, this.farCamX, this.farCamY, this.farCamZ,
+                                getFarIndirectBuffer(frameIndex),
+                                this.activeAreas, this.activeAreaCount, this.areaQueues, TerrainRenderType.CUTOUT);
+                    } finally {
+                        try {
+                            vkCmdEndRenderingKHR(cmd);
+                        } finally {
+                            renderer.setDynamicRenderingActive(prevDyn);
+                        }
+                    }
+                    transitionDepthToShaderRead(cmd, stack, this.farDepthImage);
+                }
+                this.farPendingCutoutPass = false;
                 this.shadowVP.getToAddress(HybridUniformBank.getShadowVP().ptr);
             }
 
@@ -756,6 +809,7 @@ public class ShadowMap {
         this.hasAnchor = false;
         this.farInitialized = false;
         this.farActive = false;
+        this.farPendingCutoutPass = false;
         this.farFrameCounter = 0;
         this.farSunDirty = true;
         this.farElevSignDirty = false;
@@ -1030,72 +1084,226 @@ public class ShadowMap {
         if (collectColored) {
             this.hasColoredGlassInRange = false;
         }
-        for (int sx = startX; sx != endX; sx += stepX) {
-            for (int sz = startZ; sz != endZ; sz += stepZ) {
-                for (int sy = gridHeight - 1; sy >= minSecY; sy--) {
-                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
-                    if (section == null || section.isCompletelyEmpty()
-                            || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz
-                            || (section.yOffset + 16) < minCasterTopY) {
-                        continue;
-                    }
+        if (minSecX > maxSecX || minSecZ > maxSecZ || minSecY >= gridHeight) {
+            return;
+        }
 
-                    float dx = (float) ((section.xOffset + 8.0) - camX);
-                    float dy = (float) ((section.yOffset + 8.0) - camY);
-                    float dz = (float) ((section.zOffset + 8.0) - camZ);
-                    // Conservative camera-hemisphere shadow caster culling (near cascade only):
-                    // skip a behind-camera section only if its entire shadow ray along -shadowSunDir
-                    // within the near frustum remains strictly behind the camera plane (13.86m radius + 8m margin).
-                    if (cullBehindCamera) {
-                        float forwardDot = dx * camFwdX + dy * camFwdY + dz * camFwdZ;
-                        if (forwardDot < -22.0f) {
-                            if (sunFwdDot >= 0.0f) {
-                                continue;
-                            }
-                            float rayDist = dx * sdx + dy * sdy + dz * sdz + zFar + 14.0f;
-                            if (rayDist <= 0.0f || (forwardDot - sunFwdDot * rayDist) < -22.0f) {
-                                continue;
+        ChunkAreaManager areaMgr = sectionGrid.getChunkAreaManager();
+        if (areaMgr != null) {
+            final int minAreaX = minSecX >> 3;
+            final int maxAreaX = maxSecX >> 3;
+            final int minAreaZ = minSecZ >> 3;
+            final int maxAreaZ = maxSecZ >> 3;
+            final int minAreaY = Math.max(0, minSecY >> 3);
+            final int maxAreaY = Math.min(areaMgr.getYSize() - 1, (gridHeight - 1) >> 3);
+
+            final float areaHalfExtent = 64.0f + camIntraMargin;
+            final float aex = (Math.abs(m00) + Math.abs(m10) + Math.abs(m20)) * areaHalfExtent + clipEps;
+            final float aey = (Math.abs(m01) + Math.abs(m11) + Math.abs(m21)) * areaHalfExtent + clipEps;
+            final float aez = (Math.abs(m02) + Math.abs(m12) + Math.abs(m22)) * areaHalfExtent + clipEps;
+
+            final int aStartX = stepX < 0 ? maxAreaX : minAreaX;
+            final int aEndX = stepX < 0 ? minAreaX - 1 : maxAreaX + 1;
+            final int aStartZ = stepZ < 0 ? maxAreaZ : minAreaZ;
+            final int aEndZ = stepZ < 0 ? minAreaZ - 1 : maxAreaZ + 1;
+
+            for (int ax = aStartX; ax != aEndX; ax += stepX) {
+                int axBlock = ax << 7;
+                int sMinX = Math.max(minSecX, ax << 3);
+                int sMaxX = Math.min(maxSecX, (ax << 3) + 7);
+                int lsStartX = stepX < 0 ? sMaxX : sMinX;
+                int lsEndX = stepX < 0 ? sMinX - 1 : sMaxX + 1;
+
+                for (int az = aStartZ; az != aEndZ; az += stepZ) {
+                    int azBlock = az << 7;
+                    int sMinZ = Math.max(minSecZ, az << 3);
+                    int sMaxZ = Math.min(maxSecZ, (az << 3) + 7);
+                    int lsStartZ = stepZ < 0 ? sMaxZ : sMinZ;
+                    int lsEndZ = stepZ < 0 ? sMinZ - 1 : sMaxZ + 1;
+
+                    for (int ay = maxAreaY; ay >= minAreaY; ay--) {
+                        int ayBlock = levelMinY + (ay << 7);
+                        if ((ayBlock + 128) < minCasterTopY) {
+                            continue;
+                        }
+                        ChunkArea area = areaMgr.getChunkArea(null, axBlock, ayBlock, azBlock);
+                        if (area == null || !area.getDrawBuffers().isAllocated()) {
+                            continue;
+                        }
+                        Vector3i ap = area.getPosition();
+                        if (ap.x != axBlock || ap.y != ayBlock || ap.z != azBlock) {
+                            continue;
+                        }
+
+                        // Coarse 128x128x128 ChunkArea AABB frustum pre-cull (skips up to 512 sections at once).
+                        float adx = (float) ((ap.x + 64.0) - camX);
+                        float ady = (float) ((ap.y + 64.0) - camY);
+                        float adz = (float) ((ap.z + 64.0) - camZ);
+                        float acx = m00 * adx + m10 * ady + m20 * adz + m30;
+                        if (acx + aex < -1.0f || acx - aex > 1.0f) {
+                            continue;
+                        }
+                        float acy = m01 * adx + m11 * ady + m21 * adz + m31;
+                        if (acy + aey < -1.0f || acy - aey > 1.0f) {
+                            continue;
+                        }
+                        float acz = m02 * adx + m12 * ady + m22 * adz + m32;
+                        if (acz + aez < 0.0f || acz - aez > 1.0f) {
+                            continue;
+                        }
+
+                        boolean areaFullyInside = !cullBehindCamera
+                                && (acx - aex >= -1.0f && acx + aex <= 1.0f)
+                                && (acy - aey >= -1.0f && acy + aey <= 1.0f)
+                                && (acz - aez >= 0.0f && acz + aez <= 1.0f);
+
+                        int sMinY = Math.max(minSecY, ay << 3);
+                        int sMaxY = Math.min(gridHeight - 1, (ay << 3) + 7);
+                        StaticQueue<RenderSection> queue = null;
+                        StaticQueue<RenderSection> cQueue = null;
+                        boolean areaHasTranslucent = collectColored
+                                && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT);
+
+                        for (int sx = lsStartX; sx != lsEndX; sx += stepX) {
+                            for (int sz = lsStartZ; sz != lsEndZ; sz += stepZ) {
+                                for (int sy = sMaxY; sy >= sMinY; sy--) {
+                                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
+                                    if (section == null || section.isCompletelyEmpty()
+                                            || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz
+                                            || (section.yOffset + 16) < minCasterTopY) {
+                                        continue;
+                                    }
+
+                                    if (!areaFullyInside) {
+                                        float dx = (float) ((section.xOffset + 8.0) - camX);
+                                        float dy = (float) ((section.yOffset + 8.0) - camY);
+                                        float dz = (float) ((section.zOffset + 8.0) - camZ);
+                                        if (cullBehindCamera) {
+                                            float forwardDot = dx * camFwdX + dy * camFwdY + dz * camFwdZ;
+                                            if (forwardDot < -22.0f) {
+                                                if (sunFwdDot >= 0.0f) {
+                                                    continue;
+                                                }
+                                                float rayDist = dx * sdx + dy * sdy + dz * sdz + zFar + 14.0f;
+                                                if (rayDist <= 0.0f || (forwardDot - sunFwdDot * rayDist) < -22.0f) {
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                        float cx = m00 * dx + m10 * dy + m20 * dz + m30;
+                                        if (cx + ex < -1.0f || cx - ex > 1.0f) {
+                                            continue;
+                                        }
+                                        float cy = m01 * dx + m11 * dy + m21 * dz + m31;
+                                        if (cy + ey < -1.0f || cy - ey > 1.0f) {
+                                            continue;
+                                        }
+                                        float cz = m02 * dx + m12 * dy + m22 * dz + m32;
+                                        if (cz + ez < 0.0f || cz - ez > 1.0f) {
+                                            continue;
+                                        }
+                                    }
+
+                                    if (queue == null) {
+                                        queue = writeToNearCache
+                                                ? getNearQueueForArea(area)
+                                                : getQueueForArea(area);
+                                        if (queue.size() == 0) {
+                                            if (writeToNearCache) {
+                                                addNearActiveArea(area);
+                                            } else {
+                                                addActiveArea(area);
+                                            }
+                                        }
+                                    }
+                                    queue.add(section);
+
+                                    if (areaHasTranslucent) {
+                                        VoxelSectionData vox = section.getVoxelSectionData();
+                                        if (vox != null && vox.hasColoredGlass) {
+                                            if (cQueue == null) {
+                                                cQueue = writeToNearCache
+                                                        ? getNearColoredQueueForArea(area)
+                                                        : getColoredQueueForArea(area);
+                                            }
+                                            cQueue.add(section);
+                                            this.hasColoredGlassInRange = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    float cx = m00 * dx + m10 * dy + m20 * dz + m30;
-                    if (cx + ex < -1.0f || cx - ex > 1.0f) {
-                        continue;
-                    }
-                    float cy = m01 * dx + m11 * dy + m21 * dz + m31;
-                    if (cy + ey < -1.0f || cy - ey > 1.0f) {
-                        continue;
-                    }
-                    float cz = m02 * dx + m12 * dy + m22 * dz + m32;
-                    if (cz + ez < 0.0f || cz - ez > 1.0f) {
-                        continue;
-                    }
-
-                    ChunkArea area = section.getChunkArea();
-                    if (area == null || !area.getDrawBuffers().isAllocated()) {
-                        continue;
-                    }
-
-                    StaticQueue<RenderSection> queue = writeToNearCache
-                            ? getNearQueueForArea(area)
-                            : getQueueForArea(area);
-                    if (queue.size() == 0) {
-                        if (writeToNearCache) {
-                            addNearActiveArea(area);
-                        } else {
-                            addActiveArea(area);
+                }
+            }
+        } else {
+            for (int sx = startX; sx != endX; sx += stepX) {
+                for (int sz = startZ; sz != endZ; sz += stepZ) {
+                    for (int sy = gridHeight - 1; sy >= minSecY; sy--) {
+                        RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
+                        if (section == null || section.isCompletelyEmpty()
+                                || (section.xOffset >> 4) != sx || (section.zOffset >> 4) != sz
+                                || (section.yOffset + 16) < minCasterTopY) {
+                            continue;
                         }
-                    }
-                    queue.add(section);
 
-                    if (collectColored) {
-                        VoxelSectionData vox = section.getVoxelSectionData();
-                        if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
-                            StaticQueue<RenderSection> cQueue = writeToNearCache
-                                    ? getNearColoredQueueForArea(area)
-                                    : getColoredQueueForArea(area);
-                            cQueue.add(section);
-                            this.hasColoredGlassInRange = true;
+                        float dx = (float) ((section.xOffset + 8.0) - camX);
+                        float dy = (float) ((section.yOffset + 8.0) - camY);
+                        float dz = (float) ((section.zOffset + 8.0) - camZ);
+                        // Conservative camera-hemisphere shadow caster culling (near cascade only):
+                        // skip a behind-camera section only if its entire shadow ray along -shadowSunDir
+                        // within the near frustum remains strictly behind the camera plane (13.86m radius + 8m margin).
+                        if (cullBehindCamera) {
+                            float forwardDot = dx * camFwdX + dy * camFwdY + dz * camFwdZ;
+                            if (forwardDot < -22.0f) {
+                                if (sunFwdDot >= 0.0f) {
+                                    continue;
+                                }
+                                float rayDist = dx * sdx + dy * sdy + dz * sdz + zFar + 14.0f;
+                                if (rayDist <= 0.0f || (forwardDot - sunFwdDot * rayDist) < -22.0f) {
+                                    continue;
+                                }
+                            }
+                        }
+                        float cx = m00 * dx + m10 * dy + m20 * dz + m30;
+                        if (cx + ex < -1.0f || cx - ex > 1.0f) {
+                            continue;
+                        }
+                        float cy = m01 * dx + m11 * dy + m21 * dz + m31;
+                        if (cy + ey < -1.0f || cy - ey > 1.0f) {
+                            continue;
+                        }
+                        float cz = m02 * dx + m12 * dy + m22 * dz + m32;
+                        if (cz + ez < 0.0f || cz - ez > 1.0f) {
+                            continue;
+                        }
+
+                        ChunkArea area = section.getChunkArea();
+                        if (area == null || !area.getDrawBuffers().isAllocated()) {
+                            continue;
+                        }
+
+                        StaticQueue<RenderSection> queue = writeToNearCache
+                                ? getNearQueueForArea(area)
+                                : getQueueForArea(area);
+                        if (queue.size() == 0) {
+                            if (writeToNearCache) {
+                                addNearActiveArea(area);
+                            } else {
+                                addActiveArea(area);
+                            }
+                        }
+                        queue.add(section);
+
+                        if (collectColored) {
+                            VoxelSectionData vox = section.getVoxelSectionData();
+                            if (vox != null && vox.hasColoredGlass && area.getDrawBuffers().hasRenderType(TerrainRenderType.TRANSLUCENT)) {
+                                StaticQueue<RenderSection> cQueue = writeToNearCache
+                                        ? getNearColoredQueueForArea(area)
+                                        : getColoredQueueForArea(area);
+                                cQueue.add(section);
+                                this.hasColoredGlassInRange = true;
+                            }
                         }
                     }
                 }
@@ -1210,6 +1418,7 @@ public class ShadowMap {
     private void clearFarCache() {
         clearAreaQueues();
         this.farCacheValid = false;
+        this.farPendingCutoutPass = false;
         this.farCacheSectionGrid = null;
         this.farCacheVoxelChangeGen = Long.MIN_VALUE;
     }
@@ -1237,25 +1446,33 @@ public class ShadowMap {
     }
 
     private void beginDepthDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target, int resolution) {
+        beginDepthDynamicRendering(cmd, stack, target, resolution, true);
+    }
+
+    private void beginDepthDynamicRendering(VkCommandBuffer cmd, MemoryStack stack, VulkanImage target, int resolution, boolean clear) {
         int currentLayout = target.getCurrentLayout();
-        // LOAD_OP_CLEAR discards prior contents, so transition from UNDEFINED to allow hardware
-        // fast-clear / ZCull metadata discard while ordering against any prior layout consumer.
+        boolean doClear = clear || currentLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+        // LOAD_OP_CLEAR discards prior contents (oldLayout=UNDEFINED allows fast-clear / ZCull discard);
+        // LOAD_OP_LOAD MUST preserve prior contents (oldLayout=currentLayout, never UNDEFINED).
+        int oldLayout = doClear ? VK_IMAGE_LAYOUT_UNDEFINED : currentLayout;
         target.transitionLayout2(
                 stack, cmd,
                 VulkanImage.srcStageForLayout(currentLayout),
                 VulkanImage.srcAccessForLayout(currentLayout),
                 VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR,
                 VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT_KHR,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                oldLayout, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
         );
 
         VkRenderingAttachmentInfo depthAttachment = VkRenderingAttachmentInfo.calloc(stack);
         depthAttachment.sType(KHRDynamicRendering.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR);
         depthAttachment.imageView(target.getImageView());
         depthAttachment.imageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        depthAttachment.loadOp(VK_ATTACHMENT_LOAD_OP_CLEAR);
+        depthAttachment.loadOp(doClear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD);
         depthAttachment.storeOp(VK_ATTACHMENT_STORE_OP_STORE);
-        depthAttachment.clearValue().depthStencil().set(1.0f, 0);
+        if (doClear) {
+            depthAttachment.clearValue().depthStencil().set(1.0f, 0);
+        }
 
         VkRect2D renderArea = VkRect2D.malloc(stack);
         renderArea.offset().set(0, 0);
@@ -1308,6 +1525,15 @@ public class ShadowMap {
             IndirectBuffer indirectBuffer,
             ChunkArea[] areas, int areaCount, StaticQueue<RenderSection>[] queues
     ) {
+        drawShadowGeometry(renderer, cmd, camX, camY, camZ, indirectBuffer, areas, areaCount, queues, null);
+    }
+
+    private void drawShadowGeometry(
+            Renderer renderer, VkCommandBuffer cmd, double camX, double camY, double camZ,
+            IndirectBuffer indirectBuffer,
+            ChunkArea[] areas, int areaCount, StaticQueue<RenderSection>[] queues,
+            TerrainRenderType onlyRenderType
+    ) {
         if (areaCount == 0) {
             return;
         }
@@ -1350,6 +1576,9 @@ public class ShadowMap {
             GraphicsPipeline activePipeline = null;
             for (TerrainRenderType renderType : allowedRenderTypes) {
                 if (renderType == TerrainRenderType.TRANSLUCENT || renderType == TerrainRenderType.TRIPWIRE) {
+                    continue;
+                }
+                if (onlyRenderType != null && renderType != onlyRenderType) {
                     continue;
                 }
                 renderType.setCutoutUniform();

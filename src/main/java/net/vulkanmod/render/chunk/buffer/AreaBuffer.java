@@ -28,6 +28,7 @@ public class AreaBuffer {
     private final Int2ReferenceOpenHashMap<Segment> usedSegments = new Int2ReferenceOpenHashMap<>();
 
     Segment first, last;
+    private Segment freeHead;
 
     private Buffer buffer;
 
@@ -47,6 +48,31 @@ public class AreaBuffer {
 
         segments++;
         last = first = s;
+        addFreeSegment(s);
+    }
+
+    private void addFreeSegment(Segment s) {
+        s.freePrev = null;
+        s.freeNext = this.freeHead;
+        if (this.freeHead != null) {
+            this.freeHead.freePrev = s;
+        }
+        this.freeHead = s;
+    }
+
+    private void removeFreeSegment(Segment s) {
+        Segment prev = s.freePrev;
+        Segment next = s.freeNext;
+        if (prev != null) {
+            prev.freeNext = next;
+        } else if (this.freeHead == s) {
+            this.freeHead = next;
+        }
+        if (next != null) {
+            next.freePrev = prev;
+        }
+        s.freePrev = null;
+        s.freeNext = null;
     }
 
     private Buffer allocateBuffer() {
@@ -77,8 +103,10 @@ public class AreaBuffer {
             segment.bindNext(s1);
 
             segment.size = size;
+            addFreeSegment(s1);
         }
 
+        removeFreeSegment(segment);
         segment.free = false;
         this.usedSegments.put(segment.offset, segment);
 
@@ -133,8 +161,10 @@ public class AreaBuffer {
             segment.bindNext(s1);
 
             segment.size = size;
+            addFreeSegment(s1);
         }
 
+        removeFreeSegment(segment);
         segment.free = false;
         this.usedSegments.put(segment.offset, segment);
 
@@ -151,17 +181,21 @@ public class AreaBuffer {
     public Segment findSegment(int size) {
         Segment segment = null;
 
-        Segment segment1 = this.first;
+        Segment segment1 = this.freeHead;
         while (segment1 != null) {
-            if (segment1.isFree() && segment1.size >= size) {
-                if (segment == null || segment1.size < segment.size)
+            if (segment1.size >= size) {
+                if (segment1.size == size) {
+                    return segment1;
+                }
+                if (segment == null || segment1.size < segment.size) {
                     segment = segment1;
+                }
             }
 
-            segment1 = segment1.next;
+            segment1 = segment1.freeNext;
         }
 
-        if (segment == null || segment.size < size) {
+        if (segment == null) {
             return this.reallocate(size);
         }
 
@@ -219,6 +253,7 @@ public class AreaBuffer {
             last.bindNext(segment);
 
             last = segment;
+            addFreeSegment(segment);
         }
 
         if (DEBUG)
@@ -289,6 +324,7 @@ public class AreaBuffer {
 
             this.segments = usedCount;
         }
+        this.freeHead = null;
     }
 
     public void setSegmentFree(int offset) {
@@ -301,14 +337,17 @@ public class AreaBuffer {
 
         segment.free = true;
         segment.paramsPtr = -1;
+        addFreeSegment(segment);
 
         Segment next = segment.next;
         if (next != null && next.isFree()) {
+            removeFreeSegment(next);
             mergeSegments(segment, next);
         }
 
         Segment prev = segment.prev;
         if (prev != null && prev.isFree()) {
+            removeFreeSegment(segment);
             mergeSegments(prev, segment);
         }
     }
@@ -442,6 +481,7 @@ public class AreaBuffer {
         long paramsPtr;
 
         Segment next, prev;
+        Segment freeNext, freePrev;
 
         private Segment(int offset, int size) {
             this.offset = offset;

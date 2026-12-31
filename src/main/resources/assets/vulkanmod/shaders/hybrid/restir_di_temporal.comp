@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "hybrid/common.glsl"
+#include "hybrid/voxel_geom.glsl"
 #include "hybrid/light_common.glsl"
 #include "hybrid/params.glsl"
 #define HYBRID_DYN_LIGHTS_BINDING 15
@@ -13,8 +14,9 @@
 //       * Mode B (inLightGrid && rawCellCount > 15u): Disjoint 2-Stratum Unbiased RIS (S_local U S_rest):
 //           - Stratum 1 (S_local): deterministic all-15 LightGridBuf sweep (L1-cached, 0% local miss rate,
 //             zero localIds[15] register spill!).
-//           - Stratum 2 (S_rest): K_ALIAS = 1 (when locWSum > 0.05) or 2 O(1) Vose Alias Table draws
-//             excluding S_local via exact L1-cached cells[cellBase+1..15] check only when pHat > 0.0.
+//           - Stratum 2 (S_rest): K_ALIAS = 4 on disocclusion (!foundPrev, independent of locWSum),
+//             else 1 (when locWSum > 0.05) or 2 O(1) Vose Alias Table draws excluding S_local via exact
+//             L1-cached cells[cellBase+1..15] check only when pHat > 0.0.
 //       * Mode C (!inLightGrid && aliasValid, far field >64m): K_ALIAS = 4 O(1) Vose Alias Table draws.
 //   - Streams DynamicLightsBuf into the SAME unified reservoir (bit 31 = RESTIR_LIGHT_DYNAMIC_BIT)
 //     via exact disjoint-domain unbiased RIS merging (eliminates 0-history 1-SPP dynamic noise).
@@ -141,6 +143,78 @@ void storeEmpty(ivec2 px) {
     imageStore(outResStatsTmp, px, packUnifiedResStats(RESTIR_LIGHT_INVALID, 0.0));
 }
 
+// Fast coarse solid-only (vtype == 1u) voxel DDA visibility check for initial ReSTIR DI candidate
+// before temporal MIS merge. Rejects occluded behind-wall lights while preserving currM = 1.0
+// (100% unbiased GRIS initial candidate visibility reuse). Only full opaque solid cubes (vtype == 1u)
+// occlude; partial blocks, slabs, fences, lanterns, torches, leaves, and glass never false-occlude.
+bool isInitialCandidateSolidOccluded(
+    vec3 surfCamRel,
+    vec3 surfN,
+    vec3 lightPosCamRel,
+    vec3 patchNormal,
+    uint patchFlags,
+    bool isDynamic
+) {
+    vec3 toLightCam = lightPosCamRel - surfCamRel;
+    vec3 offsetDir = (dot(surfN, toLightCam) >= 0.0) ? surfN : -surfN;
+    vec3 startWin = surfCamRel + offsetDir * 0.06 + params.voxelCamOffset.xyz;
+    if (any(lessThan(startWin, vec3(0.0))) || any(greaterThanEqual(startWin, vec3(128.0)))) {
+        return false;
+    }
+
+    vec3 lightWin = lightPosCamRel + params.voxelCamOffset.xyz;
+    vec3 delta = lightWin - startWin;
+    float totalDist = length(delta);
+    float stopShort = isDynamic ? 0.60 : (isEmissiveAreaPatch(patchFlags) ? 0.25 : 0.45);
+    float targetDist = totalDist - stopShort;
+    if (targetDist <= 0.05) {
+        return false;
+    }
+
+    vec3 rayDir = delta / totalDist;
+    vec3 invDir = safeInvDir(rayDir);
+    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+    bvec3 axisZero = lessThan(abs(rayDir), vec3(1e-5));
+
+    ivec3 startVoxel = ivec3(floor(surfCamRel - offsetDir * 0.02 + params.voxelCamOffset.xyz));
+    ivec3 startAirVoxel = ivec3(floor(startWin));
+    vec3 targetPosWin = lightWin
+            - ((!isDynamic && (patchFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u) ? patchNormal * 0.04 : vec3(0.0));
+    ivec3 targetVoxel = ivec3(floor(targetPosWin));
+    ivec3 lightPosVoxel = ivec3(floor(lightWin));
+    ivec3 voxelOriginMod = params.voxelOriginMod.xyz;
+
+    vec3 p = startWin;
+    float t = 0.0;
+    for (int iter = 0; iter < 16; ++iter) {
+        if (t >= targetDist) {
+            return false;
+        }
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            return false;
+        }
+
+        ivec3 vCoord = ivec3(floor(p));
+        if (vCoord == targetVoxel || vCoord == lightPosVoxel) {
+            return false;
+        }
+        if (vCoord != startVoxel && vCoord != startAirVoxel) {
+            uint occ = texelFetch(voxelOccupancy, (vCoord + voxelOriginMod) & 127, 0).r;
+            if ((occ >> 28u) == 1u) {
+                return true;
+            }
+        }
+
+        vec3 nextVoxel = vec3(vCoord) + dirStep;
+        vec3 tMax = mix((nextVoxel - p) * invDir, vec3(1e30), axisZero);
+        float stepT = max(min(tMax.x, min(tMax.y, tMax.z)) + 0.002, 0.002);
+        t += stepT;
+        p = startWin + rayDir * t;
+    }
+
+    return false;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = params.renderSize.xy;
@@ -207,15 +281,87 @@ void main() {
     bool aliasValid = !useExactLightGrid && aliasFlagActive && (totalLights > 0)
             && unpackLightAliasHeader(aliasHeader0, totalLights, aliasCount, aliasTotalFlux);
 
+    // Pre-probe temporal reprojection before candidate generation so Mode B knows immediately
+    // whether this pixel is freshly disoccluded (!foundPrev -> kAlias = 4u independent of locWSum).
+    ivec2 prevPx = ivec2(0);
+    uint prevMatId = GBUF_MAT_SKY;
+    vec3 prevN = vec3(0.0);
+    bool foundPrev = false;
+    if (params.lightGridOriginCell.w != 0) {
+        vec2 motion = texelFetch(gMotion, px, 0).xy;
+        vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
+        vec2 prevUV = uv - motion + jitterDeltaUV;
+        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
+            float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
+            float motionPx = length(motion * vec2(size));
+            float maxRelDistErr = isEntityMat(matId)
+                    ? mix(0.14, 0.30, smoothstep(0.5, 5.0, motionPx))
+                    : 0.12;
+            float minNormDot = isEntityMat(matId) ? 0.78 : 0.80;
+
+            vec2 prevPosF = prevUV * vec2(size);
+            ivec2 primaryPx = clamp(ivec2(floor(prevPosF)), ivec2(0), size - 1);
+            if (motionPx < 0.15) {
+                // Static camera: test exact pixel first to avoid Halton-jitter texel oscillation
+                float snapDist = texelFetch(prevDistHistory, px, 0).r;
+                if (snapDist > 0.0 && snapDist < 1e6 && abs(expectedPrevDist - snapDist) / max(expectedPrevDist, 1.0) < 0.08) {
+                    primaryPx = px;
+                }
+            }
+
+            // 2x2 bilinear-neighborhood reprojection fallback: test primary tap first (0 extra fetches on hit),
+            // then remaining 3 taps of the 2x2 footprint sorted by proximity before declaring disocclusion.
+            vec2 subFrac = prevPosF - (vec2(primaryPx) + 0.5);
+            ivec2 stepXY = ivec2(subFrac.x >= 0.0 ? 1 : -1, subFrac.y >= 0.0 ? 1 : -1);
+            bool xCloser = (abs(subFrac.x) >= abs(subFrac.y));
+            ivec2 tapOffsets[4] = ivec2[4](
+                ivec2(0, 0),
+                xCloser ? ivec2(stepXY.x, 0) : ivec2(0, stepXY.y),
+                xCloser ? ivec2(0, stepXY.y) : ivec2(stepXY.x, 0),
+                ivec2(stepXY.x, stepXY.y)
+            );
+
+            for (int tap = 0; tap < 4; ++tap) {
+                ivec2 candPx = primaryPx + tapOffsets[tap];
+                if (candPx.x < 0 || candPx.y < 0 || candPx.x >= size.x || candPx.y >= size.y) {
+                    continue;
+                }
+                float candDist = texelFetch(prevDistHistory, candPx, 0).r;
+                if (candDist <= 0.0 || candDist >= 1e6) {
+                    continue;
+                }
+                float candRelErr = abs(expectedPrevDist - candDist) / max(expectedPrevDist, 1.0);
+                if (candRelErr >= maxRelDistErr) {
+                    continue;
+                }
+                vec4 candNm = texelFetch(prevNormalHistory, candPx, 0);
+                uint candMatId = unpackGNormalMatId(candNm);
+                if (candMatId == GBUF_MAT_SKY || !sameMatClass(matId, candMatId)) {
+                    continue;
+                }
+                vec3 candN = unpackGNormalMatNormal(candNm);
+                if (dot(N, candN) <= minNormDot) {
+                    continue;
+                }
+                prevPx = candPx;
+                prevMatId = candMatId;
+                prevN = candN;
+                foundPrev = true;
+                break;
+            }
+        }
+    }
+
     vec4 stbn = sampleStbn4(stbnTex, px, uint(params.voxelOriginMod.w));
     uint rng = hashUint(uint(px.x) * 1973u ^ uint(px.y) * 9277u ^ uint(params.voxelOriginMod.w) * 26699u
             ^ uint(round(stbn.a * 65535.0)) ^ 0x9e3779b9u);
 
-    // 1a. Static light candidate RIS (3 zero-cell-correlation modes, unified stM = 1.0 across boundaries):
-    //     Mode A (inLightGrid && rawCellCount <= 15u): exact deterministic sweep over all LightGridBuf emitters.
+    // 1a. Static light candidate RIS (3 zero-cell-correlation modes, unified stM = 1.0 when contributing):
+    //     Mode A (inLightGrid && rawCellCount <= 15u): deterministic sweep when <=6, else T2 stratified K=6
+    //       (deterministic top-4 visible slots [0..3] + 2 unbiased STBN-stratified draws from [4..rawCellCount)).
     //     Mode B (inLightGrid && rawCellCount > 15u): Disjoint 2-Stratum Unbiased RIS:
-    //       - S_local: deterministic Top-15 LightGrid sweep (L1-cached)
-    //       - S_rest:  K_ALIAS = 4 O(1) Vose Alias Table draws excluding S_local -> exact E[S_local] + E[S_rest]
+    //       - S_local: T2 stratified K=6 over LightGrid slots [0..15) (top-4 deterministic + 2 stratified from [4..15))
+    //       - S_rest:  K_ALIAS = 1..4 O(1) Vose Alias Table draws excluding S_local -> exact E[S_local] + E[S_rest]
     //     Mode C (!inLightGrid && aliasValid): K_ALIAS = 4 O(1) Vose Alias Table draws for far field (>64m).
     uint stLightId = RESTIR_LIGHT_INVALID;
     vec2 stPatchUV = vec2(0.5);
@@ -223,48 +369,107 @@ void main() {
     float stTargetPdf = 0.0;
     float stW = 0.0;
     float stM = 0.0;
+    bool hadStochasticAttempt = false;
 
     if (useExactLightGrid) {
         if (rawCellCount > 0u) {
             float stWSum = 0.0;
-            for (uint k = 0u; k < rawCellCount; ++k) {
-                uint lightIdx = cells[cellBase + 1u + k];
-                if (int(lightIdx) >= totalLights) {
-                    continue;
+            if (rawCellCount <= 6u) {
+                for (uint k = 0u; k < rawCellCount; ++k) {
+                    uint lightIdx = cells[cellBase + 1u + k];
+                    if (int(lightIdx) >= totalLights) {
+                        continue;
+                    }
+                    EmissiveLight l = lights[lightIdx];
+                    vec2 patchXi = fract(stbn.rg + float(k) * vec2(0.75487767, 0.56984029));
+                    vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
+                    float pHat = evalRestirLightContribAndPdf(
+                            camRelPos, N, matId, lPosCamRel,
+                            l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
+                            l.colorAndPower.rgb, l.colorAndPower.w, l.posAndRadius.w
+                    ).w;
+                    if (pHat > 0.0) {
+                        stWSum += pHat;
+                        if (nextRand(rng) * stWSum < pHat) {
+                            stLightId = lightIdx;
+                            stPatchUV = patchXi;
+                            stColor = l.colorAndPower.rgb;
+                            stTargetPdf = pHat;
+                        }
+                    }
                 }
-                EmissiveLight l = lights[lightIdx];
-                vec2 patchXi = fract(stbn.rg + float(k) * vec2(0.75487767, 0.56984029));
-                vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
-                float pHat = evalRestirLightContribAndPdf(
-                        camRelPos, N, matId, lPosCamRel,
-                        l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
-                        l.colorAndPower.rgb, l.colorAndPower.w, l.posAndRadius.w
-                ).w;
-                if (pHat > 0.0) {
-                    stWSum += pHat;
-                    if (nextRand(rng) * stWSum < pHat) {
-                        stLightId = lightIdx;
-                        stPatchUV = patchXi;
-                        stColor = l.colorAndPower.rgb;
-                        stTargetPdf = pHat;
+            } else {
+                // T2: Visibility-Aware LightGrid places visible in-room lights in top-4 slots [0..3].
+                // Sweep deterministic [0..3] (weight 1.0) + 2 unbiased STBN-stratified draws from [4..rawCellCount).
+                hadStochasticAttempt = true;
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint lightIdx = cells[cellBase + 1u + k];
+                    if (int(lightIdx) >= totalLights) {
+                        continue;
+                    }
+                    EmissiveLight l = lights[lightIdx];
+                    vec2 patchXi = fract(stbn.rg + float(k) * vec2(0.75487767, 0.56984029));
+                    vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
+                    float pHat = evalRestirLightContribAndPdf(
+                            camRelPos, N, matId, lPosCamRel,
+                            l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
+                            l.colorAndPower.rgb, l.colorAndPower.w, l.posAndRadius.w
+                    ).w;
+                    if (pHat > 0.0) {
+                        stWSum += pHat;
+                        if (nextRand(rng) * stWSum < pHat) {
+                            stLightId = lightIdx;
+                            stPatchUV = patchXi;
+                            stColor = l.colorAndPower.rgb;
+                            stTargetPdf = pHat;
+                        }
+                    }
+                }
+                uint remCount = rawCellCount - 4u;
+                float remWeight = float(remCount) * 0.5;
+                for (uint s = 0u; s < 2u; ++s) {
+                    float uStrat = fract(stbn.b + (float(s) + nextRand(rng)) * 0.5);
+                    uint slotIdx = 4u + min(uint(uStrat * float(remCount)), remCount - 1u);
+                    uint lightIdx = cells[cellBase + 1u + slotIdx];
+                    if (int(lightIdx) >= totalLights) {
+                        continue;
+                    }
+                    EmissiveLight l = lights[lightIdx];
+                    vec2 patchXi = fract(stbn.rg + float(4u + s) * vec2(0.75487767, 0.56984029));
+                    vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
+                    float pHat = evalRestirLightContribAndPdf(
+                            camRelPos, N, matId, lPosCamRel,
+                            l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
+                            l.colorAndPower.rgb, l.colorAndPower.w, l.posAndRadius.w
+                    ).w;
+                    if (pHat > 0.0) {
+                        float w = pHat * remWeight;
+                        stWSum += w;
+                        if (nextRand(rng) * stWSum < w) {
+                            stLightId = lightIdx;
+                            stPatchUV = patchXi;
+                            stColor = l.colorAndPower.rgb;
+                            stTargetPdf = pHat;
+                        }
                     }
                 }
             }
             stW = (stLightId != RESTIR_LIGHT_INVALID && stTargetPdf > 1e-6)
                     ? clamp(sanitizeFloat(stWSum / stTargetPdf), 0.0, 1024.0)
                     : 0.0;
-            stM = 1.0;
+            stM = (stWSum > 0.0) ? 1.0 : 0.0;
         }
     } else if (inLightGrid && rawCellCount > 15u && totalLights > 0) {
         // Mode B: Disjoint 2-Stratum Unbiased RIS (S_local U S_rest).
-        // Stratum 1 (S_local): deterministic all-15 LightGrid sweep (L1-cached, 0% miss rate on the room's
-        // visible lantern, zero localIds[15] register spill!).
+        // Stratum 1 (S_local): T2 stratified K=6 sweep (deterministic top-4 [0..3] + 2 STBN-stratified
+        // draws from [4..15) weighted by 5.5) -> exact E[S_local] with -60% 64 B SSBO traffic!
+        hadStochasticAttempt = true;
         uint locLightId = RESTIR_LIGHT_INVALID;
         vec2 locPatchUV = vec2(0.5);
         vec3 locColor = vec3(0.0);
         float locPHat = 0.0;
         float locWSum = 0.0;
-        for (uint k = 0u; k < 15u; ++k) {
+        for (uint k = 0u; k < 4u; ++k) {
             uint lightIdx = cells[cellBase + 1u + k];
             if (int(lightIdx) >= totalLights) {
                 continue;
@@ -287,21 +492,49 @@ void main() {
                 }
             }
         }
+        const uint localRemCount = 11u;
+        const float localRemWeight = 5.5;
+        for (uint s = 0u; s < 2u; ++s) {
+            float uStrat = fract(stbn.b + 0.38196601 + (float(s) + nextRand(rng)) * 0.5);
+            uint slotIdx = 4u + min(uint(uStrat * float(localRemCount)), localRemCount - 1u);
+            uint lightIdx = cells[cellBase + 1u + slotIdx];
+            if (int(lightIdx) >= totalLights) {
+                continue;
+            }
+            EmissiveLight l = lights[lightIdx];
+            vec2 patchXi = fract(stbn.rg + float(4u + s) * vec2(0.75487767, 0.56984029));
+            vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
+            float pHat = evalRestirLightContribAndPdf(
+                    camRelPos, N, matId, lPosCamRel,
+                    l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
+                    l.colorAndPower.rgb, l.colorAndPower.w, l.posAndRadius.w
+            ).w;
+            if (pHat > 0.0) {
+                float w = pHat * localRemWeight;
+                locWSum += w;
+                if (nextRand(rng) * locWSum < w) {
+                    locLightId = lightIdx;
+                    locPatchUV = patchXi;
+                    locColor = l.colorAndPower.rgb;
+                    locPHat = pHat;
+                }
+            }
+        }
         float locW = (locLightId != RESTIR_LIGHT_INVALID && locPHat > 1e-6)
                 ? clamp(sanitizeFloat(locWSum / locPHat), 0.0, 1024.0)
                 : 0.0;
 
-        // Stratum 2 (S_rest = AllLights \ S_local): K_ALIAS = 1 when S_local already sees light (locWSum > 0.05)
-        // else 2 STBN-stratified O(1) Alias Table draws, with candInvPdf capped at min(aliasCount * 2, 256)
-        // so occluded neighbor-room lamps never hijack a single-lantern room. Exact L1-cached exclusion against
-        // cells[cellBase+1..15] runs ONLY when pHat > 0.0 (zero registers, zero false positives, 100% unbiased!).
+        // Stratum 2 (S_rest = AllLights \ S_local): K_ALIAS = 4 on freshly disoccluded pixels (!foundPrev,
+        // independent of locWSum so behind-wall lights can never suppress global Alias discovery on camera
+        // turns), else 1 (when locWSum > 0.05) or 2 STBN-stratified O(1) Alias Table draws. Exact L1-cached
+        // exclusion against cells[cellBase+1..15] runs ONLY when pHat > 0.0 (zero registers, 100% unbiased!).
         uint restLightId = RESTIR_LIGHT_INVALID;
         vec2 restPatchUV = vec2(0.5);
         vec3 restColor = vec3(0.0);
         float restPHat = 0.0;
         float restW = 0.0;
         if (aliasValid) {
-            uint kAlias = (locWSum > 0.05) ? 1u : 2u;
+            uint kAlias = (!foundPrev) ? 4u : ((locWSum > 0.05) ? 1u : 2u);
             float invKAlias = 1.0 / float(kAlias);
             float maxInvPdf = min(float(aliasCount) * 2.0, 256.0);
             float restWSum = 0.0;
@@ -367,11 +600,12 @@ void main() {
             }
             stW = (stTargetPdf > 1e-6) ? clamp(sanitizeFloat(wTot / stTargetPdf), 0.0, 1024.0) : 0.0;
         }
-        // Match Mode A (stM = 1.0 per frame) so temporal & spatial GRIS MIS weights are
-        // 100% seamless across the rawCellCount 15 -> 16 boundary.
-        stM = 1.0;
+        // Match Mode A (stM = 1.0 when contributing, 0.0 when zero-contribution for G2b unlit-tile skip)
+        // so temporal & spatial GRIS MIS weights are seamless across the rawCellCount 15 -> 16 boundary.
+        stM = (wTot > 0.0) ? 1.0 : 0.0;
     } else if (aliasValid) {
         // Mode C (!inLightGrid && aliasValid, far field >64m): K_ALIAS = 4 O(1) Alias Table draws.
+        hadStochasticAttempt = true;
         const uint K_ALIAS = 4u;
         const float INV_K_ALIAS = 0.25;
         float maxInvPdf = clamp(float(aliasCount) * 4.0, 64.0, 1024.0);
@@ -408,7 +642,7 @@ void main() {
         stW = (stLightId != RESTIR_LIGHT_INVALID && stTargetPdf > 1e-6)
                 ? clamp(sanitizeFloat((stWSum * INV_K_ALIAS) / stTargetPdf), 0.0, 1024.0)
                 : 0.0;
-        stM = 1.0;
+        stM = (stWSum > 0.0) ? 1.0 : 0.0;
     }
 
     // 1b. Dynamic entity lights candidate RIS (unified directly into the ReSTIR DI reservoir)
@@ -469,164 +703,143 @@ void main() {
     float currW = (selLightId != RESTIR_LIGHT_INVALID && selTargetPdf > 1e-6 && uTot > 0.0)
             ? clamp(sanitizeFloat(uTot / selTargetPdf), 0.0, 1024.0)
             : 0.0;
+
+    // 1d. Unbiased initial candidate visibility reuse (GRIS): reject solid-wall-occluded candidates
+    // before temporal MIS merge while preserving currM = 1.0 (eliminates 72x-307x behind-wall spikes).
+    bool currInitialOccluded = false;
+    if (currW > 0.0 && selLightId != RESTIR_LIGHT_INVALID) {
+        if ((selLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
+            // Skip player-held / entity-emitter lights (selFlags bit 1) to guarantee zero self-occlusion.
+            if ((selFlags & 2u) == 0u) {
+                uint dIdx = selLightId & 0x7FFFFFFFu;
+                if (dIdx < dynCnt) {
+                    vec3 dynPosCamRel = dynLights.lights[dIdx].posCamRelAndRadius.xyz;
+                    currInitialOccluded = isInitialCandidateSolidOccluded(
+                            camRelPos, N, dynPosCamRel, vec3(0.0), EMISSIVE_FLAG_OMNI_SMALL, true);
+                }
+            }
+        } else if (int(selLightId) < totalLights) {
+            EmissiveLight selL = lights[selLightId];
+            vec3 selPosCamRel = sampleEmissivePatchPoint(selL, selPatchUV) - gridOriginToCam;
+            currInitialOccluded = isInitialCandidateSolidOccluded(
+                    camRelPos, N, selPosCamRel, selL.normalAndArea.xyz, getEmissiveLightFlags(selL), false);
+        }
+        if (currInitialOccluded) {
+            currW = 0.0;
+            selLightId = RESTIR_LIGHT_INVALID;
+            selFlags = 0u;
+            selColor = vec3(0.0);
+            selTargetPdf = 0.0;
+        }
+    }
+
     float W = currW;
     float M = currM;
 
     // 2. O(1) GRIS Pairwise MIS temporal reuse against previous frame's spatial reservoir (resStatePrev/resStatsPrev)
-    if (params.lightGridOriginCell.w != 0) {
-        vec2 motion = texelFetch(gMotion, px, 0).xy;
-        vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
-        vec2 prevUV = uv - motion + jitterDeltaUV;
-        if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-            float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
-            float motionPx = length(motion * vec2(size));
-            float maxRelDistErr = isEntityMat(matId)
-                    ? mix(0.14, 0.30, smoothstep(0.5, 5.0, motionPx))
-                    : 0.12;
-            float minNormDot = isEntityMat(matId) ? 0.78 : 0.80;
-
-            vec2 prevPosF = prevUV * vec2(size);
-            ivec2 primaryPx = clamp(ivec2(floor(prevPosF)), ivec2(0), size - 1);
-            if (motionPx < 0.15) {
-                // Static camera: test exact pixel first to avoid Halton-jitter texel oscillation
-                float snapDist = texelFetch(prevDistHistory, px, 0).r;
-                if (snapDist > 0.0 && snapDist < 1e6 && abs(expectedPrevDist - snapDist) / max(expectedPrevDist, 1.0) < 0.08) {
-                    primaryPx = px;
-                }
-            }
-
-            // 2x2 bilinear-neighborhood reprojection fallback: test primary tap first (0 extra fetches on hit),
-            // then remaining 3 taps of the 2x2 footprint sorted by proximity before declaring disocclusion.
-            vec2 subFrac = prevPosF - (vec2(primaryPx) + 0.5);
-            ivec2 stepXY = ivec2(subFrac.x >= 0.0 ? 1 : -1, subFrac.y >= 0.0 ? 1 : -1);
-            bool xCloser = (abs(subFrac.x) >= abs(subFrac.y));
-            ivec2 tapOffsets[4] = ivec2[4](
-                ivec2(0, 0),
-                xCloser ? ivec2(stepXY.x, 0) : ivec2(0, stepXY.y),
-                xCloser ? ivec2(0, stepXY.y) : ivec2(stepXY.x, 0),
-                ivec2(stepXY.x, stepXY.y)
-            );
-
-            ivec2 prevPx = primaryPx;
-            uint prevMatId = GBUF_MAT_SKY;
-            vec3 prevN = vec3(0.0);
-            bool foundPrev = false;
-
-            for (int tap = 0; tap < 4; ++tap) {
-                ivec2 candPx = primaryPx + tapOffsets[tap];
-                if (candPx.x < 0 || candPx.y < 0 || candPx.x >= size.x || candPx.y >= size.y) {
-                    continue;
-                }
-                float candDist = texelFetch(prevDistHistory, candPx, 0).r;
-                if (candDist <= 0.0 || candDist >= 1e6) {
-                    continue;
-                }
-                float candRelErr = abs(expectedPrevDist - candDist) / max(expectedPrevDist, 1.0);
-                if (candRelErr >= maxRelDistErr) {
-                    continue;
-                }
-                vec4 candNm = texelFetch(prevNormalHistory, candPx, 0);
-                uint candMatId = unpackGNormalMatId(candNm);
-                if (candMatId == GBUF_MAT_SKY || !sameMatClass(matId, candMatId)) {
-                    continue;
-                }
-                vec3 candN = unpackGNormalMatNormal(candNm);
-                if (dot(N, candN) <= minNormDot) {
-                    continue;
-                }
-                prevPx = candPx;
-                prevMatId = candMatId;
-                prevN = candN;
-                foundPrev = true;
-                break;
-            }
-
-            if (foundPrev) {
-                uvec4 pStateRaw = texelFetch(resStatePrev, prevPx, 0);
-                uvec2 pStatsRaw = texelFetch(resStatsPrev, prevPx, 0).xy;
-                uint prevLightId;
-                float prevW;
-                vec2 prevPatchUV;
-                float prevMRaw;
-                uint prevFlags;
-                vec3 prevColor;
-                bool pUnpacked = unpackUnifiedReservoir(
-                        pStateRaw, pStatsRaw,
-                        prevLightId, prevW, prevPatchUV, prevMRaw, prevFlags, prevColor
-                );
-                if (prevMRaw > 0.0) {
-                    bool prevIsLegitEmpty = staticIdsValid && (prevLightId == RESTIR_LIGHT_INVALID) && ((prevFlags & 1u) == 0u);
-                    bool prevHasSample = false;
-                    if (pUnpacked && prevW > 0.0) {
-                        if ((prevLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
-                            uint dIdx = prevLightId & 0x7FFFFFFFu;
-                            if (dIdx < dynCnt) {
-                                DynamicLight dl = dynLights.lights[dIdx];
-                                float colDiff = dot(abs(dl.colorAndPower.rgb - prevColor), vec3(1.0));
-                                if (colDiff < 0.35) {
-                                    prevColor = dl.colorAndPower.rgb;
-                                    uint rawDlFlags = uint(dl.fogAndFlags.w + 0.5);
-                                    bool skipEnt = (rawDlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
-                                    prevFlags = 1u | (skipEnt ? 2u : 0u);
-                                    prevHasSample = true;
-                                }
-                            }
-                        } else if (staticIdsValid && int(prevLightId) < totalLights) {
-                            EmissiveLight l = lights[prevLightId];
-                            float colDiff = dot(abs(l.colorAndPower.rgb - prevColor), vec3(1.0));
-                            if (colDiff < 0.30 && l.colorAndPower.w > 0.0) {
-                                prevColor = l.colorAndPower.rgb;
-                                prevFlags = 1u;
-                                prevHasSample = true;
-                            }
+    if (foundPrev) {
+        uvec4 pStateRaw = texelFetch(resStatePrev, prevPx, 0);
+        uvec2 pStatsRaw = texelFetch(resStatsPrev, prevPx, 0).xy;
+        uint prevLightId;
+        float prevW;
+        vec2 prevPatchUV;
+        float prevMRaw;
+        uint prevFlags;
+        vec3 prevColor;
+        bool pUnpacked = unpackUnifiedReservoir(
+                pStateRaw, pStatsRaw,
+                prevLightId, prevW, prevPatchUV, prevMRaw, prevFlags, prevColor
+        );
+        if (prevMRaw > 0.0) {
+            bool prevIsLegitEmpty = staticIdsValid && (prevLightId == RESTIR_LIGHT_INVALID) && ((prevFlags & 1u) == 0u);
+            bool prevHasSample = false;
+            if (pUnpacked && prevW > 0.0) {
+                if ((prevLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
+                    uint dIdx = prevLightId & 0x7FFFFFFFu;
+                    if (dIdx < dynCnt) {
+                        DynamicLight dl = dynLights.lights[dIdx];
+                        float colDiff = dot(abs(dl.colorAndPower.rgb - prevColor), vec3(1.0));
+                        if (colDiff < 0.35) {
+                            prevColor = dl.colorAndPower.rgb;
+                            uint rawDlFlags = uint(dl.fogAndFlags.w + 0.5);
+                            bool skipEnt = (rawDlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
+                            prevFlags = 1u | (skipEnt ? 2u : 0u);
+                            prevHasSample = true;
                         }
                     }
-
-                    // Case A (prevIsLegitEmpty): legitimate occluded/empty reservoir -> preserve prevM
-                    //   so shadowed pixels avoid +60..+200% positive bias.
-                    // Case B (!prevIsLegitEmpty && !prevHasSample): invalidated static/dynamic light ID ->
-                    //   skip temporal merge (prevM = 0, mCurr = 1) to prevent -83% brightness blackouts.
-                    if (prevHasSample || prevIsLegitEmpty) {
-                        float prevM = min(prevMRaw, 24.0);
-
-                        // Exact 2-stream GRIS balance-heuristic MIS (mCurr + mPrev == 1.0 on stationary pixels;
-                        // previously 0.5*(1+pairC) floored mCurr at 50% and discarded 80% of temporal history!).
-                        float pHatCurrAtPrev = (currM > 0.0 && selLightId != RESTIR_LIGHT_INVALID && selTargetPdf > 1e-6)
-                                ? evalUnifiedLightPdf(camRelPos, prevN, prevMatId, selLightId, selPatchUV, gridOriginToCam, totalLights, dynCnt)
-                                : 0.0;
-                        float mCurr = 0.0;
-                        if (currM > 0.0) {
-                            float denomC = currM * selTargetPdf + prevM * pHatCurrAtPrev;
-                            mCurr = (denomC > 1e-7) ? ((currM * selTargetPdf) / denomC) : (currM / max(currM + prevM, 1.0));
+                } else if (staticIdsValid && int(prevLightId) < totalLights) {
+                    EmissiveLight l = lights[prevLightId];
+                    // Persistent slot table translates active lights in-place on 16 m origin snaps,
+                    // so l.posAndRadius.xyz is already in current grid-local space (zero double-shift).
+                    // Freed slots have power == 0 and radius == 0; also guard against out-of-range
+                    // slot reuse so removed/recycled lights cleanly fall through to Case B (no blackout).
+                    if (l.colorAndPower.w > 0.0 && l.posAndRadius.w > 0.0) {
+                        vec3 lPosCamRel = l.posAndRadius.xyz - gridOriginToCam;
+                        vec3 dPrev = lPosCamRel - camRelPos;
+                        float maxReach = l.posAndRadius.w + 1.5;
+                        float colDiff = dot(abs(l.colorAndPower.rgb - prevColor), vec3(1.0));
+                        if (colDiff < 0.30 && dot(dPrev, dPrev) <= maxReach * maxReach) {
+                            prevColor = l.colorAndPower.rgb;
+                            prevFlags = 1u;
+                            prevHasSample = true;
                         }
-                        float wCurrMis = (currW > 0.0 && selTargetPdf > 1e-6) ? (mCurr * selTargetPdf * currW) : 0.0;
+                    }
+                }
+            }
 
-                        float wPrevMis = 0.0;
-                        float pHatPrev = 0.0;
-                        if (prevHasSample) {
-                            pHatPrev = evalUnifiedLightPdf(camRelPos, N, matId, prevLightId, prevPatchUV, gridOriginToCam, totalLights, dynCnt);
-                            if (pHatPrev > 1e-6) {
-                                float pHatPrevAtPrev = evalUnifiedLightPdf(camRelPos, prevN, prevMatId, prevLightId, prevPatchUV, gridOriginToCam, totalLights, dynCnt);
-                                float denomP = prevM * pHatPrevAtPrev + currM * pHatPrev;
-                                float mPrev = (currM > 0.0)
-                                        ? ((denomP > 1e-7) ? ((prevM * pHatPrevAtPrev) / denomP) : 0.0)
-                                        : 1.0;
-                                wPrevMis = mPrev * pHatPrev * prevW;
-                            }
-                        }
+            // Case A (prevIsLegitEmpty): legitimate occluded/empty reservoir -> preserve prevM
+            //   so shadowed pixels avoid +60..+200% positive bias.
+            // Case B (!prevIsLegitEmpty && !prevHasSample): invalidated static/dynamic light ID ->
+            //   skip temporal merge (prevM = 0, mCurr = 1) to prevent -83% brightness blackouts.
+            if (prevHasSample || prevIsLegitEmpty) {
+                float prevM = min(prevMRaw, 24.0);
+                // When stochastic sampling missed (currM == 0) while prevHasSample is valid,
+                // count this frame's missed attempt (effCurrM = 1.0) so temporal MIS stays unbiased.
+                float effCurrM = (currM > 0.0) ? currM : ((prevHasSample && hadStochasticAttempt) ? 1.0 : 0.0);
 
-                        float wPairTotal = wCurrMis + wPrevMis;
-                        M = currM + prevM;
-                        if (wPrevMis > 0.0 && (wCurrMis <= 0.0 || stbn.a * wPairTotal < wPrevMis)) {
-                            selLightId = prevLightId;
-                            selPatchUV = prevPatchUV;
-                            selColor = prevColor;
-                            selFlags = prevFlags;
-                            selTargetPdf = pHatPrev;
-                        }
-                        W = (selLightId != RESTIR_LIGHT_INVALID && selTargetPdf > 1e-6 && wPairTotal > 0.0)
-                                ? clamp(sanitizeFloat(wPairTotal / selTargetPdf), 0.0, 1024.0)
-                                : 0.0;
+                // Exact 2-stream GRIS balance-heuristic MIS (mCurr + mPrev == 1.0 on stationary pixels;
+                // previously 0.5*(1+pairC) floored mCurr at 50% and discarded 80% of temporal history!).
+                float pHatCurrAtPrev = (effCurrM > 0.0 && selLightId != RESTIR_LIGHT_INVALID && selTargetPdf > 1e-6)
+                        ? evalUnifiedLightPdf(camRelPos, prevN, prevMatId, selLightId, selPatchUV, gridOriginToCam, totalLights, dynCnt)
+                        : 0.0;
+                float mCurr = 0.0;
+                if (effCurrM > 0.0) {
+                    float denomC = effCurrM * selTargetPdf + prevM * pHatCurrAtPrev;
+                    mCurr = (denomC > 1e-7) ? ((effCurrM * selTargetPdf) / denomC) : (effCurrM / max(effCurrM + prevM, 1.0));
+                }
+                float wCurrMis = (currW > 0.0 && selTargetPdf > 1e-6) ? (mCurr * selTargetPdf * currW) : 0.0;
+
+                float wPrevMis = 0.0;
+                float pHatPrev = 0.0;
+                if (prevHasSample) {
+                    pHatPrev = evalUnifiedLightPdf(camRelPos, N, matId, prevLightId, prevPatchUV, gridOriginToCam, totalLights, dynCnt);
+                    if (pHatPrev > 1e-6) {
+                        float pHatPrevAtPrev = evalUnifiedLightPdf(camRelPos, prevN, prevMatId, prevLightId, prevPatchUV, gridOriginToCam, totalLights, dynCnt);
+                        float denomP = prevM * pHatPrevAtPrev + effCurrM * pHatPrev;
+                        float mPrev = (effCurrM > 0.0)
+                                ? ((denomP > 1e-7) ? ((prevM * pHatPrevAtPrev) / denomP) : 0.0)
+                                : 1.0;
+                        wPrevMis = mPrev * pHatPrev * prevW;
+                    }
+                }
+
+                float wPairTotal = wCurrMis + wPrevMis;
+                M = effCurrM + prevM;
+                if (wPrevMis > 0.0 && (wCurrMis <= 0.0 || stbn.a * wPairTotal < wPrevMis)) {
+                    selLightId = prevLightId;
+                    selPatchUV = prevPatchUV;
+                    selColor = prevColor;
+                    selFlags = prevFlags;
+                    selTargetPdf = pHatPrev;
+                }
+                W = (selLightId != RESTIR_LIGHT_INVALID && selTargetPdf > 1e-6 && wPairTotal > 0.0)
+                        ? clamp(sanitizeFloat(wPairTotal / selTargetPdf), 0.0, 1024.0)
+                        : 0.0;
+                // G2b: If neither current nor previous frame yielded a contributing light, emit M = 0
+                // so unlit tiles skip spatial reuse in direct_lighting.comp (preserve M on occluded pixels).
+                if (selLightId == RESTIR_LIGHT_INVALID || W <= 0.0) {
+                    if ((!prevIsLegitEmpty && !currInitialOccluded) || currM <= 0.0) {
+                        M = 0.0;
                     }
                 }
             }

@@ -52,10 +52,13 @@ public class VolumetricManager {
     private static final float CLOUD_TOP_Y = WeatherSimulationManager.MACRO_ORIGIN_Y + WeatherSimulationManager.MACRO_HEIGHT_M;
 
     public static final int BSM_DIM = 768;
-    public static final float BSM_HALF_EXTENT_M = 128.0f;
+    public static final float BSM_HALF_EXTENT_M = 320.0f;
+    private static final int BSM_TILE_OUT_DIM = 12;
     private static final float BSM_ANCHOR_SNAP_M = 64.0f;
     private static final float BSM_Z_RANGE = 4096.0f;
-    private static final float BSM_SUN_DOT_REBUILD = 0.998f;
+    // cos(0.3 deg) ~= 0.9999863 -> immediate full BSM rebuild on sun jump > 0.3 deg.
+    private static final float BSM_SUN_DOT_REBUILD = 0.999986f;
+    private static final int BSM_CADENCE_FRAMES = 3;
     // Aligned with CelestialState.MIN_SHADOW_ELEVATION (0.14f) so cloud shadows match terrain shadows.
     private static final float BSM_MIN_LIGHT_Y = 0.14f;
 
@@ -111,6 +114,7 @@ public class VolumetricManager {
     private int bsmTileIdx = 0;
     private boolean bsmForceFull = true;
     private boolean covForceFull = true;
+    private boolean cloudPrepDoneOnce = false;
     private int covPhase = 0;
     private double lastCovCamX = Double.NaN;
     private double lastCovCamZ = Double.NaN;
@@ -326,6 +330,7 @@ public class VolumetricManager {
         this.bsmInitialized = false;
         this.bsmForceFull = true;
         this.covForceFull = true;
+        this.cloudPrepDoneOnce = false;
         this.hasBsmAnchor = false;
         this.bsmOriginX = 0.0;
         this.bsmOriginY = 0.0;
@@ -579,6 +584,7 @@ public class VolumetricManager {
         createCloudTargets();
         this.bsmForceFull = true;
         this.covForceFull = true;
+        this.cloudPrepDoneOnce = false;
     }
 
     public void recreateForFrames(int newFramesNum) {
@@ -608,6 +614,7 @@ public class VolumetricManager {
         this.frameCounter = 0;
         this.bsmForceFull = true;
         this.covForceFull = true;
+        this.cloudPrepDoneOnce = false;
         this.hasBsmAnchor = false;
         this.bsmOriginX = 0.0;
         this.bsmOriginY = 0.0;
@@ -678,12 +685,15 @@ public class VolumetricManager {
         }
 
         double snapX = Math.floor(camX / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
-        double snapY = Math.floor(camY / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
+        double snapY = Math.min(
+                Math.floor(camY / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M,
+                (double) WeatherSimulationManager.CLOUD_SEA_LEVEL_Y
+        );
         double snapZ = Math.floor(camZ / BSM_ANCHOR_SNAP_M) * BSM_ANCHOR_SNAP_M;
         boolean anchorMoved = !this.hasBsmAnchor
-                || Math.abs(snapX - this.bsmOriginX) > 64.0
-                || Math.abs(snapY - this.bsmOriginY) > 64.0
-                || Math.abs(snapZ - this.bsmOriginZ) > 64.0;
+                || Math.abs(snapX - this.bsmOriginX) >= BSM_ANCHOR_SNAP_M
+                || Math.abs(snapY - this.bsmOriginY) >= BSM_ANCHOR_SNAP_M
+                || Math.abs(snapZ - this.bsmOriginZ) >= BSM_ANCHOR_SNAP_M;
         boolean sunChanged = !this.hasBsmAnchor
                 || this.bsmLightDir.dot(this.lastBsmSunDir) < BSM_SUN_DOT_REBUILD;
 
@@ -816,8 +826,10 @@ public class VolumetricManager {
     }
 
     /**
-     * Pre-Window A sub-batch: runs unified {@code cloud_prep.comp} ({@code 768x768}, {@code 96x96} WGs)
-     * writing {@code cloudCoverageMap} ({@code 512x512 R16F}) and {@code beerShadowMap} ({@code 768x768 RGBA8_UNORM}).
+     * Pre-Window A sub-batch: runs unified {@code cloud_prep.comp} ({@code 64x64} WGs of {@code 16x16}
+     * threads, {@code 12x12} output tile + 2-texel SMEM apron seamless 5x5 Gaussian blur) writing
+     * {@code cloudCoverageMap} ({@code 512x512 R16F}) and full un-amortized {@code beerShadowMap}
+     * ({@code 768x768 RGBA8_UNORM}).
      * Leaves both targets in {@code GENERAL} so {@link AtmosphereManager#dispatchPreWindowAEnv}
      * immediately transitions them to {@code SHADER_READ_ONLY_OPTIMAL} with {@code readInFragment = true}
      * in one batched barrier.
@@ -845,20 +857,6 @@ public class VolumetricManager {
             return;
         }
 
-        this.prepReadBatch[0] = noise2d;
-        this.prepReadBatch[1] = worleyBubbly;
-        this.prepWriteBatch[0] = coverageMap;
-        this.prepWriteBatch[1] = this.beerShadowMap;
-        VulkanImage.batchTransitionToCompute(stack, cmd, this.prepReadBatch, this.prepWriteBatch);
-
-        this.pVolParamsDesc.setBuffer(volBuf);
-        this.pAtmoParamsDesc.setBuffer(atmoBuf);
-        this.pWeatherParamsDesc.setBuffer(weatherBuf);
-        this.pNoise2dDesc.setImage(noise2d);
-        this.pOutCoverageDesc.setImage(coverageMap);
-        this.pOutBsmDesc.setImage(this.beerShadowMap);
-        this.pWorleyBubblyDesc.setImage(worleyBubbly);
-
         float meanCov = weatherMgr.getMeanCloudCoverage();
         float curRain = (this.frameContext != null) ? this.frameContext.rainLevel : this.rainLevel;
         float curThunder = (this.frameContext != null) ? this.frameContext.thunderLevel : 0.0f;
@@ -880,28 +878,58 @@ public class VolumetricManager {
             this.covForceFull = true;
         }
 
-        int bsmMode = this.bsmForceFull ? 0 : 1;
-        int bsmPhase = this.bsmTileIdx & 3;
-        int covMode = (this.covForceFull || this.bsmForceFull) ? 0 : 1;
-        int covPhaseCur = this.covPhase & 1;
+        // Wave 3B / 4D BSM cadence polish: run full un-amortized 768x768 seamless 5x5 SMEM BSM
+        // + full 512x512 coverage immediately on sun jump (>0.3 deg), anchor snap, weather change,
+        // fast camera movement, or world reset, and at smooth 25 Hz (every 3rd frame) for cloud wind drift.
+        // On skipped frames, keep beerShadowMap & cloudCoverageMap in SHADER_READ_ONLY_OPTIMAL (0 VVL errors).
+        boolean bsmDirty = this.bsmForceFull || !this.cloudPrepDoneOnce;
+        boolean covDirty = this.covForceFull || !this.cloudPrepDoneOnce;
+        boolean cadenceHit = (this.frameCounter % BSM_CADENCE_FRAMES) == 0;
+        if (!bsmDirty && !covDirty && !cadenceHit) {
+            if (coverageMap.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                    || this.beerShadowMap.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                this.prepWriteBatch[0] = coverageMap;
+                this.prepWriteBatch[1] = this.beerShadowMap;
+                VulkanImage.batchTransitionToShaderRead(stack, cmd, this.prepWriteBatch);
+            }
+            return;
+        }
 
-        int bsmDispW = (bsmMode == 0) ? BSM_DIM : (BSM_DIM / 2);
-        int bsmDispH = (bsmMode == 0) ? BSM_DIM : (BSM_DIM / 2);
-        int covDispW = WeatherSimulationManager.COVERAGE_MAP_DIM;
-        int covDispH = (covMode == 0)
-                ? WeatherSimulationManager.COVERAGE_MAP_DIM
-                : (WeatherSimulationManager.COVERAGE_MAP_DIM / 2);
-        int gx = HybridResourceUtil.divUp(Math.max(bsmDispW, covDispW), 8);
-        int gy = HybridResourceUtil.divUp(Math.max(bsmDispH, covDispH), 8);
+        this.prepReadBatch[0] = noise2d;
+        this.prepReadBatch[1] = worleyBubbly;
+        this.prepWriteBatch[0] = coverageMap;
+        this.prepWriteBatch[1] = this.beerShadowMap;
+        VulkanImage.batchTransitionToCompute(stack, cmd, this.prepReadBatch, this.prepWriteBatch);
+
+        this.pVolParamsDesc.setBuffer(volBuf);
+        this.pAtmoParamsDesc.setBuffer(atmoBuf);
+        this.pWeatherParamsDesc.setBuffer(weatherBuf);
+        this.pNoise2dDesc.setImage(noise2d);
+        this.pOutCoverageDesc.setImage(coverageMap);
+        this.pOutBsmDesc.setImage(this.beerShadowMap);
+        this.pWorleyBubblyDesc.setImage(worleyBubbly);
+
+        int bsmMode = 0; // Always full un-amortized 768x768 seamless 5x5 SMEM blur (no 2x2 tearing)
+        int bsmPhase = 0;
+        int covMode = 0; // Full 512x512 coverage rides inside the 64x64 BSM dispatch with zero extra WGs
+        int covPhaseCur = 0;
+
+        int bsmWgX = HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM);
+        int bsmWgY = HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM);
+        int covWgX = HybridResourceUtil.divUp(WeatherSimulationManager.COVERAGE_MAP_DIM, 16);
+        int covWgY = HybridResourceUtil.divUp(WeatherSimulationManager.COVERAGE_MAP_DIM, 16);
+        int gx = Math.max(bsmWgX, covWgX);
+        int gy = Math.max(bsmWgY, covWgY);
 
         this.cloudPrepPipeline.bind(cmd, frameIndex);
         this.cloudPrepPipeline.pushConstantsInt4(cmd, bsmMode, bsmPhase, covMode, covPhaseCur);
         this.cloudPrepPipeline.dispatch(cmd, gx, gy, 1);
 
+        this.cloudPrepDoneOnce = true;
         this.bsmForceFull = false;
         this.covForceFull = false;
-        this.bsmTileIdx = (bsmMode == 0) ? 0 : ((this.bsmTileIdx + 1) & 3);
-        this.covPhase = (covMode == 0) ? 0 : ((this.covPhase + 1) & 1);
+        this.bsmTileIdx = 0;
+        this.covPhase = 0;
         this.lastCovCamX = this.pendingCamX;
         this.lastCovCamZ = this.pendingCamZ;
     }

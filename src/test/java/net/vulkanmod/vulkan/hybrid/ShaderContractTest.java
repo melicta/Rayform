@@ -164,6 +164,21 @@ class ShaderContractTest {
                         );
                         compiled++;
                     }
+                    if (src.contains("HYBRID_SIGMA_SUN")) {
+                        compileAndAssertValid(
+                                name, src, kind,
+                                Map.of("HYBRID_USE_RT", "0", "HYBRID_SIGMA_SUN", "1")
+                        );
+                        compileAndAssertValid(
+                                name, src, kind,
+                                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "0", "HYBRID_SIGMA_SUN", "1")
+                        );
+                        compileAndAssertValid(
+                                name, src, kind,
+                                Map.of("HYBRID_USE_RT", "1", "HYBRID_RT_POSITION_FETCH", "1", "HYBRID_SIGMA_SUN", "1")
+                        );
+                        compiled += 3;
+                    }
                 } else {
                     compileAndAssertValid(name, src, kind, null);
                     compiled++;

@@ -29,11 +29,11 @@ import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
  */
 public final class TlasBuilder {
 
-    public static final int INITIAL_INSTANCE_CAPACITY = 8192;
+    public static final int INITIAL_INSTANCE_CAPACITY = 16384;
     public static final int MAX_ENTITY_PROXIES = 512;
-    // P2-C: Raise update streak to 64 so MODE_UPDATE_KHR refits handle dynamic entity motion smoothly
-    // without frequent full TLAS rebuilds.
-    private static final int MAX_UPDATE_STREAK = 64;
+    // P2-C / Wave 1C: Raise update streak to 256 so MODE_UPDATE_KHR refits handle dynamic entity motion
+    // without forcing a full 9,000+ instance MODE_BUILD_KHR every ~0.9 seconds.
+    private static final int MAX_UPDATE_STREAK = 256;
     private static final float ENTITY_TRANSFORM_QUANT_SCALE = 64.0f;
     private static final int TERRAIN_DIRTY_WORDS = SectionBlasPool.MAX_ENTRIES / 64;
     private static final int MAX_INSTANCE_COPY_REGIONS = 16;
@@ -1382,7 +1382,9 @@ public final class TlasBuilder {
                     markTerrainSlotDirtyAllFrames(curSlot);
                 }
                 layoutChanged = true;
-                glassTouched = true;
+                if (this.canonicalTerrainHasGlass) {
+                    glassTouched = true;
+                }
             }
         }
         if (layoutChanged) {

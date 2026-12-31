@@ -55,6 +55,7 @@ RT_MODE=""
 RT_RADIUS=""
 CLOUD_QUALITY=""
 RENDER_DISTANCE=""
+GC_MODE=""
 HDR_DUMP=0
 POLL_INTERVAL="2"
 RUN_ID_OVERRIDE=""
@@ -135,6 +136,7 @@ Options:
   --rt-radius <chunks>      Optional override: 6..20
   --cloud-quality <q>       Optional override: performance | balanced | high
   --render-distance <rd>    Optional override: 2..64
+  --gc <mode>               Optional JVM GC override: g1 | zgc
   --hdr-dump                Also dump linear HDR PFM (hdr/<scene>.pfm) when supported
   --validation              Enable Vulkan Validation Layers (-Dvulkanmod.validation=true)
   --build-first             Run ./gradlew --console=plain build before launching scenes
@@ -317,7 +319,7 @@ diagnose_hang() {
     echo "[WATCHDOG] DIAGNOSIS: Scene reached shutdown/autoQuit but JVM hung during exit (check non-daemon threads)." | tee -a "$log_path"
   elif ! grep -q "Auto-loading singleplayer world" "${inspect_files[@]}" 2>/dev/null; then
     echo "[WATCHDOG] DIAGNOSIS: Client never left TitleScreen / auto-load did not trigger (check -Dvulkanmod.hybrid.autoLoadWorld and AccessibilityOnboardingScreen)." | tee -a "$log_path"
-  elif ! grep -q "\[HybridBench\] Scene\|\[HybridBench\] Teleported" "${inspect_files[@]}" 2>/dev/null; then
+  elif ! grep -q "\[HybridBench\] Scene\|\[HybridBench\] Teleported\|\[HybridTour\]" "${inspect_files[@]}" 2>/dev/null; then
     echo "[WATCHDOG] DIAGNOSIS: World load started but benchScene setup never completed (check save upgrade dialog or world load error)." | tee -a "$log_path"
   else
     echo "[WATCHDOG] DIAGNOSIS: Scene entered world but did not hit autoQuit within timeout (check frame count / swapchain TRANSFER_SRC / terrain readiness)." | tee -a "$log_path"
@@ -350,6 +352,11 @@ run_single_scene() {
   local out_dir="$2"
   local vvl_flag="$3"
   local timeout_s="$4"
+
+  local eff_sc_timeout="$timeout_s"
+  if [[ "$scene" == *_tour && "$eff_sc_timeout" -lt 480 ]]; then
+    eff_sc_timeout=480
+  fi
 
   local png_path="$out_dir/screenshots/${scene}.png"
   local summary_json="$out_dir/summaries/${scene}.json"
@@ -391,6 +398,9 @@ run_single_scene() {
   if [[ -n "$RENDER_DISTANCE" ]]; then
     gradle_args+=("-Dvulkanmod.hybrid.benchRenderDistance=$RENDER_DISTANCE")
   fi
+  if [[ -n "$GC_MODE" ]]; then
+    gradle_args+=("-Dvulkanmod.bench.gc=$GC_MODE")
+  fi
   if [[ "$HDR_DUMP" -eq 1 ]]; then
     mkdir -p "$out_dir/hdr"
     gradle_args+=("-Dvulkanmod.hybrid.autoHdrDump=$out_dir/hdr/${scene}.pfm")
@@ -406,7 +416,7 @@ run_single_scene() {
     # Run in timeout's isolated process group and close flock FD 9 in child so neither Gradle
     # nor Minecraft can inherit the lock or stall subshell exit after Runtime.halt(0).
     local sub_rc=0
-    timeout --signal=TERM --kill-after=10s "${timeout_s}s" "${gradle_args[@]}" 9>&- </dev/null || sub_rc=$?
+    timeout --signal=TERM --kill-after=10s "${eff_sc_timeout}s" "${gradle_args[@]}" 9>&- </dev/null || sub_rc=$?
     if [[ -f "$mc_latest_log" ]]; then
       local after_stat
       after_stat="$(stat -c '%i:%Y:%y:%s' "$mc_latest_log" 2>/dev/null || echo 'exists')"
@@ -489,7 +499,7 @@ execute_bench_run() {
 
   echo "=== VulkanMod Host Benchmark Run: $run_id ==="
   echo "  Action:   $action_label (suite=$SUITE, vvl=$vvl_flag)"
-  echo "  World:    $BENCH_WORLD | Window: $WINDOW_SIZE | Scale: $SCALE | Upscaler: $UPSCALER"
+  echo "  World:    $BENCH_WORLD | Window: $WINDOW_SIZE | Scale: $SCALE | Upscaler: $UPSCALER${GC_MODE:+ | GC: $GC_MODE}"
   echo "  Frames:   warmup=$WARMUP_FRAMES + sample=$SAMPLE_FRAMES (timeout=${eff_timeout}s/scene)"
   echo "  Scenes:   ${scenes[*]}"
   echo "  Output:   $out_dir"
@@ -560,13 +570,15 @@ ALLOWED_KEYS = {
     "action", "run_id", "suite", "scenes", "build_first", "scale", "upscaler",
     "validation", "tag", "compare", "world", "window_size", "warmup_frames",
     "sample_frames", "rt_mode", "rt_radius", "cloud_quality", "render_distance",
-    "hdr_dump", "timeout_sec"
+    "gc", "hdr_dump", "timeout_sec"
 }
 ALLOWED_ACTIONS = {"build", "native_build", "bench", "vvl"}
 ALLOWED_SUITES = {"quick", "gameplay", "diagnostic", "vvl", "full"}
 ALLOWED_UPSCALERS = {"fsr3", "dlss", "none"}
 ALLOWED_RT_MODES = {"off", "hybrid", "full"}
 ALLOWED_CLOUD_Q = {"performance", "balanced", "high"}
+ALLOWED_GC_MODES = {"g1", "zgc"}
+ALLOWED_WORLDS = {"HybridBench", "RadianteSmokeSuite (1.21.11)"}
 
 def fail(msg):
     sys.stderr.write(f"VALIDATION_ERROR: {msg}\n")
@@ -639,8 +651,8 @@ if not isinstance(validation, bool):
     fail("validation must be boolean")
 
 world = data.get("world", "HybridBench")
-if not isinstance(world, str) or not re.fullmatch(r"[A-Za-z0-9 ._()-]{1,64}", world) or ".." in world or "/" in world:
-    fail(f"invalid world '{world}'")
+if not isinstance(world, str) or world not in ALLOWED_WORLDS:
+    fail(f"invalid world '{world}' (allowed: {sorted(ALLOWED_WORLDS)})")
 
 window_size = data.get("window_size", "3440x1440")
 if not isinstance(window_size, str) or not re.fullmatch(r"[0-9]{3,4}x[0-9]{3,4}", window_size):
@@ -654,9 +666,13 @@ sample_frames = data.get("sample_frames", 180)
 if isinstance(sample_frames, bool) or not isinstance(sample_frames, int) or not (30 <= sample_frames <= 1200):
     fail(f"invalid sample_frames '{sample_frames}'")
 
-timeout_sec = data.get("timeout_sec", 360 if (action == "vvl" or validation) else 240)
+has_tour_scene = any(s.endswith("_tour") for s in scenes_csv.split(",") if s)
+default_timeout = 480 if has_tour_scene else (360 if (action == "vvl" or validation) else 240)
+timeout_sec = data.get("timeout_sec", default_timeout)
 if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not (60 <= timeout_sec <= 1200):
     fail(f"invalid timeout_sec '{timeout_sec}'")
+if has_tour_scene and timeout_sec < 480:
+    timeout_sec = 480
 
 rt_mode = data.get("rt_mode", "")
 if rt_mode != "" and (not isinstance(rt_mode, str) or rt_mode.lower() not in ALLOWED_RT_MODES):
@@ -679,6 +695,11 @@ if render_distance != "":
     if isinstance(render_distance, bool) or not isinstance(render_distance, int) or not (2 <= render_distance <= 64):
         fail(f"invalid render_distance '{render_distance}'")
     render_distance = str(render_distance)
+
+gc_mode = data.get("gc", "")
+if gc_mode != "" and (not isinstance(gc_mode, str) or gc_mode.lower() not in ALLOWED_GC_MODES):
+    fail(f"invalid gc '{gc_mode}' (allowed: {sorted(ALLOWED_GC_MODES)})")
+gc_mode = gc_mode.lower() if gc_mode else ""
 
 hdr_dump = data.get("hdr_dump", False)
 if not isinstance(hdr_dump, bool):
@@ -719,6 +740,7 @@ out = {
     "REQ_RT_RADIUS": rt_radius,
     "REQ_CLOUD_QUALITY": cloud_quality,
     "REQ_RENDER_DISTANCE": render_distance,
+    "REQ_GC": gc_mode,
     "REQ_HDR_DUMP": "1" if hdr_dump else "0",
 }
 for k, v in out.items():
@@ -738,7 +760,7 @@ PY
   local REQ_SCALE="0.5" REQ_UPSCALER="fsr3" REQ_VALIDATION="false" REQ_TAG=""
   local REQ_COMPARE="" REQ_WORLD="HybridBench" REQ_WINDOW_SIZE="3440x1440"
   local REQ_WARMUP_FRAMES="90" REQ_SAMPLE_FRAMES="180" REQ_TIMEOUT_SEC="240"
-  local REQ_RT_MODE="" REQ_RT_RADIUS="" REQ_CLOUD_QUALITY="" REQ_RENDER_DISTANCE="" REQ_HDR_DUMP="0"
+  local REQ_RT_MODE="" REQ_RT_RADIUS="" REQ_CLOUD_QUALITY="" REQ_RENDER_DISTANCE="" REQ_GC="" REQ_HDR_DUMP="0"
 
   while IFS=$'\t' read -r k v; do
     case "$k" in
@@ -761,6 +783,7 @@ PY
       REQ_RT_RADIUS)       REQ_RT_RADIUS="$v" ;;
       REQ_CLOUD_QUALITY)   REQ_CLOUD_QUALITY="$v" ;;
       REQ_RENDER_DISTANCE) REQ_RENDER_DISTANCE="$v" ;;
+      REQ_GC)              REQ_GC="$v" ;;
       REQ_HDR_DUMP)        REQ_HDR_DUMP="$v" ;;
     esac
   done <<<"$parsed_output"
@@ -810,6 +833,7 @@ PY
         RT_RADIUS="$REQ_RT_RADIUS"
         CLOUD_QUALITY="$REQ_CLOUD_QUALITY"
         RENDER_DISTANCE="$REQ_RENDER_DISTANCE"
+        GC_MODE="$REQ_GC"
         HDR_DUMP="$REQ_HDR_DUMP"
         execute_bench_run "$REQ_RUN_ID" "$REQ_ACTION"
       ) || rc=$?
@@ -931,6 +955,14 @@ while [[ $# -gt 0 ]]; do
     --render-distance)
       [[ $# -ge 2 ]] || { echo "ERROR: --render-distance requires 2..64" >&2; exit 2; }
       RENDER_DISTANCE="$2"
+      shift 2
+      ;;
+    --gc)
+      [[ $# -ge 2 ]] || { echo "ERROR: --gc requires g1|zgc" >&2; exit 2; }
+      case "${2,,}" in
+        g1|zgc) GC_MODE="${2,,}" ;;
+        *) echo "ERROR: Invalid --gc '$2' (expected: g1 | zgc)" >&2; exit 2 ;;
+      esac
       shift 2
       ;;
     --hdr-dump)

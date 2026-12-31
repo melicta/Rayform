@@ -4,10 +4,11 @@
 // Canonical std430 SSBO parameter block field definitions.
 // Keep byte offsets in lockstep with the Java manager PARAMS_BYTES constants.
 
-// DirectLightManager.PARAMS_BYTES = 528
+// DirectLightManager.PARAMS_BYTES = 544
 // entityShadowMask: xy = 64-bit 8x8 near-CSM opaque entity mask,
 //                   z  = restirFlags (bit0=staticIdsValid, bit1=regirActive, bit2=sigmaHistValid, bits8..15=dynLightCount),
 //                   w  = floatBitsToUint(celestialAngularRadiusRad)
+// glassSphere:      xyz = TLAS-space colored-glass bounding sphere center, w = radius (<0 unbounded, 0 none, >0 tight)
 #define HYBRID_DIRECT_LIGHT_PARAMS_FIELDS \
     mat4 invCurrMVP; \
     mat4 shadowVP; \
@@ -26,7 +27,8 @@
     mat4 cloudShadowVP; \
     vec4 cloudShadowBounds; \
     mat4 currJitteredVP; \
-    uvec4 entityShadowMask;
+    uvec4 entityShadowMask; \
+    vec4 glassSphere;
 
 // GiManager.PARAMS_BYTES = 368
 #define HYBRID_GI_PARAMS_FIELDS \

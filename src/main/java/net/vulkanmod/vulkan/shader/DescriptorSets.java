@@ -1,6 +1,9 @@
 package net.vulkanmod.vulkan.shader;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.render.texture.ImageUploadHelper;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.memory.MemoryManager;
@@ -27,6 +30,14 @@ import static org.lwjgl.vulkan.VK10.vkDestroyDescriptorPool;
 public class DescriptorSets {
     private static final VkDevice DEVICE = Vulkan.getVkDevice();
     private static final int MAX_CACHED_SETS = 16;
+    private static final long LAYOUT_WARN_INTERVAL_NS = 10_000_000_000L;
+    private static final int MAX_TRACKED_WARN_IMAGES = 1024;
+    private static final Long2LongOpenHashMap LAYOUT_WARN_LAST_NS = new Long2LongOpenHashMap();
+    private static final Long2IntOpenHashMap LAYOUT_WARN_SUPPRESSED = new Long2IntOpenHashMap();
+    static {
+        LAYOUT_WARN_LAST_NS.defaultReturnValue(Long.MIN_VALUE);
+        LAYOUT_WARN_SUPPRESSED.defaultReturnValue(0);
+    }
 
     private final Pipeline pipeline;
     private final boolean useComputeCache;
@@ -90,8 +101,22 @@ public class DescriptorSets {
         if (!imageDescriptor.isReadOnlyLayout) {
             return;
         }
-        if (image.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+        int layout = image.getCurrentLayout();
+        if (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             return;
+        }
+        // Mid-frame lazy texture uploads (e.g. newly loaded entity/GUI sprites) record copies onto
+        // ImageUploadHelper's deferred upload CB, leaving currentLayout == TRANSFER_DST_OPTIMAL (7).
+        // Flush that upload CB (which runs prior to the main CB via semaphore) so the image is
+        // cleanly transitioned to SHADER_READ_ONLY_OPTIMAL without touching an active render pass.
+        if (layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+            if (ImageUploadHelper.INSTANCE.flushDeferredUploadForImage(image)) {
+                return;
+            }
+            layout = image.getCurrentLayout();
+            if (layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                return;
+            }
         }
         // ARCH-12: guard BOTH ComputePipeline and GraphicsPipeline against recording implicit
         // layout transitions (or diverging onto ImageUploadHelper's CB) while a render pass or
@@ -101,15 +126,40 @@ public class DescriptorSets {
                 && (renderer.getBoundRenderPass() != null
                 || renderer.isMrtBound()
                 || renderer.isDynamicRenderingActive())) {
-            String stageKind = (this.pipeline instanceof ComputePipeline) ? "compute" : "graphics";
+            logLayoutWarningRateLimited(imageDescriptor, image, layout);
+            return;
+        }
+        image.readOnlyLayout();
+    }
+
+    private void logLayoutWarningRateLimited(ImageDescriptor imageDescriptor, VulkanImage image, int layout) {
+        long key = image.generation;
+        long nowNs = System.nanoTime();
+        long lastNs = LAYOUT_WARN_LAST_NS.get(key);
+        if (lastNs != Long.MIN_VALUE && (nowNs - lastNs) < LAYOUT_WARN_INTERVAL_NS) {
+            LAYOUT_WARN_SUPPRESSED.addTo(key, 1);
+            return;
+        }
+        if (LAYOUT_WARN_LAST_NS.size() >= MAX_TRACKED_WARN_IMAGES) {
+            LAYOUT_WARN_LAST_NS.clear();
+            LAYOUT_WARN_SUPPRESSED.clear();
+        }
+        int suppressed = LAYOUT_WARN_SUPPRESSED.remove(key);
+        LAYOUT_WARN_LAST_NS.put(key, nowNs);
+        String stageKind = (this.pipeline instanceof ComputePipeline) ? "compute" : "graphics";
+        if (suppressed > 0) {
+            Initializer.LOGGER.error(
+                    "Pipeline {}: {} image descriptor {} (binding {}) expected SHADER_READ_ONLY_OPTIMAL "
+                            + "but image {} is in layout {} during active render pass; skipping implicit transition (suppressed {} repeats)",
+                    pipeline.name, stageKind, imageDescriptor.name, imageDescriptor.getBinding(),
+                    image.name, layout, suppressed);
+        } else {
             Initializer.LOGGER.error(
                     "Pipeline {}: {} image descriptor {} (binding {}) expected SHADER_READ_ONLY_OPTIMAL "
                             + "but image {} is in layout {} during active render pass; skipping implicit transition",
                     pipeline.name, stageKind, imageDescriptor.name, imageDescriptor.getBinding(),
-                    image.name, image.getCurrentLayout());
-            return;
+                    image.name, layout);
         }
-        image.readOnlyLayout();
     }
 
     private void updateComputeCachedDescriptorSet(MemoryStack stack) {

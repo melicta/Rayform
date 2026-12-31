@@ -95,13 +95,13 @@
 | `Position.a` (vertex) | `INT16` | Smooth 8-bit skyLight: `clamp(float((uint(Position.a)>>8)&0xFFu)/240.0,0,1)` (NOT `>>12&0xF`); `_hybridSkyLight` unused in primary FS |
 
 Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.finish`, `ShaderContractTest`):
-`DirectLightManager=528` (`cloudShadowVP`@`368`, `cloudShadowBounds`@`432`, `currJitteredVP`@`448`, `entityShadowMask`@`512`), `LightGridManager.REGIR=64`, `GiManager=368` (`PREFILTER=32`, `RESTIR_GI=208`), `VolumetricManager=544`, `SvgfDenoiserManager=128`, `PostProcessManager`/`UpscalerManager=48` (`UPSCALER`), `RtSpecularManager=400` (`SPECULAR`), `SharcRadianceCache=272` (`SHARC`, `524288` slots, `atomic64` when enabled), `RainParticleManager=624` (`RAIN`), `AtmosphereManager=512` (`ATMOSPHERE`), `WeatherSimulationManager=256` (`WEATHER`), `ReferencePathTracer=352` (`HYBRID_<NAME>_PARAMS_FIELDS`).
+`DirectLightManager=544` (`cloudShadowVP`@`368`, `cloudShadowBounds`@`432`, `currJitteredVP`@`448`, `entityShadowMask`@`512`, `glassSphere`@`528`), `LightGridManager.REGIR=64`, `GiManager=368` (`PREFILTER=32`, `RESTIR_GI=208`), `VolumetricManager=544`, `SvgfDenoiserManager=128`, `PostProcessManager`/`UpscalerManager=48` (`UPSCALER`), `RtSpecularManager=400` (`SPECULAR`), `SharcRadianceCache=272` (`SHARC`, `524288` slots, `atomic64` when enabled), `RainParticleManager=624` (`RAIN`), `AtmosphereManager=512` (`ATMOSPHERE`), `WeatherSimulationManager=256` (`WEATHER`), `ReferencePathTracer=352` (`HYBRID_<NAME>_PARAMS_FIELDS`).
 
 ## 4. Occupied Packed UBO / SSBO Slots (DO NOT OVERWRITE)
 
 | Buffer | Offset | Field | Meaning |
 | --- | --- | --- | --- |
-| `DirectLightParams` (`528B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
+| `DirectLightParams` (`544B`) | `188` | `voxelCamOffset.w` | `jitterDeltaX` |
 | `DirectLightParams` | `204` | `lightGridCamOffset.w` | `jitterDeltaY` |
 | `DirectLightParams` | `256` | `prevLightGridOriginDelta` | `.xyz`=origin shift (`Q8.8` `resState`); `.w`(@`268`)=`(RT_RADIUS_CHUNKS+1)*16` TLAS radius |
 | `DirectLightParams` | `272` | `shadowVP_far` | Far CSM VP (`mat4`) |
@@ -110,11 +110,12 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 | `DirectLightParams` | `368` | `cloudShadowVP` | BSM ortho VP (`mat4`) |
 | `DirectLightParams` | `432` | `cloudShadowBounds` | `(bsmOriginX, bsmOriginZ, bsmHalfExtent, active)` |
 | `DirectLightParams` | `448` | `currJitteredVP` | Jittered VP for contact shadows (`mat4`) |
-| `DirectLightParams` | `512` | `entityShadowMask` | 64-bit (`8×8` near-CSM cell) opaque-entity occupancy mask (`uvec4`: `.xy`=lo/hi 32b) |
+| `DirectLightParams` | `512` | `entityShadowMask` | `uvec4`: `.xy`=64-bit (`8×8` near-CSM cell) opaque-entity mask, `.z`=restirFlags, `.w`=`floatBitsToUint(celestialAngularRadiusRad)` |
+| `DirectLightParams` | `528` | `glassSphere` | TLAS-space colored-glass bounding sphere (`.xyz`=center, `.w`=radius: `<0` unbounded, `0` none, `>0` tight) |
 | `AtmosphereParams` (`512B`) | `320`/`352` | `moonSunLightDirAndInt.w`/`moonRadianceAndEarth` | Phase factor (`.w`); un-phased lunar radiance (`.rgb`) |
 | `AtmosphereParams` | `416`/`432..495`/`496` | `cloudShadowBounds`/`lightning0..3`/`atmoFlagsAndFrame` | BSM bounds; 4-slot lightning; `ivec4(dimMode,atmoFlags,frame,apMaxDistBlocks)` (`max(96,round(rdBlocks*1.42))`) |
 | `WeatherParams` (`256B`) | `96`/`112`/`128`/`144`/`240` | `weatherAxesAndDay`/`l0CoverageAndBlend`/`l0DetailAndSharp`/`l0OpticsAndShadow`/`weatherFlagsAndFrame` | 3-axis weather+day; L0 cov/stratus; detail/edge; optics/shadow; flags/frame |
-| `GiParams` (`352B`) | `268` | `worldPhase.w` | `dimMode + clamp(nightVisionScale,0,1)*0.5` |
+| `GiParams` (`368B`) | `268` | `worldPhase.w` | `dimMode + clamp(nightVisionScale,0,1)*0.5` |
 | `GiParams` | `320` | `originSecDelta` | Toroidal voxel section shift |
 | `GiParams` | `336` | `tlasCamOffset` | `.xyz=currCam-tlasAnchor`, `.w=float(rtFlags)` |
 | `VolumetricParams` (`544B`) | `348` | `voxelCamOffset.w` | `waterSurfaceY` (CPU world water Y) |

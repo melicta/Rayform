@@ -57,6 +57,7 @@ public final class HybridScreenshotHelper {
     private int screenshotFormat = VK_FORMAT_UNDEFINED;
     private String pendingScreenshotPath;
     private boolean pendingQuitAfterScreenshot = false;
+    private boolean pendingMidFlightShot = false;
 
     private static boolean isTemporalStabilityBenchScene() {
         if (!HybridBenchmarkHelper.isBenchSceneActive()
@@ -135,19 +136,34 @@ public final class HybridScreenshotHelper {
 
     public boolean shouldCaptureScreenshot(int worldFrameCounter) {
         boolean benchActive = HybridBenchmarkHelper.isBenchSceneActive();
-        String midFlightPath = (benchActive && HybridConfig.AUTO_SCREENSHOT_BURST_COUNT <= 0)
+        boolean tourActive = HybridTourRunner.isTourScene(HybridConfig.BENCH_SCENE);
+        String midFlightPath = (benchActive && (tourActive || HybridConfig.AUTO_SCREENSHOT_BURST_COUNT <= 0))
                 ? HybridBenchmarkHelper.consumePendingMidFlightScreenshotPath()
                 : null;
         if (midFlightPath != null) {
             SwapChain swapChain = Renderer.getInstance().getSwapChain();
             if (swapChain != null && swapChain.hasImages()
-                    && swapChain.getWidth() > 0 && swapChain.getHeight() > 0
-                    && supportsTransferSrc(swapChain)) {
-                this.pendingScreenshotPath = midFlightPath;
-                this.pendingQuitAfterScreenshot = false;
-                HybridBenchmarkHelper.notifyMidFlightScreenshotTaken();
-                return true;
+                    && swapChain.getWidth() > 0 && swapChain.getHeight() > 0) {
+                if (supportsTransferSrc(swapChain)) {
+                    this.pendingScreenshotPath = midFlightPath;
+                    this.pendingQuitAfterScreenshot = false;
+                    this.pendingMidFlightShot = true;
+                    HybridBenchmarkHelper.notifyMidFlightScreenshotTaken();
+                    return true;
+                } else {
+                    // Swapchain lacks TRANSFER_SRC: release any waiting tour waypoint so it does not stall.
+                    HybridBenchmarkHelper.notifyMidFlightScreenshotFinalized();
+                    return false;
+                }
             }
+            if (tourActive) {
+                HybridBenchmarkHelper.notifyMidFlightScreenshotFinalized();
+            }
+            return false;
+        }
+        // Multi-waypoint tours manage all captures and final autoQuit themselves after writing summary reports.
+        if (tourActive) {
+            return false;
         }
         boolean frameReady1 = benchActive
                 ? HybridBenchmarkHelper.isReadyForCapture()
@@ -249,7 +265,7 @@ public final class HybridScreenshotHelper {
         if (this.queuedManualHdrDumpPath != null && !this.queuedManualHdrDumpPath.isBlank()) {
             return true;
         }
-        if (this.hdrDumpCaptured || AUTO_HDR_DUMP_PATH.isBlank()) {
+        if (this.hdrDumpCaptured || AUTO_HDR_DUMP_PATH.isBlank() || HybridTourRunner.isTourScene(HybridConfig.BENCH_SCENE)) {
             return false;
         }
         if (HybridBenchmarkHelper.isBenchSceneActive()) {
@@ -590,8 +606,10 @@ public final class HybridScreenshotHelper {
         }
         String savePath = this.pendingScreenshotPath;
         boolean shouldQuit = this.pendingQuitAfterScreenshot;
+        boolean wasMidFlight = this.pendingMidFlightShot;
         this.pendingScreenshotPath = null;
         this.pendingQuitAfterScreenshot = false;
+        this.pendingMidFlightShot = false;
 
         vkWaitForFences(DeviceManager.vkDevice, submittedFence, true, VUtil.UINT64_MAX);
         if (this.screenshotWidth > 0 && this.screenshotHeight > 0) {
@@ -609,6 +627,10 @@ public final class HybridScreenshotHelper {
 
         if (hasPendingHdrDump()) {
             finalizeHdrDump(VK_NULL_HANDLE, worldFrameCounter);
+        }
+
+        if (wasMidFlight) {
+            HybridBenchmarkHelper.notifyMidFlightScreenshotFinalized();
         }
 
         if (shouldQuit) {

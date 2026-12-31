@@ -156,13 +156,18 @@ void main() {
         motion = vec2(2.0, 2.0); // off-screen sentinel for behind-camera vertices
     }
 
-    bool hasMaterialAtlas = (textureSize(uMaterialAtlas, 0).x > 1);
-    vec4 matSample = hasMaterialAtlas ? textureGrad(uMaterialAtlas, finalUV, texDu, texDv) : vec4(0.0);
-
     float emissionStrength = (materialId == MAT_SPECULAR) ? 0.0 : float(emissionLevel) / 15.0;
     if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
         emissionStrength = 1.0;
     }
+
+    // G5b: Skip LabPBR uMaterialAtlas fetch beyond 64 m for non-emissive distant RD=32 terrain
+    // (gl_FragCoord.w == 1 / eyeDepth -> eyeDepth <= 64 m iff gl_FragCoord.w >= 1/64).
+    // Emissive blocks (emissionStrength > 0) keep exact per-texel emission masks at any distance,
+    // while distant non-emissive chunks fall back to clean vanilla default roughness/F0/porSss.
+    bool nearMatAtlas = (gl_FragCoord.w >= (1.0 / 64.0)) || (emissionStrength > 0.0);
+    bool hasMaterialAtlas = nearMatAtlas && (textureSize(uMaterialAtlas, 0).x > 1);
+    vec4 matSample = hasMaterialAtlas ? textureGrad(uMaterialAtlas, finalUV, texDu, texDv) : vec4(0.0);
     float effEmission = 0.0;
     vec3 emissiveColor = vec3(0.0);
     if (emissionStrength > 0.0) {

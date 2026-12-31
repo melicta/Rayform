@@ -56,11 +56,19 @@ public final class SectionBlasPool {
     private static final double COMPACT_RATIO_THRESHOLD = 0.90;
     private static final int MAX_PAGES = 64;
     private static final int MAX_ASYNC_DEFERRED_DESTROYS = 4096;
+    private static final int INITIAL_GD_CAPACITY = 4096;
+    private static final int MAX_GD_DESTROYS_PER_FRAME = 128;
+    private static final long MAX_GD_DRAIN_BUDGET_NS = 300_000L;
+    private static final int GD_BACKLOG_SCALE_THRESHOLD = 1024;
+    private static final long PREWARM_MIN_VRAM_MIB = 4096L;
+    private static final int PREWARM_COMPACTED_PAGES = 2;
+    private static final int PREWARM_TRANSIENT_PAGES = 1;
     /** Completely empty pages kept resident per pool (transient vs compacted) as warm hysteresis. */
     private static final int WARM_TRANSIENT_PAGES = 1;
     private static final int WARM_COMPACTED_PAGES = 1;
     private static final int PAGE_RECLAIM_INTERVAL_FRAMES = 60;
     private static final int MAX_PAGE_RECLAIMS_PER_PASS = 2;
+    private static final long RESIDENCY_CPU_BUDGET_NS = 400_000L; // <= 0.4 ms per-frame time-slice budget
     /** Buffers read by async compute BLAS builds, retired only after the compute timeline passes. */
     private static final int MAX_DEFERRED_BUFFER_FREES = 1024;
     /** Build radius margin around effective RT radius. */
@@ -135,6 +143,7 @@ public final class SectionBlasPool {
                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     private static final class AsPage {
+        final long id;
         final Buffer buffer;
         final long size;
         final boolean isTransient;
@@ -142,7 +151,8 @@ public final class SectionBlasPool {
         long[] freeSizes = new long[256];
         int freeCount = 1;
 
-        AsPage(Buffer buffer, long size, boolean isTransient) {
+        AsPage(long id, Buffer buffer, long size, boolean isTransient) {
+            this.id = id;
             this.buffer = buffer;
             this.size = size;
             this.isTransient = isTransient;
@@ -234,6 +244,8 @@ public final class SectionBlasPool {
     private final Int2IntOpenHashMap areaDormantHead = new Int2IntOpenHashMap(512);
     private final AsPage[] pages = new AsPage[MAX_PAGES];
     private int pageCount = 0;
+    private long nextPageId = 1L;
+    private boolean prewarmedPages = false;
 
     private Buffer farTransformBuffer;
     private long farTransformDevAddr = 0L;
@@ -272,6 +284,12 @@ public final class SectionBlasPool {
     private int lastResidencyRadius = -1;
     private long lastResidencyFrame = 0L;
     private boolean hasPendingNearClusterSplits = false;
+    private boolean residencyActiveInProgress = false;
+    private int residencyActiveCursor = -1;
+    private boolean residencyDormantInProgress = false;
+    private int residencyDormantCursor = -1;
+    private boolean residencyFullMode = false;
+    private boolean residencyMoreSplitsNeeded = false;
     private boolean loggedDormantFull = false;
 
     // VRAM budget guard (zero-alloc reusable stats struct)
@@ -331,13 +349,26 @@ public final class SectionBlasPool {
     private int[] dormantAreaNext = new int[DORMANT_INITIAL_CAPACITY];
     private int dormantCount = 0;
 
-    // Deferred async AS destroy ring
+    // Packed deferred async AS destroy list (O(1) insert, O(active) drain)
     private final long[] ddTimeline = new long[MAX_ASYNC_DEFERRED_DESTROYS];
     private final long[] ddHandle = new long[MAX_ASYNC_DEFERRED_DESTROYS];
     private final int[] ddPage = new int[MAX_ASYNC_DEFERRED_DESTROYS];
     private final long[] ddOffset = new long[MAX_ASYNC_DEFERRED_DESTROYS];
     private final long[] ddSize = new long[MAX_ASYNC_DEFERRED_DESTROYS];
-    private final boolean[] ddActive = new boolean[MAX_ASYNC_DEFERRED_DESTROYS];
+    private int ddCount = 0;
+
+    // Primitive power-of-2 graphics-deferred AS destroy ring (zero per-BLAS lambda allocations)
+    private long[] gdHandle = new long[INITIAL_GD_CAPACITY];
+    private int[] gdPageIdx = new int[INITIAL_GD_CAPACITY];
+    private long[] gdOffset = new long[INITIAL_GD_CAPACITY];
+    private long[] gdSize = new long[INITIAL_GD_CAPACITY];
+    private int[] gdEpoch = new int[INITIAL_GD_CAPACITY];
+    private long[] gdPageId = new long[INITIAL_GD_CAPACITY];
+    private long[] gdRetireFrame = new long[INITIAL_GD_CAPACITY];
+    private int gdHead = 0;
+    private int gdCount = 0;
+    private long gdTotalEnqueued = 0L;
+    private long gdTotalDrained = 0L;
 
     // Entry arrays (SoA for zero GC allocation)
     private final long[] entryKey = new long[MAX_ENTRIES];
@@ -542,6 +573,7 @@ public final class SectionBlasPool {
         this.lastCompactSwapFrame = 0L;
         createFarTransformBuffer();
         createCompactQueryPool();
+        prewarmAsPages();
         if (this.asyncEnabled) {
             initAsyncResources(framesNum);
         }
@@ -578,13 +610,12 @@ public final class SectionBlasPool {
         // Compute queue is idle (or never used): every deferred buffer can follow the graphics frame ring.
         flushAllDeferredBufferFrees();
         clearDormant();
-        for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
-            if (this.ddActive[i]) {
-                scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
-                this.ddHandle[i] = VK_NULL_HANDLE;
-                this.ddActive[i] = false;
-            }
+        for (int i = 0; i < this.ddCount; i++) {
+            scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
+            this.ddHandle[i] = VK_NULL_HANDLE;
+            this.ddTimeline[i] = 0L;
         }
+        this.ddCount = 0;
         for (int i = 0; i < this.activeEntryCount; i++) {
             int e = this.activeEntries[i];
             scheduleDestroyEntryAs(e, 0L);
@@ -596,20 +627,34 @@ public final class SectionBlasPool {
         for (int q = 0; q < MAX_PENDING_COMPACT; q++) {
             this.pcActive[q] = false;
         }
-        // Increment epoch before reclaiming pages so earlier deferred AS-destroy frame ops
-        // do not mutate the reset page table, and schedule buffer frees via addFrameOp AFTER
-        // all vkDestroyAccelerationStructureKHR ops above so Vulkan destruction order holds.
+        // Increment epoch before reclaiming pages so earlier deferred AS-destroy ops do not mutate
+        // the reset page table, and flush all queued AS destroys in ONE frameOp BEFORE freeing the
+        // backing page buffers so Vulkan destruction order holds.
         this.epoch++;
+        MemoryManager mm = MemoryManager.getInstance();
+        if (this.gdCount > 0) {
+            long flushTarget = this.gdTotalEnqueued;
+            if (mm != null) {
+                mm.addFrameOp(() -> drainGraphicsDeferredDestroysUpTo(flushTarget));
+            } else {
+                drainGraphicsDeferredDestroysUpTo(flushTarget);
+            }
+        }
         for (int i = 0; i < this.pageCount; i++) {
             AsPage page = this.pages[i];
             if (page != null && page.buffer != null) {
                 long bufId = page.buffer.getId();
                 long alloc = page.buffer.getAllocation();
-                MemoryManager.getInstance().addFrameOp(() -> MemoryManager.freeBuffer(bufId, alloc));
+                if (mm != null) {
+                    mm.addFrameOp(() -> MemoryManager.freeBuffer(bufId, alloc));
+                } else {
+                    MemoryManager.freeBuffer(bufId, alloc);
+                }
             }
             this.pages[i] = null;
         }
         this.pageCount = 0;
+        this.prewarmedPages = false;
         this.keyToEntry.clear();
         this.clusterKeyToEntry.clear();
         this.sectionKeyToCluster.clear();
@@ -618,6 +663,7 @@ public final class SectionBlasPool {
         this.lastCamSecValid = false;
         this.residencyValid = false;
         this.hasPendingNearClusterSplits = false;
+        resetResidencyScanState();
         this.vramRadiusPenalty = 0;
         this.lastVramPressureFrame = 0L;
         this.lastCompactSwapFrame = 0L;
@@ -1008,10 +1054,11 @@ public final class SectionBlasPool {
             drainAsyncDeferredDestroys();
             drainDeferredBufferFrees();
         }
+        drainGraphicsDeferredDestroys(false);
 
         updateResidency();
         if ((this.frameCounter % PAGE_RECLAIM_INTERVAL_FRAMES) == 0L) {
-            reclaimEmptyPages();
+            reclaimEmptyPages(false);
         }
 
         if (!DeviceManager.rtCapabilities.snormVertexSupported()) {
@@ -1246,13 +1293,15 @@ public final class SectionBlasPool {
                     this.pendingNewHandle[e] = VK_NULL_HANDLE;
                 }
             }
-            for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
-                if (this.ddActive[i] && this.ddHandle[i] != VK_NULL_HANDLE) {
+            for (int i = 0; i < this.ddCount; i++) {
+                if (this.ddHandle[i] != VK_NULL_HANDLE) {
                     vkDestroyAccelerationStructureKHR(DeviceManager.vkDevice, this.ddHandle[i], null);
                     this.ddHandle[i] = VK_NULL_HANDLE;
                 }
-                this.ddActive[i] = false;
+                this.ddTimeline[i] = 0L;
             }
+            this.ddCount = 0;
+            drainGraphicsDeferredDestroys(true);
             if (this.compactQueryPool != VK_NULL_HANDLE) {
                 vkDestroyQueryPool(DeviceManager.vkDevice, this.compactQueryPool, null);
                 this.compactQueryPool = VK_NULL_HANDLE;
@@ -1268,6 +1317,9 @@ public final class SectionBlasPool {
             this.pages[i] = null;
         }
         this.pageCount = 0;
+        this.prewarmedPages = false;
+        this.ddCount = 0;
+        drainGraphicsDeferredDestroys(true);
 
         for (int s = 0; s < SCRATCH_SLOTS; s++) {
             if (this.scratchBuffers[s] != null) {
@@ -1308,6 +1360,7 @@ public final class SectionBlasPool {
         this.lastCamSecValid = false;
         this.residencyValid = false;
         this.hasPendingNearClusterSplits = false;
+        resetResidencyScanState();
         this.lastResidencyRadius = -1;
         this.earliestInRadiusFirstBuildTimeline = Long.MAX_VALUE;
         this.latestInRadiusFirstBuildTimeline = 0L;
@@ -2541,18 +2594,16 @@ public final class SectionBlasPool {
     }
 
     private boolean tryInsertAsyncDeferredDestroy(long handle, int pageIdx, long offset, long size, long timelineGate) {
-        for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
-            if (!this.ddActive[i]) {
-                this.ddActive[i] = true;
-                this.ddHandle[i] = handle;
-                this.ddPage[i] = pageIdx;
-                this.ddOffset[i] = offset;
-                this.ddSize[i] = size;
-                this.ddTimeline[i] = timelineGate;
-                return true;
-            }
+        if (this.ddCount >= MAX_ASYNC_DEFERRED_DESTROYS) {
+            return false;
         }
-        return false;
+        int idx = this.ddCount++;
+        this.ddHandle[idx] = handle;
+        this.ddPage[idx] = pageIdx;
+        this.ddOffset[idx] = offset;
+        this.ddSize[idx] = size;
+        this.ddTimeline[idx] = timelineGate;
+        return true;
     }
 
     private void scheduleDestroyAs(long handle, int pageIdx, long offset, long size, long timelineGate) {
@@ -2587,28 +2638,145 @@ public final class SectionBlasPool {
         if (handle == VK_NULL_HANDLE) {
             return;
         }
-        int expectedEpoch = this.epoch;
-        AsPage expectedPage = (pageIdx >= 0 && pageIdx < MAX_PAGES) ? this.pages[pageIdx] : null;
-        MemoryManager.getInstance().addFrameOp(() -> {
-            if (DeviceManager.vkDevice != null) {
-                vkDestroyAccelerationStructureKHR(DeviceManager.vkDevice, handle, null);
+        if (this.gdCount == this.gdHandle.length) {
+            growGdRing();
+        }
+        int mask = this.gdHandle.length - 1;
+        int tail = (this.gdHead + this.gdCount) & mask;
+        long pageId = (pageIdx >= 0 && pageIdx < MAX_PAGES && this.pages[pageIdx] != null)
+                ? this.pages[pageIdx].id
+                : 0L;
+        long retireDelay = Math.max(2L, (long) this.framesNum) + 1L;
+        this.gdHandle[tail] = handle;
+        this.gdPageIdx[tail] = pageIdx;
+        this.gdOffset[tail] = offset;
+        this.gdSize[tail] = size;
+        this.gdEpoch[tail] = this.epoch;
+        this.gdPageId[tail] = pageId;
+        this.gdRetireFrame[tail] = this.frameCounter + retireDelay;
+        this.gdCount++;
+        this.gdTotalEnqueued++;
+    }
+
+    private void growGdRing() {
+        int cap = this.gdHandle.length;
+        int newCap = cap << 1;
+        int tailLen = cap - this.gdHead;
+
+        long[] newHandle = new long[newCap];
+        int[] newPageIdx = new int[newCap];
+        long[] newOffset = new long[newCap];
+        long[] newSize = new long[newCap];
+        int[] newEpoch = new int[newCap];
+        long[] newPageId = new long[newCap];
+        long[] newRetireFrame = new long[newCap];
+
+        System.arraycopy(this.gdHandle, this.gdHead, newHandle, 0, tailLen);
+        System.arraycopy(this.gdHandle, 0, newHandle, tailLen, this.gdHead);
+        System.arraycopy(this.gdPageIdx, this.gdHead, newPageIdx, 0, tailLen);
+        System.arraycopy(this.gdPageIdx, 0, newPageIdx, tailLen, this.gdHead);
+        System.arraycopy(this.gdOffset, this.gdHead, newOffset, 0, tailLen);
+        System.arraycopy(this.gdOffset, 0, newOffset, tailLen, this.gdHead);
+        System.arraycopy(this.gdSize, this.gdHead, newSize, 0, tailLen);
+        System.arraycopy(this.gdSize, 0, newSize, tailLen, this.gdHead);
+        System.arraycopy(this.gdEpoch, this.gdHead, newEpoch, 0, tailLen);
+        System.arraycopy(this.gdEpoch, 0, newEpoch, tailLen, this.gdHead);
+        System.arraycopy(this.gdPageId, this.gdHead, newPageId, 0, tailLen);
+        System.arraycopy(this.gdPageId, 0, newPageId, tailLen, this.gdHead);
+        System.arraycopy(this.gdRetireFrame, this.gdHead, newRetireFrame, 0, tailLen);
+        System.arraycopy(this.gdRetireFrame, 0, newRetireFrame, tailLen, this.gdHead);
+
+        this.gdHandle = newHandle;
+        this.gdPageIdx = newPageIdx;
+        this.gdOffset = newOffset;
+        this.gdSize = newSize;
+        this.gdEpoch = newEpoch;
+        this.gdPageId = newPageId;
+        this.gdRetireFrame = newRetireFrame;
+        this.gdHead = 0;
+    }
+
+    private void popAndDestroyOneGdEntry() {
+        int head = this.gdHead;
+        long handle = this.gdHandle[head];
+        int pageIdx = this.gdPageIdx[head];
+        long offset = this.gdOffset[head];
+        long size = this.gdSize[head];
+        int expectedEpoch = this.gdEpoch[head];
+        long expectedPageId = this.gdPageId[head];
+        this.gdHandle[head] = VK_NULL_HANDLE;
+        this.gdHead = (head + 1) & (this.gdHandle.length - 1);
+        this.gdCount--;
+        this.gdTotalDrained++;
+
+        if (handle != VK_NULL_HANDLE && DeviceManager.vkDevice != null) {
+            vkDestroyAccelerationStructureKHR(DeviceManager.vkDevice, handle, null);
+        }
+        if (this.epoch == expectedEpoch
+                && expectedPageId != 0L
+                && pageIdx >= 0
+                && pageIdx < MAX_PAGES) {
+            AsPage page = this.pages[pageIdx];
+            if (page != null && page.id == expectedPageId) {
+                page.free(offset, size);
             }
-            if (this.epoch == expectedEpoch
-                    && expectedPage != null
-                    && pageIdx >= 0
-                    && pageIdx < MAX_PAGES
-                    && this.pages[pageIdx] == expectedPage) {
-                expectedPage.free(offset, size);
+        }
+    }
+
+    private void drainGraphicsDeferredDestroys(boolean forceAll) {
+        if (this.gdCount == 0) {
+            return;
+        }
+        if (forceAll) {
+            while (this.gdCount > 0) {
+                popAndDestroyOneGdEntry();
             }
-        });
+            return;
+        }
+        int capScale = (this.gdCount > GD_BACKLOG_SCALE_THRESHOLD * 2) ? 4
+                : (this.gdCount > GD_BACKLOG_SCALE_THRESHOLD ? 2 : 1);
+        int maxCount = MAX_GD_DESTROYS_PER_FRAME * capScale;
+        long deadlineNs = System.nanoTime() + (MAX_GD_DRAIN_BUDGET_NS * capScale);
+        int drained = 0;
+        while (this.gdCount > 0 && drained < maxCount) {
+            if (this.gdRetireFrame[this.gdHead] > this.frameCounter) {
+                break;
+            }
+            if (drained > 0 && (drained & 15) == 0 && System.nanoTime() >= deadlineNs) {
+                break;
+            }
+            popAndDestroyOneGdEntry();
+            drained++;
+        }
+    }
+
+    private void drainGraphicsDeferredDestroysUpTo(long targetSeq) {
+        while (this.gdCount > 0 && this.gdTotalDrained < targetSeq) {
+            popAndDestroyOneGdEntry();
+        }
     }
 
     private void drainAsyncDeferredDestroys() {
-        for (int i = 0; i < MAX_ASYNC_DEFERRED_DESTROYS; i++) {
-            if (this.ddActive[i] && this.ddTimeline[i] <= this.completedTimelineValue) {
-                scheduleGraphicsDeferredDestroy(this.ddHandle[i], this.ddPage[i], this.ddOffset[i], this.ddSize[i]);
-                this.ddHandle[i] = VK_NULL_HANDLE;
-                this.ddActive[i] = false;
+        int i = 0;
+        while (i < this.ddCount) {
+            if (this.ddTimeline[i] <= this.completedTimelineValue) {
+                long handle = this.ddHandle[i];
+                int page = this.ddPage[i];
+                long offset = this.ddOffset[i];
+                long size = this.ddSize[i];
+                int last = --this.ddCount;
+                if (i < last) {
+                    this.ddHandle[i] = this.ddHandle[last];
+                    this.ddPage[i] = this.ddPage[last];
+                    this.ddOffset[i] = this.ddOffset[last];
+                    this.ddSize[i] = this.ddSize[last];
+                    this.ddTimeline[i] = this.ddTimeline[last];
+                }
+                this.ddHandle[last] = VK_NULL_HANDLE;
+                this.ddTimeline[last] = 0L;
+                scheduleGraphicsDeferredDestroy(handle, page, offset, size);
+            } else {
+                i++;
             }
         }
     }
@@ -2672,18 +2840,47 @@ public final class SectionBlasPool {
                 MemoryTypes.GPU_MEM,
                 this.concurrentSharing
         );
-        AsPage page = new AsPage(buf, pageSize, isTransient);
+        AsPage page = new AsPage(this.nextPageId++, buf, pageSize, isTransient);
         this.pages[freeSlot] = page;
         long offset = page.alloc(reqSize);
         return offset >= 0L ? packPageAlloc(freeSlot, offset) : -1L;
     }
 
+    private void prewarmAsPages() {
+        long deviceLocalVramMiB = DeviceManager.getDeviceLocalVramBytes() / (1024L * 1024L);
+        this.prewarmedPages = (deviceLocalVramMiB >= PREWARM_MIN_VRAM_MIB);
+        if (!this.prewarmedPages) {
+            return;
+        }
+        for (int i = 0; i < PREWARM_COMPACTED_PAGES && this.pageCount < MAX_PAGES; i++) {
+            int slot = this.pageCount++;
+            Buffer buf = RtBufferUtil.createRtBuffer(
+                    "Hybrid RtBlasCompactPage_" + slot,
+                    PAGE_SIZE,
+                    AS_STORAGE_USAGE,
+                    MemoryTypes.GPU_MEM,
+                    this.concurrentSharing
+            );
+            this.pages[slot] = new AsPage(this.nextPageId++, buf, PAGE_SIZE, false);
+        }
+        for (int i = 0; i < PREWARM_TRANSIENT_PAGES && this.pageCount < MAX_PAGES; i++) {
+            int slot = this.pageCount++;
+            Buffer buf = RtBufferUtil.createRtBuffer(
+                    "Hybrid RtBlasTransientPage_" + slot,
+                    TRANSIENT_PAGE_SIZE,
+                    AS_STORAGE_USAGE,
+                    MemoryTypes.GPU_MEM,
+                    this.concurrentSharing
+            );
+            this.pages[slot] = new AsPage(this.nextPageId++, buf, TRANSIENT_PAGE_SIZE, true);
+        }
+    }
+
     /**
      * F-05 / P2-C: Reclaims completely empty transient (16 MiB) and compacted (32 MiB) BLAS pages
-     * independently while retaining {@link #WARM_TRANSIENT_PAGES} and {@link #WARM_COMPACTED_PAGES}
-     * empty pages as warm hysteresis.
+     * independently while retaining warm hysteresis pages (or reclaiming all empty pages under VRAM pressure).
      */
-    private void reclaimEmptyPages() {
+    private void reclaimEmptyPages(boolean underPressure) {
         int emptyTransient = 0;
         int emptyCompacted = 0;
         for (int i = 0; i < this.pageCount; i++) {
@@ -2696,8 +2893,10 @@ public final class SectionBlasPool {
                 }
             }
         }
-        int reclaimTransient = Math.max(0, emptyTransient - WARM_TRANSIENT_PAGES);
-        int reclaimCompacted = Math.max(0, emptyCompacted - WARM_COMPACTED_PAGES);
+        int keepTransient = underPressure ? 0 : WARM_TRANSIENT_PAGES;
+        int keepCompacted = underPressure ? 0 : (this.prewarmedPages ? PREWARM_COMPACTED_PAGES : WARM_COMPACTED_PAGES);
+        int reclaimTransient = Math.max(0, emptyTransient - keepTransient);
+        int reclaimCompacted = Math.max(0, emptyCompacted - keepCompacted);
         if (reclaimTransient == 0 && reclaimCompacted == 0) {
             return;
         }
@@ -2873,7 +3072,7 @@ public final class SectionBlasPool {
                     this.lastVramLogFrame = this.frameCounter;
                 }
             }
-            reclaimEmptyPages();
+            reclaimEmptyPages(true);
         } else if (this.vramRadiusPenalty > 0
                 && ratio < VRAM_PRESSURE_LOW_RATIO
                 && (this.frameCounter - this.lastVramPressureFrame) >= VRAM_RESTORE_COOLDOWN_FRAMES) {
@@ -2942,9 +3141,20 @@ public final class SectionBlasPool {
         return dx * dx + dz * dz > getEvictRadiusSq();
     }
 
+    private void resetResidencyScanState() {
+        this.residencyActiveInProgress = false;
+        this.residencyActiveCursor = -1;
+        this.residencyDormantInProgress = false;
+        this.residencyDormantCursor = -1;
+        this.residencyFullMode = false;
+        this.residencyMoreSplitsNeeded = false;
+    }
+
     /**
-     * F-10 / P2-C: Evicts active BLAS + meta entries beyond {@code effectiveRtRadius + 3} into the
-     * dormant table, migrates sections across the 2x2x2 far-cluster boundary (with 2-chunk hysteresis),
+     * F-10 / P2-C / Wave 1C: Time-sliced residency manager (<= 0.4 ms per frame CPU budget) with
+     * persistent descending cursors. Evicts active BLAS + meta entries beyond
+     * {@code effectiveRtRadius + 3} into the dormant table, migrates sections across the 2x2x2
+     * far-cluster boundary (with SPLIT=6 / MERGE=12 hysteresis and stationary split draining),
      * and restores dormant sections re-entering {@code effectiveRtRadius + 1}.
      */
     private void updateResidency() {
@@ -2957,115 +3167,185 @@ public final class SectionBlasPool {
                 || this.lastCamSecZ != this.residencyCamSecZ
                 || rtRadius != this.lastResidencyRadius;
         boolean retryRestore = !camMoved
+                && !this.residencyActiveInProgress
+                && !this.residencyDormantInProgress
                 && this.dormantCount > 0
                 && this.freeEntryTop > 0
                 && (this.frameCounter - this.lastResidencyFrame) >= RESIDENCY_RETRY_FRAMES;
-        if (!camMoved && !retryRestore && !this.hasPendingNearClusterSplits) {
-            return;
-        }
+
         if (camMoved || retryRestore) {
             this.residencyValid = true;
             this.residencyCamSecX = this.lastCamSecX;
             this.residencyCamSecZ = this.lastCamSecZ;
             this.lastResidencyRadius = rtRadius;
             this.lastResidencyFrame = this.frameCounter;
+            this.residencyFullMode = true;
+            this.residencyActiveCursor = this.activeEntryCount - 1;
+            this.residencyActiveInProgress = (this.activeEntryCount > 0);
+            this.residencyDormantCursor = this.dormantCount - 1;
+            this.residencyDormantInProgress = (this.dormantCount > 0);
+            this.residencyMoreSplitsNeeded = false;
+        } else if (!this.residencyActiveInProgress
+                && !this.residencyDormantInProgress
+                && this.hasPendingNearClusterSplits) {
+            this.residencyFullMode = false;
+            this.residencyActiveCursor = this.activeEntryCount - 1;
+            this.residencyActiveInProgress = (this.activeEntryCount > 0);
+            this.residencyMoreSplitsNeeded = false;
         }
 
-        int evictRadSq = getEvictRadiusSq();
-        int merges = 0;
-        int splitCandidateCount = 0;
-        int totalSplitEligible = 0;
-        for (int i = this.activeEntryCount - 1; i >= 0; i--) {
-            int e = this.activeEntries[i];
-            if (this.entryIsCluster[e]) {
-                int cDistSq = clusterCenterDistSq(this.entrySecX[e], this.entrySecZ[e]);
-                if (cDistSq > evictRadSq) {
-                    evictClusterToDormant(e);
-                } else if (cDistSq <= FAR_CLUSTER_SPLIT_DIST_SQ) {
-                    totalSplitEligible++;
-                    if (splitCandidateCount < MAX_CLUSTER_SPLITS_PER_UPDATE) {
-                        this.selectedSplitEntries[splitCandidateCount] = e;
-                        this.selectedSplitDistSq[splitCandidateCount] = cDistSq;
-                        splitCandidateCount++;
-                    } else {
-                        int worstPos = 0;
-                        int worstDist = this.selectedSplitDistSq[0];
-                        for (int s = 1; s < splitCandidateCount; s++) {
-                            if (this.selectedSplitDistSq[s] > worstDist) {
-                                worstDist = this.selectedSplitDistSq[s];
-                                worstPos = s;
+        if (!this.residencyActiveInProgress && !this.residencyDormantInProgress) {
+            return;
+        }
+
+        long deadlineNs = System.nanoTime() + RESIDENCY_CPU_BUDGET_NS;
+
+        if (this.residencyActiveInProgress) {
+            int evictRadSq = getEvictRadiusSq();
+            int merges = 0;
+            int splitCandidateCount = 0;
+            int totalSplitEligible = 0;
+            int i = Math.min(this.residencyActiveCursor, this.activeEntryCount - 1);
+            int steps = 0;
+            boolean budgetExceeded = false;
+            for (; i >= 0; i--) {
+                if (steps > 0 && (steps & 63) == 0 && System.nanoTime() >= deadlineNs) {
+                    budgetExceeded = true;
+                    break;
+                }
+                steps++;
+                int e = this.activeEntries[i];
+                if (this.entryIsCluster[e]) {
+                    int cDistSq = clusterCenterDistSq(this.entrySecX[e], this.entrySecZ[e]);
+                    if (cDistSq > evictRadSq) {
+                        evictClusterToDormant(e);
+                        if (System.nanoTime() >= deadlineNs) {
+                            i--;
+                            budgetExceeded = (i >= 0);
+                            break;
+                        }
+                    } else if (cDistSq <= FAR_CLUSTER_SPLIT_DIST_SQ) {
+                        totalSplitEligible++;
+                        if (splitCandidateCount < MAX_CLUSTER_SPLITS_PER_UPDATE) {
+                            this.selectedSplitEntries[splitCandidateCount] = e;
+                            this.selectedSplitDistSq[splitCandidateCount] = cDistSq;
+                            splitCandidateCount++;
+                        } else {
+                            int worstPos = 0;
+                            int worstDist = this.selectedSplitDistSq[0];
+                            for (int s = 1; s < splitCandidateCount; s++) {
+                                if (this.selectedSplitDistSq[s] > worstDist) {
+                                    worstDist = this.selectedSplitDistSq[s];
+                                    worstPos = s;
+                                }
+                            }
+                            if (cDistSq < worstDist) {
+                                this.selectedSplitEntries[worstPos] = e;
+                                this.selectedSplitDistSq[worstPos] = cDistSq;
                             }
                         }
-                        if (cDistSq < worstDist) {
-                            this.selectedSplitEntries[worstPos] = e;
-                            this.selectedSplitDistSq[worstPos] = cDistSq;
+                    }
+                } else if (this.residencyFullMode) {
+                    int dx = this.entrySecX[e] - this.lastCamSecX;
+                    int dz = this.entrySecZ[e] - this.lastCamSecZ;
+                    int distSq = dx * dx + dz * dz;
+                    if (distSq > evictRadSq) {
+                        long key = this.entryKey[e];
+                        long vAddr = this.pendingVertDevAddr[e];
+                        int vCount = this.pendingVertCount[e];
+                        if (vAddr != 0L && vCount >= 4) {
+                            storeDormant(
+                                    key,
+                                    this.entrySecX[e],
+                                    this.entrySecY[e],
+                                    this.entrySecZ[e],
+                                    vAddr,
+                                    this.pendingVertBufSize[e],
+                                    this.pendingFirstVert[e],
+                                    vCount,
+                                    this.pendingOpaqueVertCount[e],
+                                    this.entryMetaFlags[e] & 0xFF
+                            );
+                        }
+                        this.keyToEntry.remove(key);
+                        int freedSlot = this.entrySlot[e];
+                        deactivateEntry(e);
+                        if (this.slotHost != null && freedSlot >= 0) {
+                            this.slotHost.releaseSlot(freedSlot);
+                        }
+                        if (System.nanoTime() >= deadlineNs) {
+                            i--;
+                            budgetExceeded = (i >= 0);
+                            break;
+                        }
+                    } else if (merges < MAX_CLUSTER_MERGES_PER_UPDATE
+                            && shouldUseFarCluster(this.entrySecX[e], this.entrySecZ[e], this.entryLayer[e])) {
+                        if (mergeNearToCluster(e)) {
+                            merges++;
+                            if (System.nanoTime() >= deadlineNs) {
+                                i--;
+                                budgetExceeded = (i >= 0);
+                                break;
+                            }
                         }
                     }
                 }
-            } else if (camMoved || retryRestore) {
-                int dx = this.entrySecX[e] - this.lastCamSecX;
-                int dz = this.entrySecZ[e] - this.lastCamSecZ;
-                int distSq = dx * dx + dz * dz;
-                if (distSq > evictRadSq) {
-                    long key = this.entryKey[e];
-                    long vAddr = this.pendingVertDevAddr[e];
-                    int vCount = this.pendingVertCount[e];
-                    if (vAddr != 0L && vCount >= 4) {
-                        storeDormant(
-                                key,
-                                this.entrySecX[e],
-                                this.entrySecY[e],
-                                this.entrySecZ[e],
-                                vAddr,
-                                this.pendingVertBufSize[e],
-                                this.pendingFirstVert[e],
-                                vCount,
-                                this.pendingOpaqueVertCount[e],
-                                this.entryMetaFlags[e] & 0xFF
-                        );
-                    }
-                    this.keyToEntry.remove(key);
-                    int freedSlot = this.entrySlot[e];
-                    deactivateEntry(e);
-                    if (this.slotHost != null && freedSlot >= 0) {
-                        this.slotHost.releaseSlot(freedSlot);
-                    }
-                } else if (merges < MAX_CLUSTER_MERGES_PER_UPDATE
-                        && shouldUseFarCluster(this.entrySecX[e], this.entrySecZ[e], this.entryLayer[e])) {
-                    if (mergeNearToCluster(e)) {
-                        merges++;
-                    }
+            }
+
+            // Split closest eligible clusters from this slice first and keep draining across frames while stationary.
+            for (int s = 1; s < splitCandidateCount; s++) {
+                int keyEntry = this.selectedSplitEntries[s];
+                int keyDist = this.selectedSplitDistSq[s];
+                int j = s - 1;
+                while (j >= 0 && this.selectedSplitDistSq[j] > keyDist) {
+                    this.selectedSplitEntries[j + 1] = this.selectedSplitEntries[j];
+                    this.selectedSplitDistSq[j + 1] = this.selectedSplitDistSq[j];
+                    j--;
+                }
+                this.selectedSplitEntries[j + 1] = keyEntry;
+                this.selectedSplitDistSq[j + 1] = keyDist;
+            }
+            int splitsDone = 0;
+            for (int s = 0; s < splitCandidateCount; s++) {
+                int se = this.selectedSplitEntries[s];
+                if (this.entryActive[se] && this.entryIsCluster[se] && splitClusterToNear(se)) {
+                    splitsDone++;
                 }
             }
+            if (totalSplitEligible > splitsDone && splitsDone > 0) {
+                this.residencyMoreSplitsNeeded = true;
+            }
+
+            if (budgetExceeded && i >= 0) {
+                this.residencyActiveCursor = i;
+                return;
+            }
+            this.residencyActiveInProgress = false;
+            this.residencyActiveCursor = -1;
+            this.hasPendingNearClusterSplits = this.residencyMoreSplitsNeeded;
+            this.residencyMoreSplitsNeeded = false;
         }
 
-        // Split closest eligible clusters first and keep draining across frames even while stationary.
-        for (int s = 1; s < splitCandidateCount; s++) {
-            int keyEntry = this.selectedSplitEntries[s];
-            int keyDist = this.selectedSplitDistSq[s];
-            int j = s - 1;
-            while (j >= 0 && this.selectedSplitDistSq[j] > keyDist) {
-                this.selectedSplitEntries[j + 1] = this.selectedSplitEntries[j];
-                this.selectedSplitDistSq[j + 1] = this.selectedSplitDistSq[j];
-                j--;
-            }
-            this.selectedSplitEntries[j + 1] = keyEntry;
-            this.selectedSplitDistSq[j + 1] = keyDist;
+        if (!this.residencyDormantInProgress) {
+            return;
         }
-        int splitsDone = 0;
-        for (int s = 0; s < splitCandidateCount; s++) {
-            int se = this.selectedSplitEntries[s];
-            if (this.entryActive[se] && this.entryIsCluster[se] && splitClusterToNear(se)) {
-                splitsDone++;
-            }
+        if (this.dormantCount == 0 || this.freeEntryTop == 0) {
+            this.residencyDormantInProgress = false;
+            this.residencyDormantCursor = -1;
+            return;
         }
-        this.hasPendingNearClusterSplits = (totalSplitEligible > splitsDone) && (splitsDone > 0);
-
-        if ((!camMoved && !retryRestore) || this.dormantCount == 0 || this.freeEntryTop == 0) {
+        if (System.nanoTime() >= deadlineNs) {
             return;
         }
         int restoreRadSq = getRestoreRadiusSq();
-        for (int d = this.dormantCount - 1; d >= 0 && this.freeEntryTop > 0; d--) {
+        int d = Math.min(this.residencyDormantCursor, this.dormantCount - 1);
+        int dormantSteps = 0;
+        for (; d >= 0 && this.freeEntryTop > 0; d--) {
+            if (dormantSteps > 0 && (dormantSteps & 255) == 0 && System.nanoTime() >= deadlineNs) {
+                this.residencyDormantCursor = d;
+                return;
+            }
+            dormantSteps++;
             int dx = this.dormantSecX[d] - this.lastCamSecX;
             int dz = this.dormantSecZ[d] - this.lastCamSecZ;
             if (dx * dx + dz * dz <= restoreRadSq) {
@@ -3092,13 +3372,23 @@ public final class SectionBlasPool {
                             vAddr, vBufSize, firstVert, vCount, opaqueCount, flags
                     );
                     if (ce != INVALID_ENTRY) {
+                        if (System.nanoTime() >= deadlineNs && d > 0) {
+                            this.residencyDormantCursor = d - 1;
+                            return;
+                        }
                         continue;
                     }
                 }
                 int e = activateEntry(key, areaIndex, inAreaIndex, layer);
                 assignSlotAndQueue(e, secX, secY, secZ, vAddr, vBufSize, firstVert, vCount, opaqueCount, flags);
+                if (System.nanoTime() >= deadlineNs && d > 0) {
+                    this.residencyDormantCursor = d - 1;
+                    return;
+                }
             }
         }
+        this.residencyDormantInProgress = false;
+        this.residencyDormantCursor = -1;
     }
 
     private void evictEntryToDormant(int e) {

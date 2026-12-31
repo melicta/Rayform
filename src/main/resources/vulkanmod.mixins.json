@@ -87,6 +87,7 @@
 
     "screen.ScreenM",
     "screen.OptionsScreenM",
+    "screen.WorldOpenFlowsMixin",
 
     "texture.SpriteContentsAnimatedTextureM",
     "texture.TextureAtlasSpriteMixin",

@@ -5,6 +5,7 @@ import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.client.renderer.blockentity.state.BlockEntityRenderState;
 import net.minecraft.client.renderer.chunk.VisGraph;
 import net.minecraft.core.BlockPos;
+import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BeaconBeamOwner;
@@ -95,30 +96,49 @@ public class BuildTask extends ChunkTask {
             return compileResult;
         }
 
-        Vector3f pos = new Vector3f();
+        Vector3f pos = builderResources.blockPosScratch;
         ThreadBuilderPack bufferBuilders = builderResources.builderPack;
         setupBufferBuilders(bufferBuilders);
 
-        this.region.loadBlockStates();
-        this.region.initTintCache(builderResources.tintCache);
+        RenderRegion activeRegion = this.region;
+        try {
+        activeRegion.loadBlockStates(builderResources.blockDataScratch);
+        activeRegion.initTintCache(
+                builderResources.tintCache,
+                builderResources.biomeOffsetScratch,
+                builderResources.biomeOffsetStamp,
+                builderResources.nextBiomeOffsetGeneration());
 
-        builderResources.update(this.region, this.originX, this.originY, this.originZ);
+        builderResources.update(activeRegion, this.originX, this.originY, this.originZ);
 
         BlockRenderer blockRenderer = builderResources.blockRenderer;
 
         FluidRenderer fluidRenderer = builderResources.fluidRenderer;
 
-        BlockPos.MutableBlockPos blockPos = new BlockPos.MutableBlockPos();
-        BlockPos.MutableBlockPos neighborPos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos blockPos = builderResources.mutableBlockPos;
+        BlockPos.MutableBlockPos neighborPos = builderResources.mutableNeighborPos;
 
         final boolean collectVoxels = HybridConfig.ENABLED;
+        final int secX = this.originX >> 4;
+        final int secY = this.originY >> 4;
+        final int secZ = this.originZ >> 4;
+        final int camSecX = Mth.floor(camX) >> 4;
+        final int camSecY = Mth.floor(camY) >> 4;
+        final int camSecZ = Mth.floor(camZ) >> 4;
+        final int chebyshevChunkDist = Math.max(
+                Math.abs(secX - camSecX),
+                Math.max(Math.abs(secY - camSecY), Math.abs(secZ - camSecZ)));
+        final boolean retainDenseVoxels = collectVoxels
+                && chebyshevChunkDist <= VoxelSectionData.DENSE_VOXEL_RETAIN_RADIUS_CHUNKS;
+
         int[] voxelData = null;
         int[] aabbData = null;
-        final int[] voxelExtra = collectVoxels ? new int[3] : null;
-        int[] emissiveBuf = null;
+        short[] skyColumnMask = null;
+        final int[] voxelExtra = collectVoxels ? builderResources.voxelExtraScratch : null;
+        int[] emissiveBuf = builderResources.emissiveScratch;
         int emissiveIntCount = 0;
-        float[] patchFloatBuf = null;
-        int[] patchIntBuf = null;
+        float[] patchFloatBuf = builderResources.patchFloatScratch;
+        int[] patchIntBuf = builderResources.patchIntScratch;
         int patchCount = 0;
         boolean voxelNonEmpty = false;
         boolean voxelHasColoredGlass = false;
@@ -159,9 +179,6 @@ public class BuildTask extends ChunkTask {
 
                         if (packedVoxel != 0 || collectedEmQuads > 0) {
                             int vIdx = (y << 8) | (z << 4) | x;
-                            if (voxelData == null) {
-                                voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
-                            }
 
                             int vtype = packedVoxel >>> 28;
                             int emission = (packedVoxel >>> 24) & 0xF;
@@ -226,22 +243,20 @@ public class BuildTask extends ChunkTask {
                                     int sfOff = srcSlot * VoxelSectionData.PATCH_FLOAT_STRIDE;
                                     int siOff = srcSlot * VoxelSectionData.PATCH_INT_STRIDE;
 
-                                    if (patchFloatBuf == null) {
-                                        patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
-                                        patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
-                                    } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                    if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
                                         patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
                                         patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                        builderResources.patchFloatScratch = patchFloatBuf;
+                                        builderResources.patchIntScratch = patchIntBuf;
                                     }
                                     System.arraycopy(srcF, sfOff, patchFloatBuf, patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE, VoxelSectionData.PATCH_FLOAT_STRIDE);
                                     System.arraycopy(srcI, siOff, patchIntBuf, patchCount * VoxelSectionData.PATCH_INT_STRIDE, VoxelSectionData.PATCH_INT_STRIDE);
                                     patchCount++;
 
                                     // Also append backward-compatible triple to emissiveBuf for LightGridManager
-                                    if (emissiveBuf == null) {
-                                        emissiveBuf = new int[48];
-                                    } else if (emissiveIntCount + 3 > emissiveBuf.length) {
+                                    if (emissiveIntCount + 3 > emissiveBuf.length) {
                                         emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                                        builderResources.emissiveScratch = emissiveBuf;
                                     }
                                     float bxLoc = Math.clamp(srcF[sfOff] - x, 0.0f, 0.9999f);
                                     float byLoc = Math.clamp(srcF[sfOff + 1] - y, 0.0f, 0.9999f);
@@ -282,10 +297,9 @@ public class BuildTask extends ChunkTask {
                                 // If a model DID emit quads on unculled faces yet 0 quads survived emissive filtering
                                 // (e.g., furnace front covered by stone while dark back faces air), suppress light cleanly.
                                 if (!occludedEmitter && !modelProducedQuads) {
-                                    if (emissiveBuf == null) {
-                                        emissiveBuf = new int[48];
-                                    } else if (emissiveIntCount + 3 > emissiveBuf.length) {
+                                    if (emissiveIntCount + 3 > emissiveBuf.length) {
                                         emissiveBuf = java.util.Arrays.copyOf(emissiveBuf, emissiveBuf.length * 2);
+                                        builderResources.emissiveScratch = emissiveBuf;
                                     }
                                     emissiveBuf[emissiveIntCount++] = VoxelSectionData.packEmissiveMeta(x, y, z, emission, voxelExtra[1]);
                                     emissiveBuf[emissiveIntCount++] = rgb24;
@@ -312,12 +326,11 @@ public class BuildTask extends ChunkTask {
                                                 continue;
                                             }
                                             lavaFaceMask |= (1 << face);
-                                            if (patchFloatBuf == null) {
-                                                patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
-                                                patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
-                                            } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                            if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
                                                 patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
                                                 patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                                builderResources.patchFloatScratch = patchFloatBuf;
+                                                builderResources.patchIntScratch = patchIntBuf;
                                             }
                                             float px, py, pz, nx, ny, nz, tx, ty, tz, hx, hy;
                                             switch (face) {
@@ -384,12 +397,11 @@ public class BuildTask extends ChunkTask {
                                         }
                                     } else {
                                         // Synthesize OMNI_SMALL patch ONLY for truly non-model emitters (Blocks.LIGHT, BER beacons/conduits, END_PORTAL).
-                                        if (patchFloatBuf == null) {
-                                            patchFloatBuf = new float[16 * VoxelSectionData.PATCH_FLOAT_STRIDE];
-                                            patchIntBuf = new int[16 * VoxelSectionData.PATCH_INT_STRIDE];
-                                        } else if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
+                                        if ((patchCount + 1) * VoxelSectionData.PATCH_FLOAT_STRIDE > patchFloatBuf.length) {
                                             patchFloatBuf = java.util.Arrays.copyOf(patchFloatBuf, patchFloatBuf.length * 2);
                                             patchIntBuf = java.util.Arrays.copyOf(patchIntBuf, patchIntBuf.length * 2);
+                                            builderResources.patchFloatScratch = patchFloatBuf;
+                                            builderResources.patchIntScratch = patchIntBuf;
                                         }
                                         int sub = voxelExtra[1];
                                         boolean hasSub = (sub & (1 << 28)) != 0;
@@ -429,15 +441,27 @@ public class BuildTask extends ChunkTask {
                                 }
                             }
 
-                            voxelData[vIdx] = packedVoxel;
-                            if (aux24 != VoxelSectionData.FULL_AABB) {
-                                if (aabbData == null) {
-                                    aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
-                                    java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                            if (retainDenseVoxels && packedVoxel != 0) {
+                                if (voxelData == null) {
+                                    voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                                    skyColumnMask = new short[VoxelSectionData.SKY_COLUMN_COUNT];
                                 }
-                                aabbData[vIdx] = aux24;
+                                voxelData[vIdx] = packedVoxel;
+                                if ((VoxelSectionData.SOLID_CEILING_VTYPE_MASK & (1 << (packedVoxel >>> 28))) != 0) {
+                                    int colOff = (z << 4) | x;
+                                    skyColumnMask[colOff] = (short) (skyColumnMask[colOff] | (1 << y));
+                                }
+                                if (aux24 != VoxelSectionData.FULL_AABB) {
+                                    if (aabbData == null) {
+                                        aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                                        java.util.Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                                    }
+                                    aabbData[vIdx] = aux24;
+                                }
                             }
-                            voxelNonEmpty = true;
+                            if (packedVoxel != 0 || builtPatches > 0) {
+                                voxelNonEmpty = true;
+                            }
                             if (vtype == HybridConfig.VOXEL_TYPE_COLORED_GLASS
                                     || blockState.is(Blocks.SLIME_BLOCK)
                                     || blockState.is(Blocks.HONEY_BLOCK)) {
@@ -450,13 +474,25 @@ public class BuildTask extends ChunkTask {
         }
 
         if (collectVoxels) {
-            compileResult.voxelSectionData = voxelNonEmpty
-                    ? new VoxelSectionData(
-                            voxelData, aabbData,
-                            emissiveBuf, emissiveIntCount,
-                            patchFloatBuf, patchIntBuf, patchCount,
-                            true, voxelHasColoredGlass)
-                    : VoxelSectionData.EMPTY;
+            if (voxelNonEmpty) {
+                // Trim pooled worker scratch into exact-sized immutable copies so VoxelSectionData never aliases BuilderResources.
+                int[] finalEmissives = (emissiveIntCount > 0)
+                        ? java.util.Arrays.copyOf(emissiveBuf, emissiveIntCount)
+                        : null;
+                float[] finalPatchFloats = (patchCount > 0)
+                        ? java.util.Arrays.copyOf(patchFloatBuf, patchCount * VoxelSectionData.PATCH_FLOAT_STRIDE)
+                        : null;
+                int[] finalPatchInts = (patchCount > 0)
+                        ? java.util.Arrays.copyOf(patchIntBuf, patchCount * VoxelSectionData.PATCH_INT_STRIDE)
+                        : null;
+                compileResult.voxelSectionData = new VoxelSectionData(
+                        voxelData, aabbData, skyColumnMask,
+                        finalEmissives, emissiveIntCount,
+                        finalPatchFloats, finalPatchInts, patchCount,
+                        true, voxelHasColoredGlass);
+            } else {
+                compileResult.voxelSectionData = VoxelSectionData.EMPTY;
+            }
         }
 
         TerrainBuilder trasnlucentTerrainBuilder = bufferBuilders.builder(TerrainRenderType.TRANSLUCENT);
@@ -479,7 +515,11 @@ public class BuildTask extends ChunkTask {
         }
 
         compileResult.visibilitySet = visGraph.resolve();
-        this.region = null;
+        } finally {
+            activeRegion.detachScratch();
+            builderResources.clearRegion();
+            this.region = null;
+        }
         return compileResult;
     }
 

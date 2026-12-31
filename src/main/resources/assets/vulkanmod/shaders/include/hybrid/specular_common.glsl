@@ -424,6 +424,15 @@ vec3 evalRainRippleNormal(vec2 worldXZ, float timeSec, float rainWetness, float 
     return evalRainRippleNormal(worldXZ, timeSec, rainWetness, puddle, puddle, worldDist);
 }
 
+// T5: Smoothly fade rain-puddle mirror RT/SSR specular activation out over 28..36m
+// so distant rain puddles do not activate full-screen RT specular tiles.
+const float SPEC_PUDDLE_FADE_START = 28.0;
+const float SPEC_PUDDLE_FADE_END   = 36.0;
+
+float evalRainPuddleSpecDistFade(float camDist) {
+    return 1.0 - smoothstep(SPEC_PUDDLE_FADE_START, SPEC_PUDDLE_FADE_END, camDist);
+}
+
 bool evalSpecularMaterialPbrWet(
     uint matId,
     vec3 albedoLin,
@@ -509,6 +518,24 @@ bool evalSpecularMaterialPbrWet(
     outMetallic = 0.0;
     outSpecWeight = 0.0;
     return false;
+}
+
+bool evalSpecularMaterialPbrWetDist(
+    uint matId,
+    vec3 albedoLin,
+    float dryRough,
+    uint labPbrG,
+    WetSurfaceState ws,
+    float camDist,
+    out float outRoughness,
+    out vec3 outF0,
+    out float outMetallic,
+    out float outSpecWeight
+) {
+    ws.puddle *= evalRainPuddleSpecDistFade(camDist);
+    return evalSpecularMaterialPbrWet(
+            matId, albedoLin, dryRough, labPbrG, ws,
+            outRoughness, outF0, outMetallic, outSpecWeight);
 }
 
 bool evalSpecularMaterialWet(

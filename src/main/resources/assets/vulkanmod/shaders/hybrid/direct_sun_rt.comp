@@ -88,7 +88,9 @@ float sampleFarCsm(vec3 camRelPos, vec3 N, vec3 sunDir, float ndotl, float dist,
     int resFar = max(textureSize(shadowMapFar, 0).x, 1);
     float farScaleXY = length(vec3(params.shadowVP_far[0][0], params.shadowVP_far[1][0], params.shadowVP_far[2][0]));
     float farTexelWorld = (farScaleXY > 1e-6) ? (2.0 / (farScaleXY * float(resFar))) : 0.5;
-    float farBiasDist = (farTexelWorld * 0.85 + 0.0005 * dist) * (1.25 - 0.55 * ndotl);
+    float farScaleZ = length(vec3(params.shadowVP_far[0][2], params.shadowVP_far[1][2], params.shadowVP_far[2][2]));
+    float farZRange = (farScaleZ > 1e-6) ? (1.0 / farScaleZ) : 600.0;
+    float farBiasDist = (farTexelWorld * 0.85 + 0.0005 * dist) * (1.25 - 0.55 * ndotl) * 0.65;
     vec3 farBiasedPos = camRelPos + (backlitFoliage ? sunDir : N) * farBiasDist;
     vec4 sc = params.shadowVP_far * vec4(farBiasedPos + params.farShadowCamOffset.xyz, 1.0);
     if (sc.w <= 1e-5) {
@@ -100,7 +102,7 @@ float sampleFarCsm(vec3 camRelPos, vec3 N, vec3 sunDir, float ndotl, float dist,
         return fallback;
     }
     vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float bias = max(0.00055 * (1.0 - ndotl), 0.00020);
+    float bias = clamp(max((0.22 / farZRange) * (1.0 - ndotl), 0.09 / farZRange), 0.00010, 0.00035);
     float refZ = ndc.z - bias;
     vec2 shadowPx = baseUV * float(resFar) - 0.5;
     ivec2 basePx = ivec2(round(shadowPx));
@@ -140,16 +142,93 @@ float sampleFarCsm(vec3 camRelPos, vec3 N, vec3 sunDir, float ndotl, float dist,
     return mix(vis, fallback, borderBlend);
 }
 
+// TLAS-exit Far CSM query (Issue #7 / #10.1): projects the ray's exact TLAS-cylinder exit point
+// into shadowMapFar with N = sunDir, small depth bias (0.0004), outOfBoundsFallback = 1.0, and
+// NO skyLight <= 0.01 cave-kill (RT already verified occlusion over [0, tExit]).
+float sampleFarCsmAtExit(vec3 exitPos) {
+    if (params.farShadowCamOffset.w < 0.5) {
+        return 1.0;
+    }
+    int resFar = max(textureSize(shadowMapFar, 0).x, 1);
+    vec4 sc = params.shadowVP_far * vec4(exitPos + params.farShadowCamOffset.xyz, 1.0);
+    if (sc.w <= 1e-5) {
+        return 1.0;
+    }
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float refZ = ndc.z - 0.0004;
+    vec2 shadowPx = baseUV * float(resFar) - 0.5;
+    ivec2 basePx = ivec2(round(shadowPx));
+    vec2 f = shadowPx - vec2(basePx);
+    float visSum = 0.0;
+    float wSum = 0.0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        float wy = max(0.0, 1.5 - abs(float(dy) - f.y));
+        int ty = clamp(basePx.y + dy, 0, resFar - 1);
+        for (int dx = -1; dx <= 1; ++dx) {
+            float wx = max(0.0, 1.5 - abs(float(dx) - f.x));
+            int tx = clamp(basePx.x + dx, 0, resFar - 1);
+            float mapZ = texelFetch(shadowMapFar, ivec2(tx, ty), 0).r;
+            float w = wx * wy;
+            visSum += ((refZ <= mapZ) ? 1.0 : 0.0) * w;
+            wSum += w;
+        }
+    }
+    float vis = visSum / max(wSum, 1e-4);
+    float zEdge = max(smoothstep(0.92, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.08, ndc.z));
+    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zEdge);
+    return mix(vis, 1.0, borderBlend);
+}
+
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+bool rayIntersectsGlassSphere(vec3 originTlas, vec3 dir, float tMin, float tMax, vec4 glassSphere) {
+    if (glassSphere.w < 0.0) {
+        return true;
+    }
+    if (glassSphere.w <= 0.0) {
+        return false;
+    }
+    vec3 oc = originTlas - glassSphere.xyz;
+    float r = glassSphere.w;
+    float r2 = r * r;
+    if (dot(oc, oc) <= r2) {
+        return true;
+    }
+    float tClosest = clamp(-dot(oc, dir), tMin, tMax);
+    vec3 pClosest = oc + dir * tClosest;
+    return dot(pClosest, pClosest) <= r2;
+}
+
+bool evalCutoutAlphaOpaque(uint cIdx, uint gIdx, uint pIdx, vec2 bary) {
+    if (!rtIsValidTerrainCustomIndex(cIdx)
+            || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
+        return true;
+    }
+    RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
+    if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
+        return true;
+    }
+    if (gIdx == 0u && uint(meta.secOrigin.w) != meta.addrAndMeta.z) {
+        return true;
+    }
+    vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, bary);
+    return textureLod(blockAtlas, uv, 0.0).a >= 0.5;
+}
+
 // Traces 1-SPP cone ray returning visibility [0, 1], exact occluder hit distance for contact-hardening SIGMA,
 // and colored stained-glass transmittance (RT_MASK_GLASS).
+// cutoutCamFade smoothly cross-fades [cutoutCamDist - 4.0, cutoutCamDist] into translucent foliage.
 float traceConeSunRt(
     vec3 origTlas,
     vec3 dir,
     float tMin,
     float tMax,
     uint rtFlags,
-    bool allowCutoutAlpha,
+    float cutoutCamFade,
     out float outHitDist,
     out vec3 outGlassTint
 ) {
@@ -170,16 +249,21 @@ float traceConeSunRt(
     int glassHits = 0;
     ivec3 lastGlassVoxel = ivec3(-999999);
     ivec3 lastLeafVoxel = ivec3(-999999);
-    const float cutoutAlphaMaxDist = 32.0;
+    const float cutoutAlphaMaxDist = 14.0;
+    const float cutoutAlphaSolidDist = cutoutAlphaMaxDist - 4.0;
 
-    for (int iter = 0; iter < 8; ++iter) {
+    for (int iter = 0; iter < 4; ++iter) {
         bool hasHit = false;
+        bool hitFromAlphaQuery = false;
         float hitT = tMax;
         uint sbtOffset = 0u;
         uint hitCustomIndex = 0u;
+        uint hitGeomIndex = 0u;
+        uint hitPrimIndex = 0u;
+        vec2 hitBary = vec2(0.0);
 
-        if (allowCutoutAlpha && tCur < cutoutAlphaMaxDist) {
-            float alphaEnd = min(tMax, cutoutAlphaMaxDist);
+        if (cutoutCamFade >= 0.999 && tCur < cutoutAlphaSolidDist) {
+            float alphaEnd = min(tMax, cutoutAlphaSolidDist);
             {
                 rayQueryEXT rq;
                 rayQueryInitializeEXT(
@@ -204,22 +288,17 @@ float traceConeSunRt(
                                 continue;
                             }
                         }
-                        RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
-                        if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                            continue;
-                        }
-                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                         uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                         vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                        vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
-                        if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
+                        if (evalCutoutAlphaOpaque(cIdx, gIdx, pIdx, b)) {
                             rayQueryConfirmIntersectionEXT(rq);
                         }
                     }
                 }
                 if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
                     hasHit = true;
+                    hitFromAlphaQuery = true;
                     hitT = rayQueryGetIntersectionTEXT(rq, true);
                     sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
                     hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
@@ -238,6 +317,11 @@ float traceConeSunRt(
                     hitT = rayQueryGetIntersectionTEXT(rqFar, true);
                     sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rqFar, true);
                     hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rqFar, true);
+                    if (sbtOffset == 1u && hitT < cutoutAlphaMaxDist) {
+                        hitGeomIndex = rayQueryGetIntersectionGeometryIndexEXT(rqFar, true);
+                        hitPrimIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rqFar, true);
+                        hitBary = rayQueryGetIntersectionBarycentricsEXT(rqFar, true);
+                    }
                 }
             }
         } else {
@@ -253,6 +337,11 @@ float traceConeSunRt(
                 hitT = rayQueryGetIntersectionTEXT(rq, true);
                 sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
                 hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+                if (sbtOffset == 1u && cutoutCamFade > 0.001 && hitT < cutoutAlphaMaxDist) {
+                    hitGeomIndex = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+                    hitPrimIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                    hitBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+                }
             }
         }
 
@@ -267,14 +356,18 @@ float traceConeSunRt(
         }
 
         if (sbtOffset == 1u) {
-            // Cutout/leaves layer: alpha-tested within cutoutAlphaMaxDist -> crisp hard shadow;
-            // distant fallback (> cutoutAlphaMaxDist) uses voxelOccupancy classification.
+            // Cutout/leaves layer: full alpha-test within [0, 10m] & camDist <= 20m, smooth 4 m
+            // energy-conserving cross-fade over [cutoutDist - 4.0, cutoutDist] into translucent leaf approximation.
+            // Beyond 10 m ray distance (cutoutAlphaSolidDist), auto-confirm vtype == 2u leaves via L1 voxelOccupancy
+            // (tExit slab stepping) instead of SM BDA+atlas fetches.
+            float rayFade = 1.0 - smoothstep(cutoutAlphaSolidDist, cutoutAlphaMaxDist, hitT);
+            float effFade = cutoutCamFade * rayFade;
             vec3 hitWin = originWin + dir * (hitT + 0.001);
             if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
                 ivec3 vCoord = ivec3(floor(hitWin));
                 ivec3 tc = (vCoord + originMod) & 127;
                 uint vtype = texelFetch(voxelOccupancy, tc, 0).r >> 28u;
-                if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
+                if (hitFromAlphaQuery) {
                     uint effType = vtype;
                     if (effType == 0u) {
                         vec3 backWinA = originWin + dir * max(hitT - 0.001, tCur);
@@ -306,12 +399,26 @@ float traceConeSunRt(
                     }
                 }
                 if (vtype == 0u) {
+                    if (effFade > 0.001 && evalCutoutAlphaOpaque(hitCustomIndex, hitGeomIndex, hitPrimIndex, hitBary)) {
+                        vis *= (1.0 - effFade);
+                        if (vis < 0.05) {
+                            outHitDist = min(outHitDist, hitT);
+                            return 0.0;
+                        }
+                    }
                     tCur = hitT + 0.004;
                 } else {
                     if (vtype == 2u) {
-                        outHitDist = min(outHitDist, hitT);
                         if (vCoord != lastLeafVoxel) {
-                            vis *= 0.35;
+                            float leafAtten = 0.35;
+                            if (effFade > 0.001 && hitT < cutoutAlphaSolidDist) {
+                                bool opaqueTexel = evalCutoutAlphaOpaque(hitCustomIndex, hitGeomIndex, hitPrimIndex, hitBary);
+                                leafAtten = opaqueTexel ? mix(0.35, 0.0, effFade) : mix(0.35, 1.0, effFade);
+                            }
+                            if (leafAtten < 0.95) {
+                                outHitDist = min(outHitDist, hitT);
+                            }
+                            vis *= leafAtten;
                             lastLeafVoxel = vCoord;
                             if (vis < 0.05) {
                                 return 0.0;
@@ -319,6 +426,11 @@ float traceConeSunRt(
                         }
                     } else if (vtype == 7u && vCoord != lastGlassVoxel) {
                         vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, tc, 0).rgb);
+                        if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                            outHitDist = min(outHitDist, hitT);
+                            outGlassTint = vec3(0.0);
+                            return 0.0;
+                        }
                         outGlassTint *= mix(vec3(1.0), glassCol, 0.85);
                         lastGlassVoxel = vCoord;
                         glassHits++;
@@ -348,13 +460,20 @@ float traceConeSunRt(
                     }
                 }
             } else {
-                if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
+                if (hitFromAlphaQuery) {
                     outHitDist = min(outHitDist, hitT);
                     return 0.0;
                 }
                 if (hitT < 96.0) {
-                    outHitDist = min(outHitDist, hitT);
-                    vis *= 0.65;
+                    float farLeafAtten = 0.65;
+                    if (effFade > 0.001 && hitT < cutoutAlphaSolidDist) {
+                        bool opaqueTexel = evalCutoutAlphaOpaque(hitCustomIndex, hitGeomIndex, hitPrimIndex, hitBary);
+                        farLeafAtten = opaqueTexel ? mix(0.65, 0.0, effFade) : mix(0.65, 1.0, effFade);
+                    }
+                    if (farLeafAtten < 0.95) {
+                        outHitDist = min(outHitDist, hitT);
+                    }
+                    vis *= farLeafAtten;
                     if (vis < 0.05) {
                         return 0.0;
                     }
@@ -385,8 +504,19 @@ float traceConeSunRt(
                     ivec3 gv = ivec3(floor(hitWin));
                     if (gv != lastGlassVoxel) {
                         ivec3 gtc = (gv + originMod) & 127;
-                        if ((texelFetch(voxelOccupancy, gtc, 0).r >> 28u) == 7u) {
+                        uint gvType = texelFetch(voxelOccupancy, gtc, 0).r >> 28u;
+                        if (gvType == 1u || gvType == 4u) {
+                            outHitDist = min(outHitDist, hitT);
+                            outGlassTint = vec3(0.0);
+                            return 0.0;
+                        }
+                        if (gvType == 7u) {
                             vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, gtc, 0).rgb);
+                            if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                                outHitDist = min(outHitDist, hitT);
+                                outGlassTint = vec3(0.0);
+                                return 0.0;
+                            }
                             outGlassTint *= mix(vec3(1.0), glassCol, 0.85);
                             lastGlassVoxel = gv;
                             glassHits++;
@@ -441,8 +571,10 @@ vec3 evalSunGlassTintStable(
     vec3 origTlas,
     vec3 dir,
     float tMin,
-    float tMax
+    float tMax,
+    out float outBlockHitDist
 ) {
+    outBlockHitDist = SIGMA_HIT_DIST_NORM_M;
     if (any(isnan(origTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
         return vec3(1.0);
     }
@@ -507,8 +639,17 @@ vec3 evalSunGlassTintStable(
             ivec3 gv = ivec3(floor(hitWin));
             if (gv != lastGlassVoxel) {
                 ivec3 gtc = (gv + originMod) & 127;
-                if ((texelFetch(voxelOccupancy, gtc, 0).r >> 28u) == 7u) {
+                uint gvType = texelFetch(voxelOccupancy, gtc, 0).r >> 28u;
+                if (gvType == 1u || gvType == 4u) {
+                    outBlockHitDist = glassT;
+                    return vec3(0.0);
+                }
+                if (gvType == 7u) {
                     vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, gtc, 0).rgb);
+                    if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                        outBlockHitDist = glassT;
+                        return vec3(0.0);
+                    }
                     totalTrans *= mix(vec3(1.0), glassCol, 0.85);
                     lastGlassVoxel = gv;
                     glassHits++;
@@ -642,15 +783,21 @@ void main() {
         float rtNormalBias = isEntityMat(matId) ? max(0.04, camDist * 0.0025) : clamp(0.02 + camDist * 0.00025, 0.02, 0.08);
         float tMin = isEntityMat(matId) ? 0.05 : 0.002;
 
+        bool runConeTrace = true;
         if (skyLight <= 0.01) {
-            // Dark-room / sealed-cave perf fast-path: single-shot opaque any-hit ray (no glass/leaf loop).
-            vec3 origTlas = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
+            // Sealed-cave perf fast-path (Issue #10.3): single-shot opaque any-hit ray returns
+            // blocked = true at 0.00 ms extra cost (0% cave_leak). Only true unblocked deep-interior
+            // sunbeams (>15 blocks from sky) fall through to STBN solar cone jitter + stained/tinted glass.
+            vec3 origTlasFast = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
             uint occMask = RT_MASK_SOLID | RT_MASK_LEAVES
                     | (((rtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
-            bool blocked = rtIsOccludedOpaque(origTlas, sunDir, tMin, rtSunTMax, occMask);
-            sunVis = blocked ? 0.0 : 1.0;
-            hitDist = blocked ? 1.0 : SIGMA_HIT_DIST_NORM_M;
-        } else {
+            if (rtIsOccludedOpaque(origTlasFast, sunDir, tMin, rtSunTMax, occMask)) {
+                sunVis = 0.0;
+                hitDist = SIGMA_HIT_DIST_NORM_M;
+                runConeTrace = false;
+            }
+        }
+        if (runConeTrace) {
             // 1-SPP STBN-jittered physical 0.2666 deg solar/lunar cone direction
             float angRad = uintBitsToFloat(params.entityShadowMask.w);
             if (isnan(angRad) || isinf(angRad) || angRad < 0.001 || angRad > 0.04) {
@@ -667,36 +814,58 @@ void main() {
 
             vec3 origTlas = camRelPos + (backlitFoliage ? coneDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
 
-            // Crisp dappled leaf/cutout alpha-test up to camDist < 48.0 (exclude RT_MASK_GLASS from the
-            // STBN-jittered cone ray so unfiltered stained-glass tint never flickers at beam edges).
+            // Smooth 4 m cross-fade [20..24 m] from crisp dappled leaf/cutout alpha-test into
+            // translucent foliage approximation (exclude RT_MASK_GLASS from the jittered cone ray).
+            const float cutoutCamDist = 24.0;
+            float cutoutCamFade = 1.0 - smoothstep(cutoutCamDist - 4.0, cutoutCamDist, camDist);
             uint coneFlags = rtFlags & ~RT_FLAG_HAS_COLORED_GLASS;
-            sunVis = traceConeSunRt(origTlas, coneDir, tMin, rtSunTMax, coneFlags, camDist < 48.0, hitDist, glassTint);
+            sunVis = traceConeSunRt(origTlas, coneDir, tMin, rtSunTMax, coneFlags, cutoutCamFade, hitDist, glassTint);
 
             if (sunVis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                // G2c: 6-ALU glassSphere culling skips the 2nd full-TLAS glass query on ~98% of outdoor pixels
+                // while preserving stained-glass color tint AND Blocks.TINTED_GLASS 100% light blocking.
                 vec3 origTlasGlass = camRelPos + (backlitFoliage ? sunDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
-                glassTint *= evalSunGlassTintStable(origTlasGlass, sunDir, tMin, rtSunTMax);
+                if (rayIntersectsGlassSphere(origTlasGlass, sunDir, tMin, rtSunTMax, params.glassSphere)) {
+                    float glassBlockDist;
+                    glassTint *= evalSunGlassTintStable(origTlasGlass, sunDir, tMin, rtSunTMax, glassBlockDist);
+                    if (max(glassTint.r, max(glassTint.g, glassTint.b)) <= 0.001) {
+                        sunVis = 0.0;
+                        hitDist = min(hitDist, glassBlockDist);
+                    }
+                }
             }
         }
 
-        // TLAS-exit Far CSM handoff: catch tall mountains/towers beyond the RT cylinder before world ceiling Y=320.
+        // TLAS-exit Far CSM handoff (Issue #7 / #10.1): solve exact forward ray-cylinder exit tExit
+        // and project exitPos (NOT camRelPos) into shadowVP_far so tall distant mountains beyond the
+        // RT cylinder cast shadows without projecting coarse Far CSM onto near sunlit rooms/hills.
         bool farActive = (params.farShadowCamOffset.w >= 0.5);
-        float farVis = 1.0;
-        bool hasFarVis = false;
         if (farActive && sunVis > 0.01) {
             float tWorldTop = (sunDir.y > 0.02) ? max((320.0 - worldY) / sunDir.y, 0.0) : 512.0;
-            vec2 exitXZ = camRelPos.xz + sunDir.xz * min(tWorldTop, rtSunTMax);
             float exitRad = max(rtMaxDist - 16.0, 0.0);
-            if (dot(exitXZ, exitXZ) >= exitRad * exitRad) {
-                farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
-                hasFarVis = true;
-                sunVis = min(sunVis, farVis);
+            float a = dot(sunDir.xz, sunDir.xz);
+            float b = dot(camRelPos.xz, sunDir.xz);
+            float c = dot(camRelPos.xz, camRelPos.xz) - exitRad * exitRad;
+            float tExit;
+            if (c >= 0.0) {
+                tExit = 0.0;
+            } else if (a > 1e-6) {
+                float disc = max(b * b - a * c, 0.0);
+                tExit = max((-b + sqrt(disc)) / a, 0.0);
+            } else {
+                tExit = 1e9;
+            }
+            tExit = min(tExit, rtSunTMax);
+            if (tExit < tWorldTop) {
+                vec3 exitPos = camRelPos + sunDir * max(tExit - 2.0, 0.0);
+                float exitFarVis = sampleFarCsmAtExit(exitPos);
+                float exitWeight = smoothstep(0.0, 16.0, tWorldTop - tExit);
+                sunVis = min(sunVis, mix(1.0, exitFarVis, exitWeight));
             }
         }
 
         if (edgeFade > 0.001) {
-            if (!hasFarVis) {
-                farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
-            }
+            float farVis = sampleFarCsm(camRelPos, N, sunDir, sunNdotL, camDist, backlitFoliage, skyLight, matId);
             sunVis = mix(sunVis, farVis, edgeFade);
             glassTint = mix(glassTint, vec3(1.0), edgeFade);
             hitDist = mix(hitDist, SIGMA_HIT_DIST_NORM_M, edgeFade);

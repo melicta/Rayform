@@ -174,7 +174,7 @@ void main() {
     ivec2 myGbufPx = inBounds ? mapGbufPx(px, gSize, subOff) : ivec2(0);
 
 #if ATROUS_STEP == 1
-    // Workgroup-uniform sky/particle early-out BEFORE 18x18 SMEM load.
+    // Workgroup-uniform sky/particle early-out (+ G4 zero-signal Direct SVGF early-out) BEFORE 18x18 SMEM load.
     float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
@@ -184,26 +184,49 @@ void main() {
         myMatId = unpackGNormalMatId(myNm);
         isGeo = (myMatId != GBUF_MAT_SKY && myMatId != GBUF_MAT_PARTICLE);
     }
+#if SVGF_STREAM == 0
+    f16vec4 mySample = isGeo ? sanitizeAtrous(texelFetch(inAtrous, px, 0)) : f16vec4(0.0hf);
+    vec4 mySampleF = vec4(mySample);
+    bool hasSignal = isGeo && (any(greaterThan(mySampleF.rgb, vec3(1e-5))) || (mySampleF.a > 1e-5));
+#endif
 
     if (gl_LocalInvocationIndex == 0u) {
         sWorkFlag = 0u;
     }
     memoryBarrierShared();
     barrier();
-    if (subgroupAny(isGeo)) {
-        if (subgroupElect()) {
-            atomicOr(sWorkFlag, 1u);
+    {
+        uint laneBits = subgroupAny(isGeo) ? 1u : 0u;
+#if SVGF_STREAM == 0
+        if (subgroupAny(hasSignal)) {
+            laneBits |= 2u;
+        }
+#endif
+        if (laneBits != 0u) {
+            if (subgroupElect()) {
+                atomicOr(sWorkFlag, laneBits);
+            }
         }
     }
     memoryBarrierShared();
     barrier();
 
-    if (sWorkFlag == 0u) {
+    if ((sWorkFlag & 1u) == 0u) {
         if (isLastPass && inBounds) {
             imageStore(outAtrous, px, vec4(0.0));
         }
         return;
     }
+#if SVGF_STREAM == 0
+    // G4: Zero-signal Direct SVGF WG early-out — empty outdoor/rain tiles immediately write vec4(0.0)
+    // and skip the 18x18 SMEM tile load (68 halo fetches) + 9-tap bilateral filter.
+    if ((sWorkFlag & 2u) == 0u) {
+        if (inBounds) {
+            imageStore(outAtrous, px, vec4(0.0));
+        }
+        return;
+    }
+#endif
 
     // 18x18 SMEM tile (16x16 WG + 1px halo): reuse 256 interior pixels + load 68 border texels.
     int cx = int(gl_LocalInvocationID.x) + 1;
@@ -215,7 +238,11 @@ void main() {
         sNormMat[cIdx] = f16vec4(0.0hf);
     } else {
         sDist[cIdx] = myDist;
+#if SVGF_STREAM == 0
+        sVal[cIdx] = mySample;
+#else
         sVal[cIdx] = sanitizeAtrous(texelFetch(inAtrous, px, 0));
+#endif
         sNormMat[cIdx] = f16vec4(f16vec3(unpackGNormalMatNormal(myNm)), float16_t(matClassOf(myMatId)));
     }
 
@@ -313,11 +340,11 @@ void main() {
 
     float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
 #if SVGF_STREAM == 0
-    float phiDist = min(max(0.020 * centerDist, 0.022), 1.10) * min(slopePad, 2.5);
+    float phiDist = min(max(0.016 * centerDist, 0.020), 0.75) * min(slopePad, 2.0);
 #else
-    float phiDist = min(max(0.028 * centerDist, 0.035), 1.60) * min(slopePad, 2.5);
+    float phiDist = min(max(0.022 * centerDist, 0.028), 1.00) * min(slopePad, 2.0);
 #endif
-    float maxVarDistDiff = phiDist * 6.0;
+    float maxVarDistDiff = phiDist * 5.0;
 
     int nbIdxArr[8];
     float nbDistDiffArr[8];
@@ -388,9 +415,11 @@ void main() {
     float nbMeanLum = max(0.0, lumSum / max(varWsum, 1e-4));
 
 #if SVGF_STREAM == 0
-    // ReLAX Direct: relaxed phiLum smooths single-lantern floor noise while keeping normal/depth/matClass strict.
-    float phiScale = mix(3.2, 2.8, smoothstep(2.0, 12.0, histLen));
-    float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010, float(centerLum) * 0.045);
+    // ReLAX Direct: crisp phiScale on bright surfaces (>= 0.08), gently relaxed on very dim single-lantern floors (< 0.08)
+    // so dark-room sandstone floors stay silky-smooth during motion without blurring sharp bright shadows.
+    float dimBoost = 1.0 - smoothstep(0.015, 0.08, float(centerLum));
+    float phiScale = mix(3.2, 2.4, smoothstep(2.0, 10.0, histLen)) + 0.85 * dimBoost;
+    float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010 + 0.008 * dimBoost, float(centerLum) * 0.045);
     if (disocc > 0.01) {
         phiLum = mix(phiLum, max(phiLum * 10.0, 0.30 + nbMeanLum * 3.5), disocc);
     }
@@ -621,11 +650,11 @@ void main() {
 
     float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
 #if SVGF_STREAM == 0
-    float phiDist = min(max(0.020 * centerDist, 0.022) * 2.0, 2.2) * min(slopePad, 2.5);
+    float phiDist = min(max(0.016 * centerDist, 0.020) * 1.5, 1.25) * min(slopePad, 2.0);
 #else
-    float phiDist = min(max(0.028 * centerDist, 0.035) * 2.0, 3.0) * min(slopePad, 2.5);
+    float phiDist = min(max(0.022 * centerDist, 0.028) * 1.5, 1.65) * min(slopePad, 2.0);
 #endif
-    float maxDistDiff = phiDist * 6.0;
+    float maxDistDiff = phiDist * 5.0;
 
     int nbIdxArr[8];
     float nbDistDiffArr[8];
@@ -687,8 +716,9 @@ void main() {
 
 #if SVGF_STREAM == 0
     float disocc = clamp((4.0 - myHistLen) / 3.0, 0.0, 1.0);
-    float phiScale = mix(2.8, 2.4, smoothstep(2.0, 10.0, myHistLen));
-    float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010, centerLumF * 0.045);
+    float dimBoost = 1.0 - smoothstep(0.015, 0.08, centerLumF);
+    float phiScale = mix(2.8, 2.2, smoothstep(2.0, 10.0, myHistLen)) + 0.80 * dimBoost;
+    float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010 + 0.008 * dimBoost, centerLumF * 0.045);
     if (disocc > 0.01) {
         phiLum = mix(phiLum, max(phiLum * 10.0, 0.30 + nbMeanLum * 3.5), disocc);
     }
@@ -759,8 +789,9 @@ void main() {
     float16_t centerLum = luminance16(mySample.rgb);
     float centerLumF = float(centerLum);
     // histLen-adaptive early-skip: unconverged disoccluded GI (histLen < 8) always filters,
-    // while converged low-variance tiles skip SMEM load + barrier completely.
-    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(1.0e-6, centerLumF * centerLumF * 1e-4));
+    // while converged low-variance tiles skip SMEM load + barrier completely (low 2.5e-7 floor
+    // ensures very dim underground white-box ceilings never skip Step 4 prematurely).
+    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * 1e-4));
 
     if (gl_LocalInvocationIndex == 0u) {
         sGeom[0] = 0u;
@@ -890,8 +921,8 @@ void main() {
 
     float gradPerPx = (abs(gradXStep) + abs(gradYStep)) * 0.25;
     float slopePad = 1.0 + gradPerPx / max(centerDist * 0.04, 0.02);
-    float phiDist = min(max(0.028 * centerDist, 0.035) * fStep, 1.50 * fStep) * min(slopePad, 2.5);
-    float maxDistDiff = phiDist * 6.0;
+    float phiDist = min(max(0.022 * centerDist, 0.028) * 2.2, 2.20) * min(slopePad, 2.0);
+    float maxDistDiff = phiDist * 5.0;
 
     // Fused packed-SMEM validation + 3x3 blurred variance at step=4.
     int nbIdxArr[8];

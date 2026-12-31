@@ -710,8 +710,8 @@ void main() {
         return;
     }
 
-    // Wave 1C: 128x128x64 3D STBN replaces 2D cloudNoise2D.b scalar noise (zero OpSRem/OpSMod).
-    vec4 stbnCloud = sampleStbn4(stbnTex, rawPx, uint(frame));
+    // Wave 1C/3A: 128x128x64 3D STBN indexed at full-res tPx so 2x2 quads don't share identical noise (zero OpSRem/OpSMod).
+    vec4 stbnCloud = sampleStbn4(stbnTex, tPx, uint(frame));
     float dither = stbnCloud.r;
     float lightDither = stbnCloud.g;
 

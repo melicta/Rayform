@@ -62,8 +62,8 @@ public class GiManager {
     private int giWidth;
     private int giHeight;
 
-    // Ping-ponged 128^3 3D IRC volumes (always active in hybrid GI, including RT+SHaRC mode,
-    // overlapping WinA tail + WinB via split-barrier VkEvent for a smooth multi-bounce baseline).
+    // Ping-ponged 128^3 3D IRC volumes (active in RT-OFF or when SHaRC is disabled; bypassed in RT+SHaRC
+    // mode to eliminate 32 MiB/f 3D traffic while SharedDummyResources.getZero3D() keeps descriptors VVL-valid).
     private final VulkanImage[] ircVolumes = new VulkanImage[2];
     private int ircPing = 0;
     private int lastIrcReadPing = 0;
@@ -209,7 +209,7 @@ public class GiManager {
     private int pendingOriginSecZ = 0;
     private int pendingDimensionMode = EnvironmentState.DIM_OVERWORLD;
     private boolean pendingIrcFullSweep = true;
-    private long lastLightLayoutGen = Long.MIN_VALUE;
+    private long lastNearEmissiveEditGen = Long.MIN_VALUE;
     private boolean hasPrevSun = false;
     private float prevSunDirX = 0.0f;
     private float prevSunDirY = 1.0f;
@@ -251,7 +251,7 @@ public class GiManager {
     }
 
     public boolean isIrcActive() {
-        return true;
+        return !HybridConfig.isRtSharcActive();
     }
 
     private void createIrcVolumes() {
@@ -714,7 +714,7 @@ public class GiManager {
         this.restirGiPing = 0;
         this.prevSubOffPacked = 0;
         this.prevRestirFrameCounter = 0;
-        this.lastLightLayoutGen = Long.MIN_VALUE;
+        this.lastNearEmissiveEditGen = Long.MIN_VALUE;
         this.hasPrevSun = false;
         this.lightChangeCooldownFrames = 0;
         this.pendingForceFullRate = true;
@@ -772,11 +772,12 @@ public class GiManager {
             this.currInvMVP.identity();
         }
 
-        // G1 Adaptive ReSTIR GI full-rate invalidation on lighting/sun/camera-cut changes.
-        long curLightLayoutGen = lightGrid.getLightLayoutGeneration();
-        boolean lightLayoutChanged = (this.lastLightLayoutGen != Long.MIN_VALUE)
-                && (curLightLayoutGen != this.lastLightLayoutGen);
-        this.lastLightLayoutGen = curLightLayoutGen;
+        // G1 Adaptive ReSTIR GI full-rate invalidation on NEAR (<32 m) emissive edits,
+        // sun jumps, or camera cuts — never on distant chunk streaming or 16 m origin wraps.
+        long curNearEditGen = lightGrid.getNearEmissiveEditGen();
+        boolean nearEmissiveChanged = (this.lastNearEmissiveEditGen != Long.MIN_VALUE)
+                && (curNearEditGen != this.lastNearEmissiveEditGen);
+        this.lastNearEmissiveEditGen = curNearEditGen;
 
         Vector3f curSunDir = shadowMap.getSunDirection();
         float curSunInt = shadowMap.getSunIntensity();
@@ -793,7 +794,7 @@ public class GiManager {
         this.prevSunIntensity = curSunInt;
         this.hasPrevSun = true;
 
-        if (lightLayoutChanged || sunJumped) {
+        if (nearEmissiveChanged || sunJumped) {
             // Hold 1/1 full rate for 2 frames so both checkerboard parities sample the new lighting.
             this.lightChangeCooldownFrames = Math.max(this.lightChangeCooldownFrames, 2);
         }
@@ -806,7 +807,7 @@ public class GiManager {
                 || this.restirGiPendingClear
                 || camCut
                 || (dimMode != this.prevDimensionMode)
-                || lightLayoutChanged
+                || nearEmissiveChanged
                 || (this.lightChangeCooldownFrames > 0);
 
         writeParams(paramsBuf, shadowMap, voxelWorld, lightGrid, rtManager, sharcCache,
@@ -1121,25 +1122,32 @@ public class GiManager {
             this.lastFrameUsedRestirGi = false;
         }
 
+        this.lastSubOffsetPacked = this.frameCounter & 3;
         try (MemoryStack stack = stackPush()) {
-            this.prefilterReadBatch[0] = this.giDiffuseHalf;
-            this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
-            VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
+            if (runRestirGi) {
+                // T4e: Skip gi_prefilter.comp when Half-Res ReSTIR GI already performs spatial resampling;
+                // transition giDiffuseHalf directly to SHADER_READ_ONLY_OPTIMAL for SVGF ReBLUR GI.
+                this.prefilterReadBatch[0] = this.giDiffuseHalf;
+                VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.prefilterReadBatch);
+            } else {
+                this.prefilterReadBatch[0] = this.giDiffuseHalf;
+                this.prefilterWriteBatch[0] = this.giPrefilteredHalf;
+                VulkanImage.batchTransitionToCompute(stack, cmd, this.prefilterReadBatch, this.prefilterWriteBatch);
 
-            this.lastSubOffsetPacked = this.frameCounter & 3;
-            this.paramWriter.reset(preBuf)
-                    .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
-                    .putIVec4(0, 0, this.frameCounter, this.lastSubOffsetPacked)
-                    .finish(PREFILTER_PARAMS_BYTES);
+                this.paramWriter.reset(preBuf)
+                        .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
+                        .putIVec4(0, 0, this.frameCounter, this.lastSubOffsetPacked)
+                        .finish(PREFILTER_PARAMS_BYTES);
 
-            this.pParamsDesc.setBuffer(preBuf);
-            this.pDepthDesc.setImage(gbuffer.getDepth());
-            this.pNormalDesc.setImage(gbuffer.getNormalMat());
-            this.pInGiDesc.setImage(this.giDiffuseHalf);
-            this.pOutGiPrefDesc.setImage(this.giPrefilteredHalf);
-            this.prefilterPipeline.dispatch(cmd, frameIndex, preGx, preGy, 1);
+                this.pParamsDesc.setBuffer(preBuf);
+                this.pDepthDesc.setImage(gbuffer.getDepth());
+                this.pNormalDesc.setImage(gbuffer.getNormalMat());
+                this.pInGiDesc.setImage(this.giDiffuseHalf);
+                this.pOutGiPrefDesc.setImage(this.giPrefilteredHalf);
+                this.prefilterPipeline.dispatch(cmd, frameIndex, preGx, preGy, 1);
 
-            VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.prefilterWriteBatch);
+                VulkanImage.batchTransitionComputeToShaderRead(stack, cmd, this.prefilterWriteBatch);
+            }
         }
 
         Renderer.popDebugSection();
@@ -1152,7 +1160,9 @@ public class GiManager {
         this.prevOriginSecY = this.pendingOriginSecY;
         this.prevOriginSecZ = this.pendingOriginSecZ;
         this.prevDimensionMode = this.pendingDimensionMode;
-        this.hasIrcHistory = true;
+        if (isIrcActive()) {
+            this.hasIrcHistory = true;
+        }
         this.frameCounter++;
         if (this.lightChangeCooldownFrames > 0) {
             this.lightChangeCooldownFrames--;
@@ -1487,11 +1497,11 @@ public class GiManager {
                         (float) (camY - lightGrid.getGridOriginBlockY()),
                         (float) (camZ - lightGrid.getGridOriginBlockZ()),
                         (float) lightGrid.getActiveLightCount())
-                // offset 256: worldPhase (x = tlasRadiusBlocks; y = forceFullRate [G1]; z unused; w = dimMode + nightVisionScale * 0.5)
+                // offset 256: worldPhase (x = tlasRadiusBlocks; y = forceFullRate [G1]; z = ircActive [G1]; w = dimMode + nightVisionScale * 0.5)
                 .putVec4(
                         (float) (((rtManager != null ? rtManager.getEffectiveRtRadius() : HybridConfig.RT_RADIUS_CHUNKS) + 1) * 16),
                         this.pendingForceFullRate ? 1.0f : 0.0f,
-                        0.0f,
+                        isIrcActive() ? 1.0f : 0.0f,
                         (float) dimMode + Math.clamp(nightVisionScale, 0.0f, 1.0f) * 0.5f)
                 // offset 272: voxelOriginMod + frameCounter
                 .putIVec4(
@@ -1504,7 +1514,7 @@ public class GiManager {
                         lightGrid.getGridOriginCellX(),
                         lightGrid.getGridOriginCellY(),
                         lightGrid.getGridOriginCellZ(),
-                        this.hasIrcHistory ? 1 : 0)
+                        (isIrcActive() && this.hasIrcHistory) ? 1 : 0)
                 // offset 304: renderAndGiSize
                 .putIVec4(this.renderWidth, this.renderHeight, this.giWidth, this.giHeight)
                 // offset 320: originSecDelta
@@ -1560,8 +1570,17 @@ public class GiManager {
         return this.giDiffuseHalf;
     }
 
+    /**
+     * Returns the final half-res GI signal ready in {@code SHADER_READ_ONLY_OPTIMAL}:
+     * {@code giDiffuseHalf} directly when Half-Res ReSTIR GI skips {@code gi_prefilter.comp},
+     * or {@code giPrefilteredHalf} in RT-OFF / non-ReSTIR mode.
+     */
+    public VulkanImage getGiOutputImage() {
+        return this.lastFrameUsedRestirGi ? this.giDiffuseHalf : this.giPrefilteredHalf;
+    }
+
     public VulkanImage getGiPrefilteredHalf() {
-        return this.giPrefilteredHalf;
+        return getGiOutputImage();
     }
 
     public VulkanImage getIrcReadImage() {

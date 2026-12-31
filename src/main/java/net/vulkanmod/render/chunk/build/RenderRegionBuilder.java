@@ -65,7 +65,7 @@ public class RenderRegionBuilder {
 
         PalettedContainer<BlockState>[] blockData = new PalettedContainer[RenderRegion.SIZE];
 
-        DataLayer[][] lightData = new DataLayer[RenderRegion.SIZE][2 /* Light types */];
+        DataLayer[] lightData = new DataLayer[RenderRegion.SIZE * 2 /* Light types */];
 
         long biomeZoomSeed = BiomeManagerExtended.of(level.getBiomeManager()).getBiomeZoomSeed();
         BiomeData biomeData = new BiomeData(biomeZoomSeed, minSecX, minSecY, minSecZ);
@@ -105,14 +105,14 @@ public class RenderRegionBuilder {
                         }
                         BlockPos key = bePos.immutable();
                         if (blockEntitySnapshot == null) {
-                            blockEntitySnapshot = new HashMap<>();
+                            blockEntitySnapshot = new HashMap<>(4);
                         }
                         blockEntitySnapshot.put(key, be);
                         if (be instanceof RenderDataBlockEntity renderDataBe) {
                             Object renderData = renderDataBe.getRenderData();
                             if (renderData != null) {
                                 if (blockEntityRenderData == null) {
-                                    blockEntityRenderData = new HashMap<>();
+                                    blockEntityRenderData = new HashMap<>(4);
                                 }
                                 blockEntityRenderData.put(key, renderData);
                             }
@@ -132,9 +132,7 @@ public class RenderRegionBuilder {
                     blockData[idx] = values;
 
                     SectionPos pos = SectionPos.of(x, y, z);
-                    DataLayer[] dataLayers = getSectionDataLayers(sections, minHeightSec, blockLightListener, skyLightListener, pos);
-
-                    lightData[idx] = dataLayers;
+                    fillSectionDataLayers(lightData, idx, sections, minHeightSec, blockLightListener, skyLightListener, pos);
 
                     biomeData.getBiomeData(defaultBiome, section, relX, relY, relZ);
                 }
@@ -163,18 +161,20 @@ public class RenderRegionBuilder {
         return this.cachedDefaultBiome;
     }
 
-    private DataLayer[] getSectionDataLayers(LevelChunkSection[] sections,
-                                             int minHeightSec,
-                                             LayerLightEventListener blockLightListener,
-                                             LayerLightEventListener skyLightListener,
-                                             SectionPos pos) {
-        DataLayer[] dataLayers = new DataLayer[2];
+    private void fillSectionDataLayers(DataLayer[] flatLightData,
+                                       int sectionIdx,
+                                       LevelChunkSection[] sections,
+                                       int minHeightSec,
+                                       LayerLightEventListener blockLightListener,
+                                       LayerLightEventListener skyLightListener,
+                                       SectionPos pos) {
+        int base = sectionIdx << 1;
 
         DataLayer blockDataLayer = blockLightListener.getDataLayerData(pos);
         if (blockDataLayer == null)
             blockDataLayer = DEFAULT_BLOCK_LIGHT_DATA_LAYER;
 
-        dataLayers[BLOCK_LIGHT_ORDINAL] = blockDataLayer;
+        flatLightData[base | BLOCK_LIGHT_ORDINAL] = blockDataLayer;
 
         DataLayer skyDataLayer;
         if (skyLightListener != null) {
@@ -186,9 +186,7 @@ public class RenderRegionBuilder {
             skyDataLayer = null;
         }
 
-        dataLayers[SKY_LIGHT_ORDINAL] = skyDataLayer;
-
-        return dataLayers;
+        flatLightData[base | SKY_LIGHT_ORDINAL] = skyDataLayer;
     }
 
     static DataLayer resolveMissingSkyDataLayer(LevelChunkSection[] sections,

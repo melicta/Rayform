@@ -2,34 +2,54 @@ package net.vulkanmod.render.chunk.build.biome;
 
 import net.minecraft.core.registries.Registries;
 import net.minecraft.util.LinearCongruentialGenerator;
-import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.vulkanmod.render.chunk.build.RenderRegion;
-import org.joml.Vector3f;
 
 import java.util.Arrays;
 
 public class BiomeData {
     private static final int ZOOM_LENGTH = 4;
     private static final int BIOMES_PER_SECTION = 4 * 4 * 4;
-    private static final int SIZE = RenderRegion.SIZE * BIOMES_PER_SECTION;
+    public static final int SIZE = RenderRegion.SIZE * BIOMES_PER_SECTION;
 
-    Biome[] biomes = new Biome[SIZE];
     private final long biomeZoomSeed;
-
     int secX, secY, secZ;
 
-    // Cached cell offsets
-    Vector3f[] offsets = new Vector3f[SIZE];
+    // Fast path for single-biome 3x3x3 regions (~85%+ of sections): avoids allocating
+    // Biome[1728] on the Render Thread and skips 8-cell Voronoi search on worker threads.
+    private Biome uniformBiome;
+    private boolean hasUniformBiome;
+    private boolean uniform = true;
+    private int populatedSectionMask;
+    Biome[] biomes;
+
+    // Pooled primitive cell-offset scratch (float[SIZE * 3] + generation stamp) attached
+    // from per-worker BuilderResources during BuildTask.compile, eliminating up to 1,728
+    // boxed Vector3f allocations per section. Falls back lazily if queried unattached.
+    private float[] offsetFloats;
+    private int[] offsetStamps;
+    private int offsetStampGen;
 
     public BiomeData(long biomeZoomSeed, int secX, int secY, int secZ) {
         this.biomeZoomSeed = biomeZoomSeed;
         this.secX = secX;
         this.secY = secY;
         this.secZ = secZ;
+    }
+
+    public void attachOffsetScratch(float[] offsetFloats, int[] offsetStamps, int offsetStampGen) {
+        this.offsetFloats = offsetFloats;
+        this.offsetStamps = offsetStamps;
+        this.offsetStampGen = offsetStampGen;
+    }
+
+    public void detachOffsetScratch() {
+        this.offsetFloats = null;
+        this.offsetStamps = null;
+        this.offsetStampGen = 0;
     }
 
     public void getBiomeData(Level level, LevelChunkSection chunkSection, int secX, int secY, int secZ) {
@@ -42,23 +62,107 @@ public class BiomeData {
 
     public void getBiomeData(Biome defaultValue, LevelChunkSection chunkSection, int secX, int secY, int secZ) {
         int baseIdx = getRelativeSectionIdx(secX, secY, secZ);
+        int sectionOrdinal = baseIdx >>> 6;
 
         if (chunkSection != null) {
-            for (int x = 0; x < 4; x++) {
-                for (int y = 0; y < 4; y++) {
-                    for (int z = 0; z < 4; z++) {
-                        int relIdx = getRelativeIdx(x, y, z);
-                        biomes[baseIdx + relIdx] = chunkSection.getNoiseBiome(x, y, z)
-                                                               .value();
+            if (this.uniform) {
+                for (int x = 0; x < 4; x++) {
+                    for (int y = 0; y < 4; y++) {
+                        for (int z = 0; z < 4; z++) {
+                            Biome biome = chunkSection.getNoiseBiome(x, y, z).value();
+                            if (!this.hasUniformBiome) {
+                                this.uniformBiome = biome;
+                                this.hasUniformBiome = true;
+                            } else if (biome != this.uniformBiome) {
+                                int relIdx = getRelativeIdx(x, y, z);
+                                materializeBiomes(baseIdx, relIdx);
+                                this.biomes[baseIdx + relIdx] = biome;
+                                fillRemainingBiomes(chunkSection, baseIdx, x, y, z);
+                                this.populatedSectionMask |= (1 << sectionOrdinal);
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else {
+                Biome[] arr = this.biomes;
+                for (int x = 0; x < 4; x++) {
+                    for (int y = 0; y < 4; y++) {
+                        for (int z = 0; z < 4; z++) {
+                            int relIdx = getRelativeIdx(x, y, z);
+                            arr[baseIdx + relIdx] = chunkSection.getNoiseBiome(x, y, z).value();
+                        }
                     }
                 }
             }
         } else {
-            Arrays.fill(biomes, baseIdx, baseIdx + BIOMES_PER_SECTION, defaultValue);
+            if (this.uniform) {
+                if (!this.hasUniformBiome) {
+                    this.uniformBiome = defaultValue;
+                    this.hasUniformBiome = true;
+                } else if (defaultValue != this.uniformBiome) {
+                    materializeBiomes(baseIdx, 0);
+                    Arrays.fill(this.biomes, baseIdx, baseIdx + BIOMES_PER_SECTION, defaultValue);
+                }
+            } else {
+                Arrays.fill(this.biomes, baseIdx, baseIdx + BIOMES_PER_SECTION, defaultValue);
+            }
+        }
+
+        this.populatedSectionMask |= (1 << sectionOrdinal);
+    }
+
+    private void fillRemainingBiomes(LevelChunkSection chunkSection, int baseIdx, int startX, int startY, int startZ) {
+        Biome[] arr = this.biomes;
+        int yStart = startY;
+        int zStart = startZ + 1;
+        for (int x = startX; x < 4; x++) {
+            for (int y = yStart; y < 4; y++) {
+                for (int z = zStart; z < 4; z++) {
+                    arr[baseIdx + getRelativeIdx(x, y, z)] = chunkSection.getNoiseBiome(x, y, z).value();
+                }
+                zStart = 0;
+            }
+            yStart = 0;
         }
     }
 
+    private void materializeBiomes(int currentBaseIdx, int currentVisitedCount) {
+        Biome[] arr = new Biome[SIZE];
+        int mask = this.populatedSectionMask;
+        Biome fill = this.uniformBiome;
+        if (mask != 0) {
+            for (int s = 0; s < RenderRegion.SIZE; s++) {
+                if ((mask & (1 << s)) != 0) {
+                    int sBase = s * BIOMES_PER_SECTION;
+                    Arrays.fill(arr, sBase, sBase + BIOMES_PER_SECTION, fill);
+                }
+            }
+        }
+        if (currentVisitedCount > 0) {
+            Arrays.fill(arr, currentBaseIdx, currentBaseIdx + currentVisitedCount, fill);
+        }
+        this.biomes = arr;
+        this.uniform = false;
+    }
+
     public Biome getBiome(int blockX, int blockY, int blockZ) {
+        if (this.uniform) {
+            return this.uniformBiome;
+        }
+
+        float[] off = this.offsetFloats;
+        int[] stamps = this.offsetStamps;
+        int stampGen = this.offsetStampGen;
+        if (off == null || stamps == null) {
+            off = new float[SIZE * 3];
+            stamps = new int[SIZE];
+            stampGen = 1;
+            this.offsetFloats = off;
+            this.offsetStamps = stamps;
+            this.offsetStampGen = stampGen;
+        }
+
         int x = blockX - 2;
         int y = blockY - 2;
         int z = blockZ - 2;
@@ -90,8 +194,16 @@ public class BiomeData {
             int baseSectionIdx = getSectionIdx(cellX >> 2, cellY >> 2, cellZ >> 2);
             int cellIdx = baseSectionIdx + getRelativeIdx(cellX & 3, cellY & 3, cellZ & 3);
 
-            Vector3f offset = getOffset(baseSectionIdx, cellX, cellY, cellZ);
-            float distance = Mth.square(fCellX + offset.x()) + Mth.square(fCellY + offset.y()) + Mth.square(fCellZ + offset.z());
+            int offBase = cellIdx * 3;
+            if (stamps[cellIdx] != stampGen) {
+                computeCellOffset(this.biomeZoomSeed, cellX, cellY, cellZ, off, offBase);
+                stamps[cellIdx] = stampGen;
+            }
+
+            float dx = fCellX + off[offBase];
+            float dy = fCellY + off[offBase + 1];
+            float dz = fCellZ + off[offBase + 2];
+            float distance = dx * dx + dy * dy + dz * dz;
 
             if (closestDistance > distance) {
                 closestCellIdx = cellIdx;
@@ -106,20 +218,7 @@ public class BiomeData {
         return getRelativeSectionIdx(secX - this.secX, secY - this.secY, secZ - this.secZ);
     }
 
-    private Vector3f getOffset(int baseIndex, int cellX, int cellY, int cellZ) {
-        int relCellX = cellX & 3;
-        int relCellY = cellY & 3;
-        int relCellZ = cellZ & 3;
-        int idx = baseIndex + getRelativeIdx(relCellX, relCellY, relCellZ);
-
-        if (this.offsets[idx] == null) {
-            this.offsets[idx] = computeCellOffset(this.biomeZoomSeed, cellX, cellY, cellZ);
-        }
-
-        return this.offsets[idx];
-    }
-
-    private static Vector3f computeCellOffset(long l, int cellX, int cellY, int cellZ) {
+    private static void computeCellOffset(long l, int cellX, int cellY, int cellZ, float[] out, int outBase) {
         long seed;
         seed = LinearCongruentialGenerator.next(l, cellX);
         seed = LinearCongruentialGenerator.next(seed, cellY);
@@ -128,13 +227,11 @@ public class BiomeData {
         seed = LinearCongruentialGenerator.next(seed, cellY);
         seed = LinearCongruentialGenerator.next(seed, cellZ);
 
-        float xOffset = getFiddle(seed);
+        out[outBase] = getFiddle(seed);
         seed = LinearCongruentialGenerator.next(seed, l);
-        float yOffset = getFiddle(seed);
+        out[outBase + 1] = getFiddle(seed);
         seed = LinearCongruentialGenerator.next(seed, l);
-        float zOffset = getFiddle(seed);
-
-        return new Vector3f(xOffset, yOffset, zOffset);
+        out[outBase + 2] = getFiddle(seed);
     }
 
     private static float getFiddle(long l) {
@@ -149,5 +246,4 @@ public class BiomeData {
     private static int getRelativeIdx(int x, int y, int z) {
         return (x * ZOOM_LENGTH * ZOOM_LENGTH) + (y * ZOOM_LENGTH) + z;
     }
-
 }

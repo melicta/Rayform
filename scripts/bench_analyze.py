@@ -608,6 +608,12 @@ def parse_scene_log(
                 "frame_ms_p99",
                 "frame_ms_p999",
                 "frame_ms_max",
+                "gpu_ms_avg",
+                "gpu_ms_p50",
+                "gpu_ms_p99",
+                "gpu_ms_p999",
+                "gpu_ms_max",
+                "hitches_14_3ms",
                 "hitches_20ms",
                 "hitches_33ms",
                 "vram_used_mib",
@@ -623,6 +629,11 @@ def parse_scene_log(
                 "rt_radius",
                 "cloud_quality",
                 "render_distance",
+                "tour",
+                "waypoint_count",
+                "gc",
+                "top_spikes",
+                "waypoints",
             ):
                 if key in j and j[key] is not None:
                     rec[key] = j[key]
@@ -1191,6 +1202,58 @@ def render_markdown(
             pm = scenes[name].get("passes_ms", {})
             vals = [_fmt(pm.get(p)) for p in active_passes]
             lines.append(f"| `{name}` | " + " | ".join(vals) + " |")
+
+    # Per-waypoint tour breakdowns (when any scene is a multi-waypoint tour)
+    for name in sorted(scenes.keys()):
+        s = scenes[name]
+        wps = s.get("waypoints")
+        if not isinstance(wps, list) or not wps:
+            continue
+        lines.extend(["", f"## Tour Breakdown: `{name}`", ""])
+        gc = s.get("gc")
+        if isinstance(gc, dict):
+            lines.append(
+                f"- **GC (`{gc.get('mode', 'default')}`):** "
+                f"count=`{gc.get('total_count', 0)}`, total=`{gc.get('total_time_ms', 0)} ms`, "
+                f"max_pause=`{gc.get('max_pause_ms', 0)} ms`, frames_with_gc=`{gc.get('frames_with_gc', 0)}`, "
+                f"heap_peak=`{gc.get('heap_peak_mib', 0)} MiB`"
+            )
+            lines.append("")
+        lines.extend([
+            "| Waypoint | Mode | Frames | Avg FPS | 1% Low | Wall Avg | Wall P99 | Wall Max | GPU Avg | GPU P99 | >14.3ms | >20ms | >33ms | GC |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ])
+        for wp in wps:
+            if not isinstance(wp, dict):
+                continue
+            lines.append(
+                f"| `{wp.get('id', '?')}` | {wp.get('mode', '-')} | {wp.get('frames', 0)} | "
+                f"{_fmt(wp.get('fps_avg'), '.1f')} | {_fmt(wp.get('fps_1pct'), '.1f')} | "
+                f"{_fmt(wp.get('frame_ms_avg'))} | {_fmt(wp.get('frame_ms_p99'))} | "
+                f"{_fmt(wp.get('frame_ms_max'))} | {_fmt(wp.get('gpu_ms_avg'))} | "
+                f"{_fmt(wp.get('gpu_ms_p99'))} | {wp.get('hitches_14_3ms', '-')} | "
+                f"{wp.get('hitches_20ms', '-')} | {wp.get('hitches_33ms', '-')} | "
+                f"{wp.get('gc_count', 0)}/{wp.get('gc_time_ms', 0)}ms |"
+            )
+        spikes = s.get("top_spikes")
+        if isinstance(spikes, list) and spikes:
+            lines.extend([
+                "",
+                f"### Top-{len(spikes)} Worst Spikes (`{name}`)",
+                "",
+                "| # | Waypoint | Frame | Wall ms | GPU ms | RT_AS | TLAS | GC ms | Uploads | Tick/Cull | Cause |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            ])
+            for sp in spikes:
+                if not isinstance(sp, dict):
+                    continue
+                lines.append(
+                    f"| {sp.get('rank', '-')} | `{sp.get('waypoint', '?')}` | {sp.get('frame', 0)} | "
+                    f"{_fmt(sp.get('wall_ms'))} | {_fmt(sp.get('gpu_ms'))} | "
+                    f"{_fmt(sp.get('rt_as_ms'))} | {_fmt(sp.get('tlas_ms'))} | "
+                    f"{sp.get('gc_ms', 0)} | {_fmt(sp.get('uploads_ms'))} | "
+                    f"{_fmt(sp.get('tick_cull_ms'))} | **{sp.get('cause', 'OTHER')}** |"
+                )
 
     if comparison is not None:
         lines.extend([

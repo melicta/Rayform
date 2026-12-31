@@ -1099,7 +1099,7 @@ float evalCumulusDensityCoarse(
     );
 }
 
-float evalCumulusSliceDensity3D(
+float evalCumulusSliceDensity3DPair(
     float covRaw,
     float rawAltFrac,
     vec2 posXZ,
@@ -1110,8 +1110,10 @@ float evalCumulusSliceDensity3D(
     float effThick,
     sampler3D worleyBubbly,
     float midBankAmt,
-    vec2 windDir
+    vec2 windDir,
+    out float outSoftDensity
 ) {
+    outSoftDensity = 0.0;
     float density = clamp(covRaw, 0.0, 1.0);
     if (density <= 1e-4) {
         return 0.0;
@@ -1148,9 +1150,41 @@ float evalCumulusSliceDensity3D(
     float worley0 = textureLod(worleyBubbly, fract(vec3(w0RotXZ.x, altM, w0RotXZ.y) * 0.00055), 0.0).r;
     worley0 = mix(worley0, smoothstep(0.06, 0.92, worley0), 0.35);
 
-    float w1Fade = 1.0 - smoothstep(2400.0, 9500.0, length(posXZ));
-    float dOut = applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.45, w1Fade, l0DetailAndSharp);
-    return sanitizeFloatMax(dOut * (1.0 - smoothstep(0.84, 1.0, localAlt)), 1.0);
+    float distFromCamM = length(posXZ);
+    float w1Fade = (1.0 - smoothstep(2400.0, 9500.0, distFromCamM))
+                 * (1.0 - smoothstep(1500.0, 6000.0, distFromCamM));
+    float topFade = 1.0 - smoothstep(0.84, 1.0, localAlt);
+
+    float dRays = applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.45, w1Fade, l0DetailAndSharp);
+    vec4 softDetailAndSharp = vec4(
+        l0DetailAndSharp.xy,
+        min(l0DetailAndSharp.z, 2.4),
+        min(l0DetailAndSharp.w, 3.0)
+    );
+    float dSoft = applyCumulusCarveAndLift(density, altFrac, sb, worley0, 0.45, w1Fade, softDetailAndSharp);
+    outSoftDensity = sanitizeFloatMax(dSoft * topFade, 1.0);
+    return sanitizeFloatMax(dRays * topFade, 1.0);
+}
+
+float evalCumulusSliceDensity3D(
+    float covRaw,
+    float rawAltFrac,
+    vec2 posXZ,
+    vec2 camCloudXZ,
+    vec2 advectL0XZ,
+    vec4 l0CoverageAndBlend,
+    vec4 l0DetailAndSharp,
+    float effThick,
+    sampler3D worleyBubbly,
+    float midBankAmt,
+    vec2 windDir
+) {
+    float unusedSoft;
+    return evalCumulusSliceDensity3DPair(
+        covRaw, rawAltFrac, posXZ, camCloudXZ, advectL0XZ,
+        l0CoverageAndBlend, l0DetailAndSharp, effThick, worleyBubbly,
+        midBankAmt, windDir, unusedSoft
+    );
 }
 
 float evalCumulusSliceDensity3D(
@@ -1234,7 +1268,9 @@ float evalCumulusDensity(
     float worley0 = textureLod(worleyBubbly, fract(vec3(w0RotXZ.x, altM, w0RotXZ.y) * 0.00055), 0.0).r;
     worley0 = mix(worley0, smoothstep(0.06, 0.92, worley0), 0.35);
 
-    float w1Fade = 1.0 - smoothstep(2400.0, 9500.0, length(posCloud.xz));
+    float distFromCamM = length(posCloud.xz);
+    float w1Fade = (1.0 - smoothstep(2400.0, 9500.0, distFromCamM))
+                 * (1.0 - smoothstep(1500.0, 6000.0, distFromCamM));
     float worley1 = 0.0;
     if (w1Fade > 1e-3 && l0DetailAndSharp.y > 1e-4) {
         vec2 w1RotXZ = cloudRot2D(w1Pos.xz, -0.28, 0.96); // exact M=4e6 wrap (-5600, 19200)
@@ -1759,6 +1795,37 @@ vec3 evalCloudAerialPerspective(
 
 // ---------- Warped Beer Shadow Map Sampling ----------
 
+// 4-tap hardware bilinear Cubic B-Spline filter (C^2 smooth, strictly convex/non-ringing).
+float sampleBsmCubicBSplineAlpha(sampler2D bsmTex, vec2 uv) {
+    vec2 texSize = max(vec2(textureSize(bsmTex, 0)), vec2(1.0));
+    vec2 invTexSize = 1.0 / texSize;
+    vec2 tc = uv * texSize - 0.5;
+    vec2 f = fract(tc);
+    vec2 tcBase = tc - f;
+
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 omf = 1.0 - f;
+    vec2 w0 = (omf * omf * omf) * (1.0 / 6.0);
+    vec2 w1 = (3.0 * f3 - 6.0 * f2 + 4.0) * (1.0 / 6.0);
+    vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * (1.0 / 6.0);
+    vec2 w3 = f3 * (1.0 / 6.0);
+
+    vec2 g0 = w0 + w1;
+    vec2 g1 = w2 + w3;
+    vec2 h0 = (w1 / g0) - 0.5;
+    vec2 h1 = (w3 / g1) + 1.5;
+
+    vec2 uv0 = (tcBase + h0) * invTexSize;
+    vec2 uv1 = (tcBase + h1) * invTexSize;
+
+    float s00 = textureLod(bsmTex, vec2(uv0.x, uv0.y), 0.0).a;
+    float s10 = textureLod(bsmTex, vec2(uv1.x, uv0.y), 0.0).a;
+    float s01 = textureLod(bsmTex, vec2(uv0.x, uv1.y), 0.0).a;
+    float s11 = textureLod(bsmTex, vec2(uv1.x, uv1.y), 0.0).a;
+    return mix(mix(s11, s01, g0.x), mix(s10, s00, g0.x), g0.y);
+}
+
 float sampleBeerShadowMapInternal(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, vec4 bsmBounds, bool cumulusOnly) {
     if (bsmBounds.w < 0.5) {
         return 1.0;
@@ -1775,8 +1842,9 @@ float sampleBeerShadowMapInternal(sampler2D bsmTex, mat4 bsmVP, vec3 camRelPos, 
     }
     // Inverted-Y Vulkan viewport convention
     vec2 uv = vec2(warped.x * 0.5 + 0.5, 0.5 - warped.y * 0.5);
-    vec4 tex = textureLod(bsmTex, uv, 0.0);
-    float rawTrans = cumulusOnly ? tex.r : tex.a;
+    float rawTrans = cumulusOnly
+        ? textureLod(bsmTex, uv, 0.0).r
+        : sampleBsmCubicBSplineAlpha(bsmTex, uv);
     float safeTrans = (isnan(rawTrans) || isinf(rawTrans)) ? 1.0 : clamp(rawTrans, 0.02, 1.0);
     float edgeMask = 1.0 - smoothstep(0.88, 0.95, r);
     return mix(1.0, safeTrans, edgeMask);

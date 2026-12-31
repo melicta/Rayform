@@ -233,7 +233,7 @@ vec4 traceWaterSSR(
 vec4 traceWaterSSRHiZ(
     sampler2D hizDepthTex, sampler2D gDepthTex, sampler2D hdrOpaqueBgTex,
     mat4 mvp, mat4 invCurrMVP,
-    vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0, vec2 renderSizeF
+    vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0, vec2 renderSizeF, int maxSteps
 ) {
     ivec2 hizSize = textureSize(hizDepthTex, 0);
     if (hizSize.x <= 1 || hizSize.y <= 1) {
@@ -261,7 +261,9 @@ vec4 traceWaterSSRHiZ(
         if (abs(denom) < 1e-6) {
             return vec4(0.0);
         }
-        maxWorldT = maxWorldT * max((0.05 - startClip.w) / denom, 0.0);
+        // Solve for targetW strictly above the 0.05 guard to eliminate 50/50 FP32 rounding stipple dropouts.
+        float targetW = (startClip.w > 0.16) ? 0.15 : (0.5 * (startClip.w + 0.05));
+        maxWorldT = maxWorldT * max((targetW - startClip.w) / denom, 0.0);
         if (maxWorldT <= 0.05) {
             return vec4(0.0);
         }
@@ -307,27 +309,36 @@ vec4 traceWaterSSRHiZ(
         return vec4(0.0);
     }
 
+    // Re-parameterize the screen-clipped segment [aMin, aMax] into t in [0, 1] before stepping
+    // so near-plane rays with tiny aMax never teleport past cells.
+    vec3 sc0 = s0 + sd * aMin;
+    vec3 sc1 = s0 + sd * aMax;
+    vec3 scd = sc1 - sc0;
+
     ivec2 renderSize = max(ivec2(round(renderSizeF)), ivec2(1));
     ivec2 halfSize = max(renderSize / 2, ivec2(1));
     vec2 hizScale = vec2(halfSize) / vec2(hizSize);
-    vec3 h0 = vec3(s0.xy * hizScale, s0.z);
-    vec3 hd = vec3(sd.xy * hizScale, sd.z);
+    vec3 h0 = vec3(sc0.xy * hizScale, sc0.z);
+    vec3 hd = vec3(scd.xy * hizScale, scd.z);
 
     float pxLen = max(abs(hd.x) * float(hizSize.x), abs(hd.y) * float(hizSize.y));
     if (pxLen < 0.75) {
         return vec4(0.0);
     }
+    float invPxLen = 1.0 / max(pxLen, 1.0);
+    float minStepT = 0.25 * invPxLen;
+    float epsStepT = 0.02 * invPxLen;
     float jitter = ignHash(fragCoord);
-    float t = max(aMin, (1.25 + 0.5 * jitter) / pxLen);
-    if (t >= aMax) {
+    float t = (1.25 + 0.5 * jitter) * invPxLen;
+    if (t >= 1.0) {
         return vec4(0.0);
     }
 
     ivec2 startPx = clamp(ivec2(fragCoord), ivec2(0), renderSize - 1);
     int mip = 1;
 
-    for (int iter = 0; iter < 28; ++iter) {
-        if (t >= aMax) {
+    for (int iter = 0; iter < maxSteps; ++iter) {
+        if (t >= 1.0) {
             break;
         }
         vec2 currHizUV = h0.xy + hd.xy * t;
@@ -347,7 +358,7 @@ vec4 traceWaterSSRHiZ(
         float tx = (abs(hd.x) > 1e-7) ? ((nextBound.x - h0.x) / hd.x) : 1e30;
         float ty = (abs(hd.y) > 1e-7) ? ((nextBound.y - h0.y) / hd.y) : 1e30;
         float tCellExit = min(tx, ty);
-        float tExitClamped = min(tCellExit, aMax);
+        float tExitClamped = min(tCellExit, 1.0);
 
         float rayZEntry = h0.z + hd.z * t;
         float rayZExit = h0.z + hd.z * tExitClamped;
@@ -355,7 +366,7 @@ vec4 traceWaterSSRHiZ(
 
         if (rayZMax < cellMinZ) {
             float dtCell = max(tCellExit - t, 0.0);
-            t += max(dtCell, 1e-4) + 1e-5;
+            t += max(dtCell, minStepT) + epsStepT;
             mip = min(mip + 1, 6);
             continue;
         }
@@ -391,8 +402,15 @@ vec4 traceWaterSSRHiZ(
                     continue;
                 }
                 vec3 hitPos = reconstructCamRelPos(invCurrMVP, hitCenterUV, sDepth);
-                float hitT = dot(hitPos - originCamRel, R);
+                vec3 hitRel = hitPos - originCamRel;
+                float hitT = dot(hitRel, R);
                 if (hitT > 0.05 && hitT <= 165.0) {
+                    // Reject behind-glass / off-ray depth spikes via 3D perpendicular distance error.
+                    vec3 perpVec = hitRel - R * hitT;
+                    float maxPerp = clamp(0.12 + hitT * 0.04, 0.12, 1.0);
+                    if (dot(perpVec, perpVec) > maxPerp * maxPerp) {
+                        continue;
+                    }
                     float tCross = (abs(hd.z) > 1e-6)
                             ? clamp((sDepth - h0.z) / hd.z, t, tExitClamped)
                             : subT;
@@ -400,7 +418,7 @@ vec4 traceWaterSSRHiZ(
                     float zCross = clamp(h0.z + hd.z * tCross, 0.0, 0.99999);
                     vec3 rayPos = reconstructCamRelPos(invCurrMVP, sUVCross, zCross);
                     float deltaD = length(rayPos - eyeCamRel) - length(hitPos - eyeCamRel);
-                    float maxThick = clamp(0.28 + hitT * 0.08, 0.28, 2.5);
+                    float maxThick = clamp(0.18 + hitT * 0.04, 0.18, 1.2);
                     if (deltaD >= -0.08 && deltaD <= maxThick) {
                         float edge = min(min(hitCenterUV.x, 1.0 - hitCenterUV.x), min(hitCenterUV.y, 1.0 - hitCenterUV.y));
                         float edgeFade = smoothstep(0.0, 0.06, edge);
@@ -415,10 +433,20 @@ vec4 traceWaterSSRHiZ(
         }
 
         float dtCell = max(tCellExit - t, 0.0);
-        t += max(dtCell, 1e-4) + 1e-5;
+        t += max(dtCell, minStepT) + epsStepT;
     }
 
     return vec4(0.0);
+}
+
+vec4 traceWaterSSRHiZ(
+    sampler2D hizDepthTex, sampler2D gDepthTex, sampler2D hdrOpaqueBgTex,
+    mat4 mvp, mat4 invCurrMVP,
+    vec3 originCamRel, vec3 R, float surfDist, vec2 fragCoord, vec2 uv0, vec2 renderSizeF
+) {
+    return traceWaterSSRHiZ(
+            hizDepthTex, gDepthTex, hdrOpaqueBgTex, mvp, invCurrMVP,
+            originCamRel, R, surfDist, fragCoord, uv0, renderSizeF, 24);
 }
 
 #endif

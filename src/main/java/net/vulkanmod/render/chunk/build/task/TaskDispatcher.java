@@ -1,6 +1,7 @@
 package net.vulkanmod.render.chunk.build.task;
 
 import com.google.common.collect.Queues;
+import net.minecraft.util.Mth;
 import net.vulkanmod.render.chunk.ChunkArea;
 import net.vulkanmod.render.chunk.ChunkAreaManager;
 import net.vulkanmod.render.chunk.RenderSection;
@@ -10,7 +11,9 @@ import net.vulkanmod.render.chunk.build.UploadBuffer;
 import net.vulkanmod.render.chunk.build.thread.BuilderResources;
 import net.vulkanmod.render.chunk.build.thread.ThreadBuilderPack;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 import org.jetbrains.annotations.Nullable;
+import org.joml.Vector3d;
 
 import java.util.Queue;
 
@@ -74,7 +77,7 @@ public class TaskDispatcher {
             Thread thread = new Thread(() -> runTaskThread(builderResources),
                                        "Builder-" + i);
             thread.setDaemon(true);
-            thread.setPriority(Thread.NORM_PRIORITY);
+            thread.setPriority(Thread.MIN_PRIORITY + 1);
 
             this.threads[i] = thread;
             this.resources[i] = builderResources;
@@ -226,6 +229,19 @@ public class TaskDispatcher {
             }
 
             compileResult.updateSection();
+
+            VoxelSectionData vox = compileResult.voxelSectionData;
+            if (vox != null && vox.hasDenseData()) {
+                Vector3d camPos = WorldRenderer.getCameraPos();
+                if (camPos != null) {
+                    int dx = Math.abs((section.xOffset >> 4) - (Mth.floor(camPos.x) >> 4));
+                    int dy = Math.abs((section.yOffset >> 4) - (Mth.floor(camPos.y) >> 4));
+                    int dz = Math.abs((section.zOffset >> 4) - (Mth.floor(camPos.z) >> 4));
+                    if (Math.max(dx, Math.max(dy, dz)) > VoxelSectionData.DENSE_VOXEL_EVICT_RADIUS_CHUNKS) {
+                        vox.evictDenseData();
+                    }
+                }
+            }
         }
         else {
             UploadBuffer uploadBuffer = compileResult.renderedLayers.get(TerrainRenderType.TRANSLUCENT);

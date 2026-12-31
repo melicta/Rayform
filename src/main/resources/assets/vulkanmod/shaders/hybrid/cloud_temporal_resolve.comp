@@ -45,15 +45,6 @@ shared f16vec4 sRaw[CLOUD_SMEM_MAX_TILE];
 shared vec2 sAux[CLOUD_SMEM_MAX_TILE];
 shared uint sTileNeedsCloud;
 
-// Exact precomputed exp(-dot(dRaw, dRaw) * 1.15) for checkerDim == 2,
-// indexed by phase = ((tPx.y & 1) << 1) | (tPx.x & 1) and tapIdx = (effD.y + 1) * 3 + (effD.x + 1).
-const float16_t CLOUD_SPATIAL_W_2X2[4][9] = float16_t[4][9](
-    float16_t[9](0.27424045hf, 0.48736108hf, 0.08683461hf, 0.48736108hf, 0.86610425hf, 0.15431644hf, 0.08683461hf, 0.15431644hf, 0.02749503hf),
-    float16_t[9](0.08683461hf, 0.48736108hf, 0.27424045hf, 0.15431644hf, 0.86610425hf, 0.48736108hf, 0.02749503hf, 0.15431644hf, 0.08683461hf),
-    float16_t[9](0.08683461hf, 0.15431644hf, 0.02749503hf, 0.48736108hf, 0.86610425hf, 0.15431644hf, 0.27424045hf, 0.48736108hf, 0.08683461hf),
-    float16_t[9](0.02749503hf, 0.15431644hf, 0.08683461hf, 0.15431644hf, 0.86610425hf, 0.48736108hf, 0.08683461hf, 0.48736108hf, 0.27424045hf)
-);
-
 // Exact Photon Bayer checkerboard offset matching cloud_raymarch.comp.
 ivec2 bayer4x4Offset(int frameIdx) {
     switch (frameIdx & 15) {
@@ -342,20 +333,38 @@ void main() {
     }
 
     bool centerValid = isValidVec4(centerRawVal) && centerRawVal.a >= 0.0;
+    bool centerIsCloud = centerValid && (centerRawVal.a < 0.99);
     float centerDistKm = (centerValid && !isnan(centerAuxVal.r) && !isinf(centerAuxVal.r) && centerAuxVal.r > 0.0)
             ? clamp(centerAuxVal.r, 0.004, MAX_CLOUD_HIT_KM)
             : 0.0;
 
-    // Fast path for stationary non-sampled checkerboard pixels (~75% of sky pixels):
-    // When validPrev && motionPx <= 0.85, clampW == 0.0 so the entire 3x3 neighborhood
-    // reduction + 18 exp() calls + AABB computation are dead and can be skipped completely.
-    if (!isCurrSample && hasHistory && centerValid && centerDistKm > 0.0) {
+    ivec2 resPrevSize = max(textureSize(inCloudResolvedPrev, 0), ivec2(1));
+    ivec2 resPrevMax = resPrevSize - 1;
+    ivec2 metaPrevSize = max(textureSize(inCloudMetaPrev, 0), ivec2(1));
+    ivec2 metaPrevMax = metaPrevSize - 1;
+
+    // For non-sampled checkerboard pixels, seed reprojection from this pixel's own previous hitKm
+    // (NOT sibling centerDistKm) so mixed cloud/sky silhouettes reproject at their true depth.
+    float selfPrevHitKm = 0.0;
+    if (!isCurrSample && hasHistory) {
+        float selfHitRaw = texelFetch(inCloudMetaPrev, clamp(tPx, ivec2(0), metaPrevMax), 0).r;
+        if (!isnan(selfHitRaw) && !isinf(selfHitRaw) && selfHitRaw > 0.0) {
+            selfPrevHitKm = clamp(selfHitRaw, 0.004, MAX_CLOUD_HIT_KM);
+        }
+    }
+
+    // Fast path for stationary non-sampled interior checkerboard pixels (~75% of sky pixels):
+    // When validPrev && motionPx <= 0.85 and sibling centerDistKm agrees with clampedPrevHitKm,
+    // clampW == 0.0 so the entire 3x3 neighborhood reduction + AABB computation can be skipped.
+    // Silhouette pixels (where sibling centerDistKm differs from selfPrevHitKm) fall through to
+    // the 3x3 [minDistKm, maxDistKm] envelope validation instead of discarding valid history.
+    if (!isCurrSample && hasHistory && centerValid && centerDistKm > 0.0 && selfPrevHitKm > 0.0) {
         if (!rayDirComputed) {
             rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
             rayDirComputed = true;
         }
-        vec3 currCamRel = rayDir * (centerDistKm * 1000.0);
-        vec2 windWorldXZ = selectLayerWorldWindXZ(currCamRel, centerDistKm);
+        vec3 currCamRel = rayDir * (selfPrevHitKm * 1000.0);
+        vec2 windWorldXZ = selectLayerWorldWindXZ(currCamRel, selfPrevHitKm);
         float dt = clamp(weather.simTimeAndDt.y, 0.0, 0.05);
 
         vec3 prevCamRel = currCamRel + vec3(windWorldXZ.x, 0.0, windWorldXZ.y) * dt + vol.cameraDeltaAndNear.xyz;
@@ -366,18 +375,30 @@ void main() {
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)))) {
                 float motionPx = length((prevUV - uv) * vec2(float(targetW), float(targetH)));
                 if (motionPx <= 0.85) {
-                    vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
-                    float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
-                    vec3 prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rgb;
+                    bool snapHist = (motionPx < 0.15);
+                    vec4 rawHist;
+                    vec3 prevMeta;
+                    bool histAlphaOk;
+                    if (snapHist) {
+                        ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(resPrevSize))), ivec2(0), resPrevMax);
+                        rawHist = texelFetch(inCloudResolvedPrev, prevPx, 0);
+                        prevMeta = texelFetch(inCloudMetaPrev, clamp(prevPx, ivec2(0), metaPrevMax), 0).rgb;
+                        histAlphaOk = !isnan(rawHist.a) && !isinf(rawHist.a) && rawHist.a >= 0.0;
+                    } else {
+                        vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
+                        float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
+                        histAlphaOk = !isnan(minPrevA) && !isinf(minPrevA) && minPrevA >= 0.0;
+                        prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rgb;
+                        rawHist = histAlphaOk ? textureLod(inCloudResolvedPrev, prevUV, 0.0) : vec4(0.0);
+                    }
                     float prevHitKm = prevMeta.r;
-                    bool validPrev = minPrevA >= 0.0 && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
+                    bool validPrev = histAlphaOk && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
                     if (validPrev) {
                         float clampedPrevHitKm = clamp(prevHitKm, 0.004, MAX_CLOUD_HIT_KM);
                         bool distOk = abs(centerDistKm - clampedPrevHitKm) <= max(centerDistKm, clampedPrevHitKm) * 0.35;
                         float fastRefKm = max(centerDistKm, clampedPrevHitKm);
                         bool terrainOk = anySky || (maxSceneDistKm >= min(fastRefKm * 0.88, max(fastRefKm - 0.015, 0.003)));
                         if (distOk && terrainOk) {
-                            vec4 rawHist = textureLod(inCloudResolvedPrev, prevUV, 0.0);
                             float pixelAge = clamp(sanitizeFloat(prevMeta.g), 0.0, 1.0) * MAX_PIXEL_AGE;
                             float prevAmb = sanitizeFloatMax(prevMeta.b, MAX_AMBIENT_SCATTER);
                             float newAge = min(pixelAge + 1.0, MAX_PIXEL_AGE);
@@ -405,6 +426,8 @@ void main() {
     // Keep accumulators and perceptual AABB in FP32 so low-radiance night clouds never quantize.
     vec4 spatialSum = vec4(0.0);
     float distSum = 0.0;
+    float cloudDistSum = 0.0;
+    float cloudDistWSum = 0.0;
     float ambSum = 0.0;
     float wSum = 0.0;
     int validCount = 0;
@@ -415,9 +438,11 @@ void main() {
     vec4 boxMax = vec4(-1e6);
     int crossCount = 0;
     float minDistKm = 1e6;
+    float maxDistKm = 0.0;
 
-    int phaseIdx = ((tPx.y & 1) << 1) | (tPx.x & 1);
-    vec2 rawPosF = (vec2(tPx) + 0.5) / float(checkerDim) - 0.5;
+    vec2 tPxF = vec2(tPx);
+    vec2 activeOffF = vec2(activeOffset);
+    float invCheckerDim = 1.0 / float(checkerDim);
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             ivec2 nRaw = clamp(centerRaw + ivec2(dx, dy), ivec2(0), rawMax);
@@ -446,28 +471,30 @@ void main() {
                     : 0.0;
             if (nDistKm > 0.0) {
                 minDistKm = min(minDistKm, nDistKm);
+                maxDistKm = max(maxDistKm, nDistKm);
             }
             float nAmb = sanitizeFloatMax(auxVal.g, MAX_AMBIENT_SCATTER);
 
-            float w;
-            if (checkerDim == 2) {
-                ivec2 effD = nRaw - centerRaw;
-                int tapIdx = (effD.y + 1) * 3 + (effD.x + 1);
-                w = float(CLOUD_SPATIAL_W_2X2[phaseIdx][tapIdx]);
-            } else {
-                vec2 dRaw = vec2(nRaw) - rawPosF;
-                w = exp(-dot(dRaw, dRaw) * 1.15);
-            }
+            // Actual activeOffset-aware Gaussian distance to where raw ray nRaw landed (eliminates 4-frame wobble).
+            vec2 samplePx = vec2(nRaw * checkerDim) + activeOffF;
+            vec2 dPx = (samplePx - tPxF) * invCheckerDim;
+            float w = exp(-dot(dPx, dPx) * 1.15);
             if (isCurrSample && dx == 0 && dy == 0) {
                 w *= 1.5;
             }
-            if (centerDistKm > 0.0 && nDistKm > 0.0) {
+            // Depth-weight ONLY when both center and neighbor are actual clouds;
+            // never zero-weight cloud<->sky blending so silhouettes anti-alias smoothly.
+            if (centerIsCloud && safeVal.a < 0.99 && centerDistKm > 0.0 && nDistKm > 0.0) {
                 float relDepth = abs(nDistKm - centerDistKm) / max(centerDistKm, 0.15);
                 w *= exp(-relDepth * 2.5);
             }
 
             spatialSum += safeVal * w;
             distSum += nDistKm * w;
+            if (nDistKm > 0.0 && safeVal.a < 0.995) {
+                cloudDistSum += nDistKm * w;
+                cloudDistWSum += w;
+            }
             ambSum += nAmb * w;
             wSum += w;
             validCount++;
@@ -501,9 +528,12 @@ void main() {
     vec4 currSample = (isCurrSample && centerValid)
             ? vec4(sanitizeRgb(centerRawVal.rgb, MAX_CLOUD_RAD), clamp(centerRawVal.a, 0.0, 1.0))
             : spatialFallback;
+    float spatialHitKm = (spatialFallback.a < 0.995 && cloudDistWSum > 1e-5)
+            ? clamp(cloudDistSum / cloudDistWSum, 0.004, MAX_CLOUD_HIT_KM)
+            : clamp(distSum * invWSumF, 0.004, MAX_CLOUD_HIT_KM);
     float tHitKm = (isCurrSample && centerDistKm > 0.0)
             ? centerDistKm
-            : clamp(distSum * invWSumF, 0.004, MAX_CLOUD_HIT_KM);
+            : spatialHitKm;
     float currAmb = (isCurrSample && centerValid)
             ? sanitizeFloatMax(centerAuxVal.g, MAX_AMBIENT_SCATTER)
             : sanitizeFloatMax(ambSum * invWSumF, MAX_AMBIENT_SCATTER);
@@ -525,7 +555,9 @@ void main() {
         if (!rayDirComputed) {
             rayDir = reconstructSkyRay(atmo.invCurrUnjitteredVP, uv);
         }
-        float reprojDistKm = (tHitKm > 0.0) ? tHitKm : minDistKm;
+        float reprojDistKm = (!isCurrSample && selfPrevHitKm > 0.0)
+                ? selfPrevHitKm
+                : ((tHitKm > 0.0) ? tHitKm : minDistKm);
         vec3 currCamRel = rayDir * (reprojDistKm * 1000.0);
         vec2 windWorldXZ = selectLayerWorldWindXZ(currCamRel, reprojDistKm);
         float dt = clamp(weather.simTimeAndDt.y, 0.0, 0.05);
@@ -537,22 +569,51 @@ void main() {
             vec2 prevNdc = prevClip.xy / prevClip.w;
             // Inverted-Y Vulkan viewport convention: ndc -> uv
             vec2 prevUV = vec2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-            bool inBounds = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)));
+            bool prevInBounds = all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThanEqual(prevUV, vec2(1.0)));
 
-            if (inBounds) {
-                vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
-                float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
-                vec3 prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rgb;
+            if (prevInBounds) {
+                float motionPx = length((prevUV - uv) * vec2(float(targetW), float(targetH)));
+                bool snapHist = (!isCurrSample && motionPx < 0.15);
+
+                vec4 rawHist;
+                vec3 prevMeta;
+                bool histAlphaOk;
+                if (snapHist) {
+                    ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(resPrevSize))), ivec2(0), resPrevMax);
+                    rawHist = texelFetch(inCloudResolvedPrev, prevPx, 0);
+                    prevMeta = texelFetch(inCloudMetaPrev, clamp(prevPx, ivec2(0), metaPrevMax), 0).rgb;
+                    histAlphaOk = !isnan(rawHist.a) && !isinf(rawHist.a) && rawHist.a >= 0.0;
+                } else {
+                    vec4 gatherA = textureGather(inCloudResolvedPrev, prevUV, 3);
+                    float minPrevA = min(min(gatherA.x, gatherA.y), min(gatherA.z, gatherA.w));
+                    histAlphaOk = !isnan(minPrevA) && !isinf(minPrevA) && minPrevA >= 0.0;
+                    prevMeta = textureLod(inCloudMetaPrev, prevUV, 0.0).rgb;
+                    rawHist = histAlphaOk ? textureLod(inCloudResolvedPrev, prevUV, 0.0) : vec4(0.0);
+                }
+
                 float prevHitKm = prevMeta.r;
                 float pixelAge = clamp(sanitizeFloat(prevMeta.g), 0.0, 1.0) * MAX_PIXEL_AGE;
                 float prevAmb = sanitizeFloatMax(prevMeta.b, MAX_AMBIENT_SCATTER);
 
-                bool validPrev = minPrevA >= 0.0 && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
+                bool validPrev = histAlphaOk && !isnan(prevHitKm) && !isinf(prevHitKm) && prevHitKm > 0.0;
                 float clampedPrevHitKm = validPrev ? clamp(prevHitKm, 0.004, MAX_CLOUD_HIT_KM) : 0.0;
-                bool distOk = validPrev && (abs(tHitKm - clampedPrevHitKm) <= max(tHitKm, clampedPrevHitKm) * 0.35);
+                bool terrainOk = anySky || (maxSceneDistKm >= min(clampedPrevHitKm * 0.88, max(clampedPrevHitKm - 0.015, 0.003)));
+
+                bool distOk;
+                if (isCurrSample) {
+                    distOk = validPrev && (abs(tHitKm - clampedPrevHitKm) <= max(tHitKm, clampedPrevHitKm) * 0.35);
+                } else {
+                    // Validate non-sampled pixel history against the 3x3 raw [minDistKm, maxDistKm]
+                    // envelope + gDepth terrain check so mixed cloud/sky silhouettes keep valid history
+                    // while real disocclusions still fall back to spatialFallback.
+                    bool hasDistEnv = (minDistKm <= maxDistKm) && (maxDistKm > 0.0);
+                    bool inDistEnv = hasDistEnv
+                            && (clampedPrevHitKm >= minDistKm * 0.65)
+                            && (clampedPrevHitKm <= maxDistKm * 1.35);
+                    distOk = validPrev && inDistEnv && terrainOk;
+                }
 
                 if (validPrev && (isCurrSample || distOk)) {
-                    vec4 rawHist = textureLod(inCloudResolvedPrev, prevUV, 0.0);
                     vec4 history = vec4(
                         sanitizeRgb(max(rawHist.rgb, vec3(0.0)), MAX_CLOUD_RAD),
                         clamp(sanitizeFloat(rawHist.a), 0.0, 1.0)
@@ -560,7 +621,6 @@ void main() {
 
                     // Screen-space motion 3x3 AABB clamp in FP32 log2 perceptual space with
                     // luminance-relative RGB padding (prevents night ghosting & zero-clamp when stationary).
-                    float motionPx = length((prevUV - uv) * vec2(float(targetW), float(targetH)));
                     vec4 boxSpan = max(aabbMax - aabbMin, vec4(0.0));
 
                     disoccFlag = 0.0;

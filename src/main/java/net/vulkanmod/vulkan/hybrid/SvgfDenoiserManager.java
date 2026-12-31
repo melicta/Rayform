@@ -119,7 +119,7 @@ public class SvgfDenoiserManager {
             return this.lightGiDenoiseOverride;
         }
         // Keep full 3-pass Half-Res ReBLUR A-Trous {1, 2, 4} (packed 4,608 B/WG SMEM, ~0.12 ms)
-        // by default even with ReSTIR GI so sparse emissive-block bounce noise stays smooth & flicker-free.
+        // by default even with ReSTIR GI so dim ceiling/floor bounce GI stays smooth and mottle-free.
         return false;
     }
 
@@ -319,7 +319,7 @@ public class SvgfDenoiserManager {
                     fullGx, fullGy);
             dispatchTemporalStream(
                     this.giTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
-                    giManager.getGiPrefilteredHalf(), giHistPrev, giMomPrev, giHistCurr, giMomCurr,
+                    giManager.getGiOutputImage(), giHistPrev, giMomPrev, giHistCurr, giMomCurr,
                     giGx, giGy);
 
             if (lightGi) {

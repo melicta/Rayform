@@ -18,7 +18,8 @@ const uint GI_FLAG_CAVE_LOCKED = 4u;
 const uint GI_FLAG_REUSED      = 8u;
 const uint GI_FLAG_BACKLIT     = 16u;
 const uint GI_FLAG_SKIPPED     = 32u;
-const uint GI_FLAG_MOVING      = 64u;
+const uint GI_MOTION_SHIFT     = 6u;
+const uint GI_MOTION_MASK      = 0xC0u; // bits 6..7: quantized smooth motion ramp (0 for <=2.5 px .. 3 for >=10 px)
 
 // Exact 32 B/pixel std430 ReSTIR GI Reservoir.
 struct GiReservoir {
@@ -176,8 +177,10 @@ void main() {
 
     vec2 motion = texelFetch(gMotion, fullPx, 0).xy;
     float motionPx = length(motion * vec2(renderSize));
-    bool isMoving = (motionPx >= 0.15);
-    uint movingFlag = isMoving ? GI_FLAG_MOVING : 0u;
+    // Smoothly ramp motionLevel (0..3) only above 2.5 px so gentle village walking keeps full M=16 cadence.
+    float motionRamp = smoothstep(2.5, 10.0, motionPx);
+    uint motionLevel = uint(clamp(round(motionRamp * 3.0), 0.0, 3.0));
+    uint movingFlag = motionLevel << GI_MOTION_SHIFT;
     vec2 prevUV = fullUV - motion + restir.jitterDeltaAndTlasRad.xy / vec2(renderSize);
     if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThanEqual(prevUV, vec2(1.0)))) {
         if (isSkipped) {
@@ -188,8 +191,8 @@ void main() {
             cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | movingFlag | (currSurfDist16 << 16u);
             cRes.hitDist = 0.0;
             currRes[idx] = cRes;
-        } else if (isMoving) {
-            cRes.flags_age |= GI_FLAG_MOVING;
+        } else if (movingFlag != 0u) {
+            cRes.flags_age = (cRes.flags_age & ~GI_MOTION_MASK) | movingFlag;
             currRes[idx] = cRes;
         }
         return;
@@ -203,9 +206,12 @@ void main() {
     float expectedPrevRayDist = length((camRelPos + camDelta) - prevEye);
     vec3 viewDir = -camRelPos / max(camDist, 1e-4);
     float grazing = 1.0 - clamp(abs(dot(N, viewDir)), 0.0, 1.0);
-    float grazingScale = 1.0 + 2.5 * grazing;
-    float maxPlaneErr = (isEnt ? max(0.18, camDist * 0.06) : max(0.10, camDist * 0.032)) * grazingScale;
-    float maxRelDistErr = isEnt ? 0.22 : (0.14 + 0.12 * grazing);
+    // Exact 3D prevInvMVP point-to-plane error is ~0 on flat floors even at steep grazing angles,
+    // so keep maxPlaneErr tight (< 0.22 m up to 10 m) to strictly reject foreground lantern tops
+    // (0.44..0.56 m height, matching (0,1,0) normal) when floor pixels are disoccluded behind them.
+    float grazingScale = 1.0 + 0.5 * grazing;
+    float maxPlaneErr = (isEnt ? max(0.18, camDist * 0.05) : max(0.075, camDist * 0.015)) * grazingScale;
+    float maxRelDistErr = isEnt ? 0.22 : (0.10 + 0.08 * grazing);
 
     // Exact half-res sub-pixel reprojection accounting for -0.5 texel center and prevSubOff
     // (matches svgf_temporal.comp). Test exact giPx on stationary cameras, or exact nearest
@@ -310,8 +316,8 @@ void main() {
             cRes.flags_age = (currCave ? GI_FLAG_CAVE_LOCKED : 0u) | movingFlag | (currSurfDist16 << 16u);
             cRes.hitDist = 0.0;
             currRes[idx] = cRes;
-        } else if (isMoving) {
-            cRes.flags_age |= GI_FLAG_MOVING;
+        } else if (movingFlag != 0u) {
+            cRes.flags_age = (cRes.flags_age & ~GI_MOTION_MASK) | movingFlag;
             currRes[idx] = cRes;
         }
         return;
@@ -412,7 +418,7 @@ void main() {
         outR = cRes;
         outR.octNorm16_M16 = (cRes.octNorm16_M16 & 0xFFFFu) | (mergedM << 16u);
         outR.W = clamp(sanitizeFloat(wTotal / max(pHatC_atC, 1e-7)), 0.0, 12.0);
-        outR.flags_age = (cRes.flags_age & ~GI_FLAG_MOVING) | movingFlag;
+        outR.flags_age = (cRes.flags_age & ~GI_MOTION_MASK) | movingFlag;
     } else {
         outR.hitPos = vec3(0.0);
         outR.octNorm16_M16 = mergedM << 16u;

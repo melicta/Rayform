@@ -1397,8 +1397,11 @@ public class HybridWorldRenderer {
                 int activeStaticLights = (this.lightGridManager != null) ? this.lightGridManager.getActiveLightCount() : 0;
                 int activeDynLights = activeDynLightsPre;
                 boolean runRestirTemporal = (activeStaticLights > 0) || (activeDynLights > 0);
-                // RT-mode gating: skip irc_update.comp and 3D IRC allocation/transitions when SHaRC is active.
-                boolean ircActive = this.giManager.isIrcActive();
+                // RT-mode gating (G1): skip irc_update.comp and 3D IRC allocation/transitions when SHaRC supersedes IRC
+                // (giManager.isIrcActive() == false in RT+SHaRC mode; RT-OFF continues running IRC identically).
+                boolean ircActive = this.giManager.isIrcActive()
+                        && this.giManager.getIrcWriteImage() != null
+                        && this.giManager.getIrcPrevReadImage() != null;
                 // P2-A Split-Overlap 1-SPP Cone-RT Sun + Stage-10 SIGMA denoiser (active when RT Cone-Sun is on).
                 boolean sigmaSunActive = this.directLightManager.isSigmaSunActive()
                         && this.rtAccelerationManager != null
@@ -1739,7 +1742,10 @@ public class HybridWorldRenderer {
                     this.postWindowBComputeReadBatch[3] = this.directLightManager.getResStatsHist();
                     this.postWindowBComputeReadBatch[4] = this.directLightManager.getCurrDistHistory();
 
-                    this.postWindowBFragReadBatch[0] = ircActive ? this.giManager.getIrcReadImage() : null;
+                    // Always include getIrcReadImage() in Post-WinB read batch: when !ircActive it returns
+                    // SharedDummyResources.getZero3D() (already in SHADER_READ_ONLY_OPTIMAL -> 0 barrier cost),
+                    // and on any toggle/init edge case it guarantees SHADER_READ_ONLY_OPTIMAL (never UNDEFINED/GENERAL).
+                    this.postWindowBFragReadBatch[0] = this.giManager.getIrcReadImage();
                     this.postWindowBFragReadBatch[1] = this.volumetricManager.getFroxelAccum();
                     this.postWindowBFragReadBatch[2] = this.volumetricManager.getOutCloudActive();
                     this.postWindowBFragReadBatch[3] = (blockFog != null) ? blockFog.getHalfFog() : null;

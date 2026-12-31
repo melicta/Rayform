@@ -390,6 +390,8 @@ void main() {
     float shaftDt = uwShaftEnd / float(MARCH_STEPS);
 
     vec3 accum = vec3(0.0);
+    float fogDistSum = 0.0;
+    float fogWeightSum = 0.0;
     float tau = 0.0;
     bool hitSolidBf = !hasBlockFog;
     float segStart = 0.0;
@@ -498,7 +500,11 @@ void main() {
                         if (max(field.r, max(field.g, field.b)) > 0.0) {
                             transmittance = exp(-tau);
                             hasTrans = true;
-                            accum += transmittance * field * stepScatterScale;
+                            vec3 staticAdd = transmittance * field * stepScatterScale;
+                            accum += staticAdd;
+                            float staticW = dot(staticAdd, vec3(0.2126, 0.7152, 0.0722));
+                            fogDistSum += stepDist * staticW;
+                            fogWeightSum += staticW;
                         }
                     }
                     // Zero-lag analytic dynamic entity light in-scatter with contribution early-out and
@@ -562,7 +568,11 @@ void main() {
                                 transmittance = exp(-tau);
                             }
                             dynField *= (6.0 / dynLum) * tanh(dynLum / 6.0);
-                            accum += transmittance * dynField * stepScatterScale;
+                            vec3 dynAdd = transmittance * dynField * stepScatterScale;
+                            accum += dynAdd;
+                            float dynW = dot(dynAdd, vec3(0.2126, 0.7152, 0.0722));
+                            fogDistSum += stepDist * dynW;
+                            fogWeightSum += dynW;
                         }
                     }
                     tau += density * stepDt;
@@ -626,11 +636,17 @@ void main() {
     bool historyValid = (pc.jitterAndFlags.z > 0.5) && (params.lightGridOriginCell.w != 0) && (frame > 0);
     if (historyValid) {
         vec2 uvCenter = (vec2(giPx) + 0.5) / vec2(giSize);
+        float camMove = length(params.cameraDeltaAndNear.xyz);
+        if (isnan(camMove) || isinf(camMove)) {
+            camMove = 0.0;
+        }
         vec2 prevUV;
         float motionPx;
         if (isSky) {
-            // Sky motion is written later by volumetric_composite.comp; derive exact prevUV from prevUnjitteredVP.
-            vec3 prevSkyCamRel = rayDir * MARCH_RANGE + params.cameraDeltaAndNear.xyz;
+            // Sky motion is written later by volumetric_composite.comp; derive exact prevUV from prevUnjitteredVP
+            // at the radiance-weighted volumetric fog distance when fog is present.
+            float reprojDist = (fogWeightSum > 1e-6) ? clamp(fogDistSum / fogWeightSum, 0.25, MARCH_RANGE) : MARCH_RANGE;
+            vec3 prevSkyCamRel = rayOrigin + rayDir * reprojDist + params.cameraDeltaAndNear.xyz;
             vec4 prevClip = params.prevUnjitteredVP * vec4(prevSkyCamRel, 1.0);
             if (prevClip.w > 1e-4 && !isnan(prevClip.w) && !isinf(prevClip.w)) {
                 vec2 pNdc = prevClip.xy / prevClip.w;
@@ -639,6 +655,21 @@ void main() {
                 prevUV = vec2(-1.0);
             }
             motionPx = length((uvCenter - prevUV) * vec2(renderSize));
+        } else if (camMove > 0.002 && fogWeightSum > 1e-6) {
+            // During 3D camera translation, near-field volumetric fog (e.g. a lantern at 2.5m) has
+            // far higher screen parallax than distant floor behind it (e.g. 10m); reproject at the
+            // radiance-weighted fog center depth rather than the background surface's gMotion.
+            float reprojDist = clamp(fogDistSum / fogWeightSum, 0.25, tEnd);
+            vec3 prevFogCamRel = rayOrigin + rayDir * reprojDist + params.cameraDeltaAndNear.xyz;
+            vec4 prevClip = params.prevUnjitteredVP * vec4(prevFogCamRel, 1.0);
+            if (prevClip.w > 1e-4 && !isnan(prevClip.w) && !isinf(prevClip.w)) {
+                vec2 pNdc = prevClip.xy / prevClip.w;
+                prevUV = vec2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+                motionPx = length((uvCenter - prevUV) * vec2(renderSize));
+            } else {
+                prevUV = vec2(-1.0);
+                motionPx = 4.0;
+            }
         } else {
             vec2 motion = texelFetch(gMotion, samplePx, 0).xy;
             if (any(isnan(motion)) || any(isinf(motion))) {
@@ -648,6 +679,10 @@ void main() {
             motionPx = length(motion * vec2(renderSize));
         }
 
+        // Near the focus of expansion while walking straight forward, distant-surface motionPx can
+        // stay < 0.2 px even as 3D camera translation sweeps near-field fog rapidly across the floor.
+        float effMotionPx = max(motionPx, camMove * 28.0);
+
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
             float invRefDist = 1.0 / max(tEnd, 1.0);
             vec3 prevRgb = vec3(0.0);
@@ -655,7 +690,7 @@ void main() {
 
             // Static-camera nearest-texel snap avoids recursive bilinear diffusion while integrating
             // all 4 rotating sub-pixels and 64 blue-noise R1 offsets in place.
-            if (motionPx < 0.20) {
+            if (effMotionPx < 0.20) {
                 vec4 prevCenter = texelFetch(halfFogPrev, giPx, 0);
                 float prevDist = prevCenter.a;
                 if (prevDist > 0.0 && !isnan(prevDist) && !isinf(prevDist)
@@ -693,15 +728,18 @@ void main() {
             }
 
             if (prevOk) {
-                float motionFactor = smoothstep(0.15, 2.0, motionPx);
-                float alpha = mix(0.22, 0.85, motionFactor);
+                float motionFactor = smoothstep(0.15, 2.0, effMotionPx);
+                float alpha = mix(0.22, 0.88, motionFactor);
                 float prevLum = dot(prevRgb, vec3(0.2126, 0.7152, 0.0722));
                 float currLum = dot(accum, vec3(0.2126, 0.7152, 0.0722));
                 float lumDiff = abs(prevLum - currLum);
-                float lumThresh = max(prevLum, currLum) * 0.45 + 0.015;
+                float lumThresh = max(prevLum, currLum) * mix(0.45, 0.30, motionFactor) + mix(0.006, 0.0015, motionFactor);
                 if (lumDiff > lumThresh) {
                     float lumReject = smoothstep(lumThresh, lumThresh * 2.0, lumDiff);
-                    alpha = max(alpha, mix(0.90, 1.0, lumReject));
+                    alpha = max(alpha, mix(0.88, 1.0, lumReject));
+                }
+                if (camMove > 0.004 && prevLum > currLum * 1.45 + 0.0015) {
+                    alpha = max(alpha, smoothstep(0.004, 0.025, camMove));
                 }
                 accum = sanitizeRgb(mix(prevRgb, accum, alpha), 60000.0);
             }

@@ -2,13 +2,18 @@ package net.vulkanmod.vulkan;
 
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
+import net.vulkanmod.Initializer;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.memory.MemoryManager;
 import net.vulkanmod.vulkan.queue.CommandPool;
 import net.vulkanmod.vulkan.util.VUtil;
+import net.vulkanmod.vulkan.util.VkResult;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkDevice;
+import org.lwjgl.vulkan.VkSubmitInfo;
 
+import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 
 import static org.lwjgl.vulkan.VK10.*;
@@ -125,9 +130,63 @@ public class Synchronization {
         MemoryManager.getInstance().addFrameOp(batch);
     }
 
-    /** Clears pending wait semaphores & resets semaphore CBs after {@link Vulkan#waitIdle()}. */
+    /**
+     * Drains and clears pending wait semaphores & resets semaphore CBs after {@link Vulkan#waitIdle()}.
+     * {@code vkDeviceWaitIdle} does not unsignal binary semaphores, so any pending binary semaphores
+     * must be consumed by an empty wait-only submit before their owning command buffers are recycled.
+     */
     public synchronized void clearAfterDeviceIdle() {
-        this.semaphores.clear();
+        if (!this.semaphores.isEmpty()) {
+            var graphicsQueue = DeviceManager.getGraphicsQueue();
+            if (graphicsQueue != null && graphicsQueue.vkQueue() != null) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    int rawCount = this.semaphores.size();
+                    LongBuffer waitSemaphores = stack.mallocLong(rawCount);
+                    int uniqueCount = 0;
+                    for (int i = 0; i < rawCount; i++) {
+                        long sem = this.semaphores.getLong(i);
+                        if (sem == VK_NULL_HANDLE) {
+                            continue;
+                        }
+                        boolean duplicate = false;
+                        for (int j = 0; j < uniqueCount; j++) {
+                            if (waitSemaphores.get(j) == sem) {
+                                duplicate = true;
+                                break;
+                            }
+                        }
+                        if (!duplicate) {
+                            waitSemaphores.put(uniqueCount++, sem);
+                        }
+                    }
+
+                    if (uniqueCount > 0) {
+                        waitSemaphores.position(0).limit(uniqueCount);
+                        IntBuffer waitDstStageMask = stack.mallocInt(uniqueCount);
+                        for (int i = 0; i < uniqueCount; i++) {
+                            waitDstStageMask.put(i, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+                        }
+                        waitDstStageMask.position(0).limit(uniqueCount);
+
+                        VkSubmitInfo info = VkSubmitInfo.calloc(stack)
+                                .sType$Default()
+                                .pWaitSemaphores(waitSemaphores)
+                                .waitSemaphoreCount(uniqueCount)
+                                .pWaitDstStageMask(waitDstStageMask);
+
+                        int submitRes = vkQueueSubmit(graphicsQueue.vkQueue(), info, VK_NULL_HANDLE);
+                        if (submitRes != VK_SUCCESS) {
+                            Initializer.LOGGER.warn(
+                                    "[Synchronization] Failed to drain {} pending semaphore(s) after device idle: {}",
+                                    uniqueCount, VkResult.decode(submitRes));
+                        } else {
+                            graphicsQueue.waitIdle();
+                        }
+                    }
+                }
+            }
+            this.semaphores.clear();
+        }
         for (int i = 0, n = this.semaphoreCbs.size(); i < n; i++) {
             this.semaphoreCbs.get(i).reset();
         }

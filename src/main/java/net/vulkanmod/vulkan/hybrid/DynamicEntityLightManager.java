@@ -331,11 +331,13 @@ public final class DynamicEntityLightManager {
     /** Fast zero-alloc query used by {@link EntityVisualTraits} to recognize auto-captured modded glowing mobs. */
     public static boolean isAutoEmissiveEntity(int entityId) {
         DynamicEntityLightManager inst = activeInstance;
-        if (inst == null) {
+        if (inst == null || inst.autoReadyCount == 0) {
             return false;
         }
-        for (int i = 0; i < inst.autoReadyCount; i++) {
-            if (inst.autoReadyOwner[i] == entityId) {
+        int n = inst.autoReadyCount;
+        int[] owners = inst.autoReadyOwner;
+        for (int i = 0; i < n; i++) {
+            if (owners[i] == entityId) {
                 return true;
             }
         }
@@ -344,11 +346,13 @@ public final class DynamicEntityLightManager {
 
     public static int getAutoEmissiveEntityRgb24(int entityId) {
         DynamicEntityLightManager inst = activeInstance;
-        if (inst == null) {
+        if (inst == null || inst.autoReadyCount == 0) {
             return 0;
         }
-        for (int i = 0; i < inst.autoReadyCount; i++) {
-            if (inst.autoReadyOwner[i] == entityId) {
+        int n = inst.autoReadyCount;
+        int[] owners = inst.autoReadyOwner;
+        for (int i = 0; i < n; i++) {
+            if (owners[i] == entityId) {
                 return inst.autoReadyRgb[i];
             }
         }
@@ -357,11 +361,13 @@ public final class DynamicEntityLightManager {
 
     public static int getAutoEmissiveEntityEmit4(int entityId) {
         DynamicEntityLightManager inst = activeInstance;
-        if (inst == null) {
+        if (inst == null || inst.autoReadyCount == 0) {
             return 0;
         }
-        for (int i = 0; i < inst.autoReadyCount; i++) {
-            if (inst.autoReadyOwner[i] == entityId) {
+        int n = inst.autoReadyCount;
+        int[] owners = inst.autoReadyOwner;
+        for (int i = 0; i < n; i++) {
+            if (owners[i] == entityId) {
                 return inst.autoReadyEmit4[i];
             }
         }
@@ -523,6 +529,10 @@ public final class DynamicEntityLightManager {
         Minecraft mc = Minecraft.getInstance();
         DeltaTracker deltaTracker = (mc != null) ? mc.getDeltaTracker() : null;
         TickRateManager tickRateManager = level.tickRateManager();
+        final boolean hasTracker = deltaTracker != null && tickRateManager != null;
+        final boolean runsNormally = !hasTracker || tickRateManager.runsNormally();
+        final float ptNormal = hasTracker ? deltaTracker.getGameTimeDeltaPartialTick(true) : 1.0f;
+        final float ptFrozen = (!runsNormally) ? deltaTracker.getGameTimeDeltaPartialTick(false) : ptNormal;
 
         // Camera basis for 1st-person held item light positioning (MC: yaw=0 -> +Z, yaw=90 -> -X, pitch>0 -> down)
         float[] basis = this.camBasisScratch;
@@ -537,9 +547,7 @@ public final class DynamicEntityLightManager {
             if (entity == null || entity.isRemoved()) {
                 continue;
             }
-            float pt = (deltaTracker != null && tickRateManager != null)
-                    ? deltaTracker.getGameTimeDeltaPartialTick(!tickRateManager.isEntityFrozen(entity))
-                    : 1.0f;
+            float pt = (runsNormally || !tickRateManager.isEntityFrozen(entity)) ? ptNormal : ptFrozen;
 
             double ex = Mth.lerp(pt, entity.xOld, entity.getX());
             double ey = Mth.lerp(pt, entity.yOld, entity.getY());
@@ -560,7 +568,9 @@ public final class DynamicEntityLightManager {
             if (!entity.isSpectator() && entity instanceof LivingEntity living) {
                 ItemStack mainStack = living.getMainHandItem();
                 ItemStack offStack = living.getOffhandItem();
-                boolean hasMain = !mainStack.isEmpty() && resolveItemEmission(mainStack, this.itemEmitScratch);
+                boolean mainNonEmpty = !mainStack.isEmpty();
+                boolean offNonEmpty = !offStack.isEmpty();
+                boolean hasMain = mainNonEmpty && resolveItemEmission(mainStack, this.itemEmitScratch);
                 float mainEm = hasMain ? this.itemEmitScratch[0] : 0.0f;
                 float mainR = hasMain ? this.itemEmitScratch[1] : 0.0f;
                 float mainG = hasMain ? this.itemEmitScratch[2] : 0.0f;
@@ -569,7 +579,7 @@ public final class DynamicEntityLightManager {
                 float mainFogR = hasMain ? this.itemEmitScratch[5] : 0.0f;
                 float mainShad = hasMain ? this.itemEmitScratch[6] : 0.0f;
 
-                boolean hasOff = !offStack.isEmpty() && resolveItemEmission(offStack, this.itemEmitScratch);
+                boolean hasOff = offNonEmpty && resolveItemEmission(offStack, this.itemEmitScratch);
                 float offEm = hasOff ? this.itemEmitScratch[0] : 0.0f;
                 float offR = hasOff ? this.itemEmitScratch[1] : 0.0f;
                 float offG = hasOff ? this.itemEmitScratch[2] : 0.0f;
@@ -616,8 +626,8 @@ public final class DynamicEntityLightManager {
                 } else if (!entity.displayFireAnimation()) {
                     // Subtle shimmering iridescent light when holding or wearing enchanted gear
                     // (only when not already holding a stronger emissive item or burning).
-                    boolean mainFoil = !mainStack.isEmpty() && mainStack.hasFoil();
-                    boolean offFoil = !offStack.isEmpty() && offStack.hasFoil();
+                    boolean mainFoil = mainNonEmpty && mainStack.hasFoil();
+                    boolean offFoil = offNonEmpty && offStack.hasFoil();
                     boolean armorFoil = hasWornEnchantedArmor(living);
                     if (mainFoil || offFoil || armorFoil) {
                         float phase = (entity.getId() & 0xFF) * 0.37f;
@@ -936,6 +946,9 @@ public final class DynamicEntityLightManager {
 
     private void collectAutoCapturedEmitters(double camX, double camY, double camZ) {
         int n = this.autoReadyCount;
+        if (n == 0) {
+            return;
+        }
         for (int i = 0; i < n; i++) {
             int owner = this.autoReadyOwner[i];
             if (wasExplicitlyEmitted(owner)) {

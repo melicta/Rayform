@@ -49,6 +49,10 @@ public final class ColoredGlassBlasBuffer {
     /**
      * Returns {@code true} if {@code state} is a vanilla or modded colored/translucent glass,
      * slime, or honey block eligible for colored-glass RT BLAS extraction.
+     * <p>Note: {@link Blocks#TINTED_GLASS} renders on {@code ChunkSectionLayer.TRANSLUCENT} and
+     * therefore does not appear in {@code LAYER_SOLID} or {@code LAYER_CUTOUT} BLASes; keeping it
+     * here ensures RT shadow rays intersect its triangles, where {@code VoxelBlockClassifier}
+     * marks it {@code VOXEL_TYPE_SOLID} ({@code 0x08060A} sentinel) for 100% opaque light blocking.
      */
     public static boolean isColoredGlassBlock(BlockState state) {
         if (state == null) {

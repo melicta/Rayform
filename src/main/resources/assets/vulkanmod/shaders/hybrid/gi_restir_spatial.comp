@@ -25,7 +25,8 @@ const uint GI_FLAG_CAVE_LOCKED = 4u;
 const uint GI_FLAG_REUSED      = 8u;
 const uint GI_FLAG_BACKLIT     = 16u;
 const uint GI_FLAG_SKIPPED     = 32u;
-const uint GI_FLAG_MOVING      = 64u;
+const uint GI_MOTION_SHIFT     = 6u;
+const uint GI_MOTION_MASK      = 0xC0u;
 const uint GI_SKY_DIST_SENTINEL = 0x7BFFu;
 
 // Exact 32 B/pixel std430 ReSTIR GI Reservoir.
@@ -171,16 +172,16 @@ bool rtValidateGiVisibility(vec3 originTlas, vec3 dir, float tMin, float tMax) {
 }
 #endif
 
-// O(K) GRIS Pairwise MIS spatial resampling (Lin et al. 2022) across canonical + up to 4 valid neighbors.
+// O(K) GRIS Pairwise MIS spatial resampling (Lin et al. 2022) across canonical + up to 3 valid neighbors.
 void mergeSpatialPairwiseMis(
     vec3 camRelPos,
     vec3 N,
     bool currBacklit,
     GiReservoir cRes,
     int nbCount,
-    vec3 nbPos[4],
-    vec3 nbN[4],
-    GiReservoir nbRes[4],
+    vec3 nbPos[3],
+    vec3 nbN[3],
+    GiReservoir nbRes[3],
     float maxAllowedW,
     inout uint rng,
     out vec3 selHitPos,
@@ -371,7 +372,10 @@ void main() {
     float cMFloat = float(cMInt);
     uint currSurfDistBits = cRes.flags_age & 0xFFFF0000u;
     bool currBacklit = (cRes.flags_age & GI_FLAG_BACKLIT) != 0u;
-    bool isMoving = (cRes.flags_age & GI_FLAG_MOVING) != 0u;
+    uint motionLevel = (cRes.flags_age & GI_MOTION_MASK) >> GI_MOTION_SHIFT;
+    bool fastMoving = (motionLevel > 0u); // motionPx > 2.5 px
+    // Smoothly ramp maxOutM from 16u -> 10u (16, 14, 12, 10) only above motionPx > 2.5 px.
+    uint motionMaxM = 16u - motionLevel * 2u;
 
     // G1: Zero-RT fast-path for whole-warp skipped converged tiles.
     // The carried-forward reservoir was already RT-visibility-validated last frame on this exact
@@ -405,8 +409,8 @@ void main() {
         }
 
         GiReservoir fbRes = cRes;
-        // Clear GI_FLAG_SKIPPED & GI_FLAG_MOVING for next frame's histResBuf while preserving GI_FLAG_CAVE_LOCKED & surfDist16.
-        fbRes.flags_age = (cRes.flags_age & ~(GI_FLAG_SKIPPED | GI_FLAG_MOVING | GI_FLAG_IS_SKY | GI_FLAG_VALID))
+        // Clear GI_FLAG_SKIPPED & GI_MOTION_MASK for next frame's histResBuf while preserving GI_FLAG_CAVE_LOCKED & surfDist16.
+        fbRes.flags_age = (cRes.flags_age & ~(GI_FLAG_SKIPPED | GI_MOTION_MASK | GI_FLAG_IS_SKY | GI_FLAG_VALID))
                 | (cValid ? GI_FLAG_VALID : 0u)
                 | (cIsSky ? GI_FLAG_IS_SKY : 0u)
                 | (currCave ? GI_FLAG_CAVE_LOCKED : 0u);
@@ -439,16 +443,17 @@ void main() {
     float baseRadius = mix(freshRadius, distRadius, confScale);
     float maxAllowedW = mix(6.0, 12.0, confScale);
     float baseAngle = stbn.r * 6.2831853;
-    float maxPlaneErr = isEntityMat(matId) ? max(0.20, camDist * 0.06) : max(0.10, camDist * 0.035);
+    float maxPlaneErr = isEntityMat(matId) ? max(0.18, camDist * 0.05) : max(0.08, camDist * 0.018);
 
-    vec3 nbPos[4];
-    vec3 nbN[4];
-    GiReservoir nbRes[4];
+    vec3 nbPos[3];
+    vec3 nbN[3];
+    GiReservoir nbRes[3];
     int nbCount = 0;
 
-    for (int k = 0; k < 4; ++k) {
-        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) / 4.0);
-        float ang = baseAngle + float(k) * 1.5707963;
+    // T4d: Tighten spatial neighbor loop K = 4 -> 3 while keeping mandatory rtValidateGiVisibility.
+    for (int k = 0; k < 3; ++k) {
+        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) * (1.0 / 3.0));
+        float ang = baseAngle + float(k) * 2.0943951;
         float radPx = max(baseRadius * rFrac, 1.5);
         ivec2 off = ivec2(round(vec2(cos(ang), sin(ang)) * radPx));
         ivec2 nbGiPx = giPx + off;
@@ -496,7 +501,8 @@ void main() {
         if (abs(candDist - camDist) / max(camDist, 1.0) > 0.15) {
             continue;
         }
-        if (abs(dot(candPos - camRelPos, N)) > maxPlaneErr) {
+        vec3 candDelta = candPos - camRelPos;
+        if (abs(dot(candDelta, N)) > maxPlaneErr || abs(dot(candDelta, candN)) > maxPlaneErr) {
             continue;
         }
         nbPos[nbCount] = candPos;
@@ -591,10 +597,10 @@ void main() {
                 | currSurfDistBits;
         fbRes.hitDist = 0.0;
     } else if (selValid && selFinalW > 0.0) {
-        // Conservative spatial->temporal M feedback prevents cloned spatial hits from locking in
-        // as 16-frame blotches, especially during camera/entity movement (motionPx >= 0.15 -> M <= 8).
-        uint maxOutM = isMoving ? 8u : (selReused ? 12u : 16u);
-        uint addM = (selReused || isMoving) ? 1u : uint(min(nbCount, 2));
+        // Smoothly ramp spatial->temporal M feedback from 16u -> 10u only above motionPx > 2.5 px
+        // (preserving smooth village walking cadence instead of slamming 16u -> 8u at 0.15 px).
+        uint maxOutM = selReused ? min(motionMaxM, 12u) : motionMaxM;
+        uint addM = (selReused || fastMoving) ? 1u : uint(min(nbCount, 2));
         uint outM = min(cMInt + addM, maxOutM);
         fbRes.hitPos = selHitPos;
         fbRes.octNorm16_M16 = (selOctNorm16 & 0xFFFFu) | (outM << 16u);
@@ -609,7 +615,7 @@ void main() {
         fbRes.hitDist = selIsSky ? 10000.0 : length(selHitPos - camRelPos);
     } else {
         // Genuine unoccluded dark sample: preserve M with W = 0 so dark corners stay unbiased.
-        uint outM = min(cMInt, isMoving ? 8u : 16u);
+        uint outM = min(cMInt, motionMaxM);
         fbRes.hitPos = vec3(0.0);
         fbRes.octNorm16_M16 = outM << 16u;
         fbRes.rad_R9G9B9E5 = 0u;

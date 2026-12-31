@@ -3,6 +3,7 @@ package net.vulkanmod.render.profiling.hud;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.config.Config;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
+import net.vulkanmod.vulkan.hybrid.HybridTourRunner;
 
 /**
  * Runtime configuration for the Performance Metrics HUD.
@@ -96,7 +97,8 @@ public final class PerfHudConfig {
     }
 
     public static boolean isCollecting() {
-        return MODE != PerfHudMode.OFF && !isSuppressedByBench();
+        return (MODE != PerfHudMode.OFF && !isSuppressedByBench())
+                || HybridTourRunner.isTourScene(HybridConfig.BENCH_SCENE);
     }
 
     public static PerfHudMode getLastActiveMode() {

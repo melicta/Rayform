@@ -6,10 +6,13 @@
 #include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/clouds_common.glsl"
 
-layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// 16x16 workgroup: Task A writes 512x512 coverage map via gid;
+// Task B computes 16x16 isotropic BSM transmittances into SMEM and convolves a
+// seamless 5x5 Gaussian penumbra (2-texel apron -> 12x12 output tile) into 768x768 BSM.
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout (push_constant) uniform PrepPC {
-    ivec4 pc; // x = bsmMode (0=full, 1=2x2 amortized), y = bsmPhase (0..3), z = covMode (0=full, 1=2-row amortized), w = covPhase (0..1)
+    ivec4 pc; // x = bsmMode (0=full), y = bsmPhase (0), z = covMode (0=full, 1=2-row amortized), w = covPhase (0..1)
 };
 
 layout (std430, set = 0, binding = 0) readonly buffer VolumetricParams {
@@ -31,6 +34,168 @@ layout (set = 0, binding = 6) uniform sampler3D worleyBubbly3D;
 
 shared mat4 sInvBsmVP;
 shared uint sBsmValid;
+shared vec2 sBsmSoft[16][16]; // .x = shadowCuSoft, .y = shadowAcSoft
+
+// Evaluates clean isotropic center BSM transmittance for a single texel:
+// returns vec4(shadowCuRays, shadowCuSoft, shadowAcSoft, shadowCi).
+vec4 evalBsmTexel(ivec2 samplePx, ivec2 bsmSize, int wFlags, float midBankAmt, vec2 camCloudXZ) {
+    vec2 uv = (vec2(samplePx) + 0.5) / vec2(bsmSize);
+    vec2 q = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float rWarp = length(q);
+    if (rWarp >= 0.96) {
+        return vec4(1.0);
+    }
+
+    vec2 ndcXY = q / max(1.0 - rWarp, 0.04);
+    vec4 pNearH = sInvBsmVP * vec4(ndcXY, 0.0, 1.0);
+    vec4 pFarH  = sInvBsmVP * vec4(ndcXY, 1.0, 1.0);
+    if (abs(pNearH.w) < 1e-6 || abs(pFarH.w) < 1e-6) {
+        return vec4(1.0);
+    }
+
+    vec3 pNear = pNearH.xyz / pNearH.w;
+    vec3 pFar  = pFarH.xyz / pFarH.w;
+    vec3 rdRaw = pFar - pNear;
+    float rdLen = length(rdRaw);
+    if (rdLen < 1e-6) {
+        return vec4(1.0);
+    }
+
+    vec3 rd = rdRaw / rdLen;
+    if (rd.y < 0.0) {
+        rd = -rd;
+    }
+
+    vec3 pMid = 0.5 * (pNear + pFar);
+    float camY = weather.windBaseAndStorm.w;
+    float tSea = ((CLOUD_SEA_LEVEL_Y - camY) - pMid.y) / max(rd.y, 0.05);
+    vec3 pSea = pMid + rd * tSea;
+    vec3 roCloud = vec3(pSea.x * CLOUD_SCALE, CLOUD_PLANET_RADIUS_M, pSea.z * CLOUD_SCALE);
+
+    float invMu = 1.0 / max(abs(rd.y), 0.08);
+    float pulseHorizon = smoothstep(-0.01, 0.06, rd.y) * (1.0 - smoothstep(0.12, 0.30, rd.y));
+    float distFadeStrength = 1e-8 * pulseHorizon;
+
+    float invMuSoft = mix(1.0, min(invMu, 4.0), 0.55);
+    float rain = clamp(weather.simTimeAndDt.z, 0.0, 1.0);
+    float thunder = clamp(weather.simTimeAndDt.w, 0.0, 1.0);
+    float stormAmt = clamp(rain * 0.75 + thunder * 0.50, 0.0, 1.0);
+
+    float shadowCuRays = 1.0;
+    float shadowCuSoft = 1.0;
+    float shadowAcSoft = 1.0;
+    float shadowCi = 1.0;
+
+    // Cumulus (L0): 4 stratified 3D-Worley slices at isotropic center.
+    // Crisp .r uses full edge sharpening (god rays); smooth .a uses softened lift <= 3.0 + 5x5 SMEM Gaussian.
+    if ((wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3) {
+        float cuBaseR = weather.layerRadiiM.x;
+        float cuThick = max(weather.layerRadiiM.y, 1.0);
+        float cuEffThick = (weather.l0CoverageAndBlend.w > 1e-6)
+            ? clamp(0.8 / weather.l0CoverageAndBlend.w, 0.45 * cuThick, cuThick)
+            : cuThick;
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, cuBaseR + 0.44 * cuEffThick, t0, t1) && t1 > 0.0) {
+            vec3 pCuMid = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pCuMid.xz));
+
+            vec2 windL0Dir = (length(weather.windL0AndL1XZ.xy) > 1e-3)
+                ? normalize(weather.windL0AndL1XZ.xy)
+                : vec2(0.8660254, 0.5);
+
+            vec2 cuPreBaseXZ = pCuMid.xz - windL0Dir * (240.0 * 0.44);
+            CumulusShadowPrecomp cuPre = evalCumulusShadowCoveragePrecomp(
+                cuPreBaseXZ, camCloudXZ, weather.advectL0AndL1XZ.xy,
+                weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
+            );
+
+            // Unified physical cumulus extinction & obliquity shared by both .r (god rays) and .a (ground shadows)
+            float extCu = max(weather.l0OpticsAndShadow.x, 0.0);
+            float invMuCu = 1.0 / max(abs(rd.y), 0.14);
+            float cuPathScale = distFade * extCu * (0.55 * cuEffThick) * invMuCu;
+            float scatterLobeCu = mix(0.28, 0.10, stormAmt);
+
+            const float SLICE_FRAC[4] = float[4](0.20, 0.44, 0.64, 0.82);
+            const float SLICE_W[4]    = float[4](0.23, 0.33, 0.26, 0.18);
+            float avgD3DRays = 0.0;
+            float avgD3DSoft = 0.0;
+            for (int si = 0; si < 4; ++si) {
+                float sf = SLICE_FRAC[si];
+                vec3 pSlice = pCuMid;
+                bool hitSlice = (si == 1);
+                if (!hitSlice) {
+                    float ts0, ts1;
+                    if (intersectCloudSphereM(roCloud, rd, cuBaseR + sf * cuEffThick, ts0, ts1) && ts1 > 0.0) {
+                        pSlice = roCloud + rd * ts1;
+                        hitSlice = true;
+                    }
+                }
+                if (hitSlice) {
+                    vec2 sliceOffsetXZ = (si == 1)
+                        ? vec2(0.0)
+                        : ((pSlice.xz - windL0Dir * (240.0 * sf)) - cuPreBaseXZ);
+                    float covS = evalCumulusShadowCoverageTap(cuPre, sliceOffsetXZ, cloudNoise2D);
+                    float dSoftS;
+                    float dRaysS = evalCumulusSliceDensity3DPair(
+                        covS, sf, pSlice.xz, camCloudXZ, weather.advectL0AndL1XZ.xy,
+                        weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
+                        cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir, dSoftS
+                    );
+                    avgD3DRays += dRaysS * SLICE_W[si];
+                    avgD3DSoft += dSoftS * SLICE_W[si];
+                }
+            }
+
+            float tauRays3D = max(cuPathScale * avgD3DRays, 0.0);
+            float tauSoft3D = max(cuPathScale * avgD3DSoft, 0.0);
+            shadowCuRays = clamp(exp(-tauRays3D), 0.0, 1.0);
+            shadowCuSoft = evalCloudShadowTransmittance(tauSoft3D, scatterLobeCu, 0.24);
+        }
+    }
+
+    // Altocumulus (L1): clean isotropic center transmittance (blurred by seamless 5x5 SMEM Gaussian)
+    if ((wFlags & 8) != 0 && weather.l1Params.y > 1e-3) {
+        float acBaseR = weather.layerRadiiM.z;
+        float acThick = max(weather.layerRadiiM.w, 1.0);
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, acBaseR + 0.50 * acThick, t0, t1) && t1 > 0.0) {
+            vec3 pAc = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pAc.xz));
+
+            AltocumulusShadowPrecomp acPre = evalAltocumulusShadowPrecomp(
+                pAc, camCloudXZ, weather.advectL0AndL1XZ.zw, weather.l1Params, acBaseR, acThick, cloudNoise2D
+            );
+
+            float extAc = mix(0.075, 0.10, clamp(weather.weatherAxesAndDay.w, 0.0, 1.0))
+                        * mix(1.0, 1.35, stormAmt);
+            float tauScaleAc = distFade * extAc * 0.20 * acThick * 0.20 * invMuSoft;
+            float scatterLobeAc = mix(0.42, 0.18, rain);
+
+            float dAc0 = evalAltocumulusShadowDensityTap(acPre, vec2(0.0), cloudNoise2D);
+            shadowAcSoft = evalCloudShadowTransmittance(tauScaleAc * dAc0, scatterLobeAc, 0.28);
+        }
+    }
+
+    // Cirrus (L2): soft calibrated transmittance [0.72, 1.0]
+    if (weather.highCloudAmounts.x > 1e-3 || weather.highCloudAmounts.y > 1e-3) {
+        float ciR = weather.highRadiiM.z;
+        float ciThick = max(weather.highRadiiM.w, 100.0);
+        float t0, t1;
+        if (intersectCloudSphereM(roCloud, rd, ciR, t0, t1) && t1 > 0.0) {
+            vec3 pCi = roCloud + rd * t1;
+            float distFade = exp2(-distFadeStrength * length(pCi.xz));
+            float dCi = evalCirrusDensitySimple(
+                pCi.xz, 0.5, camCloudXZ,
+                weather.advectL2AndCongestusXZ.xy, weather.windL2AndCongestusXZ.xy,
+                weather.highCloudAmounts.x, weather.highCloudAmounts.y,
+                weather.weatherAxesAndDay.w, cloudNoise2D
+            );
+            shadowCi = mix(0.72, 1.0, exp(-distFade * 0.008 * ciThick * invMuSoft * dCi));
+        }
+    }
+
+    return vec4(shadowCuRays, shadowCuSoft, shadowAcSoft, shadowCi);
+}
 
 void main() {
     if (gl_LocalInvocationIndex == 0u) {
@@ -47,6 +212,9 @@ void main() {
     barrier();
 
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 wg  = ivec2(gl_WorkGroupID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
     int dimMode = atmo.atmoFlagsAndFrame.x;
     int atmoFlags = atmo.atmoFlagsAndFrame.y;
     int wFlags = weather.weatherFlagsAndFrame.x;
@@ -73,252 +241,59 @@ void main() {
         imageStore(outCoverageMap, covPx, vec4(sanitizeFloatMax(cov, 1.0), 0.0, 0.0, 1.0));
     }
 
-    // Task B: Warped Beer Shadow Map (rgba8: .r=Cu, .g=Ac, .b=Ci, .a=totalT; full or 4-frame 2x2 interleaved)
+    // Task B: Full un-amortized Warped Beer Shadow Map (rgba8: .r=Cu rays, .g=Ac soft, .b=Ci, .a=totalT)
+    // 16x16 threads evaluate 12x12 tile + 2-texel apron into SMEM -> exact seamless 5x5 Gaussian penumbra.
     ivec2 bsmSize = imageSize(outBeerShadowMap);
-    ivec2 px = (pc.x != 0) ? (gid * 2 + ivec2(pc.y & 1, (pc.y >> 1) & 1)) : gid;
-    if (px.x >= bsmSize.x || px.y >= bsmSize.y) {
+    if (wg.x * 12 >= bsmSize.x || wg.y * 12 >= bsmSize.y) {
         return;
     }
+
+    ivec2 bsmCoord = wg * 12 + lid - ivec2(2);
+    bool isInner = (lid.x >= 2 && lid.x < 14 && lid.y >= 2 && lid.y < 14);
 
     if ((atmoFlags & 1) == 0 || dimMode != 0 || sBsmValid == 0u || atmo.cloudShadowBounds.w < 0.5) {
-        imageStore(outBeerShadowMap, px, vec4(1.0));
-        return;
-    }
-
-    vec2 uv = (vec2(px) + 0.5) / vec2(bsmSize);
-    vec2 q = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float rWarp = length(q);
-    if (rWarp >= 0.96) {
-        imageStore(outBeerShadowMap, px, vec4(1.0));
-        return;
-    }
-
-    vec2 ndcXY = q / max(1.0 - rWarp, 0.04);
-    vec4 pNearH = sInvBsmVP * vec4(ndcXY, 0.0, 1.0);
-    vec4 pFarH  = sInvBsmVP * vec4(ndcXY, 1.0, 1.0);
-    if (abs(pNearH.w) < 1e-6 || abs(pFarH.w) < 1e-6) {
-        imageStore(outBeerShadowMap, px, vec4(1.0));
-        return;
-    }
-
-    vec3 pNear = pNearH.xyz / pNearH.w;
-    vec3 pFar  = pFarH.xyz / pFarH.w;
-    vec3 rdRaw = pFar - pNear;
-    float rdLen = length(rdRaw);
-    if (rdLen < 1e-6) {
-        imageStore(outBeerShadowMap, px, vec4(1.0));
-        return;
-    }
-
-    vec3 rd = rdRaw / rdLen;
-    if (rd.y < 0.0) {
-        rd = -rd;
-    }
-
-    vec3 pMid = 0.5 * (pNear + pFar);
-    float camY = weather.windBaseAndStorm.w;
-    float tSea = ((CLOUD_SEA_LEVEL_Y - camY) - pMid.y) / max(rd.y, 0.05);
-    vec3 pSea = pMid + rd * tSea;
-    vec3 roCloud = vec3(pSea.x * CLOUD_SCALE, CLOUD_PLANET_RADIUS_M, pSea.z * CLOUD_SCALE);
-
-    float invMu = 1.0 / max(abs(rd.y), 0.08);
-    float pulseHorizon = smoothstep(-0.01, 0.06, rd.y) * (1.0 - smoothstep(0.12, 0.30, rd.y));
-    float distFadeStrength = 1e-8 * pulseHorizon;
-
-    // Physically-scaled penumbra basis (day sun or night moon angular radius + cloud-base Mie diffusion)
-    float angRad = clamp(
-        (atmo.visualSunDirAndElev.w < 0.0) ? atmo.moonRightAndScale.w : atmo.moonUpAndSunRadius.w,
-        0.005, 0.05
-    );
-    float hzLen = length(rd.xz);
-    vec2 sunHoriz = (hzLen > 1e-4) ? (rd.xz / hzLen) : vec2(1.0, 0.0);
-    vec2 sunPerp  = vec2(-sunHoriz.y, sunHoriz.x);
-    float muSafe  = max(rd.y, 0.14);
-    float invMuSoft = mix(1.0, min(invMu, 4.0), 0.55);
-    float rain = clamp(weather.simTimeAndDt.z, 0.0, 1.0);
-    float thunder = clamp(weather.simTimeAndDt.w, 0.0, 1.0);
-    float stormAmt = clamp(rain * 0.75 + thunder * 0.50, 0.0, 1.0);
-
-    float shadowCuRays = 1.0;
-    float shadowCuSoft = 1.0;
-    float shadowAcSoft = 1.0;
-    float shadowCi = 1.0;
-
-    // Cumulus (L0): hoisted coverage + elliptical transmittance convolution (dual-lobe multi-scattering)
-    if ((wFlags & 4) != 0 && weather.l0CoverageAndBlend.y > 1e-3) {
-        float cuBaseR = weather.layerRadiiM.x;
-        float cuThick = max(weather.layerRadiiM.y, 1.0);
-        float cuEffThick = (weather.l0CoverageAndBlend.w > 1e-6)
-            ? clamp(0.8 / weather.l0CoverageAndBlend.w, 0.45 * cuThick, cuThick)
-            : cuThick;
-        float t0, t1;
-        if (intersectCloudSphereM(roCloud, rd, cuBaseR + 0.44 * cuEffThick, t0, t1) && t1 > 0.0) {
-            vec3 pCuMid = roCloud + rd * t1;
-            float distFade = exp2(-distFadeStrength * length(pCuMid.xz));
-
-            vec2 windL0Dir = (length(weather.windL0AndL1XZ.xy) > 1e-3)
-                ? normalize(weather.windL0AndL1XZ.xy)
-                : vec2(0.8660254, 0.5);
-
-            vec2 cuPreBaseXZ = pCuMid.xz - windL0Dir * (240.0 * 0.44);
-            CumulusShadowPrecomp cuPre = evalCumulusShadowCoveragePrecomp(
-                cuPreBaseXZ, camCloudXZ, weather.advectL0AndL1XZ.xy,
-                weather.l0CoverageAndBlend, cloudNoise2D, midBankAmt
-            );
-
-            float cuAltM = max((cuBaseR + 0.44 * cuEffThick) - CLOUD_PLANET_RADIUS_M, 600.0);
-            float rPerpCu = clamp(cuAltM * (angRad + 0.012), 18.0, 55.0);
-            float rParCu  = clamp(rPerpCu / max(muSafe, 0.45), rPerpCu, 90.0);
-            vec2 axParCu  = sunHoriz * rParCu;
-            vec2 axPerpCu = sunPerp * rPerpCu;
-
-            // Unified physical cumulus extinction & obliquity shared by both .r (god rays) and .a (ground shadows)
-            float extCu = max(weather.l0OpticsAndShadow.x, 0.0);
-            float invMuCu = 1.0 / max(abs(rd.y), 0.14);
-            float cuPathScale = distFade * extCu * (0.55 * cuEffThick) * invMuCu;
-            float scatterLobeCu = mix(0.28, 0.10, stormAmt);
-
-            // 4 stratified 3D-Worley-matched cumulus slices (0.20..0.82) along the sun ray with smooth
-            // bell-shaped height weighting, reusing cuPre's low-freq 69-250 km domain warp across all 4 slices.
-            const float SLICE_FRAC[4] = float[4](0.20, 0.44, 0.64, 0.82);
-            const float SLICE_W[4]    = float[4](0.23, 0.33, 0.26, 0.18);
-            float avgD3D = 0.0;
-            float dMidCenter = 0.0;
-            for (int si = 0; si < 4; ++si) {
-                float sf = SLICE_FRAC[si];
-                vec3 pSlice = pCuMid;
-                bool hitSlice = (si == 1);
-                if (!hitSlice) {
-                    float ts0, ts1;
-                    if (intersectCloudSphereM(roCloud, rd, cuBaseR + sf * cuEffThick, ts0, ts1) && ts1 > 0.0) {
-                        pSlice = roCloud + rd * ts1;
-                        hitSlice = true;
-                    }
-                }
-                if (hitSlice) {
-                    vec2 sliceOffsetXZ = (si == 1)
-                        ? vec2(0.0)
-                        : ((pSlice.xz - windL0Dir * (240.0 * sf)) - cuPreBaseXZ);
-                    float covS = evalCumulusShadowCoverageTap(cuPre, sliceOffsetXZ, cloudNoise2D);
-                    float dS = evalCumulusSliceDensity3D(
-                        covS, sf, pSlice.xz, camCloudXZ, weather.advectL0AndL1XZ.xy,
-                        weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
-                        cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
-                    );
-                    avgD3D += dS * SLICE_W[si];
-                    if (si == 1) {
-                        dMidCenter = dS;
-                    }
-                }
-            }
-
-            float tauRays3D = max(cuPathScale * avgD3D, 0.0);
-            shadowCuRays = clamp(exp(-tauRays3D), 0.0, 1.0);
-
-            // Derive soft penumbra (.a) heavily weighted toward the 4-slice 3D Worley center plus a tight
-            // checkerboard-alternated 2-tap diagonal axis (isotropic under bilinear BSM filtering; skipped
-            // in already-opaque overcast cores where tCenter <= 0.035).
-            float tCenter = evalCloudShadowTransmittance(tauRays3D, scatterLobeCu, 0.24);
-            if (tCenter <= 0.035) {
-                shadowCuSoft = tCenter;
-            } else {
-                float sliceScale = (dMidCenter > 0.03) ? clamp(avgD3D / dMidCenter, 0.50, 1.20) : 0.82;
-                float tauTapScale = cuPathScale * sliceScale;
-
-                const float invSqrt2 = 0.70710678;
-                vec2 tapAxis = ((((px.x ^ px.y) & 1) == 0) ? (axParCu + axPerpCu) : (axParCu - axPerpCu)) * invSqrt2;
-                float covP = evalCumulusShadowCoverageTap(cuPre, tapAxis, cloudNoise2D);
-                float dP = evalCumulusSliceDensity3D(
-                    covP, 0.44, pCuMid.xz + tapAxis, camCloudXZ, weather.advectL0AndL1XZ.xy,
-                    weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
-                    cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
-                );
-                float covN = evalCumulusShadowCoverageTap(cuPre, -tapAxis, cloudNoise2D);
-                float dN = evalCumulusSliceDensity3D(
-                    covN, 0.44, pCuMid.xz - tapAxis, camCloudXZ, weather.advectL0AndL1XZ.xy,
-                    weather.l0CoverageAndBlend, weather.l0DetailAndSharp,
-                    cuEffThick, worleyBubbly3D, midBankAmt, windL0Dir
-                );
-                float t2Avg = 0.5 * (
-                    evalCloudShadowTransmittance(max(tauTapScale * dP, 0.0), scatterLobeCu, 0.24)
-                    + evalCloudShadowTransmittance(max(tauTapScale * dN, 0.0), scatterLobeCu, 0.24)
-                );
-                shadowCuSoft = 0.68 * tCenter + 0.32 * t2Avg;
-            }
+        if (isInner && bsmCoord.x < bsmSize.x && bsmCoord.y < bsmSize.y) {
+            imageStore(outBeerShadowMap, bsmCoord, vec4(1.0));
         }
+        return;
     }
 
-    // Altocumulus (L1): hoisted low-freq coverage + 5-tap elliptical transmittance convolution
-    if ((wFlags & 8) != 0 && weather.l1Params.y > 1e-3) {
-        float acBaseR = weather.layerRadiiM.z;
-        float acThick = max(weather.layerRadiiM.w, 1.0);
-        float t0, t1;
-        if (intersectCloudSphereM(roCloud, rd, acBaseR + 0.50 * acThick, t0, t1) && t1 > 0.0) {
-            vec3 pAc = roCloud + rd * t1;
-            float distFade = exp2(-distFadeStrength * length(pAc.xz));
+    ivec2 samplePx = clamp(bsmCoord, ivec2(0), bsmSize - ivec2(1));
+    vec4 rawBsm = evalBsmTexel(samplePx, bsmSize, wFlags, midBankAmt, camCloudXZ);
+    sBsmSoft[lid.y][lid.x] = vec2(rawBsm.y, rawBsm.z);
 
-            AltocumulusShadowPrecomp acPre = evalAltocumulusShadowPrecomp(
-                pAc, camCloudXZ, weather.advectL0AndL1XZ.zw, weather.l1Params, acBaseR, acThick, cloudNoise2D
-            );
+    memoryBarrierShared();
+    barrier();
 
-            float acAltM = max((acBaseR + 0.50 * acThick) - CLOUD_PLANET_RADIUS_M, 1500.0);
-            float rPerpAc = clamp(acAltM * (angRad + 0.10), 220.0, 560.0);
-            float rParAc  = clamp(rPerpAc / max(muSafe, 0.42), rPerpAc, 850.0);
-            vec2 axParAc  = sunHoriz * rParAc;
-            vec2 axPerpAc = sunPerp * rPerpAc;
+    if (!isInner || bsmCoord.x >= bsmSize.x || bsmCoord.y >= bsmSize.y) {
+        return;
+    }
 
-            // Core tauAc ~ 1.4..2.4 clear, deeper (~2.6+) in rain/thunder storm
-            float extAc = mix(0.075, 0.10, clamp(weather.weatherAxesAndDay.w, 0.0, 1.0))
-                        * mix(1.0, 1.35, stormAmt);
-            float tauScaleAc = distFade * extAc * 0.20 * acThick * 0.20 * invMuSoft;
-            float scatterLobeAc = mix(0.42, 0.18, rain);
-
-            float tAc0 = evalCloudShadowTransmittance(
-                tauScaleAc * evalAltocumulusShadowDensityTap(acPre, vec2(0.0), cloudNoise2D),
-                scatterLobeAc, 0.28);
-
-            if (tAc0 <= 0.035) {
-                shadowAcSoft = tAc0;
-            } else {
-                const float invSqrt2 = 0.70710678;
-                vec2 acAxis = ((((px.x ^ px.y) & 1) == 0) ? (axParAc + axPerpAc) : (axParAc - axPerpAc)) * invSqrt2;
-                float tAc1 = evalCloudShadowTransmittance(
-                    tauScaleAc * evalAltocumulusShadowDensityTap(acPre,  acAxis, cloudNoise2D),
-                    scatterLobeAc, 0.28);
-                float tAc2 = evalCloudShadowTransmittance(
-                    tauScaleAc * evalAltocumulusShadowDensityTap(acPre, -acAxis, cloudNoise2D),
-                    scatterLobeAc, 0.28);
-                shadowAcSoft = 0.36 * tAc0 + 0.32 * (tAc1 + tAc2);
-            }
+    // Exact seamless 5x5 separable Gaussian convolution (sigma = 1.4, sum = 1.0)
+    const float G5[5] = float[5](0.11020945, 0.23691202, 0.30575706, 0.23691202, 0.11020945);
+    vec2 softBlur = vec2(0.0);
+    for (int dy = -2; dy <= 2; ++dy) {
+        vec2 rowSum = vec2(0.0);
+        for (int dx = -2; dx <= 2; ++dx) {
+            rowSum += sBsmSoft[lid.y + dy][lid.x + dx] * G5[dx + 2];
         }
+        softBlur += rowSum * G5[dy + 2];
     }
 
-    // Cirrus (L2): soft calibrated transmittance [0.72, 1.0]
-    if (weather.highCloudAmounts.x > 1e-3 || weather.highCloudAmounts.y > 1e-3) {
-        float ciR = weather.highRadiiM.z;
-        float ciThick = max(weather.highRadiiM.w, 100.0);
-        float t0, t1;
-        if (intersectCloudSphereM(roCloud, rd, ciR, t0, t1) && t1 > 0.0) {
-            vec3 pCi = roCloud + rd * t1;
-            float distFade = exp2(-distFadeStrength * length(pCi.xz));
-            float dCi = evalCirrusDensitySimple(
-                pCi.xz, 0.5, camCloudXZ,
-                weather.advectL2AndCongestusXZ.xy, weather.windL2AndCongestusXZ.xy,
-                weather.highCloudAmounts.x, weather.highCloudAmounts.y,
-                weather.weatherAxesAndDay.w, cloudNoise2D
-            );
-            shadowCi = mix(0.72, 1.0, exp(-distFade * 0.008 * ciThick * invMuSoft * dCi));
-        }
-    }
+    float shadowCuRays = rawBsm.x;
+    float shadowCuSoftBlur = clamp(softBlur.x, 0.02, 1.0);
+    float shadowAcSoftBlur = clamp(softBlur.y, 0.02, 1.0);
+    float shadowCi = rawBsm.w;
 
-    float totalT = clamp(shadowCuSoft * shadowAcSoft * shadowCi, 0.02, 1.0);
+    float totalT = clamp(shadowCuSoftBlur * shadowAcSoftBlur * shadowCi, 0.02, 1.0);
     if (totalT < 0.998) {
-        float bn = texelFetch(cloudNoise2D, px & 511, 0).b;
+        float bn = texelFetch(cloudNoise2D, bsmCoord & 511, 0).b;
         totalT = clamp(totalT + (bn - 0.5) / 255.0, 0.02, 1.0);
     }
-    imageStore(outBeerShadowMap, px, vec4(
+
+    imageStore(outBeerShadowMap, bsmCoord, vec4(
         clamp(sanitizeFloat(shadowCuRays), 0.02, 1.0),
-        clamp(sanitizeFloat(shadowAcSoft), 0.02, 1.0),
+        clamp(sanitizeFloat(shadowAcSoftBlur), 0.02, 1.0),
         clamp(sanitizeFloat(shadowCi), 0.50, 1.0),
         clamp(sanitizeFloat(totalT), 0.02, 1.0)
     ));

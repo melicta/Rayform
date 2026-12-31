@@ -10,6 +10,8 @@ import net.vulkanmod.render.chunk.util.Util;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import org.joml.Vector3i;
 
+import java.util.ArrayDeque;
+
 public class ChunkAreaManager {
     public static final int WIDTH = 8;
     public static final int HEIGHT = 8;
@@ -22,6 +24,7 @@ public class ChunkAreaManager {
     public static final int SEC_SH = 4;
     public static final int BLOCK_TO_AREA_SH_XZ = AREA_SH_XZ + SEC_SH;
     public static final int BLOCK_TO_AREA_SH_Y = AREA_SH_Y + SEC_SH;
+    private static final int MAX_DEFERRED_RELEASES_PER_FRAME = 4;
 
     public final int size;
     final int sectionGridWidth;
@@ -29,6 +32,7 @@ public class ChunkAreaManager {
     final int ySize;
     final int minHeight;
     final ChunkArea[] chunkAreasArr;
+    private final ArrayDeque<DrawBuffers.PendingBufferRelease> deferredReleases = new ArrayDeque<>(64);
 
     int prevX;
     int prevZ;
@@ -169,7 +173,25 @@ public class ChunkAreaManager {
         ChunkArea chunkArea = this.chunkAreasArr[this.getAreaIndex(xRelativeIndex, yRel, zRelativeIndex)];
 
         chunkArea.setPosition(x1, y1, z1);
-        chunkArea.releaseBuffers();
+        DrawBuffers.PendingBufferRelease pending = chunkArea.drawBuffers.detachBuffersForDeferredRelease();
+        if (pending != null) {
+            this.deferredReleases.addLast(pending);
+        }
+    }
+
+    public void drainDeferredReleases() {
+        drainDeferredReleases(MAX_DEFERRED_RELEASES_PER_FRAME);
+    }
+
+    public void drainDeferredReleases(int maxCount) {
+        int drained = 0;
+        while (drained < maxCount && !this.deferredReleases.isEmpty()) {
+            DrawBuffers.PendingBufferRelease pending = this.deferredReleases.pollFirst();
+            if (pending != null) {
+                pending.execute();
+                drained++;
+            }
+        }
     }
 
     public ChunkArea getChunkArea(RenderSection section, int x, int y, int z) {
@@ -195,6 +217,10 @@ public class ChunkAreaManager {
         return idx >= 0 && idx < chunkAreasArr.length ? this.chunkAreasArr[idx] : null;
     }
 
+    public int getYSize() {
+        return this.ySize;
+    }
+
     public void updateFrustumVisibility(VFrustum frustum) {
         FrustumOctree.updateFrustumVisibility(frustum, this.chunkAreasArr);
     }
@@ -210,6 +236,7 @@ public class ChunkAreaManager {
     }
 
     public void freeAllBuffers() {
+        this.drainDeferredReleases(Integer.MAX_VALUE);
         for (ChunkArea chunkArea : this.chunkAreasArr) {
             chunkArea.free();
         }

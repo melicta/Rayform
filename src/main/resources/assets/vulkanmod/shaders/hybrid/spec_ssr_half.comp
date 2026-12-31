@@ -10,16 +10,14 @@
 #include "hybrid/atmosphere_physical.glsl"
 #include "hybrid/specular_common.glsl"
 #include "hybrid/params.glsl"
-#define HYBRID_DYN_LIGHTS_BINDING 14
-#include "hybrid/entity_lighting.glsl"
 
 // Pass 1 of Semi-Wavefront Hybrid Specular (P2-B):
 //   - Zero GL_EXT_ray_query / TLAS / BDA / SHaRC state -> minimal Turing VGPR pressure.
 //   - Bounded VNDF (Eto & Tokuyoshi 2023) + 7-mip stackless Hi-Z SSR.
-//   - SSR hits write directly to outSpecRaw.
-//   - SSR misses (or hits needing colored-glass tint / direct LightGrid/dynLight specular)
-//     are compacted via subgroupBallot + 1 atomic per subgroup into the 24 B/ray
-//     SpecMissRayQueue and SpecMissIndirectArgs for full-warp Pass 2 execution.
+//   - Clean SSR hits write directly to outSpecRaw (never hijacked into Pass 2 by LightGrid/dynLights).
+//   - Writes exact effective roughness once into R8_UNORM outSpecRough for specular_denoise Passes 0..2.
+//   - True SSR misses / screen-edge border fades / colored-glass hits are compacted via
+//     subgroupBallot + 1 atomic per subgroup into the 24 B/ray SpecMissRayQueue for full-warp Pass 2.
 layout (local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (binding = 0, std430) readonly buffer SpecularParams {
@@ -73,6 +71,7 @@ layout (binding = 17, std430) buffer SpecMissIndirectArgsBuf {
 } missIndirect;
 
 layout (binding = 18) uniform sampler2D skyCloudEnvLUT;
+layout (binding = 19, r8) uniform writeonly image2D outSpecRough;
 
 layout (push_constant) uniform SpecGlassPC {
     vec4 glassSphere; // xyz = TLAS-space center, w = radius (<0 unbounded, 0 none, >0 tight sphere)
@@ -184,6 +183,9 @@ vec3 evalSimpleSkyFallback(vec3 R, float skyLight, int dimMode) {
 }
 
 // Stackless 7-mip Hi-Z SSR against the min-depth pyramid (mips 0..6).
+// Splits surface-shaded radiance (outDiffRad) and emissive radiance (outEmitRad) so clean SSR hits
+// skip LightGrid MIS completely (full 100% emissive radiance) while Pass-2-enqueued border/glass hits
+// can still apply exact LightGrid NEE MIS without double-counting.
 bool traceHiZSsr(
     vec3 rayOrigin,
     vec3 R,
@@ -194,15 +196,17 @@ bool traceHiZSsr(
     ivec2 hizSize,
     int dimMode,
     int maxSteps,
-    float vndfPdf,
-    bool lgSpecActive,
-    uint originCellBase,
-    uint originCellCount,
-    out vec3 outRad,
+    out vec3 outDiffRad,
+    out vec3 outEmitRad,
+    out vec3 outHitPos,
+    out vec3 outHitN,
     out float outHitT,
     out float outBorderFade
 ) {
-    outRad = vec3(0.0);
+    outDiffRad = vec3(0.0);
+    outEmitRad = vec3(0.0);
+    outHitPos = vec3(0.0);
+    outHitN = -R;
     outHitT = SPEC_MAX_DIST;
     outBorderFade = 0.0;
 
@@ -218,7 +222,9 @@ bool traceHiZSsr(
         if (abs(denom) < 1e-6) {
             return false;
         }
-        maxWorldT = SSR_MAX_DIST * max((0.05 - startClip.w) / denom, 0.0);
+        // Solve for targetW strictly above the 0.05 guard to eliminate 50/50 FP32 rounding stipple dropouts.
+        float targetW = (startClip.w > 0.16) ? 0.15 : (0.5 * (startClip.w + 0.05));
+        maxWorldT = SSR_MAX_DIST * max((targetW - startClip.w) / denom, 0.0);
         if (maxWorldT <= 0.05) {
             return false;
         }
@@ -264,22 +270,31 @@ bool traceHiZSsr(
         return false;
     }
 
+    // Re-parameterize the screen-clipped segment [aMin, aMax] into t in [0, 1] before stepping
+    // so near-plane rays with tiny aMax never teleport past cells.
+    vec3 sc0 = s0 + sd * aMin;
+    vec3 sc1 = s0 + sd * aMax;
+    vec3 scd = sc1 - sc0;
+
     vec2 hizScale = vec2(halfSize) / vec2(hizSize);
-    vec3 h0 = vec3(s0.xy * hizScale, s0.z);
-    vec3 hd = vec3(sd.xy * hizScale, sd.z);
+    vec3 h0 = vec3(sc0.xy * hizScale, sc0.z);
+    vec3 hd = vec3(scd.xy * hizScale, scd.z);
 
     float pxLen = max(abs(hd.x) * float(hizSize.x), abs(hd.y) * float(hizSize.y));
     if (pxLen < 0.75) {
         return false;
     }
-    float t = max(aMin, 1.5 / pxLen);
-    if (t >= aMax) {
+    float invPxLen = 1.0 / max(pxLen, 1.0);
+    float minStepT = 0.25 * invPxLen;
+    float epsStepT = 0.02 * invPxLen;
+    float t = 1.5 * invPxLen;
+    if (t >= 1.0) {
         return false;
     }
 
     int mip = 1;
     for (int iter = 0; iter < maxSteps; ++iter) {
-        if (t >= aMax) {
+        if (t >= 1.0) {
             break;
         }
         vec2 currHizUV = h0.xy + hd.xy * t;
@@ -299,7 +314,7 @@ bool traceHiZSsr(
         float tx = (abs(hd.x) > 1e-7) ? ((nextBound.x - h0.x) / hd.x) : 1e30;
         float ty = (abs(hd.y) > 1e-7) ? ((nextBound.y - h0.y) / hd.y) : 1e30;
         float tCellExit = min(tx, ty);
-        float tExitClamped = min(tCellExit, aMax);
+        float tExitClamped = min(tCellExit, 1.0);
 
         float rayZEntry = h0.z + hd.z * t;
         float rayZExit = h0.z + hd.z * tExitClamped;
@@ -307,7 +322,7 @@ bool traceHiZSsr(
 
         if (rayZMax < cellMinZ) {
             float dtCell = max(tCellExit - t, 0.0);
-            t += max(dtCell, 1e-4) + 1e-5;
+            t += max(dtCell, minStepT) + epsStepT;
             mip = min(mip + 1, 6);
             continue;
         }
@@ -328,7 +343,7 @@ bool traceHiZSsr(
         float subTs[3] = float[3](
             t,
             0.5 * (t + tExitClamped),
-            max(tExitClamped - 1e-5, t)
+            max(tExitClamped - epsStepT, t)
         );
         ivec2 prevSubPx = ivec2(-1);
         for (int sub = 0; sub < 3; ++sub) {
@@ -364,18 +379,15 @@ bool traceHiZSsr(
                                 ambientIrr += vec3(0.024, 0.020, 0.036) * mix(0.75, 1.15, clamp(hitN.y * 0.5 + 0.5, 0.0, 1.0));
                             }
                             vec3 ssrEmit = texelFetch(gEmissive, sPx, 0).rgb;
-                            if (dot(ssrEmit, vec3(1.0)) > 1e-4) {
-                                float ssrMis = evalSpecEmissiveHitMis(
-                                        hitPos + params.voxelCamOffset.xyz, hitN, hitT, max(dot(hitN, -R), 0.15),
-                                        vndfPdf, lgSpecActive, originCellBase, originCellCount);
-                                ssrEmit *= ssrMis;
-                            }
                             ivec2 giHitPx = clamp(sPx >> 1, ivec2(0), max(textureSize(denoisedGiHalf, 0) - 1, ivec2(0)));
                             vec3 hitIrrad = texelFetch(sunIrradiance, sPx, 0).rgb
                                           + texelFetch(denoisedDirect, sPx, 0).rgb
                                           + texelFetch(denoisedGiHalf, giHitPx, 0).rgb
                                           + ambientIrr;
-                            outRad = hitAlb * hitIrrad + ssrEmit;
+                            outDiffRad = hitAlb * hitIrrad;
+                            outEmitRad = ssrEmit;
+                            outHitPos = hitPos;
+                            outHitN = hitN;
                             outHitT = clamp(hitT, 0.05, SPEC_MAX_DIST);
                             vec2 fov = 0.055 * vec2(float(renderSize.y) / float(renderSize.x), 1.0);
                             vec2 edgeDist = min(sUVCross, vec2(1.0) - sUVCross);
@@ -389,7 +401,7 @@ bool traceHiZSsr(
         }
 
         float dtCell = max(tCellExit - t, 0.0);
-        t += max(dtCell, 1e-4) + 1e-5;
+        t += max(dtCell, minStepT) + epsStepT;
     }
 
     return false;
@@ -449,6 +461,7 @@ void main() {
             winWs.edgeGrad = vec2(0.0);
             winWs.porosity = 0.0;
 
+            vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
             for (int step = 0; step < 4; ++step) {
                 int qIdx = (startQuadIdx + step) & 3;
                 ivec2 candPx = min(basePx + ivec2(qIdx & 1, qIdx >> 1), renderSize - 1);
@@ -495,7 +508,8 @@ void main() {
                     winLabG = candLabG;
                     break;
                 }
-                bool maybeSpec = isDryPbrSpecular(candMatId, candRough, candLabG)
+                bool candDrySpec = isDryPbrSpecular(candMatId, candRough, candLabG);
+                bool maybeSpec = candDrySpec
                         || (candMatId == SPEC_MAT_ENTITY && candSky > 0.55 && candN.y > -0.15)
                         || (candMatId == 1u && candN.y > 0.92 && candSky > 0.72);
                 if (!maybeSpec) {
@@ -503,13 +517,18 @@ void main() {
                 }
                 vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
                 vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
+                float candDist = length(candPos - eyeCamRel);
+                // T5: Distant >36m rain puddles on dry-diffuse terrain skip voxel cues + 5-octave noise.
+                if (!candDrySpec && candMatId == 1u && candDist >= SPEC_PUDDLE_FADE_END) {
+                    continue;
+                }
                 vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                 vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                 float poolBias = 0.0;
                 float roofBlock = 0.0;
                 if (candMatId != SPEC_MAT_METAL && candLabG < 230u
                         && candMatId != SPEC_MAT_ENTITY_METAL && candMatId != SPEC_MAT_ENTITY
-                        && candN.y > 0.92 && candSky > 0.72) {
+                        && candN.y > 0.92 && candSky > 0.72 && candDist < SPEC_PUDDLE_FADE_END) {
                     evalVoxelPuddleCues(
                             voxelOccupancy, candPos, params.voxelCamOffset.xyz,
                             params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
@@ -517,6 +536,7 @@ void main() {
                 WetSurfaceState cWs = evalWetSurfaceState(
                         candMatId, candAlbLin, candN, candSky, rainWetness,
                         candWorldXZ, dimMode, poolBias, roofBlock, false, candPorSss);
+                cWs.puddle *= evalRainPuddleSpecDistFade(candDist);
                 float cR, cM, cW;
                 vec3 cF0;
                 if (evalSpecularMaterialPbrWet(candMatId, candAlbLin, candRough, candLabG, cWs, cR, cF0, cM, cW)) {
@@ -542,7 +562,6 @@ void main() {
                     vec2 winUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
                     camRelPos = reconstructCamRelPos(params.invCurrMVP, winUV, winDepth);
                 }
-                vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
                 vec3 toEye = eyeCamRel - camRelPos;
                 float camDist = length(toEye);
                 if (camDist < 1e-4) {
@@ -566,69 +585,68 @@ void main() {
                         roughness = applyGeometricSpecularAA(roughness, N, Nx, Ny);
                     }
 
+                    // G3b: Persist exact effective roughness once (R8_UNORM, L2-resident) so
+                    // specular_denoise Passes 0..2 skip all 5-octave wet-puddle noise re-evaluations.
+                    imageStore(outSpecRough, hPx, vec4(clamp(roughness, 0.02, 1.0), 0.0, 0.0, 0.0));
+
                     vec4 stbn = sampleStbn4(stbnTex, hPx, uint(frameCounter));
                     float vndfWeight;
                     float vndfPdf;
                     vec3 R = sampleGgxVndf(N, V, roughness, stbn.rg, vndfWeight, vndfPdf);
 
-                    uint originCellBase;
-                    uint originCellCount;
-                    querySpecLightGridCell(camRelPos, originCellBase, originCellCount);
-                    bool lgSpecActive = (originCellCount > 0u)
-                            && (winMatId == SPEC_MAT_METAL || winMatId == SPEC_MAT_POLISHED || winMatId == SPEC_MAT_ENTITY_METAL);
-                    bool needsDirectSpec = lgSpecActive || (dynLights.meta.x > 0u);
-
                     if (vndfWeight <= 1e-4) {
-                        if (needsDirectSpec) {
-                            imageStore(outSpecRaw, hPx, vec4(0.0));
-                            needTrace = true;
-                            uint flags = 1u | (winWs.puddle > 0.02 ? 2u : 0u);
-                            packedRay.w0 = (uint(hPx.x) & 0xFFFu)
-                                    | ((uint(hPx.y) & 0xFFFu) << 12u)
-                                    | ((uint(winQuadIdx) & 3u) << 24u)
-                                    | ((winMatId & 0xFu) << 26u)
-                                    | (flags << 30u);
-                            packedRay.w1 = packSnorm2x16(octEncodeSpecRay(R));
-                            packedRay.w2 = packHalf2x16(vec2(roughness, 0.0));
-                            packedRay.w3 = floatBitsToUint(0.0);
-                            packedRay.w4 = packHalf2x16(vec2(1.0, skyLight));
-                            packedRay.w5 = packHalf2x16(vec2(0.0, winWs.puddle));
-                        } else {
-                            float packedA = float(winQuadIdx) + 0.005;
-                            imageStore(outSpecRaw, hPx, vec4(0.0, 0.0, 0.0, packedA));
-                        }
+                        float packedA = float(winQuadIdx) + 0.005;
+                        imageStore(outSpecRaw, hPx, vec4(0.0, 0.0, 0.0, packedA));
                     } else {
                         float originBias = max(0.04, camDist * 0.002);
                         vec3 rayOrigin = camRelPos + N * originBias;
                         bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
                         ivec2 hizSize = max(params.hizSizeAndFlags.xy, ivec2(1));
-                        vec3 ssrRad;
+                        vec3 ssrDiffRad;
+                        vec3 ssrEmitRad;
+                        vec3 ssrHitPos;
+                        vec3 ssrHitN;
                         float ssrT;
                         float borderFade;
                         bool ssrHit = traceHiZSsr(
                             rayOrigin, R, eyeCamRel, fullPx, renderSize, halfSize, hizSize, dimMode,
                             isPolishedRough ? 16 : 40,
-                            vndfPdf, lgSpecActive, originCellBase, originCellCount,
-                            ssrRad, ssrT, borderFade);
+                            ssrDiffRad, ssrEmitRad, ssrHitPos, ssrHitN, ssrT, borderFade);
 
                         uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
                         bool ssrNeedsGlass = ssrHit
                                 && ((rtFlags & (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS)) == (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS))
                                 && rayIntersectsGlassSphere(rayOrigin + params.tlasCamOffset.xyz, R, 0.005, ssrT, pc.glassSphere);
-                        bool skipDistPuddleTrace = (winWs.puddle > 0.02 && winMatId != SPEC_MAT_METAL && camDist > 72.0);
+                        bool skipDistPuddleTrace = (winWs.puddle > 0.02 && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
 
-                        if (ssrHit && borderFade > 0.85 && !ssrNeedsGlass && !needsDirectSpec) {
+                        // G3a: Clean SSR hits resolve directly here (full 100% emissive radiance,
+                        // NEVER hijacked into SpecMissRayQueue / Pass 2 by LightGrid or dynLights).
+                        if (ssrHit && borderFade > 0.85 && !ssrNeedsGlass) {
+                            vec3 fullSsrRad = ssrDiffRad + ssrEmitRad;
                             float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
-                            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad * vndfWeight, 60000.0), packedA));
-                        } else if (!ssrHit && skipDistPuddleTrace && !needsDirectSpec) {
+                            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(fullSsrRad * vndfWeight, 60000.0), packedA));
+                        } else if (!ssrHit && skipDistPuddleTrace) {
                             vec3 skyRad = evalSimpleSkyFallback(R, skyLight, dimMode) * vndfWeight;
                             float packedA = float(winQuadIdx) + 0.990;
                             imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(skyRad, 60000.0), packedA));
                         } else {
-                            // Enqueue into compact 24 B/ray miss queue for full-warp Pass 2 execution.
+                            // Enqueue only true SSR misses, screen-edge border fades, or colored-glass hits
+                            // into compact 24 B/ray miss queue for full-warp Pass 2 execution.
                             float effBorderFade = 0.0;
                             if (ssrHit && borderFade > 0.0) {
                                 effBorderFade = (borderFade > 0.85) ? 1.0 : borderFade;
+                                vec3 ssrRad = ssrDiffRad;
+                                if (dot(ssrEmitRad, vec3(1.0)) > 1e-4) {
+                                    uint originCellBase;
+                                    uint originCellCount;
+                                    querySpecLightGridCell(camRelPos, originCellBase, originCellCount);
+                                    bool lgSpecActive = (originCellCount > 0u)
+                                            && (winMatId == SPEC_MAT_METAL || winMatId == SPEC_MAT_POLISHED || winMatId == SPEC_MAT_ENTITY_METAL);
+                                    float ssrMis = evalSpecEmissiveHitMis(
+                                            ssrHitPos + params.voxelCamOffset.xyz, ssrHitN, ssrT, max(dot(ssrHitN, -R), 0.15),
+                                            vndfPdf, lgSpecActive, originCellBase, originCellCount);
+                                    ssrRad += ssrEmitRad * ssrMis;
+                                }
                                 imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad, 60000.0), ssrT));
                             } else {
                                 imageStore(outSpecRaw, hPx, vec4(0.0));

@@ -1144,7 +1144,7 @@ void main() {
     }
 
     bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
-    bool skipDistPuddleTrace = (puddle > 0.02 && winMatId != SPEC_MAT_METAL && camDist > 72.0);
+    bool skipDistPuddleTrace = (puddle > 0.02 && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
     vec3 fbRad = vec3(0.0);
     float fbT = SPEC_MAX_DIST;
     bool fbResolved = false;
@@ -1157,14 +1157,15 @@ void main() {
         float rtMaxDist = isPolishedRough
                 ? 48.0
                 : mix(128.0, 64.0, smoothstep(32.0, 80.0, camDist));
+        // T5: Disable software cutout alpha-testing on rain puddles beyond 10m (fast opaque RT traversal).
         bool useAlphaTestedRt = (winMatId == SPEC_MAT_METAL && camDist < 18.0)
-            || (puddle > 0.02 && camDist < 16.0)
+            || (puddle > 0.02 && camDist <= 10.0)
             || (puddle <= 0.02 && roughness < 0.12 && camDist < 18.0);
         uint traceMask = RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY | RT_MASK_WATER;
         bool didHitRt = useAlphaTestedRt
             ? rtTraceDetailedAlphaTestedNear(
                 voxelOccupancy, originTlas, R, 0.005, rtMaxDist,
-                traceMask, blockAtlas, 16.0,
+                traceMask, blockAtlas, (puddle > 0.02) ? 10.0 : 16.0,
                 params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, hit)
             : rtTraceDetailedOpaque(
                 originTlas, R, 0.005, rtMaxDist,

@@ -7,6 +7,7 @@ import net.vulkanmod.render.engine.VkGpuTexture;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.hybrid.rt.TlasBuilder;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -40,8 +41,9 @@ public class DirectLightManager {
 
     // DirectLightParams std430 size: 2 mat4 + 5 vec4 + 4 ivec4 (272) + mat4 shadowVP_far (64)
     // + vec4 farShadowCamOffset (16) + vec4 tlasCamOffset (16) + mat4 cloudShadowVP (64)
-    // + vec4 cloudShadowBounds (16) + mat4 currJitteredVP (64) + uvec4 entityShadowMask (16) = 528 bytes
-    public static final int PARAMS_BYTES = 528;
+    // + vec4 cloudShadowBounds (16) + mat4 currJitteredVP (64) + uvec4 entityShadowMask (16)
+    // + vec4 glassSphere (16) = 544 bytes
+    public static final int PARAMS_BYTES = 544;
     // Conservative NDC expansion (~2.56m on +-64m near CSM) covering ray normal/cam-pull bias and shadow-cell edges.
     private static final float ENTITY_SHADOW_NDC_PAD = 0.04f;
     private static final float DEFAULT_SUN_ANGULAR_RADIUS_RAD = 0.004653048f; // 0.2666 deg
@@ -89,6 +91,7 @@ public class DirectLightManager {
     private StorageBufferDescriptor tDynLightsDesc;
 
     private ComputePipeline directPipeline;
+    private ComputePipeline directSigmaPipeline;
     private StorageBufferDescriptor dParamsDesc;
     private ImageDescriptor dDepthDesc;
     private ImageDescriptor dNormalDesc;
@@ -114,6 +117,7 @@ public class DirectLightManager {
     private StorageBufferDescriptor dSectionMetaDesc;
     private ImageDescriptor dBlockAtlasDesc;
     private boolean directPipelineRtEnabled = false;
+    private boolean directPipelineSigmaEnabled = false;
 
     // Split-overlap direct_sun_rt.comp (WinA->WinB overlap slot)
     private ComputePipeline directSunRtPipeline;
@@ -316,10 +320,30 @@ public class DirectLightManager {
 
     private void buildDirectPipeline() {
         this.directPipeline = HybridResourceUtil.cleanUpPipeline(this.directPipeline);
+        this.directSigmaPipeline = HybridResourceUtil.cleanUpPipeline(this.directSigmaPipeline);
         boolean useRt = HybridConfig.isRtActive();
+        boolean useSigma = useRt && HybridConfig.isRtConeSunActive();
         this.directPipelineRtEnabled = useRt;
+        this.directPipelineSigmaEnabled = useSigma;
 
-        ComputePipeline.Builder builder = ComputePipeline.builder("direct_lighting")
+        if (useRt) {
+            this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.dSectionMetaDesc = new StorageBufferDescriptor(20, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            this.dBlockAtlasDesc = new ImageDescriptor(21, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        } else {
+            this.dTlasDesc = null;
+            this.dSectionMetaDesc = null;
+            this.dBlockAtlasDesc = null;
+        }
+
+        this.directPipeline = createDirectPipelineVariant("direct_lighting", useRt, false);
+        if (useSigma) {
+            this.directSigmaPipeline = createDirectPipelineVariant("direct_lighting_sigma", true, true);
+        }
+    }
+
+    private ComputePipeline createDirectPipelineVariant(String name, boolean useRt, boolean sigmaSun) {
+        ComputePipeline.Builder builder = ComputePipeline.builder(name)
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/direct_lighting.comp")
                 .addStorageBuffer(this.dParamsDesc)
                 .addImageDescriptor(this.dDepthDesc)
@@ -343,20 +367,20 @@ public class DirectLightManager {
                 .addImageDescriptor(this.dStbnDesc)
                 .addStorageBuffer(this.dLightsDesc);
         if (useRt) {
-            this.dTlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
-            this.dSectionMetaDesc = new StorageBufferDescriptor(20, "RtSectionMetaBuf", VK_SHADER_STAGE_COMPUTE_BIT);
-            this.dBlockAtlasDesc = new ImageDescriptor(21, "sampler2D", "blockAtlas", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
             builder.addAccelerationStructure(this.dTlasDesc);
             builder.addStorageBuffer(this.dSectionMetaDesc);
             builder.addImageDescriptor(this.dBlockAtlasDesc);
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "1"));
+            builder.setShaderDefines(Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_SIGMA_SUN", sigmaSun ? "1" : "0"
+            ));
         } else {
-            this.dTlasDesc = null;
-            this.dSectionMetaDesc = null;
-            this.dBlockAtlasDesc = null;
-            builder.setShaderDefines(Map.of("HYBRID_USE_RT", "0"));
+            builder.setShaderDefines(Map.of(
+                    "HYBRID_USE_RT", "0",
+                    "HYBRID_SIGMA_SUN", "0"
+            ));
         }
-        this.directPipeline = builder.build();
+        return builder.build();
     }
 
     private void buildSigmaPipelines() {
@@ -409,7 +433,7 @@ public class DirectLightManager {
     public void rebuildPipelinesForRt() {
         boolean wantRt = HybridConfig.isRtActive();
         boolean wantSigma = HybridConfig.isRtConeSunActive();
-        if (this.directPipelineRtEnabled != wantRt) {
+        if (this.directPipelineRtEnabled != wantRt || this.directPipelineSigmaEnabled != (wantRt && wantSigma)) {
             buildDirectPipeline();
         }
         if (wantSigma != this.sigmaResourcesAllocated) {
@@ -767,7 +791,10 @@ public class DirectLightManager {
             this.dBlockAtlasDesc.setImage(resolveBlockAtlas());
         }
 
-        this.directPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
+        ComputePipeline activePipe = (sigmaActive && this.directSigmaPipeline != null)
+                ? this.directSigmaPipeline
+                : this.directPipeline;
+        activePipe.dispatch(cmd, frameIndex, gx, gy, 1);
     }
 
     /**
@@ -865,6 +892,8 @@ public class DirectLightManager {
         int dGridY = this.hasPrevHistory ? (curOY - this.prevGridOriginBlockY) : 0;
         int dGridZ = this.hasPrevHistory ? (curOZ - this.prevGridOriginBlockZ) : 0;
 
+        // Persistent EmissiveLightsBuf slot IDs remain valid across 16 m origin snaps and incremental
+        // chunk streaming; lightLayoutGen only bumps on full pool reset / dimension change.
         boolean staticIdsValid = this.hasPrevHistory && (lightGrid.getLightLayoutGeneration() == this.prevLightLayoutGen);
         boolean regirActive = lightGrid.isRegirActive();
         boolean sigmaHistValid = this.sigmaHistoryValid && this.hasPrevHistory;
@@ -949,6 +978,12 @@ public class DirectLightManager {
                 .putMat4(currJitteredVP)
                 // offset 512: entityShadowMask (xy = 64-bit near-CSM entity mask, z = restirFlags, w = floatBits(celestialAngRad))
                 .putIVec4(this.entityShadowMaskLo, this.entityShadowMaskHi, restirFlags, Float.floatToRawIntBits(celestialAngRad))
+                // offset 528: glassSphere (xyz = TLAS-space center, w = radius; <0 unbounded, 0 none, >0 tight sphere)
+                .putVec4(
+                        (rtManager != null && rtManager.isActive()) ? TlasBuilder.getLastColoredGlassSphereCenterX() : 0.0f,
+                        (rtManager != null && rtManager.isActive()) ? TlasBuilder.getLastColoredGlassSphereCenterY() : 0.0f,
+                        (rtManager != null && rtManager.isActive()) ? TlasBuilder.getLastColoredGlassSphereCenterZ() : 0.0f,
+                        (rtManager != null && rtManager.isActive()) ? TlasBuilder.getLastColoredGlassSphereRadius() : 0.0f)
                 .finish(PARAMS_BYTES);
     }
 
@@ -974,6 +1009,7 @@ public class DirectLightManager {
     public void cleanUp() {
         this.temporalPipeline = HybridResourceUtil.cleanUpPipeline(this.temporalPipeline);
         this.directPipeline = HybridResourceUtil.cleanUpPipeline(this.directPipeline);
+        this.directSigmaPipeline = HybridResourceUtil.cleanUpPipeline(this.directSigmaPipeline);
         this.directSunRtPipeline = HybridResourceUtil.cleanUpPipeline(this.directSunRtPipeline);
         this.sigmaSunDenoisePipeline = HybridResourceUtil.cleanUpPipeline(this.sigmaSunDenoisePipeline);
         freeParamsBuffers();

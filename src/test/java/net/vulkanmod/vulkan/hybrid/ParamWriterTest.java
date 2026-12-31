@@ -39,8 +39,8 @@ class ParamWriterTest {
             ParamWriter writer = new ParamWriter();
             Matrix4f id = new Matrix4f().identity();
 
-            // DirectLightManager.PARAMS_BYTES = 528
-            assertEquals(528, DirectLightManager.PARAMS_BYTES);
+            // DirectLightManager.PARAMS_BYTES = 544
+            assertEquals(544, DirectLightManager.PARAMS_BYTES);
             writer.reset(ptr)
                     .putMat4(id)
                     .putMat4(id)
@@ -60,6 +60,7 @@ class ParamWriterTest {
                     .putVec4(0, 0, 0, 0)
                     .putMat4(id)
                     .putIVec4(-1, -1, 0, 0)
+                    .putVec4(0, 0, 0, 0)
                     .finish(DirectLightManager.PARAMS_BYTES);
 
             // GiManager.PARAMS_BYTES = 368

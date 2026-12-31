@@ -116,6 +116,15 @@ public class WorldRenderer {
 
     private final TaskDispatcher taskDispatcher;
 
+    private static final double TRANSLUCENT_SORT_DIST_SQ = 4.0D;
+    private static final int MAX_TRANSLUCENT_SORTS_PER_TRIGGER = 24;
+    // Matches SectionGraph's 2.0-deg rotation hysteresis with a tiny 0.25-block translation hysteresis
+    // within the same 16^3 section so slow walking/bobbing doesn't re-run full RD=32 BFS every frame.
+    private static final float CAMERA_MOVE_THRESHOLD_SQ = 0.0625f;
+    // Coarse section-level cull for non-global BlockEntities (vanilla max view distance is 64-68m;
+    // global BEs like Beacons/EndGateways/StructureBlocks are rendered separately with no distance limit).
+    private static final double SECTION_BE_MAX_DIST_SQ = 144.0D * 144.0D;
+
     private double xTransparentOld;
     private double yTransparentOld;
     private double zTransparentOld;
@@ -164,7 +173,7 @@ public class WorldRenderer {
     }
 
     private void benchCallback() {
-        BuildTimeProfiler.runBench(this.graphNeedsUpdate || !this.taskDispatcher.isIdle());
+        BuildTimeProfiler.runBench(this.graphNeedsUpdate() || !this.taskDispatcher.isIdle());
     }
 
     public void setupRenderer(Camera camera, Frustum frustum, boolean isCapturedFrustum, boolean spectator) {
@@ -190,11 +199,15 @@ public class WorldRenderer {
         int sectionZ = SectionPos.posToSectionCoord(cameraZ);
 
         profiler.push("reposition");
-        if (this.lastCameraSectionX != sectionX || this.lastCameraSectionY != sectionY || this.lastCameraSectionZ != sectionZ) {
+        boolean xzSectionChanged = this.lastCameraSectionX != sectionX || this.lastCameraSectionZ != sectionZ;
+        boolean sectionChanged = xzSectionChanged || this.lastCameraSectionY != sectionY;
+        if (sectionChanged) {
             this.lastCameraSectionX = sectionX;
             this.lastCameraSectionY = sectionY;
             this.lastCameraSectionZ = sectionZ;
-            this.sectionGrid.repositionCamera(cameraX, cameraZ);
+            if (xzSectionChanged) {
+                this.sectionGrid.repositionCamera(cameraX, cameraZ);
+            }
         }
         profiler.pop();
 
@@ -205,19 +218,26 @@ public class WorldRenderer {
 
         mcProfiler.popPush("update");
 
-        boolean cameraMoved = false;
-        float d_xRot = Math.abs(camera.xRot() - this.lastCamRotX);
-        float d_yRot = Math.abs(camera.yRot() - this.lastCamRotY);
-        cameraMoved |= d_xRot > 2.0f || d_yRot > 2.0f;
-
-        cameraMoved |= cameraX != this.lastCameraX || cameraY != this.lastCameraY || cameraZ != this.lastCameraZ;
+        boolean cameraMoved = sectionChanged;
+        if (!cameraMoved) {
+            float d_xRot = Math.abs(camera.xRot() - this.lastCamRotX);
+            float d_yRot = Math.abs(Mth.wrapDegrees(camera.yRot() - this.lastCamRotY));
+            if (d_xRot > 2.0f || d_yRot > 2.0f) {
+                cameraMoved = true;
+            } else {
+                float dCamX = cameraX - this.lastCameraX;
+                float dCamY = cameraY - this.lastCameraY;
+                float dCamZ = cameraZ - this.lastCameraZ;
+                cameraMoved = (dCamX * dCamX + dCamY * dCamY + dCamZ * dCamZ) > CAMERA_MOVE_THRESHOLD_SQ;
+            }
+        }
         this.graphNeedsUpdate |= cameraMoved;
 
         if (!isCapturedFrustum) {
             //Debug
 //            this.graphNeedsUpdate = true;
 
-            if (this.graphNeedsUpdate()) {
+            if (this.graphNeedsUpdate) {
                 this.graphNeedsUpdate = false;
                 this.lastCameraX = cameraX;
                 this.lastCameraY = cameraY;
@@ -226,6 +246,8 @@ public class WorldRenderer {
                 this.lastCamRotY = camera.yRot();
 
                 this.sectionGraph.update(camera, frustum, spectator);
+            } else if (this.sectionGraph.hasPendingRebuilds()) {
+                this.sectionGraph.drainPendingRebuilds(camera);
             }
         }
 
@@ -243,6 +265,9 @@ public class WorldRenderer {
         profiler.push("Uploads");
 
         try {
+            if (this.sectionGrid != null) {
+                this.sectionGrid.chunkAreaManager.drainDeferredReleases();
+            }
             if (this.taskDispatcher.updateSections())
                 this.graphNeedsUpdate = true;
         } catch (Exception e) {
@@ -423,35 +448,39 @@ public class WorldRenderer {
         int atlasTexHeight = texView.getHeight(0);
 
         VRenderSystem.setTextureSize(atlasTexWidth, atlasTexHeight);
-        VRenderSystem.setCurrentTime((int) System.currentTimeMillis());
-
         long currentTimeMs = System.currentTimeMillis();
-        float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
+        VRenderSystem.setCurrentTime((int) currentTimeMs);
+
+        float fadeTime = this.minecraft.options.chunkSectionFadeInTime().get().floatValue();
         int fadeTimeMs = (int) (fadeTime * 1000);
         float fadeTimeInv = fadeTime > 0 ? 1 / (fadeTime * 1000) : 1;
 
+        var cmd = Renderer.getCommandBuffer();
         IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
-        Renderer.getDrawer().bindIndexBuffer(Renderer.getCommandBuffer(), indexBuffer, indexBuffer.indexType.value);
+        Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
 
         UBO sectionData = pipeline.getUBO(2);
         sectionData.setUseGlobalBuffer(false);
 
         int currentFrame = Renderer.getCurrentFrame();
+        IndirectBuffer indirectBuffer = indirectDraw ? this.indirectBuffers[currentFrame] : null;
         Set<TerrainRenderType> allowedRenderTypes = TerrainRenderType.useCompactOpaqueLayer() ? TerrainRenderType.COMPACT_RENDER_TYPES : TerrainRenderType.SEMI_COMPACT_RENDER_TYPES;
         if (allowedRenderTypes.contains(renderType)) {
             renderType.setCutoutUniform();
 
             var pipelineUbos = pipeline.getBuffers();
             boolean uploadedLayerUBOs = false;
+            var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
+            int areaCount = areaQueue.size();
             try {
-                for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(isTranslucent); iterator.hasNext(); ) {
-                    ChunkArea chunkArea = iterator.next();
+                for (int idx = 0; idx < areaCount; idx++) {
+                    ChunkArea chunkArea = areaQueue.get(isTranslucent ? (areaCount - 1 - idx) : idx);
                     var queue = chunkArea.sectionQueue;
                     DrawBuffers drawBuffers = chunkArea.drawBuffers;
 
                     if (drawBuffers.getAreaBuffer(renderType) != null && queue.size() > 0) {
 
-                        drawBuffers.bindBuffers(Renderer.getCommandBuffer(), pipeline, renderType,
+                        drawBuffers.bindBuffers(cmd, pipeline, renderType,
                                                 sectionData,
                                                 camX, camY, camZ,
                                                 currentTimeMs, fadeTimeMs, fadeTimeInv);
@@ -468,7 +497,7 @@ public class WorldRenderer {
                         }
 
                         if (indirectDraw) {
-                            drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffers[currentFrame], queue, renderType);
+                            drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffer, queue, renderType);
                         }
                         else {
                             drawBuffers.buildDrawBatchesDirect(cameraPos, queue, renderType);
@@ -509,20 +538,17 @@ public class WorldRenderer {
         double d0 = camX - this.xTransparentOld;
         double d1 = camY - this.yTransparentOld;
         double d2 = camZ - this.zTransparentOld;
-        if (d0 * d0 + d1 * d1 + d2 * d2 > 2.0D) {
+        if (d0 * d0 + d1 * d1 + d2 * d2 >= TRANSLUCENT_SORT_DIST_SQ) {
             this.xTransparentOld = camX;
             this.yTransparentOld = camY;
             this.zTransparentOld = camZ;
-            int j = 0;
+            int scheduled = 0;
 
-            Iterator<RenderSection> iterator = this.sectionGraph.getSectionQueue().iterator(false);
-
-            while (iterator.hasNext() && j < 200) {
-                RenderSection section = iterator.next();
-                section.resortTransparency(this.taskDispatcher, this.cameraPos);
-
-                if (!section.isCompletelyEmpty()) {
-                    ++j;
+            var sectionQueue = this.sectionGraph.getSectionQueue();
+            for (int i = 0, n = sectionQueue.size(); i < n && scheduled < MAX_TRANSLUCENT_SORTS_PER_TRIGGER; i++) {
+                RenderSection section = sectionQueue.get(i);
+                if (section.resortTransparency(this.taskDispatcher, this.cameraPos)) {
+                    ++scheduled;
                 }
             }
         }
@@ -542,21 +568,32 @@ public class WorldRenderer {
         double camY = vec3.y();
         double camZ = vec3.z();
 
-        for (RenderSection renderSection : this.sectionGraph.getBlockEntitiesSections()) {
+        final boolean hasDestruction = destructionProgress != null && !destructionProgress.isEmpty();
+        var beSections = this.sectionGraph.getBlockEntitiesSections();
+        for (int s = 0, secCount = beSections.size(); s < secCount; s++) {
+            RenderSection renderSection = beSections.get(s);
+            double sdx = (renderSection.xOffset + 8.0D) - camX;
+            double sdy = (renderSection.yOffset + 8.0D) - camY;
+            double sdz = (renderSection.zOffset + 8.0D) - camZ;
+            if (sdx * sdx + sdy * sdy + sdz * sdz > SECTION_BE_MAX_DIST_SQ) {
+                continue;
+            }
             List<BlockEntity> list = renderSection.getCompiledSection().getBlockEntities();
-            if (!list.isEmpty()) {
-                for (BlockEntity blockEntity : list) {
-                    BlockPos blockPos = blockEntity.getBlockPos();
-                    SortedSet<BlockDestructionProgress> sortedSet = destructionProgress.get(blockPos.asLong());
-                    ModelFeatureRenderer.CrumblingOverlay crumblingOverlay;
-                    if (sortedSet != null && !sortedSet.isEmpty()) {
-                        poseStack.pushPose();
-                        poseStack.translate(blockPos.getX() - camX, blockPos.getY() - camY, blockPos.getZ() - camZ);
-                        crumblingOverlay = new ModelFeatureRenderer.CrumblingOverlay(sortedSet.last()
-                                                                                              .getProgress(), poseStack.last());
-                        poseStack.popPose();
-                    } else {
-                        crumblingOverlay = null;
+            int listSize = list.size();
+            if (listSize > 0) {
+                for (int bi = 0; bi < listSize; bi++) {
+                    BlockEntity blockEntity = list.get(bi);
+                    ModelFeatureRenderer.CrumblingOverlay crumblingOverlay = null;
+                    if (hasDestruction) {
+                        BlockPos blockPos = blockEntity.getBlockPos();
+                        SortedSet<BlockDestructionProgress> sortedSet = destructionProgress.get(blockPos.asLong());
+                        if (sortedSet != null && !sortedSet.isEmpty()) {
+                            poseStack.pushPose();
+                            poseStack.translate(blockPos.getX() - camX, blockPos.getY() - camY, blockPos.getZ() - camZ);
+                            crumblingOverlay = new ModelFeatureRenderer.CrumblingOverlay(sortedSet.last()
+                                                                                                  .getProgress(), poseStack.last());
+                            poseStack.popPose();
+                        }
                     }
 
                     BlockEntityRenderState blockEntityRenderState = this.blockEntityRenderDispatcher.tryExtractRenderState(blockEntity, this.partialTick, crumblingOverlay);
@@ -621,12 +658,13 @@ public class WorldRenderer {
 
         this.extractedGlobalBlockEntities.clear();
 
-        for (BlockEntityRenderState blockEntityRenderState : levelRenderState.blockEntityRenderStates) {
+        var renderStates = levelRenderState.blockEntityRenderStates;
+        for (int i = 0, n = renderStates.size(); i < n; i++) {
+            BlockEntityRenderState blockEntityRenderState = renderStates.get(i);
             BlockPos blockPos = blockEntityRenderState.blockPos;
             poseStack.pushPose();
             poseStack.translate(blockPos.getX() - camX, blockPos.getY() - camY, blockPos.getZ() - camZ);
-            var blockEntityRenderDispatcher = this.minecraft.getBlockEntityRenderDispatcher();
-            blockEntityRenderDispatcher.submit(blockEntityRenderState, poseStack, submitNodeStorage, levelRenderState.cameraRenderState);
+            this.blockEntityRenderDispatcher.submit(blockEntityRenderState, poseStack, submitNodeStorage, levelRenderState.cameraRenderState);
             poseStack.popPose();
         }
     }
@@ -644,7 +682,7 @@ public class WorldRenderer {
     }
 
     public boolean graphNeedsUpdate() {
-        return this.graphNeedsUpdate;
+        return this.graphNeedsUpdate || (this.sectionGraph != null && this.sectionGraph.hasPendingRebuilds());
     }
 
     public int getVisibleSectionsCount() {
@@ -707,14 +745,15 @@ public class WorldRenderer {
         Renderer renderer = Renderer.getInstance();
         renderer.bindGraphicsPipeline(pipeline);
 
+        var cmd = Renderer.getCommandBuffer();
         IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
-        Renderer.getDrawer().bindIndexBuffer(Renderer.getCommandBuffer(), indexBuffer, indexBuffer.indexType.value);
+        Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
 
         UBO sectionData = pipeline.getUBO(2);
         sectionData.setUseGlobalBuffer(false);
 
         long currentTimeMs = System.currentTimeMillis();
-        float fadeTime = Minecraft.getInstance().options.chunkSectionFadeInTime().get().floatValue();
+        float fadeTime = this.minecraft.options.chunkSectionFadeInTime().get().floatValue();
         int fadeTimeMs = (int) (fadeTime * 1000);
         float fadeTimeInv = fadeTime > 0 ? 1.0f / (fadeTime * 1000.0f) : 1.0f;
 
@@ -722,19 +761,21 @@ public class WorldRenderer {
         final boolean indirectDraw = Initializer.CONFIG.indirectDraw
                 && this.indirectBuffers != null
                 && currentFrame < this.indirectBuffers.length;
+        final IndirectBuffer indirectBuffer = indirectDraw ? this.indirectBuffers[currentFrame] : null;
 
         var pipelineUbos = pipeline.getBuffers();
         boolean uploadedLayerUBOs = false;
+        var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
         try {
-            for (Iterator<ChunkArea> iterator = this.sectionGraph.getChunkAreaQueue().iterator(true); iterator.hasNext(); ) {
-                ChunkArea chunkArea = iterator.next();
+            for (int i = areaQueue.size() - 1; i >= 0; i--) {
+                ChunkArea chunkArea = areaQueue.get(i);
                 if (!chunkAreaHasTranslucentDraws(chunkArea)) {
                     continue;
                 }
                 var queue = chunkArea.sectionQueue;
                 DrawBuffers drawBuffers = chunkArea.drawBuffers;
                 drawBuffers.bindBuffers(
-                        Renderer.getCommandBuffer(), pipeline, TerrainRenderType.TRANSLUCENT,
+                        cmd, pipeline, TerrainRenderType.TRANSLUCENT,
                         sectionData,
                         camX, camY, camZ,
                         currentTimeMs, fadeTimeMs, fadeTimeInv
@@ -750,7 +791,7 @@ public class WorldRenderer {
                     }
                 }
                 if (indirectDraw) {
-                    drawBuffers.buildDrawBatchesIndirect(cameraPos, this.indirectBuffers[currentFrame], queue, TerrainRenderType.TRANSLUCENT);
+                    drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffer, queue, TerrainRenderType.TRANSLUCENT);
                 } else {
                     drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
                 }

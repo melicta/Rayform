@@ -152,7 +152,8 @@ float evalEmissiveLightRadius(float power) {
 // EmissiveLight.colorAndPower.w stores power = A * emission = 15 * A * emitStrength, so:
 //   (L_e * A) / PI = lightColor * (power / 15.0) * (HYBRID_EMISSIVE_RADIANCE_SCALE / PI)
 // Uses single physical finite-disc solid-angle regularization d^2 + max(A / PI, 0.02)
-// so as d -> 0 against a large patch, E/PI -> L_e * ndotl * dirW (exact BSDF hit match).
+// so as d -> 0 against a large patch, E/PI -> L_e * ndotl * dirW (exact BSDF hit match),
+// with Frostbite C1-smooth quartic cutoff window (1 - (d/R)^4)^2 (zero hard ring).
 vec3 evalEmissivePatchRadiance(
     vec3 lightColor,
     float power,
@@ -163,9 +164,9 @@ vec3 evalEmissivePatchRadiance(
     float ndotl
 ) {
     float r2 = max(radius * radius, 1.0);
-    float rRatio2 = clamp(dist2 / r2, 0.0, 1.0);
-    float window = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
-    window *= window;
+    float u2 = dist2 / r2;
+    float w = clamp(1.0 - u2 * u2, 0.0, 1.0);
+    float window = w * w;
 
     float denom = dist2 + max(patchArea * 0.31830989, 0.02);
     float atten = (power * HYBRID_EMISSIVE_NEE_SCALE) / denom * window * dirW;
@@ -509,8 +510,8 @@ float evalLightBvhNodeImportance(LightBvhNode node, vec3 surfPosGrid, vec3 surfN
         hemiWeight = max(mix(centerCos, maxCos, 0.5), 0.15);
     }
 
-    float rRatio2 = clamp(d2 / BVH_MAX_REACH_SQ, 0.0, 1.0);
-    float win = 1.0 - rRatio2 * rRatio2;
+    float u2 = d2 / BVH_MAX_REACH_SQ;
+    float win = clamp(1.0 - u2 * u2, 0.0, 1.0);
     return (flux * hemiWeight / (d2 + 0.5)) * (win * win + 0.02);
 }
 

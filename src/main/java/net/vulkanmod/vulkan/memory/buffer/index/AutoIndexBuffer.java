@@ -16,6 +16,7 @@ import java.nio.ShortBuffer;
 public class AutoIndexBuffer {
     public static final int U16_MAX_VERTEX_COUNT = 65536;
     public static final int QUAD_U16_MAX_INDEX_COUNT = U16_MAX_VERTEX_COUNT * 3 / 2;
+    private static final int QUAD_U32_PREALLOC_VERTEX_COUNT = 262144;
 
     int vertexCount;
     DrawType drawType;
@@ -24,7 +25,15 @@ public class AutoIndexBuffer {
     public AutoIndexBuffer(int vertexCount, DrawType type) {
         this.drawType = type;
 
-        createIndexBuffer(vertexCount);
+        // Pre-allocate full U16 capacity (65536 verts, or 262144 for U32 quads) at startup
+        // so runtime draws never trigger mid-frame reallocation + Synchronization.waitFences() stalls.
+        int initialVertexCount;
+        if (type == DrawType.QUADS && vertexCount > U16_MAX_VERTEX_COUNT) {
+            initialVertexCount = Math.max(vertexCount, QUAD_U32_PREALLOC_VERTEX_COUNT);
+        } else {
+            initialVertexCount = Math.max(vertexCount, U16_MAX_VERTEX_COUNT);
+        }
+        createIndexBuffer(initialVertexCount);
     }
 
     private void createIndexBuffer(int vertexCount) {
@@ -67,8 +76,8 @@ public class AutoIndexBuffer {
 
         // P0-A: IndexBuffer.copyBuffer() records a fence-tracked TransferQueue copy (outside
         // UploadManager's RT upload timeline). When async-compute RT BLAS builds are enabled, wait
-        // for this rare create/realloc copy so ComputeQueue never reads uninitialized indices.
-        if (HybridConfig.useRtAsyncBuild()) {
+        // only for QUADS index buffer creation/realloc (the only auto-index buffer read by ComputeQueue BLAS builds).
+        if (HybridConfig.useRtAsyncBuild() && this.drawType == DrawType.QUADS) {
             Synchronization.INSTANCE.waitFences();
         }
     }

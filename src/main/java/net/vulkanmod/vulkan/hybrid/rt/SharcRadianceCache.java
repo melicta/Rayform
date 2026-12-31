@@ -43,7 +43,8 @@ import static org.lwjgl.vulkan.VK10.*;
  *
  * <p>Maintains a fixed-capacity GPU hash table anchored to the TLAS 64-block anchor:
  * <ul>
- *     <li>{@code sharc_update.comp}: traces 64x64 probe rays/frame (8x8x1 groups) into the TLAS</li>
+ *     <li>{@code sharc_update.comp}: traces 64x96 probe rays/frame (8x12x1 groups: 4,096 primary screen-space
+ *         + 1,024 G-Buffer 2nd-hit + 1,024 air-volume/distant probes) into the TLAS</li>
  *     <li>{@code sharc_resolve.comp}: resolves accumulated samples into {@code resolvedBuffer}</li>
  * </ul>
  * When inactive, exposes valid 16-byte zeroed dummy buffers so downstream readers
@@ -52,7 +53,9 @@ import static org.lwjgl.vulkan.VK10.*;
 public final class SharcRadianceCache {
 
     public static final int CAPACITY = 524288; // 1 << 19 (mask 0x7FFFF)
-    public static final int PROBE_GRID = 64;   // 64x64 = 4,096 probes/frame (dispatch 8x8x1)
+    public static final int PROBE_GRID = 64;   // Legacy X-grid constant (64)
+    public static final int PROBE_GRID_X = 64; // 64x96 = 6,144 probes/frame (4,096 screen-space + 2,048 secondary/volume; 8x12x1 WGs)
+    public static final int PROBE_GRID_Y = 96;
     public static final int RESOLVE_LOCAL_SIZE = 256;
     public static final int BARRIER_BUFFER_COUNT = 3;
 
@@ -413,8 +416,8 @@ public final class SharcRadianceCache {
                         lightGrid.getGridOriginCellY(),
                         lightGrid.getGridOriginCellZ(),
                         packedMeta)
-                // offset 240: renderSize (.xy = renderSize, .zw = ivec2(64, 64))
-                .putIVec4(Math.max(1, renderW), Math.max(1, renderH), PROBE_GRID, PROBE_GRID)
+                // offset 240: renderSize (.xy = renderSize, .zw = ivec2(64, 96))
+                .putIVec4(Math.max(1, renderW), Math.max(1, renderH), PROBE_GRID_X, PROBE_GRID_Y)
                 // offset 256: tlasAnchorBlock (.xyz = world block coords of TLAS anchor, .w = sharcFrameId)
                 .putIVec4(anchorBlockX, anchorBlockY, anchorBlockZ, this.frameCounter)
                 .finish(PARAMS_BYTES);
@@ -503,7 +506,7 @@ public final class SharcRadianceCache {
         this.uAtmoParamsDesc.setBuffer(atmoBuf);
         this.uDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
 
-        this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID / 8, PROBE_GRID / 8, 1);
+        this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID_X / 8, PROBE_GRID_Y / 8, 1);
     }
 
     public void recordUpdateToResolveBarrier(MemoryStack stack, VkCommandBuffer cmd) {

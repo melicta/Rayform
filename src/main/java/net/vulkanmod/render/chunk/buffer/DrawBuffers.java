@@ -83,8 +83,40 @@ public class DrawBuffers {
     private final int minHeight;
 
     private boolean allocated = false;
+    private boolean pendingDeferredRtRelease = false;
     AreaBuffer indexBuffer;
     private final EnumMap<TerrainRenderType, AreaBuffer> vertexBuffers = new EnumMap<>(TerrainRenderType.class);
+
+    public static final class PendingBufferRelease {
+        final DrawBuffers owner;
+        final int areaIndex;
+        final AreaBuffer[] buffers;
+        final int bufferCount;
+
+        PendingBufferRelease(DrawBuffers owner, int areaIndex, AreaBuffer[] buffers, int bufferCount) {
+            this.owner = owner;
+            this.areaIndex = areaIndex;
+            this.buffers = buffers;
+            this.bufferCount = bufferCount;
+        }
+
+        public void execute() {
+            if (this.owner.consumePendingDeferredRtRelease()) {
+                HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+                RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+                if (rt != null && rt.isActive()) {
+                    rt.onChunkAreaReleased(this.areaIndex);
+                }
+            }
+            for (int i = 0; i < this.bufferCount; i++) {
+                AreaBuffer buf = this.buffers[i];
+                if (buf != null) {
+                    buf.freeBuffer();
+                    this.buffers[i] = null;
+                }
+            }
+        }
+    }
 
     private static UniformBuffer ensureSharedSectionData(int areaIndex) {
         int stride = sharedSectionDataStride;
@@ -441,6 +473,9 @@ public class DrawBuffers {
         HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
         RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
         if (rt != null && rt.isActive()) {
+            if (this.consumePendingDeferredRtRelease()) {
+                rt.onChunkAreaReleased(this.index);
+            }
             if (doUpload && segment != null && areaBuffer != null) {
                 var gpuBuf = areaBuffer.getBuffer();
                 rt.onSectionUploaded(
@@ -503,11 +538,11 @@ public class DrawBuffers {
     private AreaBuffer getAreaBufferOrAlloc(TerrainRenderType renderType) {
         this.allocated = true;
 
-        // F-05: shrink initial AreaBuffer capacities for sparse RD=32 areas; AreaBuffer.reallocate()
-        // grows smoothly by +50% (capped at 16 MiB) for dense areas.
+        // Pre-allocate ~2 MiB for SOLID/CUTOUT areas (104,856 verts @ 20B hybrid stride) to eliminate
+        // cascading early AreaBuffer.reallocate() stalls while keeping AreaBuffer's +50% (16 MiB cap) growth.
+        int twoMibVerts = Math.max(32768, ((2 * 1024 * 1024) / Math.max(1, vertexSize)) & ~3);
         int initialSize = switch (renderType) {
-            case SOLID -> 32768;
-            case CUTOUT -> 32768;
+            case SOLID, CUTOUT -> twoMibVerts;
             case TRANSLUCENT, TRIPWIRE -> 16384;
         };
 
@@ -1067,16 +1102,59 @@ public class DrawBuffers {
         }
     }
 
+    private boolean consumePendingDeferredRtRelease() {
+        if (this.pendingDeferredRtRelease) {
+            this.pendingDeferredRtRelease = false;
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Immediately detaches current GPU buffers from this {@code DrawBuffers} so the repositioned
+     * {@code ChunkArea} starts clean with zero stale draws, returning a {@link PendingBufferRelease}
+     * that can be executed staggered over subsequent frames by {@code ChunkAreaManager}.
+     */
+    public PendingBufferRelease detachBuffersForDeferredRelease() {
+        this.lastFadeUpdate = -1;
+
+        if (!this.allocated) {
+            return null;
+        }
+
+        int count = this.vertexBuffers.size() + (this.indexBuffer != null ? 1 : 0);
+        AreaBuffer[] detached = new AreaBuffer[count];
+        int i = 0;
+        for (AreaBuffer ab : this.vertexBuffers.values()) {
+            detached[i++] = ab;
+        }
+        this.vertexBuffers.clear();
+
+        if (this.indexBuffer != null) {
+            detached[i++] = this.indexBuffer;
+            this.indexBuffer = null;
+        }
+
+        this.allocated = false;
+        this.pendingDeferredRtRelease = true;
+        return new PendingBufferRelease(this, this.index, detached, i);
+    }
+
     public void releaseBuffers() {
         this.lastFadeUpdate = -1;
 
-        if (!this.allocated)
+        boolean hadPendingRt = this.consumePendingDeferredRtRelease();
+        if (!this.allocated && !hadPendingRt)
             return;
 
         HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
         RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
         if (rt != null && rt.isActive()) {
             rt.onChunkAreaReleased(this.index);
+        }
+
+        if (!this.allocated) {
+            return;
         }
 
         this.vertexBuffers.values().forEach(AreaBuffer::freeBuffer);

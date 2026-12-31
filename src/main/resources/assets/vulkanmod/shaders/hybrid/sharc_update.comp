@@ -509,7 +509,7 @@ void main() {
     }
 
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
-    if (gid.x >= 64 || gid.y >= 64) {
+    if (gid.x >= 64 || gid.y >= 96) {
         return;
     }
 
@@ -520,13 +520,14 @@ void main() {
             uint(gid.x) * 3571u ^ uint(gid.y) * 8191u
             ^ uint(frameCounter) * 14293u ^ 0x9e3779b9u);
 
-    if (gid.y < 32) {
-        // 1. Primary screen-space stratified probes (2,048 probes/frame covering the full viewport).
+    if (gid.y < 64) {
+        // 1. Primary screen-space stratified probes (G1: boosted 2,048 -> 4,096 probes/frame
+        //    covering the full viewport so newly entered/turned dark interiors warm up SHaRC 2x faster).
         ivec2 renderSize = params.renderSize.xy;
         if (renderSize.x <= 0 || renderSize.y <= 0) {
             return;
         }
-        vec2 strata = (vec2(gid.x, gid.y) + vec2(nextRand(rng), nextRand(rng))) / vec2(64.0, 32.0);
+        vec2 strata = (vec2(gid.x, gid.y) + vec2(nextRand(rng), nextRand(rng))) / vec2(64.0, 64.0);
         ivec2 px = clamp(ivec2(strata * vec2(renderSize)), ivec2(0), renderSize - 1);
 
         float depth = texelFetch(gDepth, px, 0).r;
@@ -545,14 +546,14 @@ void main() {
         traceAndAccumulateAtSurface(
                 camRelPos, camRelPos + params.tlasCamOffset.xyz, N, skyLight,
                 tlasRadius, dimMode, rtFlags, true, rng);
-    } else if (gid.y < 48) {
+    } else if (gid.y < 80) {
         // 2. G-Buffer 2nd-hit surface probes (1,024 probes/frame): trace from visible G-Buffer surface P0
         //    to offscreen room/cave walls/ceilings P1, then accumulate bounce radiance at P1.
         ivec2 renderSize = params.renderSize.xy;
         if (renderSize.x <= 0 || renderSize.y <= 0) {
             return;
         }
-        vec2 strata = (vec2(gid.x, gid.y - 32) + vec2(nextRand(rng), nextRand(rng))) / vec2(64.0, 16.0);
+        vec2 strata = (vec2(gid.x, gid.y - 64) + vec2(nextRand(rng), nextRand(rng))) / vec2(64.0, 16.0);
         ivec2 px = clamp(ivec2(strata * vec2(renderSize)), ivec2(0), renderSize - 1);
 
         float depth = texelFetch(gDepth, px, 0).r;
@@ -586,15 +587,15 @@ void main() {
         }
     } else {
         // 3. Air-validated camera-volume & distant-ring probes (1,024 probes/frame):
-        //    - gid.y in [48..55]: near/mid camera volume (2..54m) verified in air via voxelOccupancy
+        //    - gid.y in [80..87]: near/mid camera volume (2..54m) verified in air via voxelOccupancy
         //      so caves & interior rooms never spawn wasted rays inside solid rock.
-        //    - gid.y in [56..63]: outer ring (32..min(180, tlasRadius-16)) populating distant terrain.
+        //    - gid.y in [88..95]: outer ring (32..min(180, tlasRadius-16)) populating distant terrain.
         vec3 originCamRel = vec3(0.0);
         bool validOrigin = false;
-        if (gid.y < 56) {
+        if (gid.y < 88) {
             for (int attempt = 0; attempt < 3; ++attempt) {
                 float uPhi = (float(gid.x) + nextRand(rng)) * (1.0 / 64.0);
-                float uR = (float(gid.y - 48) + nextRand(rng)) * (1.0 / 8.0);
+                float uR = (float(gid.y - 80) + nextRand(rng)) * (1.0 / 8.0);
                 float phi = 6.2831853 * uPhi;
                 float radius = mix(1.5, 52.0, uR * uR);
                 float relY = (attempt == 0)
@@ -617,7 +618,7 @@ void main() {
             }
         } else {
             float uPhi = (float(gid.x) + nextRand(rng)) * (1.0 / 64.0);
-            float uR = (float(gid.y - 56) + nextRand(rng)) * (1.0 / 8.0);
+            float uR = (float(gid.y - 88) + nextRand(rng)) * (1.0 / 8.0);
             float phi = 6.2831853 * uPhi;
             float maxOuterR = max(48.0, min(180.0, tlasRadius - 16.0));
             float radius = mix(28.0, maxOuterR, uR * uR);

@@ -9,6 +9,7 @@ import java.util.Arrays;
 public final class FrameMetricsRing {
 
     public static final int CAPACITY = 240;
+    public static final int PERCENTILE_CAPACITY = 1000;
     public static final int GPU_GROUP_COUNT = 8;
     public static final int HISTOGRAM_BUCKET_COUNT = 5;
 
@@ -106,9 +107,13 @@ public final class FrameMetricsRing {
     private final float[][] gpuGroupMs = new float[GPU_GROUP_COUNT][CAPACITY];
 
     private final float[] sortScratch = new float[CAPACITY];
+    private final float[] percentileFrameTimeMs = new float[PERCENTILE_CAPACITY];
+    private final float[] percentileSortScratch = new float[PERCENTILE_CAPACITY];
 
     private int cpuCursor = 0;
     private int cpuCount = 0;
+    private int percentileCursor = 0;
+    private int percentileCount = 0;
     private int gpuCursor = 0;
     private int gpuCount = 0;
 
@@ -133,7 +138,8 @@ public final class FrameMetricsRing {
             float vramMb
     ) {
         int idx = this.cpuCursor;
-        this.frameTimeMs[idx] = sanitizePositive(frameMs);
+        float sanitizedFrameMs = sanitizePositive(frameMs);
+        this.frameTimeMs[idx] = sanitizedFrameMs;
         this.cpuActiveMs[idx] = sanitizePositive(cpuActiveMs);
         this.fenceWaitMs[idx] = sanitizePositive(fenceWaitMs);
         this.pacingMs[idx] = sanitizePositive(pacingMs);
@@ -143,6 +149,14 @@ public final class FrameMetricsRing {
         if (this.cpuCount < CAPACITY) {
             this.cpuCount++;
         }
+
+        int pIdx = this.percentileCursor;
+        this.percentileFrameTimeMs[pIdx] = sanitizedFrameMs;
+        this.percentileCursor = (pIdx + 1) % PERCENTILE_CAPACITY;
+        if (this.percentileCount < PERCENTILE_CAPACITY) {
+            this.percentileCount++;
+        }
+
         this.totalCpuFramesRecorded++;
     }
 
@@ -174,6 +188,10 @@ public final class FrameMetricsRing {
 
     public int getCpuCount() {
         return this.cpuCount;
+    }
+
+    public int getPercentileCount() {
+        return this.percentileCount;
     }
 
     public int getGpuCount() {
@@ -342,15 +360,24 @@ public final class FrameMetricsRing {
                 out.medianFrameMs = 0.5f * (this.sortScratch[(n >>> 1) - 1] + this.sortScratch[n >>> 1]);
             }
 
-            int p99Idx = Math.min(n - 1, Math.max(0, (int) Math.ceil(n * 0.99) - 1));
-            out.p99FrameMs = this.sortScratch[p99Idx];
+            int graphP99Idx = Math.min(n - 1, Math.max(0, (int) Math.ceil(n * 0.99) - 1));
+            float graphP99Ms = this.sortScratch[graphP99Idx];
             out.maxFrameMs = this.sortScratch[n - 1];
 
-            int p999Idx = Math.min(n - 1, Math.max(0, (int) Math.ceil(n * 0.999) - 1));
-            float p999Ms = this.sortScratch[p999Idx];
+            int pn = this.percentileCount;
+            if (pn > 0) {
+                System.arraycopy(this.percentileFrameTimeMs, 0, this.percentileSortScratch, 0, pn);
+                Arrays.sort(this.percentileSortScratch, 0, pn);
 
-            out.onePercentLowFps = (out.p99FrameMs > 0.001f) ? (1000.0f / out.p99FrameMs) : 0.0f;
-            out.pointOnePercentLowFps = (p999Ms > 0.001f) ? (1000.0f / p999Ms) : 0.0f;
+                int p99Idx = Math.min(pn - 1, Math.max(0, (int) Math.ceil(pn * 0.99) - 1));
+                out.p99FrameMs = this.percentileSortScratch[p99Idx];
+
+                int p999Idx = Math.min(pn - 1, Math.max(0, (int) Math.ceil(pn * 0.999) - 1));
+                float p999Ms = this.percentileSortScratch[p999Idx];
+
+                out.onePercentLowFps = (out.p99FrameMs > 0.001f) ? (1000.0f / out.p99FrameMs) : 0.0f;
+                out.pointOnePercentLowFps = (p999Ms > 0.001f) ? (1000.0f / p999Ms) : 0.0f;
+            }
 
             double sumSqDiff = 0.0;
             for (int i = 0; i < n; i++) {
@@ -367,7 +394,7 @@ public final class FrameMetricsRing {
             long deltaFrames = this.totalCpuFramesRecorded - this.lastScaleUpdateCpuFrames;
             this.lastScaleUpdateCpuFrames = this.totalCpuFramesRecorded;
             int elapsedFrames = (int) Math.min(CAPACITY, Math.max(1L, deltaFrames));
-            out.yAxisMaxMs = updateYAxisScale(out.p99FrameMs, elapsedFrames);
+            out.yAxisMaxMs = updateYAxisScale(graphP99Ms, elapsedFrames);
         } else {
             out.yAxisMaxMs = getCurrentYAxisScale();
         }
@@ -398,6 +425,8 @@ public final class FrameMetricsRing {
     public void clear() {
         this.cpuCursor = 0;
         this.cpuCount = 0;
+        this.percentileCursor = 0;
+        this.percentileCount = 0;
         this.gpuCursor = 0;
         this.gpuCount = 0;
         this.yScaleIndex = 0;
@@ -405,6 +434,7 @@ public final class FrameMetricsRing {
         this.totalCpuFramesRecorded = 0L;
         this.lastScaleUpdateCpuFrames = 0L;
         Arrays.fill(this.frameTimeMs, 0.0f);
+        Arrays.fill(this.percentileFrameTimeMs, 0.0f);
         Arrays.fill(this.cpuActiveMs, 0.0f);
         Arrays.fill(this.fenceWaitMs, 0.0f);
         Arrays.fill(this.pacingMs, 0.0f);

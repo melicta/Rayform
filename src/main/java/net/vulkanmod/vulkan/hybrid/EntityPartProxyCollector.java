@@ -22,6 +22,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
 import net.vulkanmod.render.chunk.WorldRenderer;
+import net.vulkanmod.render.chunk.build.task.CompiledSection;
 import net.vulkanmod.render.model.CubeModel;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryUtil;
@@ -136,6 +137,8 @@ public final class EntityPartProxyCollector {
 
     private final EntitySnapshot[] nearbyEntities = new EntitySnapshot[MAX_NEARBY_ENTITIES];
     private int nearbyEntityCount = 0;
+    private float nearbyMinX = Float.POSITIVE_INFINITY, nearbyMinY = Float.POSITIVE_INFINITY, nearbyMinZ = Float.POSITIVE_INFINITY;
+    private float nearbyMaxX = Float.NEGATIVE_INFINITY, nearbyMaxY = Float.NEGATIVE_INFINITY, nearbyMaxZ = Float.NEGATIVE_INFINITY;
     private final Int2IntOpenHashMap entityIdToSnapshotIdx = new Int2IntOpenHashMap(MAX_NEARBY_ENTITIES);
 
     // Current-frame finalized OBBs (row-major 3x4 = 12 floats per OBB)
@@ -167,6 +170,10 @@ public final class EntityPartProxyCollector {
     // Cached static fallback BlockEntity OBBs (zero per-frame getBlockState/getShape/getMapColor on cache hit)
     private static final int MAX_CACHED_FALLBACK_BES = MAX_OBBS;
     private static final int MAX_CACHED_DYNAMIC_BES = 64;
+    private static final int LOCAL_BE_WINDOW_RADIUS = 4;
+    private static final int LOCAL_BE_WINDOW_DIM = LOCAL_BE_WINDOW_RADIUS * 2 + 1; // 9
+    private static final int LOCAL_BE_WINDOW_SIZE = LOCAL_BE_WINDOW_DIM * LOCAL_BE_WINDOW_DIM * LOCAL_BE_WINDOW_DIM; // 729
+    private final CompiledSection[] cachedLocalBeSections = new CompiledSection[LOCAL_BE_WINDOW_SIZE];
     private final int[] cachedBeBlockX = new int[MAX_CACHED_FALLBACK_BES];
     private final int[] cachedBeBlockY = new int[MAX_CACHED_FALLBACK_BES];
     private final int[] cachedBeBlockZ = new int[MAX_CACHED_FALLBACK_BES];
@@ -190,7 +197,6 @@ public final class EntityPartProxyCollector {
     private int cachedBeLevelHash = 0;
     private long cachedBeVoxelGen = Long.MIN_VALUE;
     private SectionGrid cachedBeGrid = null;
-    private boolean cachedBeHadUncompiled = false;
 
     // Frame state
     private boolean frameActive = false;
@@ -219,6 +225,12 @@ public final class EntityPartProxyCollector {
 
     public void reset() {
         this.nearbyEntityCount = 0;
+        this.nearbyMinX = Float.POSITIVE_INFINITY;
+        this.nearbyMinY = Float.POSITIVE_INFINITY;
+        this.nearbyMinZ = Float.POSITIVE_INFINITY;
+        this.nearbyMaxX = Float.NEGATIVE_INFINITY;
+        this.nearbyMaxY = Float.NEGATIVE_INFINITY;
+        this.nearbyMaxZ = Float.NEGATIVE_INFINITY;
         this.entityIdToSnapshotIdx.clear();
         this.currCount = 0;
         this.prevCount = 0;
@@ -227,6 +239,7 @@ public final class EntityPartProxyCollector {
         this.frameActive = false;
         this.hasFpPlayer = false;
         Arrays.fill(this.beBoundsCache, null);
+        Arrays.fill(this.cachedLocalBeSections, null);
         this.cachedBeCount = 0;
         if (this.cachedDynamicBeCount > 0) {
             Arrays.fill(this.cachedDynamicBes, 0, this.cachedDynamicBeCount, null);
@@ -239,7 +252,6 @@ public final class EntityPartProxyCollector {
         this.cachedBeLevelHash = 0;
         this.cachedBeVoxelGen = Long.MIN_VALUE;
         this.cachedBeGrid = null;
-        this.cachedBeHadUncompiled = false;
     }
 
     /**
@@ -405,13 +417,15 @@ public final class EntityPartProxyCollector {
         Minecraft mc = Minecraft.getInstance();
         DeltaTracker deltaTracker = (mc != null) ? mc.getDeltaTracker() : null;
         TickRateManager tickRateManager = level.tickRateManager();
+        final boolean hasTracker = deltaTracker != null && tickRateManager != null;
+        final boolean runsNormally = !hasTracker || tickRateManager.runsNormally();
+        final float ptNormal = hasTracker ? deltaTracker.getGameTimeDeltaPartialTick(true) : partialTick;
+        final float ptFrozen = (!runsNormally) ? deltaTracker.getGameTimeDeltaPartialTick(false) : ptNormal;
 
         // Snapshot first-person player state (even though vanilla skips drawing player in GBUFFER).
         if (firstPerson && cameraEntity != null && !cameraEntity.isRemoved()
                 && !cameraEntity.isSpectator() && !cameraEntity.isInvisible()) {
-            float fpPt = (deltaTracker != null && tickRateManager != null)
-                    ? deltaTracker.getGameTimeDeltaPartialTick(!tickRateManager.isEntityFrozen(cameraEntity))
-                    : partialTick;
+            float fpPt = (runsNormally || !tickRateManager.isEntityFrozen(cameraEntity)) ? ptNormal : ptFrozen;
             double px = Mth.lerp(fpPt, cameraEntity.xOld, cameraEntity.getX());
             double py = Mth.lerp(fpPt, cameraEntity.yOld, cameraEntity.getY());
             double pz = Mth.lerp(fpPt, cameraEntity.zOld, cameraEntity.getZ());
@@ -447,9 +461,7 @@ public final class EntityPartProxyCollector {
                     || entity.isInvisible()) {
                 continue;
             }
-            float entPt = (deltaTracker != null && tickRateManager != null)
-                    ? deltaTracker.getGameTimeDeltaPartialTick(!tickRateManager.isEntityFrozen(entity))
-                    : partialTick;
+            float entPt = (runsNormally || !tickRateManager.isEntityFrozen(entity)) ? ptNormal : ptFrozen;
 
             double ex = Mth.lerp(entPt, entity.xOld, entity.getX());
             double ey = Mth.lerp(entPt, entity.yOld, entity.getY());
@@ -529,9 +541,24 @@ public final class EntityPartProxyCollector {
 
         this.nearbyEntityCount = count;
         this.entityIdToSnapshotIdx.clear();
+        float nMinX = Float.POSITIVE_INFINITY, nMinY = Float.POSITIVE_INFINITY, nMinZ = Float.POSITIVE_INFINITY;
+        float nMaxX = Float.NEGATIVE_INFINITY, nMaxY = Float.NEGATIVE_INFINITY, nMaxZ = Float.NEGATIVE_INFINITY;
         for (int i = 0; i < count; i++) {
-            this.entityIdToSnapshotIdx.put(this.nearbyEntities[i].entityId, i);
+            EntitySnapshot e = this.nearbyEntities[i];
+            this.entityIdToSnapshotIdx.put(e.entityId, i);
+            if (e.matchMinX < nMinX) nMinX = e.matchMinX;
+            if (e.matchMinY < nMinY) nMinY = e.matchMinY;
+            if (e.matchMinZ < nMinZ) nMinZ = e.matchMinZ;
+            if (e.matchMaxX > nMaxX) nMaxX = e.matchMaxX;
+            if (e.matchMaxY > nMaxY) nMaxY = e.matchMaxY;
+            if (e.matchMaxZ > nMaxZ) nMaxZ = e.matchMaxZ;
         }
+        this.nearbyMinX = nMinX;
+        this.nearbyMinY = nMinY;
+        this.nearbyMinZ = nMinZ;
+        this.nearbyMaxX = nMaxX;
+        this.nearbyMaxY = nMaxY;
+        this.nearbyMaxZ = nMaxZ;
         this.frameActive = true;
     }
 
@@ -543,7 +570,8 @@ public final class EntityPartProxyCollector {
      * @return snapshot index in {@code [0, nearbyEntityCount)}, or {@link #MATCH_ENTITY_NONE} for BlockEntities
      */
     public int matchEntityForModelPart(Matrix4f pose, CubeModel firstCube, int hintEntityId) {
-        if (!this.frameActive || pose == null || firstCube == null || this.nearbyEntityCount == 0) {
+        if (!this.frameActive || this.currCount >= MAX_CAPTURED_PARTS
+                || pose == null || firstCube == null || this.nearbyEntityCount == 0) {
             return MATCH_ENTITY_NONE;
         }
         float lcx = (firstCube.minX + firstCube.maxX) * (0.5f / 16.0f);
@@ -552,7 +580,10 @@ public final class EntityPartProxyCollector {
         float cx = pose.m00() * lcx + pose.m10() * lcy + pose.m20() * lcz + pose.m30();
         float cy = pose.m01() * lcx + pose.m11() * lcy + pose.m21() * lcz + pose.m31();
         float cz = pose.m02() * lcx + pose.m12() * lcy + pose.m22() * lcz + pose.m32();
-        if (cx * cx + cy * cy + cz * cz > MAX_ENTITY_DIST_SQ) {
+        if (cx < this.nearbyMinX || cx > this.nearbyMaxX
+                || cy < this.nearbyMinY || cy > this.nearbyMaxY
+                || cz < this.nearbyMinZ || cz > this.nearbyMaxZ
+                || cx * cx + cy * cy + cz * cz > MAX_ENTITY_DIST_SQ) {
             return MATCH_ENTITY_NONE;
         }
 
@@ -620,7 +651,6 @@ public final class EntityPartProxyCollector {
                 this.currMats, matOff)) {
             return;
         }
-        ensurePositiveDeterminant(this.currMats, matOff);
 
         float r00 = this.currMats[matOff], r01 = this.currMats[matOff + 1], r02 = this.currMats[matOff + 2], r03 = this.currMats[matOff + 3];
         float r10 = this.currMats[matOff + 4], r11 = this.currMats[matOff + 5], r12 = this.currMats[matOff + 6], r13 = this.currMats[matOff + 7];
@@ -644,7 +674,11 @@ public final class EntityPartProxyCollector {
         EntitySnapshot matched = null;
         if (matchedEntityIdx >= 0 && matchedEntityIdx < this.nearbyEntityCount) {
             matched = this.nearbyEntities[matchedEntityIdx];
-        } else if (matchedEntityIdx == MATCH_ENTITY_UNRESOLVED) {
+        } else if (matchedEntityIdx == MATCH_ENTITY_UNRESOLVED
+                && this.nearbyEntityCount > 0
+                && cx >= this.nearbyMinX && cx <= this.nearbyMaxX
+                && cy >= this.nearbyMinY && cy <= this.nearbyMaxY
+                && cz >= this.nearbyMinZ && cz <= this.nearbyMaxZ) {
             float bestDistSq = Float.MAX_VALUE;
             for (int i = 0; i < this.nearbyEntityCount; i++) {
                 EntitySnapshot e = this.nearbyEntities[i];
@@ -727,6 +761,7 @@ public final class EntityPartProxyCollector {
             }
         }
 
+        ensurePositiveDeterminant(this.currMats, matOff);
         int cOff = dstIdx * 3;
         this.currCenters[cOff] = cx;
         this.currCenters[cOff + 1] = cy;
@@ -1174,22 +1209,70 @@ public final class EntityPartProxyCollector {
         int camSecZ = Mth.floor(this.currCamZ) >> 4;
         long voxelGen = VoxelSectionData.getVoxelChangeGeneration();
 
-        if (this.cachedBeHadUncompiled
-                || sectionGrid != this.cachedBeGrid
+        boolean gridOrCamChanged = sectionGrid != this.cachedBeGrid
                 || levelHash != this.cachedBeLevelHash
                 || camSecX != this.cachedBeCamSecX
                 || camSecY != this.cachedBeCamSecY
                 || camSecZ != this.cachedBeCamSecZ
-                || levelMinY != this.cachedBeLevelMinY
-                || voxelGen != this.cachedBeVoxelGen) {
+                || levelMinY != this.cachedBeLevelMinY;
+
+        boolean needRebuild = gridOrCamChanged;
+        if (!needRebuild && voxelGen != this.cachedBeVoxelGen) {
+            // Global voxelGen increments for ANY chunk upload anywhere in RD=32 (up to 512 m away).
+            // Verify whether any local 9x9x9 BlockEntity section actually changed before rebuilding
+            // BlockState/MapColor/VoxelShape caches.
             int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
             int gridHeight = sectionGrid.getGridHeight();
-            int minSecX = Math.max(camSecX - gridHalf, camSecX - 4);
-            int maxSecX = Math.min(camSecX + gridHalf, camSecX + 4);
-            int minSecZ = Math.max(camSecZ - gridHalf, camSecZ - 4);
-            int maxSecZ = Math.min(camSecZ + gridHalf, camSecZ + 4);
-            int minSecY = Math.max(0, camSecY - 4);
-            int maxSecY = Math.min(gridHeight - 1, camSecY + 4);
+            int minSecX = Math.max(camSecX - gridHalf, camSecX - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecX = Math.min(camSecX + gridHalf, camSecX + LOCAL_BE_WINDOW_RADIUS);
+            int minSecZ = Math.max(camSecZ - gridHalf, camSecZ - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecZ = Math.min(camSecZ + gridHalf, camSecZ + LOCAL_BE_WINDOW_RADIUS);
+            int minSecY = Math.max(0, camSecY - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecY = Math.min(gridHeight - 1, camSecY + LOCAL_BE_WINDOW_RADIUS);
+            int baseX = camSecX - LOCAL_BE_WINDOW_RADIUS;
+            int baseY = camSecY - LOCAL_BE_WINDOW_RADIUS;
+            int baseZ = camSecZ - LOCAL_BE_WINDOW_RADIUS;
+
+            for (int sx = minSecX; sx <= maxSecX && !needRebuild; sx++) {
+                int expectedX = sx << 4;
+                int dxOff = (sx - baseX) * LOCAL_BE_WINDOW_DIM * LOCAL_BE_WINDOW_DIM;
+                for (int sz = minSecZ; sz <= maxSecZ && !needRebuild; sz++) {
+                    int expectedZ = sz << 4;
+                    int dzOff = dxOff + (sz - baseZ) * LOCAL_BE_WINDOW_DIM;
+                    for (int sy = minSecY; sy <= maxSecY; sy++) {
+                        RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
+                        CompiledSection cur = (section != null
+                                && section.containsBlockEntities()
+                                && section.xOffset == expectedX
+                                && section.zOffset == expectedZ
+                                && section.yOffset == (levelMinY + (sy << 4)))
+                                ? section.getCompiledSection()
+                                : null;
+                        if (cur != this.cachedLocalBeSections[dzOff + (sy - baseY)]) {
+                            needRebuild = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!needRebuild) {
+                this.cachedBeVoxelGen = voxelGen;
+            }
+        }
+
+        if (needRebuild) {
+            int gridHalf = (sectionGrid.getGridWidth() - 1) >> 1;
+            int gridHeight = sectionGrid.getGridHeight();
+            int minSecX = Math.max(camSecX - gridHalf, camSecX - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecX = Math.min(camSecX + gridHalf, camSecX + LOCAL_BE_WINDOW_RADIUS);
+            int minSecZ = Math.max(camSecZ - gridHalf, camSecZ - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecZ = Math.min(camSecZ + gridHalf, camSecZ + LOCAL_BE_WINDOW_RADIUS);
+            int minSecY = Math.max(0, camSecY - LOCAL_BE_WINDOW_RADIUS);
+            int maxSecY = Math.min(gridHeight - 1, camSecY + LOCAL_BE_WINDOW_RADIUS);
+            int baseX = camSecX - LOCAL_BE_WINDOW_RADIUS;
+            int baseY = camSecY - LOCAL_BE_WINDOW_RADIUS;
+            int baseZ = camSecZ - LOCAL_BE_WINDOW_RADIUS;
+            Arrays.fill(this.cachedLocalBeSections, null);
 
             double anchorX = (double) (camSecX << 4);
             double anchorY = (double) (levelMinY + (camSecY << 4));
@@ -1201,13 +1284,14 @@ public final class EntityPartProxyCollector {
             int staticCount = 0;
             int prevDynCount = this.cachedDynamicBeCount;
             int dynCount = 0;
-            boolean hadUncompiled = false;
             double[] bounds = this.beBoundsScratch;
 
             for (int sx = minSecX; sx <= maxSecX; sx++) {
                 int expectedX = sx << 4;
+                int dxOff = (sx - baseX) * LOCAL_BE_WINDOW_DIM * LOCAL_BE_WINDOW_DIM;
                 for (int sz = minSecZ; sz <= maxSecZ; sz++) {
                     int expectedZ = sz << 4;
+                    int dzOff = dxOff + (sz - baseZ) * LOCAL_BE_WINDOW_DIM;
                     for (int sy = minSecY; sy <= maxSecY; sy++) {
                         RenderSection section = sectionGrid.getSectionAtSectionPos(sx, sy, sz);
                         if (section == null
@@ -1217,9 +1301,9 @@ public final class EntityPartProxyCollector {
                                 || section.yOffset != (levelMinY + (sy << 4))) {
                             continue;
                         }
-                        var compiled = section.getCompiledSection();
-                        if (compiled == null || compiled == net.vulkanmod.render.chunk.build.task.CompiledSection.UNCOMPILED) {
-                            hadUncompiled = true;
+                        CompiledSection compiled = section.getCompiledSection();
+                        this.cachedLocalBeSections[dzOff + (sy - baseY)] = compiled;
+                        if (compiled == null || compiled == CompiledSection.UNCOMPILED) {
                             continue;
                         }
                         List<BlockEntity> blockEntities = compiled.getBlockEntities();
@@ -1283,7 +1367,6 @@ public final class EntityPartProxyCollector {
             this.cachedBeLevelHash = levelHash;
             this.cachedBeVoxelGen = voxelGen;
             this.cachedBeGrid = sectionGrid;
-            this.cachedBeHadUncompiled = hadUncompiled;
         }
 
         // Fast re-anchor of cached static BlockEntities (zero getBlockState/getShape/getMapColor calls).
@@ -1398,6 +1481,12 @@ public final class EntityPartProxyCollector {
     void beginFrameForTest(double camX, double camY, double camZ) {
         this.currCount = 0;
         this.nearbyEntityCount = 0;
+        this.nearbyMinX = Float.POSITIVE_INFINITY;
+        this.nearbyMinY = Float.POSITIVE_INFINITY;
+        this.nearbyMinZ = Float.POSITIVE_INFINITY;
+        this.nearbyMaxX = Float.NEGATIVE_INFINITY;
+        this.nearbyMaxY = Float.NEGATIVE_INFINITY;
+        this.nearbyMaxZ = Float.NEGATIVE_INFINITY;
         this.entityIdToSnapshotIdx.clear();
         clearCapturedBeKeys();
         this.currCamX = camX;
@@ -1421,13 +1510,20 @@ public final class EntityPartProxyCollector {
         }
         double distSq = (double) cx * cx + (double) cy * cy + (double) cz * cz;
         int idx = this.nearbyEntityCount++;
-        this.nearbyEntities[idx].set(
+        EntitySnapshot e = this.nearbyEntities[idx];
+        e.set(
                 entityId, distSq,
                 cx - halfExtent, cy - halfExtent, cz - halfExtent,
                 cx + halfExtent, cy + halfExtent, cz + halfExtent,
                 (float) ENTITY_MATCH_PAD_XZ, (float) ENTITY_MATCH_PAD_Y_MIN, (float) ENTITY_MATCH_PAD_Y_MAX,
                 0.0f, baseRgb24, 0, false, translucent, false, false
         );
+        if (e.matchMinX < this.nearbyMinX) this.nearbyMinX = e.matchMinX;
+        if (e.matchMinY < this.nearbyMinY) this.nearbyMinY = e.matchMinY;
+        if (e.matchMinZ < this.nearbyMinZ) this.nearbyMinZ = e.matchMinZ;
+        if (e.matchMaxX > this.nearbyMaxX) this.nearbyMaxX = e.matchMaxX;
+        if (e.matchMaxY > this.nearbyMaxY) this.nearbyMaxY = e.matchMaxY;
+        if (e.matchMaxZ > this.nearbyMaxZ) this.nearbyMaxZ = e.matchMaxZ;
         this.entityIdToSnapshotIdx.put(entityId, idx);
     }
 

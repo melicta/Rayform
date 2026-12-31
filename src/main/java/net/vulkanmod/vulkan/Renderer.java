@@ -71,12 +71,18 @@ public class Renderer {
 
     private static final boolean LOW_LATENCY_PACING =
             !"false".equalsIgnoreCase(System.getProperty("vulkanmod.lowLatencyPacing", "true"));
-    private static final float PACING_GPU_CUSHION_MS = 2.0f;
+    private static final float PACING_GPU_CUSHION_MS = 3.5f;
     private static final float PACING_MAX_GPU_FRACTION = 0.65f;
+    private static final float PACING_HIGH_GPU_FRACTION = 0.45f;
+    private static final float PACING_HIGH_GPU_THRESHOLD_MS = 11.0f;
+    private static final float PACING_DISABLE_GPU_MS = 13.5f;
     private static final float PACING_EXCESS_DRAIN_GAIN = 0.20f;
     private static final float PACING_MAX_DRAIN_PER_FRAME_MS = 1.0f;
     private static final float PACING_NEAR_ZERO_FENCE_MS = 0.75f;
     private static final float PACING_NEAR_ZERO_BACKOFF_GAIN = 0.50f;
+    private static final float PACING_FAST_BACKOFF_FENCE_MS = 0.5f;
+    private static final float PACING_FAST_BACKOFF_SCALE = 0.25f;
+    private static final float PACING_CPU_BURST_DELTA_MS = 2.0f;
     private static final float PACING_MIN_SLEEP_MS = 0.15f;
     private static final float PACING_CPU_SPIKE_IGNORE_MS = 50.0f;
     private static final float PACING_EMA_ALPHA = 0.15f;
@@ -171,6 +177,7 @@ public class Renderer {
     private boolean hasCpuFrameEma = false;
     private boolean hasPacingSleepEma = false;
     private float lastPacingSleepMs = 0.0f;
+    private float lastCpuActiveMs = 0.0f;
     private long lastPacingGpuCompletedFrames = -1L;
     private long frameActiveWorkStartNs = 0L;
     private long prevPacingFrameStartNs = 0L;
@@ -849,20 +856,24 @@ public class Renderer {
     }
 
     public void submitUploads() {
+        submitUploads(true);
+    }
+
+    public void submitUploads(boolean useSemaphore) {
         var transferCb = transferCbs.get(currentFrame);
 
         if (transferCb.isRecording()) {
             final var transferQueue = DeviceManager.getTransferQueue();
             try (MemoryStack stack = MemoryStack.stackPush()) {
-                transferCb.submitCommands(stack, transferQueue.vkQueue(), true);
+                transferCb.submitCommands(stack, transferQueue.vkQueue(), useSemaphore);
             }
 
-            Synchronization.INSTANCE.addCommandBuffer(transferCb, true);
+            Synchronization.INSTANCE.addCommandBuffer(transferCb, useSemaphore);
 
             transferCbs.set(currentFrame, transferQueue.getCommandPool().getCommandBuffer());
         }
 
-        ImageUploadHelper.INSTANCE.submitCommands();
+        ImageUploadHelper.INSTANCE.submitCommands(useSemaphore);
     }
 
     public void endRenderPass() {
@@ -934,6 +945,10 @@ public class Renderer {
             recordingCmds = true;
         }
 
+        // Flush any deferred mid-frame texture uploads onto the upload CB (transitioning them to
+        // SHADER_READ_ONLY_OPTIMAL before this render pass executes) so GUI/world draws never bind layout-7 images.
+        ImageUploadHelper.INSTANCE.flushIfPending();
+
         if (this.boundFramebuffer != framebuffer || this.mrtBound) {
             this.endRenderPass(currentCmdBuffer);
             this.activeTargetSignature = RenderTargetKind.SWAPCHAIN;
@@ -957,6 +972,10 @@ public class Renderer {
             this.beginFrame();
             recordingCmds = true;
         }
+
+        // Flush any deferred mid-frame texture uploads (e.g. newly encountered entity/block textures)
+        // onto the upload CB before starting/resuming MRT GBuffer rendering.
+        ImageUploadHelper.INSTANCE.flushIfPending();
 
         if (this.mrtBound && this.activeMrtGbuffer == gbuffer && !clear) {
             return;
@@ -1083,9 +1102,10 @@ public class Renderer {
             return;
         }
 
-        submitUploads();
+        submitUploads(false);
         waitFences();
         Vulkan.waitIdle();
+        Synchronization.INSTANCE.clearAfterDeviceIdle();
         markAllSubmittedFramesCompleted();
         gpuPassProfiler.invalidateAllFrames();
         resetPacingState();
@@ -1229,6 +1249,7 @@ public class Renderer {
         this.hasCpuFrameEma = false;
         this.hasPacingSleepEma = false;
         this.lastPacingSleepMs = 0.0f;
+        this.lastCpuActiveMs = 0.0f;
         this.lastPacingGpuCompletedFrames = -1L;
         this.frameActiveWorkStartNs = 0L;
         this.prevPacingFrameStartNs = 0L;
@@ -1286,6 +1307,7 @@ public class Renderer {
         this.frameActiveWorkStartNs = 0L;
         if (activeNs > 0L) {
             float activeMs = (float) (activeNs * 1e-6);
+            this.lastCpuActiveMs = activeMs;
             // Ignore transient >50ms stalls (e.g., GC/screenshot/IO hitches) so a single hitch
             // never blasts emaCpuActiveMs and collapses low-latency pacing for 16+ subsequent frames.
             if (activeMs <= PACING_CPU_SPIKE_IGNORE_MS) {
@@ -1312,7 +1334,7 @@ public class Renderer {
                 ? Math.min(this.emaGpuMs, (float) avgGpuMs)
                 : this.emaGpuMs;
 
-        if (effectiveGpuMs <= 4.0f) {
+        if (effectiveGpuMs <= 4.0f || effectiveGpuMs >= PACING_DISABLE_GPU_MS) {
             this.emaPacingSleepMs = 0.0f;
             this.hasPacingSleepEma = false;
             this.lastPacingSleepMs = 0.0f;
@@ -1329,8 +1351,11 @@ public class Renderer {
         // sawtooth limit cycles without discontinuous drop-to-zero resets.
         float observedSlackMs = lastFenceWaitMs + this.lastPacingSleepMs;
         float maxSlackCapMs = Math.max(0.0f, effectiveGpuMs + 1.5f - cpuEstMs);
+        float maxGpuFraction = (effectiveGpuMs > PACING_HIGH_GPU_THRESHOLD_MS)
+                ? PACING_HIGH_GPU_FRACTION
+                : PACING_MAX_GPU_FRACTION;
         float maxSleepCapMs = Math.min(
-                effectiveGpuMs * PACING_MAX_GPU_FRACTION,
+                effectiveGpuMs * maxGpuFraction,
                 Math.max(0.0f, maxSlackCapMs - PACING_GPU_CUSHION_MS * 0.5f)
         );
         float idealSteadySleepMs = Math.max(
@@ -1361,6 +1386,14 @@ public class Renderer {
         } else {
             float nearZeroDeficitMs = Math.max(0.0f, PACING_NEAR_ZERO_FENCE_MS - lastFenceWaitMs);
             targetSleepMs = this.emaPacingSleepMs - PACING_NEAR_ZERO_BACKOFF_GAIN * nearZeroDeficitMs;
+        }
+
+        // Immediate fast-backoff when GPU slack nearly vanished or the previous frame had a CPU burst,
+        // preventing transient CPU spikes from compounding with stale pacing sleep into 18-25 ms hitches.
+        if (lastFenceWaitMs < PACING_FAST_BACKOFF_FENCE_MS
+                || this.lastCpuActiveMs > this.emaCpuActiveMs + PACING_CPU_BURST_DELTA_MS) {
+            targetSleepMs = Math.max(0.0f, targetSleepMs) * PACING_FAST_BACKOFF_SCALE;
+            this.emaPacingSleepMs = Math.min(this.emaPacingSleepMs, targetSleepMs);
         }
 
         targetSleepMs = Math.max(0.0f, Math.min(targetSleepMs, maxSleepCapMs));
@@ -1433,7 +1466,7 @@ public class Renderer {
 
     @SuppressWarnings("UnreachableCode")
     private void recreateSwapChain() {
-        submitUploads();
+        submitUploads(false);
         waitFences();
         Vulkan.waitIdle();
         Synchronization.INSTANCE.clearAfterDeviceIdle();

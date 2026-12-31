@@ -115,6 +115,12 @@ tasks.withType(JavaExec).configureEach {
 			systemProperty(k, value.toString())
 		}
 	}
+	def benchGc = System.getProperty("vulkanmod.bench.gc", "").trim().toLowerCase(java.util.Locale.ROOT)
+	if (benchGc == "zgc") {
+		jvmArgs("-XX:+UseZGC", "-XX:+ZGenerational")
+	} else if (benchGc == "g1") {
+		jvmArgs("-XX:+UseG1GC")
+	}
 }
 
 java {

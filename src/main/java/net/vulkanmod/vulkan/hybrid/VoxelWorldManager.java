@@ -1,10 +1,17 @@
 package net.vulkanmod.vulkan.hybrid;
 
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
+import net.minecraft.world.level.material.FluidState;
 import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.SectionGrid;
 import net.vulkanmod.render.chunk.WorldRenderer;
+import net.vulkanmod.render.chunk.build.RenderRegion;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.memory.MemoryTypes;
@@ -45,7 +52,10 @@ public class VoxelWorldManager {
     private static final int MAX_BATCH_SECTIONS = 128;
     private static final int MAX_DATA_UPLOADS_PER_FRAME = 16;
     private static final int MAX_DATA_UPLOADS_FAST_MOTION = 16;
-    private static final int MAX_DATA_UPLOADS_ORIGIN_MOVED = 24;
+    private static final int MAX_DATA_UPLOADS_ORIGIN_MOVED = 8;
+    private static final int ORIGIN_MOVE_COOLDOWN_FRAMES = 2; // 8 uploads/frame x 3 frames = 24 spread cleanly
+    private static final int MAX_LAZY_EXTRACTS_PER_FRAME = 4;
+    private static final int EVICT_SCAN_BUDGET_PER_FRAME = 1024;
     private static final int MAX_PAYLOAD_UPLOADS = Math.max(
             MAX_DATA_UPLOADS_ORIGIN_MOVED,
             Math.max(MAX_DATA_UPLOADS_PER_FRAME, MAX_DATA_UPLOADS_FAST_MOTION)
@@ -132,6 +142,18 @@ public class VoxelWorldManager {
     private final int[] skyCopyRunEndBand = new int[4];
     private int lastBatchCount = 0;
     private int lastDataUploads = 0;
+    private int originMoveCooldownFrames = 0;
+    private int evictCursor = 0;
+    private int evictSweepRemaining = 0;
+    private int lastEvictCamSecX = Integer.MIN_VALUE;
+    private int lastEvictCamSecY = Integer.MIN_VALUE;
+    private int lastEvictCamSecZ = Integer.MIN_VALUE;
+    private long lastEvictVoxelGen = Long.MIN_VALUE;
+    private SectionGrid lastEvictSectionGrid = null;
+    private ClientLevel cachedLevelViewLevel = null;
+    private RenderRegion cachedLevelView = null;
+    private final int[] lazyVoxelExtra = new int[3];
+    private final BlockPos.MutableBlockPos lazyBlockPos = new BlockPos.MutableBlockPos();
 
     public void init(int framesNum) {
         this.voxelOccupancy = VulkanImage.builder(VOLUME_DIM, VOLUME_DIM, VOLUME_DIM)
@@ -247,6 +269,14 @@ public class VoxelWorldManager {
         this.dirtySkyBandMask = 0;
         this.lastBatchCount = 0;
         this.lastDataUploads = 0;
+        this.originMoveCooldownFrames = 0;
+        this.evictCursor = 0;
+        this.evictSweepRemaining = 0;
+        this.lastEvictCamSecX = Integer.MIN_VALUE;
+        this.lastEvictCamSecY = Integer.MIN_VALUE;
+        this.lastEvictCamSecZ = Integer.MIN_VALUE;
+        this.lastEvictVoxelGen = Long.MIN_VALUE;
+        this.lastEvictSectionGrid = null;
     }
 
     public void update(VkCommandBuffer cmd, int frameIndex, ClientLevel level, double camX, double camY, double camZ) {
@@ -325,6 +355,33 @@ public class VoxelWorldManager {
         int gridHalfWidth = (sectionGrid.getGridWidth() - 1) >> 1;
 
         long curVoxelChangeGen = VoxelSectionData.getVoxelChangeGeneration();
+
+        // Amortized distant dense-voxel eviction (> 10 chunks Chebyshev, strictly outside 8x8x8 window).
+        // Zero-cost on static frames once the sweep completes.
+        if (sectionGrid != this.lastEvictSectionGrid
+                || camSecX != this.lastEvictCamSecX
+                || camSecY != this.lastEvictCamSecY
+                || camSecZ != this.lastEvictCamSecZ
+                || curVoxelChangeGen != this.lastEvictVoxelGen) {
+            this.lastEvictSectionGrid = sectionGrid;
+            this.lastEvictCamSecX = camSecX;
+            this.lastEvictCamSecY = camSecY;
+            this.lastEvictCamSecZ = camSecZ;
+            this.lastEvictVoxelGen = curVoxelChangeGen;
+            if (sectionGrid.sections != null) {
+                this.evictSweepRemaining = sectionGrid.sections.length;
+            }
+        }
+        if (this.evictSweepRemaining > 0) {
+            evictDistantDenseVoxels(sectionGrid, camSecX, camSecY, camSecZ);
+        }
+
+        if (didClear) {
+            this.originMoveCooldownFrames = 0;
+        } else if (originMoved) {
+            this.originMoveCooldownFrames = ORIGIN_MOVE_COOLDOWN_FRAMES;
+        }
+
         boolean gridChanged = sectionGrid != this.lastSectionGrid
                 || gridHalfWidth != this.lastGridHalfWidth
                 || (gridHalfWidth < 5 && (camSecX != this.lastCamSecX || camSecZ != this.lastCamSecZ));
@@ -373,7 +430,11 @@ public class VoxelWorldManager {
             this.lastSortOriginSecZ = this.originSecZ;
         }
 
-        int maxDataUploads = originMoved
+        boolean throttledOriginMove = !didClear && (originMoved || this.originMoveCooldownFrames > 0);
+        if (!originMoved && this.originMoveCooldownFrames > 0) {
+            this.originMoveCooldownFrames--;
+        }
+        int maxDataUploads = throttledOriginMove
                 ? MAX_DATA_UPLOADS_ORIGIN_MOVED
                 : (camStepSq > FAST_MOTION_STEP_SQ
                     ? MAX_DATA_UPLOADS_FAST_MOTION
@@ -387,6 +448,7 @@ public class VoxelWorldManager {
 
         int batchCount = 0;
         int dataUploads = 0;
+        int lazyExtracts = 0;
         int payloadIntOffset = 0;
         boolean deferredWork = false;
 
@@ -441,9 +503,46 @@ public class VoxelWorldManager {
                     clearSectionSkyColumns(sx, sy, sz);
                     setSlotState(slot, sx, sy, sz, vox.revision);
                 } else if (dataUploads < maxDataUploads) {
-                    int[] aabbData = vox.aabbData;
+                    int[] voxelData = vox.getVoxelData();
+                    int[] aabbData = vox.getAabbData();
+                    short[] skyMask = vox.getSkyColumnMask();
+                    if (voxelData == null) {
+                        // Distant or previously evicted non-empty section entered the 8x8x8 GPU window:
+                        // lazily extract its dense voxel arrays directly from ClientLevel (no mesh/BLAS rebuild).
+                        if (lazyExtracts < MAX_LAZY_EXTRACTS_PER_FRAME || this.sortedSlotDistSq[i] <= 4) {
+                            if (populateDenseVoxelsFromLevel(level, sx, sy, sz, vox)) {
+                                lazyExtracts++;
+                                voxelData = vox.getVoxelData();
+                                aabbData = vox.getAabbData();
+                                skyMask = vox.getSkyColumnMask();
+                            } else {
+                                deferredWork = true;
+                                if (!sameCoords && batchCount < MAX_BATCH_SECTIONS) {
+                                    writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                                    clearSectionSkyColumns(sx, sy, sz);
+                                    setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
+                                }
+                                continue;
+                            }
+                        } else {
+                            deferredWork = true;
+                            if (!sameCoords && batchCount < MAX_BATCH_SECTIONS) {
+                                writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                                clearSectionSkyColumns(sx, sy, sz);
+                                setSlotState(slot, sx, sy, sz, REVISION_UNCOMPILED);
+                            }
+                            continue;
+                        }
+                    }
+                    if (voxelData == null) {
+                        // Section now contains only air in ClientLevel.
+                        writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, -1);
+                        clearSectionSkyColumns(sx, sy, sz);
+                        setSlotState(slot, sx, sy, sz, vox.revision);
+                        continue;
+                    }
                     payloadView.position(payloadIntOffset);
-                    payloadView.put(vox.voxelData, 0, VoxelSectionData.VOXELS_PER_SECTION);
+                    payloadView.put(voxelData, 0, VoxelSectionData.VOXELS_PER_SECTION);
                     int headerOffset;
                     if (aabbData != null) {
                         payloadView.put(aabbData, 0, VoxelSectionData.VOXELS_PER_SECTION);
@@ -454,7 +553,11 @@ public class VoxelWorldManager {
                         payloadIntOffset += VoxelSectionData.VOXELS_PER_SECTION;
                     }
                     writeBatchHeader(headerPtr, batchCount++, sx, sy, sz, headerOffset);
-                    updateSectionSkyColumns(sx, sy, sz, vox.voxelData);
+                    if (skyMask != null) {
+                        updateSectionSkyColumnsFromMask(sx, sy, sz, skyMask);
+                    } else {
+                        updateSectionSkyColumns(sx, sy, sz, voxelData);
+                    }
                     setSlotState(slot, sx, sy, sz, vox.revision);
                     dataUploads++;
                 } else {
@@ -811,6 +914,243 @@ public class VoxelWorldManager {
         this.dirtySkyBandMask = 0;
         this.lastBatchCount = 0;
         this.lastDataUploads = 0;
+        this.originMoveCooldownFrames = 0;
+        this.evictCursor = 0;
+        this.evictSweepRemaining = 0;
+        this.lastEvictCamSecX = Integer.MIN_VALUE;
+        this.lastEvictCamSecY = Integer.MIN_VALUE;
+        this.lastEvictCamSecZ = Integer.MIN_VALUE;
+        this.lastEvictVoxelGen = Long.MIN_VALUE;
+        this.lastEvictSectionGrid = null;
+        this.cachedLevelViewLevel = null;
+        this.cachedLevelView = null;
+    }
+
+    private void evictDistantDenseVoxels(SectionGrid sectionGrid, int camSecX, int camSecY, int camSecZ) {
+        RenderSection[] sections = sectionGrid.sections;
+        if (sections == null || sections.length == 0) {
+            this.evictSweepRemaining = 0;
+            return;
+        }
+        int len = sections.length;
+        int budget = Math.min(EVICT_SCAN_BUDGET_PER_FRAME, this.evictSweepRemaining);
+        int cursor = this.evictCursor;
+        if (cursor >= len) {
+            cursor = 0;
+        }
+        int minWinX = this.originSecX;
+        int maxWinX = minWinX + WINDOW_SECTIONS;
+        int minWinY = this.originSecY;
+        int maxWinY = minWinY + WINDOW_SECTIONS;
+        int minWinZ = this.originSecZ;
+        int maxWinZ = minWinZ + WINDOW_SECTIONS;
+
+        for (int i = 0; i < budget; i++) {
+            RenderSection sec = sections[cursor];
+            if (++cursor >= len) {
+                cursor = 0;
+            }
+            if (sec == null) {
+                continue;
+            }
+            VoxelSectionData vox = sec.getVoxelSectionData();
+            if (vox == null || !vox.hasDenseData()) {
+                continue;
+            }
+            int sx = sec.xOffset >> 4;
+            int sy = sec.yOffset >> 4;
+            int sz = sec.zOffset >> 4;
+            if (sx >= minWinX && sx < maxWinX
+                    && sy >= minWinY && sy < maxWinY
+                    && sz >= minWinZ && sz < maxWinZ) {
+                continue;
+            }
+            int dx = Math.abs(sx - camSecX);
+            int dy = Math.abs(sy - camSecY);
+            int dz = Math.abs(sz - camSecZ);
+            if (Math.max(dx, Math.max(dy, dz)) > VoxelSectionData.DENSE_VOXEL_EVICT_RADIUS_CHUNKS) {
+                vox.evictDenseData();
+            }
+        }
+        this.evictCursor = cursor;
+        this.evictSweepRemaining -= budget;
+    }
+
+    private boolean populateDenseVoxelsFromLevel(ClientLevel level, int sx, int sy, int sz, VoxelSectionData vox) {
+        if (!(level.getChunk(sx, sz, ChunkStatus.FULL, false) instanceof LevelChunk chunk)) {
+            return false;
+        }
+        int secIdx = level.getSectionIndexFromSectionY(sy);
+        LevelChunkSection[] chunkSections = chunk.getSections();
+        if (secIdx < 0 || secIdx >= chunkSections.length) {
+            return false;
+        }
+        LevelChunkSection chunkSection = chunkSections[secIdx];
+        if (chunkSection == null || chunkSection.hasOnlyAir()) {
+            return true;
+        }
+
+        if (this.cachedLevelView == null || this.cachedLevelViewLevel != level) {
+            this.cachedLevelView = RenderRegion.createDirectLevelView(level);
+            this.cachedLevelViewLevel = level;
+        }
+
+        int originX = sx << 4;
+        int originY = sy << 4;
+        int originZ = sz << 4;
+        int[] voxelData = null;
+        int[] aabbData = null;
+        short[] skyMask = null;
+        int[] voxelExtra = this.lazyVoxelExtra;
+        BlockPos.MutableBlockPos blockPos = this.lazyBlockPos;
+
+        for (int y = 0; y < 16; y++) {
+            int wy = originY + y;
+            int yShift = y << 8;
+            int yBit = 1 << y;
+            for (int z = 0; z < 16; z++) {
+                int wz = originZ + z;
+                int yzOff = yShift | (z << 4);
+                int colOff = z << 4;
+                for (int x = 0; x < 16; x++) {
+                    BlockState blockState = chunkSection.getBlockState(x, y, z);
+                    FluidState fluidState = blockState.getFluidState();
+                    if (blockState.isAir() && fluidState.isEmpty()) {
+                        continue;
+                    }
+                    blockPos.set(originX + x, wy, wz);
+                    int packedVoxel = VoxelBlockClassifier.classifyAndPack(
+                            blockState, fluidState, this.cachedLevelView, blockPos, voxelExtra);
+                    if (packedVoxel == 0) {
+                        continue;
+                    }
+                    if (voxelData == null) {
+                        voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                        skyMask = new short[VoxelSectionData.SKY_COLUMN_COUNT];
+                    }
+                    int vIdx = yzOff | x;
+                    voxelData[vIdx] = packedVoxel;
+                    if ((SOLID_CEILING_VTYPE_MASK & (1 << (packedVoxel >>> 28))) != 0) {
+                        skyMask[colOff | x] = (short) (skyMask[colOff | x] | yBit);
+                    }
+                    int aux24 = voxelExtra[0];
+                    if (aux24 != VoxelSectionData.FULL_AABB) {
+                        if (aabbData == null) {
+                            aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                            Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                        }
+                        aabbData[vIdx] = aux24;
+                    }
+                }
+            }
+        }
+
+        // Re-apply oriented emissive face masks / FRAPI-promoted emissives preserved on VoxelSectionData.
+        int patchCount = vox.patchCount();
+        if (patchCount > 0) {
+            for (int p = 0; p < patchCount; p++) {
+                int vIdx = vox.patchBlockLocalIdx(p);
+                if (vIdx < 0 || vIdx >= VoxelSectionData.VOXELS_PER_SECTION) {
+                    continue;
+                }
+                if (voxelData == null) {
+                    voxelData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                    skyMask = new short[VoxelSectionData.SKY_COLUMN_COUNT];
+                }
+                int existing = voxelData[vIdx];
+                int vtype = existing >>> 28;
+                int emission = (existing >>> 24) & 0xF;
+                int rgb24 = existing & 0x00FFFFFF;
+                int pEm = vox.patchEmission(p);
+                int pRgb = vox.patchRgb24(p);
+                if (existing == 0) {
+                    vtype = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
+                    emission = pEm;
+                    rgb24 = pRgb;
+                } else {
+                    if (pEm > emission) {
+                        emission = pEm;
+                    }
+                    if (vtype == HybridConfig.VOXEL_TYPE_SOLID) {
+                        vtype = HybridConfig.VOXEL_TYPE_EMISSIVE;
+                    } else if (vtype == HybridConfig.VOXEL_TYPE_PARTIAL
+                            || vtype == HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT) {
+                        vtype = HybridConfig.VOXEL_TYPE_PARTIAL_EMISSIVE;
+                    }
+                }
+                voxelData[vIdx] = VoxelSectionData.packVoxel(vtype, emission, rgb24);
+                if ((SOLID_CEILING_VTYPE_MASK & (1 << vtype)) != 0) {
+                    int ly = vIdx >>> 8;
+                    int colOff = vIdx & 0xFF;
+                    skyMask[colOff] = (short) (skyMask[colOff] | (1 << ly));
+                }
+                if (vtype == HybridConfig.VOXEL_TYPE_EMISSIVE) {
+                    int faceBit = resolvePatchFaceMask(vox, p);
+                    if (aabbData == null) {
+                        aabbData = new int[VoxelSectionData.VOXELS_PER_SECTION];
+                        Arrays.fill(aabbData, VoxelSectionData.FULL_AABB);
+                    }
+                    int prevAux = aabbData[vIdx];
+                    int prevMask = ((prevAux & VoxelSectionData.EMISSIVE_FACE_MASK_VALID_BIT) != 0)
+                            ? (prevAux & VoxelSectionData.FACE_MASK_ALL)
+                            : 0;
+                    aabbData[vIdx] = VoxelSectionData.packEmissiveVoxelAux(prevMask | faceBit, 0);
+                }
+            }
+        }
+
+        if (voxelData != null) {
+            vox.setDenseData(voxelData, aabbData, skyMask);
+        }
+        return true;
+    }
+
+    private static int resolvePatchFaceMask(VoxelSectionData vox, int patchIdx) {
+        if ((vox.patchFlags(patchIdx) & VoxelSectionData.PATCH_FLAG_OMNI_SMALL) != 0) {
+            return VoxelSectionData.FACE_MASK_ALL;
+        }
+        float nx = vox.patchNormalX(patchIdx);
+        float ny = vox.patchNormalY(patchIdx);
+        float nz = vox.patchNormalZ(patchIdx);
+        float ax = Math.abs(nx);
+        float ay = Math.abs(ny);
+        float az = Math.abs(nz);
+        if (ax >= ay && ax >= az && ax > 0.1f) {
+            return nx >= 0.0f ? VoxelSectionData.FACE_MASK_POS_X : VoxelSectionData.FACE_MASK_NEG_X;
+        }
+        if (ay >= ax && ay >= az && ay > 0.1f) {
+            return ny >= 0.0f ? VoxelSectionData.FACE_MASK_POS_Y : VoxelSectionData.FACE_MASK_NEG_Y;
+        }
+        if (az > 0.1f) {
+            return nz >= 0.0f ? VoxelSectionData.FACE_MASK_POS_Z : VoxelSectionData.FACE_MASK_NEG_Z;
+        }
+        return VoxelSectionData.FACE_MASK_ALL;
+    }
+
+    private void updateSectionSkyColumnsFromMask(int sx, int sy, int sz, short[] skyColumnMask) {
+        int txBase = (sx & 7) << 4;
+        int tzBase = (sz & 7) << 4;
+        int wordIdx = (sy & 7) >> 1;
+        int bitShift = (sy & 1) << 4;
+        int clearMask = ~(0xFFFF << bitShift);
+        boolean changed = false;
+        for (int lz = 0; lz < 16; lz++) {
+            int rowBase = ((tzBase + lz) << 7) + txBase;
+            int zOff = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int bits16 = skyColumnMask[zOff | lx] & 0xFFFF;
+                int idx = ((rowBase + lx) << 2) | wordIdx;
+                int prev = this.cpuSkyColumnMask[idx];
+                int next = (prev & clearMask) | (bits16 << bitShift);
+                if (next != prev) {
+                    this.cpuSkyColumnMask[idx] = next;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            this.dirtySkyBandMask |= (1 << (sz & 7));
+        }
     }
 
     private void clearSectionSkyColumns(int sx, int sy, int sz) {

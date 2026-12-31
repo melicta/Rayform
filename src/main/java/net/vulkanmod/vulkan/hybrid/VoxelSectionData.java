@@ -17,6 +17,10 @@ public final class VoxelSectionData {
     private static final int[] EMPTY_PATCH_INTS = new int[0];
 
     public static final int VOXELS_PER_SECTION = 16 * 16 * 16;
+    public static final int SKY_COLUMN_COUNT = 16 * 16;
+    public static final int SOLID_CEILING_VTYPE_MASK = 0x132; // matches volumetric_composite.comp (vtypes 1, 4, 5, 8)
+    public static final int DENSE_VOXEL_RETAIN_RADIUS_CHUNKS = 8;
+    public static final int DENSE_VOXEL_EVICT_RADIUS_CHUNKS = 10;
     public static final int FULL_AABB = 0x00FFF000;
     public static final int VOXEL_TYPE_PARTIAL_OCTANT = HybridConfig.VOXEL_TYPE_PARTIAL_OCTANT;
 
@@ -54,23 +58,29 @@ public final class VoxelSectionData {
     public static final VoxelSectionData EMPTY = new VoxelSectionData(null, null, null, 0, false, false);
 
     /**
-     * Packed 16x16x16 voxels indexed as {@code (y << 8) | (z << 4) | x}.
-     * Format: {@code (type << 28) | ((emission & 0xF) << 24) | (rgb24 & 0x00FFFFFF)}.
+     * Atomic immutable bundle of the optional dense per-section voxel arrays so eviction
+     * ({@link #evictDenseData()}) and lazy re-population ({@link #setDenseData}) publish
+     * {@code voxelData}, {@code aabbData}, and {@code skyColumnMask} together without tearing.
      */
-    public final int[] voxelData;
+    private static final class DensePayload {
+        final int[] voxelData;
+        final int[] aabbData;
+        final short[] skyColumnMask;
+
+        DensePayload(int[] voxelData, int[] aabbData, short[] skyColumnMask) {
+            this.voxelData = voxelData;
+            this.aabbData = aabbData;
+            this.skyColumnMask = skyColumnMask;
+        }
+    }
 
     /**
-     * Optional 24-bit auxiliary payload per voxel:
-     * <ul>
-     *   <li>{@code vtype 5, 6}: 24-bit sub-voxel AABB bounds {@code (minX | minY<<4 | minZ<<8 | maxXm1<<12 | maxYm1<<16 | maxZm1<<20)}</li>
-     *   <li>{@code vtype 8}: 8-bit 2x2x2 octant occupancy mask</li>
-     *   <li>{@code vtype 3}: bit 0 = water flag ({@code FULL_AABB | 1})</li>
-     *   <li>{@code vtype 4} ({@code VOXEL_TYPE_EMISSIVE}): {@link #packEmissiveVoxelAux(int, int)} encoding
-     *       6-bit {@code emissiveFaceMask} in bits {@code 0..5}, valid bit in bit {@code 6}, and sub-info in bits {@code 7..23}</li>
-     * </ul>
-     * {@code null} when every block in the section uses default full-cube/air metadata.
+     * Optional dense 16x16x16 voxel payload + precomputed 16x16 sky-column opacity bitmask.
+     * Retained only within {@value #DENSE_VOXEL_RETAIN_RADIUS_CHUNKS} chunks of the camera and
+     * evicted beyond {@value #DENSE_VOXEL_EVICT_RADIUS_CHUNKS} chunks to eliminate ~800 MiB-1.1 GiB
+     * of Old-Gen heap bloat at RD=32 while preserving compact emissive patches on distant sections.
      */
-    public final int[] aabbData;
+    private volatile DensePayload densePayload;
 
     /**
      * Legacy-compatible compact emissive triples (3 ints per emissive entry):
@@ -126,8 +136,28 @@ public final class VoxelSectionData {
             boolean nonEmpty,
             boolean hasColoredGlass
     ) {
-        this.voxelData = voxelData;
-        this.aabbData = aabbData;
+        this(voxelData, aabbData, null, packedEmissives, emissiveIntCount,
+                patchFloats, patchInts, patchCount, nonEmpty, hasColoredGlass);
+    }
+
+    public VoxelSectionData(
+            int[] voxelData,
+            int[] aabbData,
+            short[] skyColumnMask,
+            int[] packedEmissives,
+            int emissiveIntCount,
+            float[] patchFloats,
+            int[] patchInts,
+            int patchCount,
+            boolean nonEmpty,
+            boolean hasColoredGlass
+    ) {
+        if (voxelData != null) {
+            short[] mask = (skyColumnMask != null) ? skyColumnMask : computeSkyColumnMask(voxelData);
+            this.densePayload = new DensePayload(voxelData, aabbData, mask);
+        } else {
+            this.densePayload = null;
+        }
         if (emissiveIntCount > 0 && packedEmissives != null) {
             if (packedEmissives.length == emissiveIntCount) {
                 this.packedEmissives = packedEmissives;
@@ -188,6 +218,73 @@ public final class VoxelSectionData {
 
     public static long getEmissiveChangeGeneration() {
         return EMISSIVE_CHANGE_GEN.get();
+    }
+
+    public boolean hasDenseData() {
+        DensePayload payload = this.densePayload;
+        return payload != null && payload.voxelData != null;
+    }
+
+    public int[] getVoxelData() {
+        DensePayload payload = this.densePayload;
+        return payload != null ? payload.voxelData : null;
+    }
+
+    public int[] getAabbData() {
+        DensePayload payload = this.densePayload;
+        return payload != null ? payload.aabbData : null;
+    }
+
+    public short[] getSkyColumnMask() {
+        DensePayload payload = this.densePayload;
+        return payload != null ? payload.skyColumnMask : null;
+    }
+
+    /**
+     * Releases dense 16x16x16 voxel + AABB + sky-column arrays while preserving compact emissives,
+     * oriented patches, {@link #nonEmpty}, {@link #hasColoredGlass}, and {@link #revision}.
+     */
+    public void evictDenseData() {
+        this.densePayload = null;
+    }
+
+    /**
+     * Atomically attaches dense 16x16x16 voxel arrays and precomputed sky-column bitmask
+     * (used during lazy re-extraction when a distant/evicted section enters the 8x8x8 GPU window).
+     */
+    public void setDenseData(int[] voxelData, int[] aabbData, short[] skyColumnMask) {
+        if (voxelData == null) {
+            this.densePayload = null;
+            return;
+        }
+        short[] mask = (skyColumnMask != null) ? skyColumnMask : computeSkyColumnMask(voxelData);
+        this.densePayload = new DensePayload(voxelData, aabbData, mask);
+    }
+
+    /**
+     * Computes the compact 16x16 per-column 16-bit solid-ceiling opacity mask
+     * ({@code mask[(lz << 4) | lx]} has bit {@code ly} set for solid-ceiling vtypes).
+     */
+    public static short[] computeSkyColumnMask(int[] voxelData) {
+        if (voxelData == null) {
+            return null;
+        }
+        short[] mask = new short[SKY_COLUMN_COUNT];
+        for (int lz = 0; lz < 16; lz++) {
+            int zOff = lz << 4;
+            for (int lx = 0; lx < 16; lx++) {
+                int bits16 = 0;
+                int colOff = zOff | lx;
+                for (int ly = 0; ly < 16; ly++) {
+                    int packed = voxelData[(ly << 8) | colOff];
+                    if (packed != 0 && ((SOLID_CEILING_VTYPE_MASK & (1 << (packed >>> 28))) != 0)) {
+                        bits16 |= (1 << ly);
+                    }
+                }
+                mask[colOff] = (short) bits16;
+            }
+        }
+        return mask;
     }
 
     /** Legacy emissive triple count (kept backward-compatible for LightGridManager). */

@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.InactivityFpsLimit;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
@@ -131,8 +132,10 @@ public final class HybridBenchmarkHelper {
     private static boolean savedPauseOnLostFocus = false;
     private static boolean savedVsync = false;
     private static int savedFramerateLimit = 120;
+    private static InactivityFpsLimit savedInactivityFpsLimit = InactivityFpsLimit.AFK;
     private static boolean renderDistanceSaved = false;
     private static int savedRenderDistance = 12;
+    private static volatile boolean autoLoadInProgress = false;
     private static volatile double targetX = 0.5;
     private static volatile double targetY = 80.0;
     private static volatile double targetZ = 0.5;
@@ -147,6 +150,14 @@ public final class HybridBenchmarkHelper {
     private static volatile float activeSceneWindSpeed = -1.0f;
 
     private HybridBenchmarkHelper() {
+    }
+
+    public static void setAutoLoadInProgress(boolean active) {
+        autoLoadInProgress = active;
+    }
+
+    public static boolean isAutoLoadInProgress() {
+        return autoLoadInProgress;
     }
 
     private static boolean isNetherScene(String scene) {
@@ -177,7 +188,7 @@ public final class HybridBenchmarkHelper {
         }
     }
 
-    private static int getVisibleSectionsSafe() {
+    static int getVisibleSectionsSafe() {
         WorldRenderer wr = WorldRenderer.getInstance();
         if (wr == null || wr.getSectionGrid() == null) {
             return 0;
@@ -218,10 +229,16 @@ public final class HybridBenchmarkHelper {
         if (!isBenchSceneActive()) {
             return true;
         }
+        if (HybridTourRunner.isTourActive()) {
+            return false;
+        }
         return terrainReady && statsReset && steadySampleCount >= effectiveSampleFrames(HybridConfig.BENCH_SCENE);
     }
 
     public static String consumePendingMidFlightScreenshotPath() {
+        if (HybridTourRunner.isTourActive()) {
+            return HybridTourRunner.consumePendingScreenshotPath();
+        }
         String p = pendingMidFlightScreenshotPath;
         if (p != null) {
             pendingMidFlightScreenshotPath = null;
@@ -233,9 +250,24 @@ public final class HybridBenchmarkHelper {
         // Reset wall-time delta anchor so synchronous PNG disk I/O never creates a synthetic hitch sample.
         lastSteadyFrameNs = 0L;
         lastStressMoveNs = 0L;
+        GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+        if (profiler != null) {
+            profiler.resetWallAnchor();
+        }
+        HybridTourRunner.onScreenshotTriggered();
     }
 
-    private static String appendSuffixToPath(String basePath, String suffix) {
+    public static void notifyMidFlightScreenshotFinalized() {
+        lastSteadyFrameNs = 0L;
+        lastStressMoveNs = 0L;
+        GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+        if (profiler != null) {
+            profiler.resetWallAnchor();
+        }
+        HybridTourRunner.onScreenshotFinalized();
+    }
+
+    static String appendSuffixToPath(String basePath, String suffix) {
         if (basePath == null || basePath.isBlank()) {
             return null;
         }
@@ -286,7 +318,22 @@ public final class HybridBenchmarkHelper {
         return activeSceneWindSpeed;
     }
 
+    static void setActiveTourEnvironment(
+            float rain, float thunder, float cloudCoverage, float cloudType, float windSpeed, int moonPhase) {
+        activeSceneRain = rain;
+        activeSceneThunder = thunder;
+        activeSceneCloudCoverage = cloudCoverage;
+        activeSceneCloudType = cloudType;
+        activeSceneWindSpeed = windSpeed;
+        activeSceneMoonPhase = moonPhase;
+    }
+
+    static String getBenchSummaryJsonPath() {
+        return BENCH_SUMMARY_JSON;
+    }
+
     public static void reset() {
+        HybridTourRunner.reset();
         sceneScheduled.set(false);
         crossDimTeleportIssued.set(false);
         crossDimActive = false;
@@ -324,7 +371,7 @@ public final class HybridBenchmarkHelper {
         restoreOptionsIfSaved();
     }
 
-    private static void restoreOptionsIfSaved() {
+    static void restoreOptionsIfSaved() {
         Minecraft mc = Minecraft.getInstance();
         if (mc == null || mc.options == null) {
             return;
@@ -334,6 +381,7 @@ public final class HybridBenchmarkHelper {
             mc.options.enableVsync().set(savedVsync);
             Vulkan.setVsync(savedVsync);
             mc.options.framerateLimit().set(savedFramerateLimit);
+            mc.options.inactivityFpsLimit().set(savedInactivityFpsLimit);
             optionsSaved = false;
         }
         if (renderDistanceSaved) {
@@ -558,6 +606,7 @@ public final class HybridBenchmarkHelper {
                 savedPauseOnLostFocus = mc.options.pauseOnLostFocus;
                 savedVsync = mc.options.enableVsync().get();
                 savedFramerateLimit = mc.options.framerateLimit().get();
+                savedInactivityFpsLimit = mc.options.inactivityFpsLimit().get();
                 optionsSaved = true;
             }
             mc.options.pauseOnLostFocus = false;
@@ -571,6 +620,12 @@ public final class HybridBenchmarkHelper {
             }
             if (mc.options.framerateLimit().get() < 260) {
                 mc.options.framerateLimit().set(260);
+            }
+            if (mc.options.inactivityFpsLimit().get() != InactivityFpsLimit.MINIMIZED) {
+                mc.options.inactivityFpsLimit().set(InactivityFpsLimit.MINIMIZED);
+            }
+            if (mc.getFramerateLimitTracker() != null) {
+                mc.getFramerateLimitTracker().onInputReceived();
             }
             if (Renderer.getInstance().getSwapChain().isVsync()) {
                 Vulkan.setVsync(false);
@@ -586,6 +641,12 @@ public final class HybridBenchmarkHelper {
         }
 
         String activeScene = HybridConfig.BENCH_SCENE;
+
+        if (HybridTourRunner.isTourScene(activeScene)) {
+            applyRenderDistanceIfNeeded(mc, activeScene);
+            HybridTourRunner.onRenderLevelHead(mc, hybrid, activeScene);
+            return;
+        }
 
         if (isCrossDimScene(activeScene)) {
             boolean inDest = crossDimActive && mc.level != null
@@ -827,7 +888,7 @@ public final class HybridBenchmarkHelper {
         }
     }
 
-    private static double percentile(double[] sorted, double p) {
+    static double percentile(double[] sorted, double p) {
         if (sorted == null || sorted.length == 0) {
             return 0.0;
         }
@@ -841,7 +902,7 @@ public final class HybridBenchmarkHelper {
         return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
     }
 
-    private static String escapeJson(String s) {
+    static String escapeJson(String s) {
         if (s == null) {
             return "";
         }
@@ -849,6 +910,9 @@ public final class HybridBenchmarkHelper {
     }
 
     public static void logBenchmarkSummaryIfEnabled() {
+        if (HybridTourRunner.isTourActive()) {
+            return;
+        }
         if (HybridConfig.BENCH_SCENE.isBlank() && !HybridConfig.BENCH_LOG_FRAMES) {
             return;
         }

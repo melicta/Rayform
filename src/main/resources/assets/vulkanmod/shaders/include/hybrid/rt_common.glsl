@@ -176,7 +176,7 @@ float rtClipTMaxToTargetVoxel(vec3 originWin, vec3 rayDir, vec3 lightPosWin, flo
 // Clip ray tMax for a surface-positioned area patch sample (P_sample + N_e * 0.02) so opaque
 // casings, cages, or brackets inside the emitter's own voxel accurately occlude (F-04).
 float rtClipTMaxToAreaSample(float dist, bool isAreaPatch) {
-    return isAreaPatch ? max(dist - 0.035, 0.0) : max(dist - 0.05, 0.0);
+    return isAreaPatch ? max(dist - 0.015, 0.0) : max(dist - 0.05, 0.0);
 }
 
 // Classify RT_MASK_LEAVES hits against voxelOccupancy so solid cutouts (grass_block, doors,
@@ -234,6 +234,9 @@ vec3 rtEvalCutoutTransmittance(
                     }
                 } else if (vtype == 7u) {
                     vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, tc, 0).rgb);
+                    if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                        return vec3(0.0);
+                    }
                     transmittance *= mix(vec3(1.0), glassCol, 0.82);
                     if (max(transmittance.r, max(transmittance.g, transmittance.b)) < 0.04) {
                         return vec3(0.0);
@@ -622,6 +625,9 @@ vec3 rtEvalColoredGlassTransmittance(
                 // Skip air exit faces (voxelAlbedoEmit == 0 in air, non-zero in all stained/tinted glass).
                 if (max(rawCol.r, max(rawCol.g, rawCol.b)) > 0.01) {
                     vec3 glassCol = srgbToLinear(rawCol);
+                    if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                        return vec3(0.0);
+                    }
                     totalTrans *= mix(vec3(1.0), glassCol, glassTintStrength);
                     lastGlassVoxel = glassVoxel;
                     glassHits++;
@@ -731,8 +737,14 @@ vec3 rtEvalColoredGlassTransmittance(
             if (glassVoxel != lastGlassVoxel) {
                 ivec3 glassTc = (glassVoxel + voxelOriginMod) & 127;
                 uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
+                if (glassVtype == 1u || glassVtype == 4u) {
+                    return vec3(0.0);
+                }
                 if (glassVtype == 7u) {
                     vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, glassTc, 0).rgb);
+                    if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                        return vec3(0.0);
+                    }
                     totalTrans *= mix(vec3(1.0), glassCol, glassTintStrength);
                     lastGlassVoxel = glassVoxel;
                     glassHits++;
@@ -864,8 +876,14 @@ bool rtTraceVisibilityCombined(
                             rayQueryConfirmIntersectionEXT(rq);
                             continue;
                         }
-                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                         uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+                        if (gIdx == 0u && uint(meta.secOrigin.w) != meta.addrAndMeta.z) {
+                            // 2-geometry LAYER_CUTOUT split: geom 0 is opaque cutout geometry (grass_block);
+                            // skip BDA/blockAtlas fetch while preserving all-alpha single-geom sections (secOrigin.w == firstVert).
+                            rayQueryConfirmIntersectionEXT(rq);
+                            continue;
+                        }
+                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                         vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                         vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
                         if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
@@ -986,8 +1004,18 @@ bool rtTraceVisibilityCombined(
                     if (glassVoxel != lastGlassVoxel) {
                         ivec3 glassTc = (glassVoxel + voxelOriginMod) & 127;
                         uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
+                        if (glassVtype == 1u || glassVtype == 4u) {
+                            outCutoutTrans = vec3(0.0);
+                            outGlassTint = vec3(0.0);
+                            return false;
+                        }
                         if (glassVtype == 7u) {
                             vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, glassTc, 0).rgb);
+                            if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                                outCutoutTrans = vec3(0.0);
+                                outGlassTint = vec3(0.0);
+                                return false;
+                            }
                             outGlassTint *= mix(vec3(1.0), glassCol, glassTintStrength);
                             lastGlassVoxel = glassVoxel;
                             glassHits++;
@@ -1064,6 +1092,10 @@ bool rtTraceVisibilityCombined(
                     }
                 } else if (vtype == 7u) {
                     vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, tc, 0).rgb);
+                    if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                        outCutoutTrans = vec3(0.0);
+                        return false;
+                    }
                     outCutoutTrans *= mix(vec3(1.0), glassCol, 0.82);
                     if (max(outCutoutTrans.r, max(outCutoutTrans.g, outCutoutTrans.b)) < 0.04) {
                         outCutoutTrans = vec3(0.0);

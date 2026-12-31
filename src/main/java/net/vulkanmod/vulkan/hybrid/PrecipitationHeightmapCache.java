@@ -31,7 +31,8 @@ public final class PrecipitationHeightmapCache {
     public static final int HM_SIZE = 128;               // 8 x 8 chunks
     public static final int HM_CHUNKS = HM_SIZE / 16;    // 8
     public static final int HM_BYTES = HM_SIZE * HM_SIZE * 4;
-    public static final int MAX_HM_CHUNKS_PER_FRAME = 8;
+    public static final int MAX_HM_CHUNKS_PER_FRAME = 2;
+    public static final long MAX_HM_UPDATE_BUDGET_NS = 500_000L; // 0.5 ms CPU deadline per frame
 
     public static final int FLAG_ALLOWS_RAIN = 1;
     public static final int FLAG_IS_WATER = 2;
@@ -67,9 +68,18 @@ public final class PrecipitationHeightmapCache {
     private boolean[] frameDirty = new boolean[0];
     private final int[] cpuCells = new int[HM_SIZE * HM_SIZE];
     private final int[] chunkCache = new int[HM_CHUNKS * HM_CHUNKS * 256];
-    private final boolean[] chunkQuartRain = new boolean[16];
     private final long[] cachedChunkKeys = new long[HM_CHUNKS * HM_CHUNKS];
     private final long[] cachedChunkRevs = new long[HM_CHUNKS * HM_CHUNKS];
+    // Per-chunk cached 4x4 quart biome rain bitmask (16 bits/chunk), keyed by chunkKey(cx, cz)
+    // and evicted when another chunk takes the toroidal slot or on reset(). Avoids redundant
+    // level.getBiome() lookups when worldChanged triggers height/fluid rescans.
+    private final long[] cachedBiomeChunkKeys = new long[HM_CHUNKS * HM_CHUNKS];
+    private final short[] cachedBiomeRainMask = new short[HM_CHUNKS * HM_CHUNKS];
+    {
+        Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
+        Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
+        Arrays.fill(this.cachedBiomeChunkKeys, Long.MIN_VALUE);
+    }
     private final BlockPos.MutableBlockPos scratchPos = new BlockPos.MutableBlockPos();
 
     private ByteBuffer stagingBuf;
@@ -135,6 +145,8 @@ public final class PrecipitationHeightmapCache {
         this.hasPendingChunks = false;
         Arrays.fill(this.cachedChunkKeys, Long.MIN_VALUE);
         Arrays.fill(this.cachedChunkRevs, Long.MIN_VALUE);
+        Arrays.fill(this.cachedBiomeChunkKeys, Long.MIN_VALUE);
+        Arrays.fill(this.cachedBiomeRainMask, (short) 0);
         Arrays.fill(this.frameDirty, true);
     }
 
@@ -152,6 +164,7 @@ public final class PrecipitationHeightmapCache {
             boolean hasRemainingDirty = false;
             boolean forceCopy = this.forceRebuild;
             int rebuiltChunks = 0;
+            long deadlineNs = System.nanoTime() + MAX_HM_UPDATE_BUDGET_NS;
             int minY = level.getMinY();
             int seaLevel = level.getSeaLevel();
             WorldRenderer wr = WorldRenderer.getInstance();
@@ -202,7 +215,8 @@ public final class PrecipitationHeightmapCache {
                     continue;
                 }
 
-                if (rebuiltChunks >= MAX_HM_CHUNKS_PER_FRAME) {
+                if (rebuiltChunks >= MAX_HM_CHUNKS_PER_FRAME
+                        || (rebuiltChunks > 0 && System.nanoTime() >= deadlineNs)) {
                     hasRemainingDirty = true;
                     break;
                 }
@@ -212,6 +226,8 @@ public final class PrecipitationHeightmapCache {
                     if (this.cachedChunkKeys[slot] != Long.MIN_VALUE) {
                         this.cachedChunkKeys[slot] = Long.MIN_VALUE;
                         this.cachedChunkRevs[slot] = Long.MIN_VALUE;
+                        this.cachedBiomeChunkKeys[slot] = Long.MIN_VALUE;
+                        this.cachedBiomeRainMask[slot] = 0;
                         // Unknown chunk: default open sky so distant rain isn't abruptly boxed out.
                         int fallbackPacked = packCell(minY - 1, true, false);
                         Arrays.fill(this.chunkCache, cacheBase, cacheBase + 256, fallbackPacked);
@@ -220,19 +236,30 @@ public final class PrecipitationHeightmapCache {
                     continue;
                 }
 
-                // Sample biome precipitation at 4x4 quart grid (16 queries/chunk).
                 int chunkWorldX = cx * 16;
                 int chunkWorldZ = cz * 16;
-                for (int qz = 0; qz < 4; qz++) {
-                    int wz = chunkWorldZ + qz * 4 + 2;
-                    for (int qx = 0; qx < 4; qx++) {
-                        int wx = chunkWorldX + qx * 4 + 2;
-                        int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, qx * 4 + 2, qz * 4 + 2) + 1;
-                        this.scratchPos.set(wx, Math.max(minY, topY), wz);
-                        Biome.Precipitation prec = level.getBiome(this.scratchPos).value()
-                                .getPrecipitationAt(this.scratchPos, seaLevel);
-                        this.chunkQuartRain[qz * 4 + qx] = (prec == Biome.Precipitation.RAIN);
+                int rainMask;
+                if (this.cachedBiomeChunkKeys[slot] == key) {
+                    rainMask = this.cachedBiomeRainMask[slot] & 0xFFFF;
+                } else {
+                    // Sample biome precipitation once per chunk at 4x4 quart grid (16 queries/chunk)
+                    // and cache until evicted by a different chunk or world reset.
+                    rainMask = 0;
+                    for (int qz = 0; qz < 4; qz++) {
+                        int wz = chunkWorldZ + qz * 4 + 2;
+                        for (int qx = 0; qx < 4; qx++) {
+                            int wx = chunkWorldX + qx * 4 + 2;
+                            int topY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, qx * 4 + 2, qz * 4 + 2) + 1;
+                            this.scratchPos.set(wx, Math.max(minY, topY), wz);
+                            Biome.Precipitation prec = level.getBiome(this.scratchPos).value()
+                                    .getPrecipitationAt(this.scratchPos, seaLevel);
+                            if (prec == Biome.Precipitation.RAIN) {
+                                rainMask |= (1 << (qz * 4 + qx));
+                            }
+                        }
                     }
+                    this.cachedBiomeChunkKeys[slot] = key;
+                    this.cachedBiomeRainMask[slot] = (short) rainMask;
                 }
 
                 for (int lz = 0; lz < 16; lz++) {
@@ -242,7 +269,7 @@ public final class PrecipitationHeightmapCache {
                         int qx = lx >> 2;
                         int topBlockY = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING, lx, lz);
                         int surfaceTopY = topBlockY + 1;
-                        boolean allowsRain = this.chunkQuartRain[qz * 4 + qx];
+                        boolean allowsRain = ((rainMask >>> (qz * 4 + qx)) & 1) != 0;
                         boolean isWater = false;
                         if (allowsRain && topBlockY >= minY) {
                             this.scratchPos.set(chunkWorldX + lx, topBlockY, chunkWorldZ + lz);

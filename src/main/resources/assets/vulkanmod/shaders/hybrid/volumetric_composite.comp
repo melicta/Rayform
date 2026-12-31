@@ -64,6 +64,7 @@ shared f16vec3 sGiVal[36];
 shared float sGiDepth[36];
 shared uvec2 sGiNm[36];
 shared uint sBfSgFog[16];
+shared uint sOpaqueSg[16];
 shared vec3 sFroxelExtRatios;
 shared vec3 sEyeCamRel;
 shared vec3 sSunDirNorm;
@@ -494,7 +495,8 @@ vec4 sampleCloudResolvedSafe(vec2 uv, bool allow3x3Fallback, out float outHitKm,
                 float16_t hc = (isnan(meta.g) || isinf(meta.g)) ? 0.0hf : float16_t(clamp(meta.g, 0.0, 1.0));
                 float16_t amb = float16_t(sanitizeFloatMax(meta.b, 16.0));
                 float16_t wBilin = ((dx == 0) ? (1.0hf - f.x) : f.x) * fy;
-                float16_t wDepth = (refHitKm < 1e5 && hk > 0.0)
+                // Keep wDepth == 1.0 for clear-sky taps so cloud/sky silhouettes anti-alias smoothly instead of dilating.
+                float16_t wDepth = (refHitKm < 1e5 && hk > 0.0 && safeS.a < 0.995hf)
                         ? float16_t(1.0 / (1.0 + max(hk - refHitKm, 0.0) * 0.5))
                         : 1.0hf;
                 float16_t w = wBilin * wDepth;
@@ -1004,50 +1006,24 @@ void main() {
     bool blockFogActive = (params.blockFogParams.y > 0.5);
 #endif
 
-    // Cooperative half-res block-fog tile load (6x6 = 36 on even sizes, up to 7x7 = 49 on odd sizes)
-    // + frame-uniform hoists; MUST run before any per-thread return so barrier() is 100% uniform.
+    // G5a: Classify sky vs opaque FIRST with 100% WG-uniform subgroup reduction so pure-sky
+    // workgroups skip 100% of GI and entity-capsule SMEM loads & culling barriers while still
+    // cooperatively caching half-res blockFogHalf (0.56 fetches/px, 0 tail ALU when empty)
+    // so outdoor volumetric torch/lantern halos extend seamlessly across sky without WG-edge clips.
     ivec2 renderMaxSafe = max(renderSize - ivec2(1), ivec2(0));
-    ivec2 wgPx0 = min(ivec2(gl_WorkGroupID.xy) * 8, renderMaxSafe);
-    ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
     vec2 renderSizeF = vec2(max(renderSize, ivec2(1)));
-    vec2 halfSizeF = vec2(halfSizeI);
-    ivec2 bfCenterMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-    ivec2 bfCenterMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-    ivec2 bfTileBase = bfCenterMin - ivec2(1);
-    ivec2 bfTileSize = clamp((bfCenterMax + ivec2(1)) - bfTileBase + ivec2(1), ivec2(1), ivec2(7));
-    uint bfTileCount = uint(bfTileSize.x * bfTileSize.y);
+    bool inBounds = (px.x < renderSize.x && px.y < renderSize.y);
+    vec2 uv = (vec2(px) + 0.5) / renderSizeF;
+    float depth = inBounds ? texelFetch(gDepth, px, 0).r : 1.0;
+    bool isSky = !inBounds || (depth >= 0.999999);
 
-    bool myHasFog = false;
-    if (blockFogActive && lid < bfTileCount) {
-        uint uW = uint(bfTileSize.x);
-        uint ly = lid / uW;
-        uint lx = lid - ly * uW;
-        ivec2 tap = clamp(bfTileBase + ivec2(int(lx), int(ly)), ivec2(0), halfMax);
-        vec4 s = texelFetch(blockFogHalf, tap, 0);
-        vec3 safeRgb = sanitizeRgb(s.rgb, 60000.0);
-        float safeA = sanitizeFloatMax(s.a, BLOCK_FOG_MARCH_RANGE);
-        sBf[lid] = vec4(safeRgb, safeA);
-        myHasFog = (max(safeRgb.r, max(safeRgb.g, safeRgb.b)) > 1e-5);
-    }
-    uint sgHasFog = subgroupAny(myHasFog) ? 1u : 0u;
+    uint sgHasOpaque = subgroupAny(!isSky) ? 1u : 0u;
     if (subgroupElect() && gl_SubgroupID < 16u) {
-        sBfSgFog[gl_SubgroupID] = sgHasFog;
+        sOpaqueSg[gl_SubgroupID] = sgHasOpaque;
     }
-
-    // Cooperative 6x6 half-res denoised GI + G-Buffer geometry tile for joint-bilateral upsample
-    // (36 texels loaded in 1 wave before the existing barrier(); zero extra barriers).
-    ivec2 giTileBase = (wgPx0 >> 1) - ivec2(1);
-    if (lid < 36u) {
-        uint lyG = lid / 6u;
-        uint lxG = lid - lyG * 6u;
-        ivec2 hTap = clamp(giTileBase + ivec2(int(lxG), int(lyG)), ivec2(0), halfMax);
-        ivec2 fTap = clamp(hTap * 2 + giSubOff, ivec2(0), renderMaxSafe);
-        sGiVal[lid] = f16vec3(sanitizeRgb(texelFetch(denoisedGiHalf, hTap, 0).rgb, 60000.0));
-        sGiDepth[lid] = texelFetch(gDepth, fTap, 0).r;
-        vec4 gNm = texelFetch(gNormalMat, fTap, 0);
-        sGiNm[lid] = uvec2(packUnorm2x16(gNm.xy), packUnorm2x16(gNm.zw));
+    if (lid < 16u) {
+        sBfSgFog[lid] = 0u;
     }
-
     if (lid == 0u) {
         sFroxelExtRatios = evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0));
         sEyeCamRel = extractEyeCamRel(params.invCurrMVP);
@@ -1066,19 +1042,67 @@ void main() {
         sTileHasNearOpaque = 0u;
         sTileCapsuleMask = 0u;
     }
-
+    memoryBarrierShared();
     barrier();
 
-    bool inBounds = (px.x < renderSize.x && px.y < renderSize.y);
-    vec2 uv = (vec2(px) + 0.5) / renderSizeF;
-    float depth = inBounds ? texelFetch(gDepth, px, 0).r : 1.0;
-    bool isSky = !inBounds || (depth >= 0.999999);
-    vec3 preCamRelPos = (!isSky) ? reconstructCamRelPos(params.invCurrMVP, uv, depth) : vec3(0.0);
+    uint numSg = min(gl_NumSubgroups, 16u);
+    uint wgHasOpaqueU = 0u;
+    for (uint s = 0u; s < numSg; ++s) {
+        wgHasOpaqueU |= sOpaqueSg[s];
+    }
+    bool wgHasOpaque = (wgHasOpaqueU != 0u);
 
-    // 100% WG-uniform 8x8 tile AABB culling for entity capsules (0 loop iterations on >95% of tiles).
+    ivec2 wgPx0 = min(ivec2(gl_WorkGroupID.xy) * 8, renderMaxSafe);
+    ivec2 bfTileBase = ivec2(0);
+    ivec2 bfTileSize = ivec2(1);
+    ivec2 giTileBase = (wgPx0 >> 1) - ivec2(1);
+    vec3 preCamRelPos = vec3(0.0);
     uint capCnt = min(entityCapsules.meta.x, 32u);
-    if (capCnt > 0u) {
-        if (!isSky && dot(preCamRelPos, preCamRelPos) <= 676.0) {
+
+    if (wgHasOpaque) {
+        // Cooperative half-res block-fog tile load (6x6 = 36 on even sizes, up to 7x7 = 49 on odd sizes)
+        if (blockFogActive) {
+            ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
+            vec2 halfSizeF = vec2(halfSizeI);
+            ivec2 bfCenterMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
+            ivec2 bfCenterMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
+            bfTileBase = bfCenterMin - ivec2(1);
+            bfTileSize = clamp((bfCenterMax + ivec2(1)) - bfTileBase + ivec2(1), ivec2(1), ivec2(7));
+            uint bfTileCount = uint(bfTileSize.x * bfTileSize.y);
+
+            bool myHasFog = false;
+            if (lid < bfTileCount) {
+                uint uW = uint(bfTileSize.x);
+                uint ly = lid / uW;
+                uint lx = lid - ly * uW;
+                ivec2 tap = clamp(bfTileBase + ivec2(int(lx), int(ly)), ivec2(0), halfMax);
+                vec4 s = texelFetch(blockFogHalf, tap, 0);
+                vec3 safeRgb = sanitizeRgb(s.rgb, 60000.0);
+                float safeA = sanitizeFloatMax(s.a, BLOCK_FOG_MARCH_RANGE);
+                sBf[lid] = vec4(safeRgb, safeA);
+                myHasFog = (max(safeRgb.r, max(safeRgb.g, safeRgb.b)) > 1e-5);
+            }
+            uint sgHasFog = subgroupAny(myHasFog) ? 1u : 0u;
+            if (subgroupElect() && gl_SubgroupID < 16u) {
+                sBfSgFog[gl_SubgroupID] = sgHasFog;
+            }
+        }
+
+        // Cooperative 6x6 half-res denoised GI + G-Buffer geometry tile for joint-bilateral upsample
+        if (lid < 36u) {
+            uint lyG = lid / 6u;
+            uint lxG = lid - lyG * 6u;
+            ivec2 hTap = clamp(giTileBase + ivec2(int(lxG), int(lyG)), ivec2(0), halfMax);
+            ivec2 fTap = clamp(hTap * 2 + giSubOff, ivec2(0), renderMaxSafe);
+            sGiVal[lid] = f16vec3(sanitizeRgb(texelFetch(denoisedGiHalf, hTap, 0).rgb, 60000.0));
+            sGiDepth[lid] = texelFetch(gDepth, fTap, 0).r;
+            vec4 gNm = texelFetch(gNormalMat, fTap, 0);
+            sGiNm[lid] = uvec2(packUnorm2x16(gNm.xy), packUnorm2x16(gNm.zw));
+        }
+
+        // Overlap opaque world-pos reconstruction + near-tile AABB reduction with GI/BlockFog loads.
+        preCamRelPos = (!isSky) ? reconstructCamRelPos(params.invCurrMVP, uv, depth) : vec3(0.0);
+        if (capCnt > 0u && !isSky && dot(preCamRelPos, preCamRelPos) <= 676.0) {
             atomicMin(sTileMinX, floatToOrderedInt(preCamRelPos.x));
             atomicMin(sTileMinY, floatToOrderedInt(preCamRelPos.y));
             atomicMin(sTileMinZ, floatToOrderedInt(preCamRelPos.z));
@@ -1087,20 +1111,57 @@ void main() {
             atomicMax(sTileMaxZ, floatToOrderedInt(preCamRelPos.z));
             atomicOr(sTileHasNearOpaque, 1u);
         }
+        memoryBarrierShared();
         barrier();
-        if (sTileHasNearOpaque != 0u && lid < capCnt) {
-            vec3 tileMin = vec3(orderedIntToFloat(sTileMinX), orderedIntToFloat(sTileMinY), orderedIntToFloat(sTileMinZ));
-            vec3 tileMax = vec3(orderedIntToFloat(sTileMaxX), orderedIntToFloat(sTileMaxY), orderedIntToFloat(sTileMaxZ));
-            EntityCapsule cap = entityCapsules.capsules[lid];
-            vec3 p0 = cap.p0AndRadius.xyz;
-            vec3 p1 = cap.p1AndStrength.xyz;
-            float rPad = cap.p0AndRadius.w * 7.0;
-            vec3 capMin = min(p0, p1) - vec3(rPad);
-            vec3 capMax = max(p0, p1) + vec3(rPad);
-            if (all(lessThanEqual(capMin, tileMax)) && all(greaterThanEqual(capMax, tileMin))) {
-                atomicOr(sTileCapsuleMask, 1u << lid);
+
+        // 100% WG-uniform 8x8 tile AABB culling for entity capsules (skipped on >26m tiles too).
+        if (capCnt > 0u && sTileHasNearOpaque != 0u) {
+            if (lid < capCnt) {
+                vec3 tileMin = vec3(orderedIntToFloat(sTileMinX), orderedIntToFloat(sTileMinY), orderedIntToFloat(sTileMinZ));
+                vec3 tileMax = vec3(orderedIntToFloat(sTileMaxX), orderedIntToFloat(sTileMaxY), orderedIntToFloat(sTileMaxZ));
+                EntityCapsule cap = entityCapsules.capsules[lid];
+                vec3 p0 = cap.p0AndRadius.xyz;
+                vec3 p1 = cap.p1AndStrength.xyz;
+                float rPad = cap.p0AndRadius.w * 7.0;
+                vec3 capMin = min(p0, p1) - vec3(rPad);
+                vec3 capMax = max(p0, p1) + vec3(rPad);
+                if (all(lessThanEqual(capMin, tileMax)) && all(greaterThanEqual(capMax, tileMin))) {
+                    atomicOr(sTileCapsuleMask, 1u << lid);
+                }
             }
+            memoryBarrierShared();
+            barrier();
         }
+    }
+    else if (blockFogActive) {
+        // Pure-sky workgroups (dry outdoor torches/lanterns + underwater Snell's window shafts):
+        // cooperatively cache half-res blockFogHalf into sBf[] with subgroup empty-tile early-out
+        // while skipping 100% of GI SMEM loads, world-pos reconstruction, and entity-capsule culling.
+        ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
+        vec2 halfSizeF = vec2(halfSizeI);
+        ivec2 bfCenterMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
+        ivec2 bfCenterMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
+        bfTileBase = bfCenterMin - ivec2(1);
+        bfTileSize = clamp((bfCenterMax + ivec2(1)) - bfTileBase + ivec2(1), ivec2(1), ivec2(7));
+        uint bfTileCount = uint(bfTileSize.x * bfTileSize.y);
+
+        bool myHasFog = false;
+        if (lid < bfTileCount) {
+            uint uW = uint(bfTileSize.x);
+            uint ly = lid / uW;
+            uint lx = lid - ly * uW;
+            ivec2 tap = clamp(bfTileBase + ivec2(int(lx), int(ly)), ivec2(0), halfMax);
+            vec4 s = texelFetch(blockFogHalf, tap, 0);
+            vec3 safeRgb = sanitizeRgb(s.rgb, 60000.0);
+            float safeA = sanitizeFloatMax(s.a, BLOCK_FOG_MARCH_RANGE);
+            sBf[lid] = vec4(safeRgb, safeA);
+            myHasFog = (max(safeRgb.r, max(safeRgb.g, safeRgb.b)) > 1e-5);
+        }
+        uint sgHasFog = subgroupAny(myHasFog) ? 1u : 0u;
+        if (subgroupElect() && gl_SubgroupID < 16u) {
+            sBfSgFog[gl_SubgroupID] = sgHasFog;
+        }
+        memoryBarrierShared();
         barrier();
     }
 
@@ -1110,7 +1171,6 @@ void main() {
 
     uint tileHasBlockFog = 0u;
     if (blockFogActive) {
-        uint numSg = min(gl_NumSubgroups, 16u);
         for (uint s = 0u; s < numSg; ++s) {
             tileHasBlockFog |= sBfSgFog[s];
         }
@@ -1141,6 +1201,7 @@ void main() {
     bool skyCloudsComposited = false;
     float skyCloudHitKm = 0.0;
     float skyCloudTrans = 1.0;
+    float skyUndergroundVoidMask = 0.0;
     vec3 flashAdded = vec3(0.0);
 #if HYBRID_COMPOSITE_WET != 0
     bool hasLightning = (dimMode == 0 && (atmo.lightning0.w > 0.001 || atmo.lightning1.w > 0.001
@@ -1277,11 +1338,18 @@ void main() {
             }
         }
 
+        skyUndergroundVoidMask = undergroundVoidMask;
 #if HYBRID_COMPOSITE_WET != 0
+        vec3 skyDomeFlash = vec3(0.0);
         if (hasLightning && fogMode < 2 && undergroundVoidMask < 0.999) {
-            float skyFlashHoriz = smoothstep(0.02, 0.18, rayDir.y);
-            vec3 skyFlash = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3)
-                    * (0.25 * cloudTrans * skyFlashHoriz * (1.0 - undergroundVoidMask));
+            skyDomeFlash = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
+            float skyFlashHoriz = smoothstep(-0.08, 0.02, rayDir.y);
+            float rainF = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+            float cloudAirFlash = (cloudsComposited && cloudHitKm > 0.0)
+                    ? ((1.0 - exp(-cloudHitKm * mix(0.08, 0.22, rainF))) * (1.0 - cloudTrans))
+                    : 0.0;
+            float effSkyShare = clamp(cloudTrans + cloudAirFlash, 0.0, 1.0);
+            vec3 skyFlash = skyDomeFlash * (0.28 * effSkyShare * skyFlashHoriz * (1.0 - undergroundVoidMask));
             hdr += skyFlash;
             flashAdded += skyFlash;
         }
@@ -1291,19 +1359,18 @@ void main() {
             skyCloudHitKm = cloudHitKm;
             skyCloudTrans = cloudTrans;
 #if HYBRID_COMPOSITE_WET != 0
-            if (hasLightning && undergroundVoidMask < 0.999) {
-                float horizSmooth = smoothstep(0.0, 0.14, rayDir.y);
+            if (hasLightning && fogMode < 2 && undergroundVoidMask < 0.999) {
+                // cloud_raymarch.comp already fades clouds at the horizon via smoothstep(0, 0.042, rayDir.y);
+                // avoid double-crushing low horizon clouds into a dark charcoal strip during lightning flashes.
+                float horizSmooth = smoothstep(-0.02, 0.03, rayDir.y);
                 if (horizSmooth > 0.001) {
                     vec3 cloudCamRel = rayDir * (cloudHitKm * 1000.0);
                     float flashTerm = evalCloudLightningFlash(
                         cloudCamRel, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3
                     );
-                    float dirCue = dot(
-                        evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3),
-                        vec3(0.2126, 0.7152, 0.0722)
-                    );
+                    float dirCue = dot(skyDomeFlash, vec3(0.2126, 0.7152, 0.0722));
                     float cloudFlashWeight = cloudAmbientScatter * 4.0 + (1.0 - cloudTrans) * 0.18;
-                    float flashEnergy = (flashTerm + dirCue * 0.18) * cloudFlashWeight * horizSmooth * (1.0 - undergroundVoidMask);
+                    float flashEnergy = (flashTerm + dirCue * 0.28) * cloudFlashWeight * horizSmooth * (1.0 - undergroundVoidMask);
                     vec3 cFlash = sanitizeRgb(vec3(0.76, 0.88, 1.0) * flashEnergy, 32.0);
                     hdr += cFlash;
                     flashAdded += cFlash;
@@ -1439,13 +1506,31 @@ void main() {
                 float timeSec = params.camWorldPosAndTime.w;
                 vec2 wPosXZ = params.camWorldPosAndTime.xz + camRelPos.xz;
                 float skyLight = surfSkyLight;
-                float voxelPoolBias = 0.0;
-                float voxelRoofBlock = 0.0;
-                bool nearPuddleDetail = (worldDist <= 48.0);
-                if (dimMode == 0 && rainWetness > 0.02 && nearPuddleDetail && N.y > 0.92 && skyLight > 0.58) {
-                    evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, voxelPoolBias, voxelRoofBlock);
+                WetSurfaceState ws;
+                ws.dampFilm = 0.0;
+                ws.meniscus = 0.0;
+                ws.puddle = 0.0;
+                ws.puddleDepth = 0.0;
+                ws.edgeGrad = vec2(0.0);
+                ws.porosity = 0.0;
+                // G5a: Gate terrain wet-puddle procedural noise & sheen cues to upward-facing, sky-lit
+                // near surfaces (N.y > 0.85 && skyLight > 0.65 && worldDist < 40.0) so vertical walls,
+                // ceilings, interiors, and far distant terrain skip 100% of wet-composite ALU.
+                bool nearPuddleDetail = (worldDist < 40.0);
+                bool wetEligible = (dimMode == 0 && rainWetness > 0.02 && nearPuddleDetail
+                        && ((isEntityMat(matId) && skyLight > 0.55 && N.y > -0.15)
+                            || (N.y > 0.85 && skyLight > 0.65)));
+                if (wetEligible) {
+                    float effRainWetness = rainWetness * (1.0 - smoothstep(32.0, 40.0, worldDist));
+                    if (effRainWetness > 0.02) {
+                        float voxelPoolBias = 0.0;
+                        float voxelRoofBlock = 0.0;
+                        if (!isEntityMat(matId) && N.y > 0.92) {
+                            evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, voxelPoolBias, voxelRoofBlock);
+                        }
+                        ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, effRainWetness, wPosXZ, dimMode, voxelPoolBias, voxelRoofBlock, true, gPorSss);
+                    }
                 }
-                WetSurfaceState ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, rainWetness, wPosXZ, dimMode, voxelPoolBias, voxelRoofBlock, nearPuddleDetail, gPorSss);
 
                 vec2 rippleGrad = vec2(0.0);
                 if (ws.puddle > 0.02 && worldDist <= 28.0) {
@@ -1943,6 +2028,29 @@ void main() {
                         if (bgHitKm > 0.0) {
                             borderSkyFogDist = mix(skyFogDist, min(skyFogDist, bgHitKm * 1000.0), 1.0 - bgA);
                         }
+#if HYBRID_COMPOSITE_WET != 0
+                        if (hasLightning) {
+                            vec3 bDome = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
+                            float bHoriz = smoothstep(-0.08, 0.02, rayDir.y);
+                            float bRainF = clamp(atmo.weatherGlobal.x, 0.0, 1.0);
+                            float bAirFlash = (bgHitKm > 0.0)
+                                    ? ((1.0 - exp(-bgHitKm * mix(0.08, 0.22, bRainF))) * (1.0 - bgA))
+                                    : 0.0;
+                            float bSkyShare = clamp(bgA + bAirFlash, 0.0, 1.0);
+                            vec3 bFlash = bDome * (0.28 * bSkyShare * bHoriz);
+                            float bCloudHoriz = smoothstep(-0.02, 0.03, rayDir.y);
+                            if (bCloudHoriz > 0.001) {
+                                float bTerm = evalCloudLightningFlash(
+                                    rayDir * (bgHitKm * 1000.0), atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3
+                                );
+                                float bDirCue = dot(bDome, vec3(0.2126, 0.7152, 0.0722));
+                                float bCWeight = bgAmbScatter * 4.0 + (1.0 - bgA) * 0.18;
+                                bFlash += sanitizeRgb(vec3(0.76, 0.88, 1.0) * ((bTerm + bDirCue * 0.28) * bCWeight * bCloudHoriz), 32.0);
+                            }
+                            borderFogColor += bFlash;
+                            flashAdded += bFlash * (1.0 - farFade);
+                        }
+#endif
                         usedResolvedBgCloud = true;
                     }
                 }
@@ -1951,6 +2059,14 @@ void main() {
                         rayDir, visSunDir, camR, atmo.visualSunDirAndElev.w, atmo.weatherGlobal.x,
                         farFade, cloudsEnabledFlag, camWorldY, fgBlend, skyViewLUT, skyCloudEnvLUT
                     );
+#if HYBRID_COMPOSITE_WET != 0
+                    if (hasLightning) {
+                        vec3 bDome = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3);
+                        vec3 bFlash = bDome * (0.28 * smoothstep(-0.08, 0.02, rayDir.y));
+                        borderFogColor += bFlash;
+                        flashAdded += bFlash * (1.0 - farFade);
+                    }
+#endif
                 }
                 hdr = mix(borderFogColor, hdr, farFade);
             }
@@ -1993,11 +2109,14 @@ void main() {
             : f16vec3(float16_t(clamp(fog.a, 0.0, 1.0)));
     hdr = hdr * vec3(fogTransRgb) + fog.rgb;
 #if HYBRID_COMPOSITE_WET != 0
-    if (!isSky && hasLightning && fogMode == 0 && !isUnderwater) {
-        float fogFlashGate = evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY);
+    if (hasLightning && fogMode == 0 && !isUnderwater) {
+        float fogFlashGate = isSky
+                ? (smoothstep(0.20, 0.70, eyeSkyLight) * (1.0 - skyUndergroundVoidMask) * smoothstep(-0.08, 0.02, rayDir.y))
+                : evalOverworldBorderGate(surfSkyLight, eyeSkyLight, surfWorldY);
         if (fogFlashGate > 0.001) {
+            float rainFogFlashScale = mix(0.09, 0.18, clamp(atmo.weatherGlobal.x, 0.0, 1.0));
             vec3 fogFlash = evalLightningSkyDome(rayDir, atmo.lightning0, atmo.lightning1, atmo.lightning2, atmo.lightning3)
-                    * ((1.0 - fog.a) * 0.09 * fogFlashGate);
+                    * ((1.0 - fog.a) * rainFogFlashScale * fogFlashGate);
             hdr += fogFlash;
             flashAdded += fogFlash;
         }
@@ -2085,11 +2204,17 @@ void main() {
         } else {
             pixMotionPx = 4.0;
         }
+        float camMovePx = length(params.cameraDeltaAndNear.xyz) * 24.0;
+        if (isnan(camMovePx) || isinf(camMovePx)) {
+            camMovePx = 0.0;
+        }
         if (bfLum > 1e-4) {
-            bfReactive = clamp((bfLum / max(totalLum, 0.04)) * mix(0.10, 0.72, smoothstep(0.15, 2.0, pixMotionPx)), 0.0, 0.68);
+            float bfMotionPx = max(pixMotionPx, camMovePx);
+            bfReactive = clamp((bfLum / max(totalLum, 0.015)) * mix(0.10, 0.78, smoothstep(0.15, 2.0, bfMotionPx)), 0.0, 0.75);
         }
         if (emLum > 0.25) {
-            emissiveReactive = clamp((emLum / max(totalLum, 0.05)) * smoothstep(0.25, 2.5, pixMotionPx) * 0.50, 0.0, 0.50);
+            float emMotionPx = max(pixMotionPx, camMovePx);
+            emissiveReactive = clamp((emLum / max(totalLum, 0.05)) * smoothstep(0.20, 2.2, emMotionPx) * 0.65, 0.0, 0.65);
         }
     }
     float reactive = 0.0;

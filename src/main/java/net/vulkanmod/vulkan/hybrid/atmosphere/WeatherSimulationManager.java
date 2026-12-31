@@ -801,7 +801,7 @@ public class WeatherSimulationManager {
         float detail1 = lerp(0.32f * (1.0f + 0.25f * windTorn + 0.15f * thunder), 0.16f, softMask1);
 
         float sharp0 = lerp(3.0f, 2.2f, stBlend * stBlend);
-        float sharp1 = lerp(10.5f, 7.0f, stBlend * stBlend);
+        float sharp1 = lerp(7.5f, 7.0f, stBlend * stBlend);
 
         float covMeanWeighted = 0.25f * covMin + 0.75f * covMax;
         float dynThick = Math.max(

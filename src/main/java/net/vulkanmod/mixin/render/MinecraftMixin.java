@@ -13,6 +13,7 @@ import net.vulkanmod.render.chunk.build.task.TaskDispatcher;
 import net.vulkanmod.render.texture.SpriteUpdateUtil;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
+import net.vulkanmod.vulkan.hybrid.HybridBenchmarkHelper;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Final;
@@ -35,8 +36,16 @@ public class MinecraftMixin {
 
     @Inject(method = "tick", at = @At("TAIL"))
     private void autoLoadBenchmarkWorld(CallbackInfo ci) {
+        Minecraft mc = (Minecraft) (Object) this;
         if (this.vulkanmod$autoLoadTriggered) {
+            if (HybridBenchmarkHelper.isAutoLoadInProgress()
+                    && (mc.level != null || mc.screen instanceof TitleScreen)) {
+                HybridBenchmarkHelper.setAutoLoadInProgress(false);
+            }
             return;
+        }
+        if (mc.level != null && HybridBenchmarkHelper.isAutoLoadInProgress()) {
+            HybridBenchmarkHelper.setAutoLoadInProgress(false);
         }
         String worldName = HybridConfig.AUTO_LOAD_WORLD;
         boolean usedAlias = false;
@@ -56,7 +65,6 @@ public class MinecraftMixin {
             }
         }
 
-        Minecraft mc = (Minecraft) (Object) this;
         if (mc.level != null || mc.getOverlay() != null) {
             return;
         }
@@ -101,7 +109,16 @@ public class MinecraftMixin {
             return;
         }
         Initializer.LOGGER.info("Auto-loading singleplayer world '{}'", worldName);
-        mc.createWorldOpenFlows().openWorld(worldName, () -> mc.setScreen(new TitleScreen()));
+        HybridBenchmarkHelper.setAutoLoadInProgress(true);
+        try {
+            mc.createWorldOpenFlows().openWorld(worldName, () -> {
+                HybridBenchmarkHelper.setAutoLoadInProgress(false);
+                mc.setScreen(new TitleScreen());
+            });
+        } catch (RuntimeException e) {
+            HybridBenchmarkHelper.setAutoLoadInProgress(false);
+            throw e;
+        }
     }
 
     @Inject(method = "<init>", at = @At(value = "RETURN"))

@@ -108,6 +108,12 @@ public class MemoryManager {
         this.setCurrentFrame(frame);
         this.enqueueFrameSlot(frame);
 
+        // Always drain ready segment frees unconditionally outside the 600 us Vulkan driver
+        // destruction budget: AreaBuffer.setSegmentFree() is pure CPU linked-list pointer
+        // coalescing (~50 ns/segment, zero Vulkan API calls). Starving it causes AreaBuffer
+        // fragmentation and cascading buffer reallocations.
+        this.drainAllReadySegments();
+
         int totalBacklog = this.getReadyBacklogSize();
         if (totalBacklog == 0) {
             return;
@@ -132,7 +138,6 @@ public class MemoryManager {
             totalDrained += this.drainReadyBuffers(MAX_BUFFERS_PER_FRAME * capScale, deadlineNs, totalDrained);
             totalDrained += this.drainReadyImages(MAX_IMAGES_PER_FRAME * capScale, deadlineNs, totalDrained);
         }
-        this.drainReadySegments(MAX_SEGMENTS_PER_FRAME * capScale, deadlineNs, totalDrained);
     }
 
     public void setCurrentFrame(int frame) {

@@ -81,14 +81,14 @@ void main() {
     bvec4 validD = bvec4(false);
     bool hasCloudVis = false;
     bool hasGeo = false;
+    float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
+    float invWSlope = params.invCurrMVP[2][3];
     if (inBounds) {
         vec4 d4 = textureGather(gDepth, gatherUV, 0);
         validD = lessThan(d4, vec4(0.999999));
         bool anySky = !all(validD);
         hasGeo = any(validD);
         float maxD = max(max(d4.x, d4.y), max(d4.z, d4.w));
-        float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
-        float invWSlope = params.invCurrMVP[2][3];
         float maxLinZ = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - maxD)), 1e-6);
         // Conservative 48m threshold: matches cloud_raymarch rCamM < cuBaseR - 480.0 (48m * CLOUD_SCALE).
         hasCloudVis = anySky || (maxLinZ > 48.0);
@@ -157,11 +157,16 @@ void main() {
                                     }
                                 }
                             } else if (candSky > 0.76 && candN.y > 0.92) {
-                                float puddleEnvMax = rainWetness
-                                        * smoothstep(0.76, 0.95, candSky)
-                                        * smoothstep(0.92, 0.98, candN.y);
-                                if (puddleEnvMax > 0.02) {
-                                    puddleMask |= (1u << uint(idx));
+                                // T5: Euclidean camDist >= candLinZ, so distant >36m puddles never enter Pass 2 noise/voxel work.
+                                float candLinZ = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - candDepth)), 1e-6);
+                                if (candLinZ < SPEC_PUDDLE_FADE_END) {
+                                    float puddleEnvMax = rainWetness
+                                            * smoothstep(0.76, 0.95, candSky)
+                                            * smoothstep(0.92, 0.98, candN.y)
+                                            * evalRainPuddleSpecDistFade(candLinZ);
+                                    if (puddleEnvMax > 0.02) {
+                                        puddleMask |= (1u << uint(idx));
+                                    }
                                 }
                             }
                         }
@@ -180,6 +185,7 @@ void main() {
         if (checkRain) {
             barrier();
             if (sTileActive == 0u && subgroupAny(puddleMask != 0u)) {
+                vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);
                 for (int idx = 0; idx < 4; ++idx) {
                     if (idx > 0 && subgroupAny(subgroupElect() && (atomicOr(sTileActive, 0u) != 0u))) {
                         break;
@@ -187,6 +193,12 @@ void main() {
                     if ((puddleMask & (1u << uint(idx))) != 0u) {
                         ivec2 candPx = min(basePx + ivec2(idx & 1, idx >> 1), maxPx);
                         float candDepth = texelFetch(gDepth, candPx, 0).r;
+                        vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
+                        vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
+                        float candDist = length(candPos - eyeCamRel);
+                        if (candDist >= SPEC_PUDDLE_FADE_END) {
+                            continue;
+                        }
                         vec4 candNm = texelFetch(gNormalMat, candPx, 0);
                         vec3 candN;
                         float candRough;
@@ -195,8 +207,6 @@ void main() {
                         float candSky;
                         float candPorSss;
                         unpackGNormalMatUnorm16(candNm, candN, candRough, candLabG, candMatId, candSky, candPorSss);
-                        vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
-                        vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
                         vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                         vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                         float poolBias = 0.0;
@@ -209,7 +219,7 @@ void main() {
                                 candWorldXZ, dimMode, poolBias, roofBlock, false, candPorSss);
                         float cR, cM, cW;
                         vec3 cF0;
-                        if (evalSpecularMaterialPbrWet(1u, candAlbLin, candRough, candLabG, ws, cR, cF0, cM, cW)) {
+                        if (evalSpecularMaterialPbrWetDist(1u, candAlbLin, candRough, candLabG, ws, candDist, cR, cF0, cM, cW)) {
                             hasSpec = true;
                         }
                     }

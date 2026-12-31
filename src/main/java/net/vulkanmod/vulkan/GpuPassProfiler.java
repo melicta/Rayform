@@ -16,7 +16,9 @@ import org.lwjgl.vulkan.VkQueueFamilyProperties;
 import java.nio.IntBuffer;
 import java.nio.LongBuffer;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
 import static org.lwjgl.vulkan.VK10.*;
@@ -560,11 +562,30 @@ public class GpuPassProfiler {
         }
     }
 
+    public void resetWallAnchor() {
+        this.lastWallNs = 0L;
+    }
+
     public void resetBenchStats() {
         this.benchWallCount = 0;
         Arrays.fill(this.benchPassSumMs, 0.0);
         Arrays.fill(this.benchPassCount, 0);
         this.lastWallNs = System.nanoTime();
+    }
+
+    public Map<String, Double> snapshotBenchPassAverages() {
+        Map<String, Double> map = new LinkedHashMap<>();
+        int benchFrames = this.benchPassCount[Pass.FRAME_TOTAL.ordinal()];
+        for (Pass pass : PASSES) {
+            int idx = pass.ordinal();
+            if (this.benchPassCount[idx] > 0) {
+                int denom = (benchFrames > 0)
+                        ? Math.max(benchFrames, this.benchPassCount[idx])
+                        : this.benchPassCount[idx];
+                map.put(pass.name(), this.benchPassSumMs[idx] / denom);
+            }
+        }
+        return map;
     }
 
     public String formatBenchReport(String label) {

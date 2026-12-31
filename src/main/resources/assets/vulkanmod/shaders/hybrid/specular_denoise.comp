@@ -45,6 +45,8 @@ layout (binding = 12, std430) readonly buffer SpecTileListBuf {
     uint tiles[];
 } tileList;
 
+layout (binding = 13) uniform sampler2D inSpecRough;
+
 const float SPEC_MAX_DIST = 160.0;
 
 #if defined(SPEC_DENOISE_PASS) && SPEC_DENOISE_PASS <= 1
@@ -108,76 +110,6 @@ vec4 sanitizeSpecMoments(vec4 raw) {
         clamp(raw.z, 0.0, 32.0),
         clamp(raw.w, 0.25, SPEC_MAX_DIST)
     );
-}
-
-// Computes effective roughness matching rt_specular_half.comp bit-for-bit:
-// reads dry roughness & LabPBR G directly from bit-exact gNormalMat.b, applies identical
-// evalRainPuddleMask / evalWetSurfaceState / evalSpecularMaterialPbrWet on wet surfaces,
-// and applies Kaplanyan geometric specular AA from SMEM normals.
-float computeEffectiveRoughness(
-    uint matId,
-    vec3 currN,
-    float dryRough,
-    uint labPbrG,
-    float porSss,
-    float skyLight,
-    ivec2 fullPx,
-    ivec2 renderSize,
-    float centerDepth,
-    int cx,
-    int cy,
-    int tileDim
-) {
-    int dimMode = params.lightGridOriginCell.w & 0xFF;
-    float rainWetness = (dimMode == 0) ? clamp(params.voxelCamOffset.w, 0.0, 1.0) : 0.0;
-
-    WetSurfaceState ws;
-    ws.dampFilm = 0.0;
-    ws.meniscus = 0.0;
-    ws.puddle = 0.0;
-    ws.puddleDepth = 0.0;
-    ws.edgeGrad = vec2(0.0);
-    ws.porosity = 0.0;
-
-    if (dimMode == 0 && rainWetness > 0.02 && skyLight > 0.55) {
-        vec2 worldXZ = params.camWorldPosAndTime.xz;
-        if ((matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL) && currN.y > 0.35) {
-            vec2 uvFull = (vec2(fullPx) + 0.5) / vec2(renderSize);
-            vec3 posCamRel = reconstructCamRelPos(params.invCurrMVP, uvFull, centerDepth);
-            worldXZ += posCamRel.xz;
-        }
-        ws = evalWetSurfaceState(
-                matId, vec3(0.30), currN, skyLight, rainWetness,
-                worldXZ, dimMode, 0.0, 0.0, false, porSss);
-    }
-
-    float r, m, w;
-    vec3 f0;
-    if (!evalSpecularMaterialPbrWet(matId, vec3(0.5), dryRough, labPbrG, ws, r, f0, m, w)) {
-        r = clamp(dryRough, 0.04, 0.95);
-    }
-
-    if (!(ws.puddle > 0.02) && (isEntityMat(matId) || matId == SPEC_MAT_METAL || matId == SPEC_MAT_POLISHED || labPbrG >= 230u || r <= 0.35)) {
-        float depthTol = max(1.0 - centerDepth, 1e-4) * 0.06;
-        int idxX = cy * tileDim + (cx + 1);
-        int idxY = (cy + 1) * tileDim + cx;
-        vec3 Nx = currN;
-        if (sSpec[idxX].a > 0.001hf && abs(sDepth[idxX] - centerDepth) < depthTol) {
-            vec4 nmX = loadSmemNormMat(idxX);
-            if (unpackGNormalMatId(nmX) == matId) {
-                Nx = unpackGNormalMatNormal(nmX);
-            }
-        }
-        vec3 Ny = currN;
-        if (sSpec[idxY].a > 0.001hf && abs(sDepth[idxY] - centerDepth) < depthTol) {
-            vec4 nmY = loadSmemNormMat(idxY);
-            if (unpackGNormalMatId(nmY) == matId) {
-                Ny = unpackGNormalMatNormal(nmY);
-            }
-        }
-        r = applyGeometricSpecularAA(r, currN, Nx, Ny);
-    }
-    return r;
 }
 
 #if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 0
@@ -441,20 +373,13 @@ void main() {
         return;
     }
 
-    ivec2 fullPx = decodeQuadFullPx(hPx, centerA, renderSize);
     float centerDepth = sDepth[cIdx];
     vec4 centerNm = loadSmemNormMat(cIdx);
-    vec3 currN;
-    float dryRough;
-    uint labPbrG;
-    uint currMatId;
-    float skyLight;
-    float porSss;
-    unpackGNormalMatUnorm16(centerNm, currN, dryRough, labPbrG, currMatId, skyLight, porSss);
-    float depthScale = max(1.0 - centerDepth, 1e-4);
-    float roughness = computeEffectiveRoughness(
-            currMatId, currN, dryRough, labPbrG, porSss, skyLight,
-            fullPx, renderSize, centerDepth, cx, cy, tileDim);
+    vec3 currN = unpackGNormalMatNormal(centerNm);
+    uint currMatId = unpackGNormalMatId(centerNm);
+    // G3b: Read exact precomputed effective roughness (incl. wet puddles + geometric SpecAA)
+    // written once by spec_ssr_half.comp into L2-resident R8_UNORM inSpecRough (0 noise octaves here).
+    float roughness = clamp(texelFetch(inSpecRough, hPx, 0).r, 0.02, 1.0);
 
     // =========================================================================
     // PASS 1 (step = 1, 3x3) & PASS 2 (step = 2, 5-tap + cross):
@@ -566,6 +491,8 @@ void main() {
 #endif
 
 #if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 0
+    ivec2 fullPx = decodeQuadFullPx(hPx, centerA, renderSize);
+    float depthScale = max(1.0 - centerDepth, 1e-4);
     vec2 uv = (vec2(fullPx) + 0.5) / vec2(renderSize);
     vec3 camRelPos = reconstructCamRelPos(params.invCurrMVP, uv, centerDepth);
     vec3 eyeCamRel = extractEyeCamRel(params.invCurrMVP);

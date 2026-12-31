@@ -24,7 +24,6 @@ import org.jetbrains.annotations.Nullable;
 
 import java.util.Arrays;
 import java.util.Map;
-import java.util.function.Function;
 
 public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
     public static final int WIDTH = 3;
@@ -39,12 +38,12 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
     private final int minSecX, minSecY, minSecZ;
     private final int minX, minY, minZ;
     private final int maxX, maxY, maxZ;
-    private final Level level;
+    protected final Level level;
     private final int blendRadius;
 
     private final PalettedContainer<BlockState>[] blockDataContainers;
-    private final BlockState[] blockData;
-    private final DataLayer[][] lightData;
+    private BlockState[] blockData;
+    private final DataLayer[] flatLightData;
 
     private BiomeData biomeData;
     private TintCache tintCache;
@@ -52,14 +51,41 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
     private final Map<BlockPos, BlockEntity> blockEntityMap;
     private final Map<BlockPos, Object> blockEntityRenderData;
 
-    private final Function<BlockPos, BlockState> blockStateGetter;
+    private final boolean isDebugLevel;
 
-    RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[][] lightData,
-                 BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap) {
-        this(level, x, y, z, blockData, lightData, biomeData, blockEntityMap, Map.of());
+    protected RenderRegion(Level level) {
+        this.level = level;
+        this.minSecX = 0;
+        this.minSecY = 0;
+        this.minSecZ = 0;
+        this.minX = 0;
+        this.minY = 0;
+        this.minZ = 0;
+        this.maxX = 0;
+        this.maxY = 0;
+        this.maxZ = 0;
+        this.blendRadius = 0;
+        this.blockDataContainers = null;
+        this.blockData = null;
+        this.flatLightData = null;
+        this.biomeData = null;
+        this.blockEntityMap = Map.of();
+        this.blockEntityRenderData = Map.of();
+        this.isDebugLevel = false;
     }
 
     RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[][] lightData,
+                 BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap) {
+        this(level, x, y, z, blockData, flattenLightData(lightData), biomeData, blockEntityMap, Map.of());
+    }
+
+    RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[][] lightData,
+                 BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap,
+                 Map<BlockPos, Object> blockEntityRenderData) {
+        this(level, x, y, z, blockData, flattenLightData(lightData), biomeData, blockEntityMap, blockEntityRenderData);
+    }
+
+    RenderRegion(Level level, int x, int y, int z, PalettedContainer<BlockState>[] blockData, DataLayer[] flatLightData,
                  BiomeData biomeData, Map<BlockPos, BlockEntity> blockEntityMap,
                  Map<BlockPos, Object> blockEntityRenderData) {
         this.level = level;
@@ -75,20 +101,52 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
         this.maxY = minY + REGION_BLOCK_WIDTH;
 
         this.blockDataContainers = blockData;
-        this.lightData = lightData;
+        this.flatLightData = flatLightData;
         this.biomeData = biomeData;
         this.blockEntityMap = blockEntityMap != null ? blockEntityMap : Map.of();
         this.blockEntityRenderData = blockEntityRenderData != null ? blockEntityRenderData : Map.of();
 
-        this.blockData = new BlockState[BLOCK_COUNT];
+        // Pooled per worker thread in BuilderResources; allocated lazily only for fallback callers.
+        this.blockData = null;
 
-        this.blockStateGetter = level.isDebug() ? this::debugBlockState : this::defaultBlockState;
+        this.isDebugLevel = level.isDebug();
 
         this.blendRadius = Minecraft.getInstance().options.biomeBlendRadius().get();
     }
 
+    private static DataLayer[] flattenLightData(DataLayer[][] lightData) {
+        DataLayer[] flat = new DataLayer[SIZE * 2];
+        if (lightData != null) {
+            int n = Math.min(SIZE, lightData.length);
+            for (int i = 0; i < n; i++) {
+                DataLayer[] pair = lightData[i];
+                if (pair != null && pair.length >= 2) {
+                    flat[i << 1] = pair[0];
+                    flat[(i << 1) | 1] = pair[1];
+                }
+            }
+        }
+        return flat;
+    }
+
+    /**
+     * Lightweight zero-allocation {@link RenderRegion} adapter backed directly by a live
+     * Render-Thread {@link Level} for lazy voxel re-extraction without copying 27 chunk sections.
+     */
+    public static RenderRegion createDirectLevelView(Level level) {
+        return new DirectLevelRenderRegion(level);
+    }
+
+    public void loadBlockStates(BlockState[] scratchBlockData) {
+        this.blockData = scratchBlockData;
+        loadBlockStates();
+    }
+
     public void loadBlockStates() {
-        Arrays.fill(blockData, Blocks.AIR.defaultBlockState());
+        if (this.blockData == null) {
+            this.blockData = new BlockState[BLOCK_COUNT];
+        }
+        Arrays.fill(this.blockData, AIR_BLOCK_STATE);
 
         for (int x = 0; x <= 2; ++x) {
             for (int z = 0; z <= 2; ++z) {
@@ -136,13 +194,27 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
         }
     }
 
+    public void initTintCache(TintCache tintCache, float[] biomeOffsetScratch, int[] biomeOffsetStamp, int biomeOffsetGen) {
+        if (this.biomeData != null) {
+            this.biomeData.attachOffsetScratch(biomeOffsetScratch, biomeOffsetStamp, biomeOffsetGen);
+        }
+        initTintCache(tintCache);
+    }
+
     public void initTintCache(TintCache tintCache) {
         this.tintCache = tintCache;
         this.tintCache.init(biomeData, blendRadius, minSecX + 1, minSecY + 1, minSecZ + 1);
     }
 
+    public void detachScratch() {
+        this.blockData = null;
+        if (this.biomeData != null) {
+            this.biomeData.detachOffsetScratch();
+        }
+    }
+
     public BlockState getBlockState(BlockPos blockPos) {
-        return blockStateGetter.apply(blockPos);
+        return this.isDebugLevel ? debugBlockState(blockPos) : defaultBlockState(blockPos);
     }
 
     public FluidState getFluidState(BlockPos blockPos) {
@@ -166,7 +238,7 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
         int secY = SectionPos.blockToSectionCoord(blockPos.getY()) - this.minSecY;
         int secZ = SectionPos.blockToSectionCoord(blockPos.getZ()) - this.minSecZ;
 
-        DataLayer dataLayer = this.lightData[getSectionIdx(secX, secY, secZ)][lightLayer.ordinal()];
+        DataLayer dataLayer = this.flatLightData[(getSectionIdx(secX, secY, secZ) << 1) | lightLayer.ordinal()];
         return dataLayer == null ? 0 : dataLayer.get(blockPos.getX() & 15, blockPos.getY() & 15, blockPos.getZ() & 15);
     }
 
@@ -179,9 +251,9 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
         int secY = SectionPos.blockToSectionCoord(blockPos.getY()) - this.minSecY;
         int secZ = SectionPos.blockToSectionCoord(blockPos.getZ()) - this.minSecZ;
 
-        DataLayer[] dataLayers = this.lightData[getSectionIdx(secX, secY, secZ)];
-        DataLayer skyLightLayer = dataLayers[LightLayer.SKY.ordinal()];
-        DataLayer blockLightLayer = dataLayers[LightLayer.BLOCK.ordinal()];
+        int lightBase = getSectionIdx(secX, secY, secZ) << 1;
+        DataLayer skyLightLayer = this.flatLightData[lightBase | LightLayer.SKY.ordinal()];
+        DataLayer blockLightLayer = this.flatLightData[lightBase | LightLayer.BLOCK.ordinal()];
 
         int relX = blockPos.getX() & 15;
         int relY = blockPos.getY() & 15;
@@ -257,5 +329,42 @@ public class RenderRegion implements BlockAndTintGetter, FabricBlockView {
         }
 
         return blockState == null ? Blocks.AIR.defaultBlockState() : blockState;
+    }
+
+    private static final class DirectLevelRenderRegion extends RenderRegion {
+        DirectLevelRenderRegion(Level level) {
+            super(level);
+        }
+
+        @Override
+        public BlockState getBlockState(BlockPos blockPos) {
+            return this.level.getBlockState(blockPos);
+        }
+
+        @Override
+        public FluidState getFluidState(BlockPos blockPos) {
+            return this.level.getFluidState(blockPos);
+        }
+
+        @Override
+        public int getBrightness(LightLayer lightLayer, BlockPos blockPos) {
+            return this.level.getBrightness(lightLayer, blockPos);
+        }
+
+        @Override
+        public int getRawBrightness(BlockPos blockPos, int i) {
+            return this.level.getRawBrightness(blockPos, i);
+        }
+
+        @Override
+        @Nullable
+        public BlockEntity getBlockEntity(@NotNull BlockPos blockPos) {
+            return this.level.getBlockEntity(blockPos);
+        }
+
+        @Override
+        public int getBlockTint(BlockPos blockPos, ColorResolver colorResolver) {
+            return this.level.getBlockTint(blockPos, colorResolver);
+        }
     }
 }

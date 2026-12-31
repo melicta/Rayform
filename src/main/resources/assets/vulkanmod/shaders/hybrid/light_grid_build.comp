@@ -3,11 +3,14 @@
 #extension GL_KHR_shader_subgroup_ballot : enable
 
 #include "hybrid/light_common.glsl"
+#include "hybrid/voxel_geom.glsl"
 
 layout (local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
 
 layout (binding = 0, std430) readonly buffer LightGridParams {
-    ivec4 gridOriginCellAndCount;
+    ivec4 gridOriginCellAndCount;   // xyz = gridOriginCell, w = lightCount
+    ivec4 gridToVoxelOffsetAndFlag; // xyz = gridOriginBlock - voxelOriginBlock, w = hasVoxelVolume
+    ivec4 voxelOriginModAndPad;     // xyz = voxelOriginBlock & 127, w = 0
 };
 
 layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
@@ -17,6 +20,9 @@ layout (binding = 1, std430) readonly buffer EmissiveLightsBuf {
 layout (binding = 2, std430) writeonly buffer LightGridBuf {
     uint cells[];
 };
+
+layout (binding = 3) uniform usampler3D voxelOccupancy;
+layout (binding = 4) uniform usampler3D voxelSupermask;
 
 const uint GRID_XZ = 64u;
 const uint GRID_Y = 32u;
@@ -29,6 +35,85 @@ shared float sEffectivePower[64];
 shared uint sFlags[64];
 shared uint sLightId[64];
 shared uint sHitCount;
+
+// Fast coarse occlusion probe using 4x4x4 L2-resident voxelSupermask brick-skipping + 128^3 voxelOccupancy.
+// Only full opaque solid wall/floor/ceiling blocks (vtype == 1u) occlude; partial/transparent/emissive/leaves pass.
+// Stops 0.35 m before the light (and at targetVoxel) so wall-mounted torches/lanterns/glowstone never self-occlude.
+bool isLightCoarseOccluded(
+    vec3 startWin,
+    vec3 lightWin,
+    vec3 patchNormal,
+    uint patchFlags,
+    ivec3 voxelOriginMod,
+    ivec3 brickOriginMod
+) {
+    if (any(lessThan(startWin, vec3(0.0))) || any(greaterThanEqual(startWin, vec3(128.0)))) {
+        return false;
+    }
+
+    vec3 delta = lightWin - startWin;
+    float totalDist = length(delta);
+    if (totalDist <= 0.45) {
+        return false;
+    }
+    float targetDist = totalDist - 0.35;
+    vec3 rayDir = delta / totalDist;
+    vec3 invDir = safeInvDir(rayDir);
+    vec3 dirStep = vec3(greaterThanEqual(rayDir, vec3(0.0)));
+    bvec3 axisZero = lessThan(abs(rayDir), vec3(1e-5));
+
+    vec3 targetPosWin = lightWin
+            - (((patchFlags & EMISSIVE_FLAG_PLANAR_ONE_SIDED) != 0u) ? patchNormal * 0.04 : vec3(0.0));
+    ivec3 targetVoxel = ivec3(floor(targetPosWin));
+
+    vec3 p = startWin;
+    float t = 0.0;
+    ivec3 lastBrick = ivec3(-9999);
+    uint brickMask = 0u;
+
+    for (int iter = 0; iter < 16; ++iter) {
+        if (t >= targetDist) {
+            return false;
+        }
+        if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
+            return false;
+        }
+
+        ivec3 vCoord = ivec3(floor(p));
+        if (vCoord == targetVoxel) {
+            return false;
+        }
+
+        ivec3 bCoord = vCoord >> 2;
+        if (bCoord != lastBrick) {
+            lastBrick = bCoord;
+            brickMask = texelFetch(voxelSupermask, (bCoord + brickOriginMod) & 31, 0).r;
+        }
+
+        // Bit 1 (1u << 1u) in voxelSupermask marks presence of VOXEL_TYPE_SOLID (vtype == 1u) in this 4x4x4 brick.
+        if ((brickMask & 2u) == 0u) {
+            vec3 nextBrick = (vec3(bCoord) + dirStep) * 4.0;
+            vec3 tMax = mix((nextBrick - p) * invDir, vec3(1e30), axisZero);
+            float stepT = max(min(tMax.x, min(tMax.y, tMax.z)) + 0.002, 0.002);
+            t += stepT;
+            p = startWin + rayDir * t;
+            continue;
+        }
+
+        uint occ = texelFetch(voxelOccupancy, (vCoord + voxelOriginMod) & 127, 0).r;
+        if ((occ >> 28u) == 1u) {
+            return true;
+        }
+
+        vec3 nextVoxel = vec3(vCoord) + dirStep;
+        vec3 tMax = mix((nextVoxel - p) * invDir, vec3(1e30), axisZero);
+        float stepT = max(min(tMax.x, min(tMax.y, tMax.z)) + 0.002, 0.002);
+        t += stepT;
+        p = startWin + rayDir * t;
+    }
+
+    return false;
+}
 
 void main() {
     // Dispatch directly in contiguous relative-cell space so every 4x4x4 workgroup
@@ -52,6 +137,59 @@ void main() {
     vec3 cellMin = vec3(relCell * 2);
     vec3 cellMax = cellMin + vec3(2.0);
     vec3 cellCenter = cellMin + vec3(1.0);
+
+    // Pre-classify the 2x2x2 cell's non-solid (air) region ONCE before the light loop so floor, wall,
+    // ceiling, and corner cells launch visibility probes from inside their open air voxels without
+    // false self-occlusion against the adjacent wall/floor slab.
+    ivec3 gridToVoxelOffset = gridToVoxelOffsetAndFlag.xyz;
+    vec3 gridToVoxelF = vec3(gridToVoxelOffset);
+    ivec3 voxelOriginMod = voxelOriginModAndPad.xyz;
+    ivec3 brickOriginMod = voxelOriginMod >> 2;
+    ivec3 cellWinMin = relCell * 2 + gridToVoxelOffset;
+    bool cellInVoxelWin = (gridToVoxelOffsetAndFlag.w != 0)
+            && (lightCount > 0)
+            && all(greaterThanEqual(cellWinMin, ivec3(0)))
+            && all(lessThanEqual(cellWinMin, ivec3(126)));
+
+    uint cellAirMask = 0xFFu;
+    vec3 airBoxMin = cellMin;
+    vec3 airBoxMax = cellMax;
+    vec3 firstAirWin = vec3(cellWinMin) + vec3(1.0);
+    vec3 lastAirWin = firstAirWin;
+    if (cellInVoxelWin) {
+        // relCell*2 and gridToVoxelOffset are both even -> all 8 voxels share a single 4x4x4 supermask brick.
+        uint cellBrickMask = texelFetch(voxelSupermask, ((cellWinMin >> 2) + brickOriginMod) & 31, 0).r;
+        if ((cellBrickMask & 2u) != 0u) {
+            cellAirMask = 0u;
+            ivec3 aMin = ivec3(2);
+            ivec3 aMax = ivec3(-1);
+            for (int dy = 0; dy < 2; ++dy) {
+                for (int dz = 0; dz < 2; ++dz) {
+                    for (int dx = 0; dx < 2; ++dx) {
+                        ivec3 vc = cellWinMin + ivec3(dx, dy, dz);
+                        uint occ = texelFetch(voxelOccupancy, (vc + voxelOriginMod) & 127, 0).r;
+                        if ((occ >> 28u) != 1u) {
+                            uint bit = uint(dx | (dy << 1) | (dz << 2));
+                            if (cellAirMask == 0u) {
+                                firstAirWin = vec3(vc) + vec3(0.5);
+                            }
+                            lastAirWin = vec3(vc) + vec3(0.5);
+                            cellAirMask |= (1u << bit);
+                            aMin = min(aMin, ivec3(dx, dy, dz));
+                            aMax = max(aMax, ivec3(dx, dy, dz));
+                        }
+                    }
+                }
+            }
+            if (cellAirMask != 0u) {
+                airBoxMin = cellMin + vec3(aMin);
+                airBoxMax = cellMin + vec3(aMax + ivec3(1));
+            }
+        }
+    }
+    vec3 airWinMin = airBoxMin + gridToVoxelF;
+    vec3 airWinMax = airBoxMax + gridToVoxelF;
+    vec3 airCenterWin = 0.5 * (airWinMin + airWinMax);
 
     uint bestIdx[15];
     float bestScore[15];
@@ -143,25 +281,125 @@ void main() {
                     dirFactor = (dCenter > 1e-4) ? max(evalPatchDirectionWeight(na.xyz, pFlags, toCenter / dCenter), 0.10) : 1.0;
                 }
 
-                // Count exact untruncated overlapping emitters after backface culling so ReSTIR DI
-                // can detect unsaturated cells (<= 15u) vs saturated cells (> 15u -> per-pixel LightBVH)
-                // deterministically.
-                totalHits++;
-
-                // Score using smooth cell-center distance (while keeping closest-point dist2 <= r*r
-                // for conservative inclusion) and boost near-field emitters so close low-em blocks
-                // like magma are never evicted at 2x2x2 cell boundaries by distant occluded em=15 lights.
+                // Score using Frostbite C1-smooth quartic cutoff window (1 - (d/R)^4)^2 matching light_common.glsl.
                 vec3 diffC = pr.xyz - cellCenter;
                 float dist2C = dot(diffC, diffC);
                 float rEff = r + 1.73205;
-                float rRatio2 = clamp(dist2C / max(rEff * rEff, 1.0), 0.0, 1.0);
-                float w = clamp(1.0 - rRatio2 * rRatio2, 0.0, 1.0);
+                float u2 = dist2C / max(rEff * rEff, 1.0);
+                float w = clamp(1.0 - u2 * u2, 0.0, 1.0);
                 float denom = dist2C + max(na.w * 0.31831, 0.25);
-                float score = (sEffectivePower[j] * dirFactor / denom) * (w * w);
-                if (dist2C < 36.0) {
-                    score *= 1.0 + 12.0 / (dist2C + 0.5);
-                }
+                float baseScore = (sEffectivePower[j] * dirFactor / denom) * (w * w);
+                float maxPossibleScore = (dist2C < 36.0)
+                        ? (baseScore * (1.0 + 12.0 / (dist2C + 0.5)))
+                        : baseScore;
+                float visibleScore = maxPossibleScore + 0.05;
+
                 uint candId = sLightId[j];
+                // Once the cell is already saturated (> 15 visible/kept lights), skip visibility probes
+                // when even an unoccluded candidate cannot enter Top-15.
+                if (count == MAX_CELL_LIGHTS && totalHits > MAX_CELL_LIGHTS
+                        && (visibleScore < minScore || (visibleScore == minScore && candId > bestIdx[minSlot]))) {
+                    totalHits++;
+                    continue;
+                }
+
+                bool occluded = false;
+                if (cellInVoxelWin) {
+                    vec3 lightWin = pr.xyz + gridToVoxelF;
+                    if (cellAirMask == 0u) {
+                        // Completely solid 2x2x2 cell: only -X/-Y/-Z outer boundary faces at cellMin can query it.
+                        vec3 pSolid = clamp(pr.xyz, cellMin - vec3(0.15), cellMax - vec3(0.15)) + gridToVoxelF;
+                        occluded = isLightCoarseOccluded(pSolid, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                    } else {
+                        vec3 p1 = clamp(lightWin, airWinMin + vec3(0.15), airWinMax - vec3(0.15));
+                        if (cellAirMask != 0xFFu) {
+                            ivec3 lv = clamp(ivec3(floor(p1 - vec3(cellWinMin))), ivec3(0), ivec3(1));
+                            uint lBit = uint(lv.x | (lv.y << 1) | (lv.z << 2));
+                            if (((cellAirMask >> lBit) & 1u) == 0u) {
+                                vec3 d1 = lightWin - firstAirWin;
+                                vec3 d2 = lightWin - lastAirWin;
+                                p1 = (dot(d1, d1) <= dot(d2, d2)) ? firstAirWin : lastAirWin;
+                            }
+                        }
+                        occluded = isLightCoarseOccluded(p1, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                        // Probe 2 (lateral corner): checks around doorway jambs / vertical pillars.
+                        if (occluded) {
+                            vec3 toLight = lightWin - p1;
+                            vec3 perp = (abs(toLight.x) >= abs(toLight.z))
+                                    ? vec3(0.0, 0.0, (p1.z <= airCenterWin.z) ? 1.0 : -1.0)
+                                    : vec3((p1.x <= airCenterWin.x) ? 1.0 : -1.0, 0.0, 0.0);
+                            vec3 p2 = clamp(p1 + perp * 1.4, airWinMin + vec3(0.15), airWinMax - vec3(0.15));
+                            vec3 dp = p2 - p1;
+                            if (dot(dp, dp) > 0.12) {
+                                bool p2Valid = (cellAirMask == 0xFFu);
+                                if (!p2Valid) {
+                                    ivec3 lv2 = clamp(ivec3(floor(p2 - vec3(cellWinMin))), ivec3(0), ivec3(1));
+                                    uint lBit2 = uint(lv2.x | (lv2.y << 1) | (lv2.z << 2));
+                                    p2Valid = ((cellAirMask >> lBit2) & 1u) != 0u;
+                                }
+                                if (p2Valid) {
+                                    occluded = isLightCoarseOccluded(p2, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                                }
+                            }
+                        }
+                        // Probe 3 (vertical corner for horizontal rays / opposite XZ diagonal for vertical rays):
+                        // checks over window sills, under lintels, and through stairwell openings while
+                        // strictly solid room walls/ceilings block all corners.
+                        if (occluded) {
+                            vec3 toLight3 = lightWin - p1;
+                            float horizMax = max(abs(toLight3.x), abs(toLight3.z));
+                            vec3 perp3 = (abs(toLight3.y) < horizMax)
+                                    ? vec3(0.0, (p1.y <= airCenterWin.y) ? 1.0 : -1.0, 0.0)
+                                    : vec3((p1.x <= airCenterWin.x) ? 1.0 : -1.0, 0.0, (p1.z <= airCenterWin.z) ? 1.0 : -1.0);
+                            vec3 p3 = clamp(p1 + perp3 * 1.4, airWinMin + vec3(0.15), airWinMax - vec3(0.15));
+                            vec3 dp3 = p3 - p1;
+                            if (dot(dp3, dp3) > 0.12) {
+                                bool p3Valid = (cellAirMask == 0xFFu);
+                                if (!p3Valid) {
+                                    ivec3 lv3 = clamp(ivec3(floor(p3 - vec3(cellWinMin))), ivec3(0), ivec3(1));
+                                    uint lBit3 = uint(lv3.x | (lv3.y << 1) | (lv3.z << 2));
+                                    p3Valid = ((cellAirMask >> lBit3) & 1u) != 0u;
+                                }
+                                if (p3Valid) {
+                                    occluded = isLightCoarseOccluded(p3, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                                }
+                            }
+                        }
+                        // Probe 4 (antipodal air corner / opposite air voxel): final safeguard against false-culling
+                        // diagonal doorway+sill openings in partial-air cells.
+                        if (occluded) {
+                            vec3 p4 = clamp(airWinMin + airWinMax - p1, airWinMin + vec3(0.15), airWinMax - vec3(0.15));
+                            if (cellAirMask != 0xFFu) {
+                                ivec3 lv4 = clamp(ivec3(floor(p4 - vec3(cellWinMin))), ivec3(0), ivec3(1));
+                                uint lBit4 = uint(lv4.x | (lv4.y << 1) | (lv4.z << 2));
+                                if (((cellAirMask >> lBit4) & 1u) == 0u) {
+                                    vec3 dFirst = firstAirWin - p1;
+                                    vec3 dLast = lastAirWin - p1;
+                                    p4 = (dot(dLast, dLast) >= dot(dFirst, dFirst)) ? lastAirWin : firstAirWin;
+                                }
+                            }
+                            vec3 dp4 = p4 - p1;
+                            if (dot(dp4, dp4) > 0.12) {
+                                occluded = isLightCoarseOccluded(p4, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                            }
+                        }
+                    }
+                }
+
+                // Strictly cull solid-wall-occluded lights beyond 1.5x cell width (3.0 m) from air cells
+                // so behind-wall lights neither inflate totalHits past 15 (triggering Mode B Alias Table)
+                // nor occupy Top-15 slots. Keep nearby (<= 3.0 m) / solid-boundary cells with strictly
+                // tiered fallback score (< 0.05) below all visible lights (>= 0.05).
+                if (occluded && cellAirMask != 0u && dist2 > 9.0) {
+                    continue;
+                }
+
+                // Count exact untruncated visible/kept overlapping emitters so ReSTIR DI detects
+                // unsaturated cells (<= 15u) vs saturated cells (> 15u) deterministically.
+                totalHits++;
+
+                float score = occluded ? min(baseScore * 1e-4, 0.049) : visibleScore;
+
                 // Deterministic Top-15 selection (tie-break equal scores by smaller lightId so subgroup
                 // atomic compaction order never flips which emitters occupy the cell).
                 if (count < MAX_CELL_LIGHTS) {
@@ -187,6 +425,22 @@ void main() {
             }
         }
         barrier();
+    }
+
+    // Sort Top-15 in descending visibility-weighted score order (tie-break by smaller lightId)
+    // so visible in-room lights always occupy the top slots (0..3).
+    for (uint i = 1u; i < count; ++i) {
+        float keyScore = bestScore[i];
+        uint keyId = bestIdx[i];
+        uint j = i;
+        while (j > 0u && (bestScore[j - 1u] < keyScore
+                || (bestScore[j - 1u] == keyScore && bestIdx[j - 1u] > keyId))) {
+            bestScore[j] = bestScore[j - 1u];
+            bestIdx[j] = bestIdx[j - 1u];
+            j--;
+        }
+        bestScore[j] = keyScore;
+        bestIdx[j] = keyId;
     }
 
     uint cellFlat = (uint(toroidalCell.y) * GRID_XZ + uint(toroidalCell.z)) * GRID_XZ + uint(toroidalCell.x);

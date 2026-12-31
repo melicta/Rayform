@@ -260,7 +260,7 @@ vec3 evalLightGridDirect(vec3 winPos, vec3 hitNormal, vec3 camRelPos, inout uint
             selW = w;
         }
     }
-    if (selW <= 0.0 || wSum <= 0.02) {
+    if (selW <= 0.0 || wSum <= 0.002) {
         return vec3(0.0);
     }
     float energyScale = min(float(count), 15.0) / float(checks);

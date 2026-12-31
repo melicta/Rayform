@@ -421,7 +421,7 @@ public final class VoxelBlockClassifier {
                 }
             }
 
-            if (state.is(Blocks.POWDER_SNOW)) {
+            if (state.is(Blocks.POWDER_SNOW) || state.is(Blocks.TINTED_GLASS)) {
                 type = HybridConfig.VOXEL_TYPE_SOLID;
             } else if (!hasFluid && state.isSolidRender()) {
                 // Fast path for ~95% of opaque full cubes (stone, deepslate, dirt, planks, ores):
@@ -580,11 +580,15 @@ public final class VoxelBlockClassifier {
             }
         }
 
+        if (state.is(Blocks.TINTED_GLASS)) {
+            // Vanilla getLightBlock()==15: classified VOXEL_TYPE_SOLID (vtype=1u), while keeping an
+            // ultra-dark non-zero sRGB sentinel (max sRGB ~0.04 > 0.01 air check, max linear ~0.003 < 0.01)
+            // so both voxelOccupancy-aware and albedo-only RT glass queries hard-block 100% of light.
+            out[5] = 0x08060A;
+            return TINT_NONE;
+        }
+
         if (type == HybridConfig.VOXEL_TYPE_COLORED_GLASS) {
-            if (state.is(Blocks.TINTED_GLASS)) {
-                out[5] = 0x1C1824;
-                return TINT_NONE;
-            }
             if (state.is(Blocks.SLIME_BLOCK)) {
                 out[5] = 0x76BE6D;
                 return TINT_NONE;
@@ -922,7 +926,6 @@ public final class VoxelBlockClassifier {
     private static boolean isColoredGlassBlock(BlockState state) {
         if (state.getBlock() instanceof StainedGlassBlock
                 || state.getBlock() instanceof StainedGlassPaneBlock
-                || state.is(Blocks.TINTED_GLASS)
                 || state.is(Blocks.SLIME_BLOCK)
                 || state.is(Blocks.HONEY_BLOCK)) {
             return true;

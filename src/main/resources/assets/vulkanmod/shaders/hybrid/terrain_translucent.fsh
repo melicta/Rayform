@@ -86,6 +86,10 @@ layout (binding = 10, std430) readonly buffer LightGridBuf {
     uint cells[];
 };
 
+layout (binding = 29, std430) readonly buffer VoxelSkyColumnBuf {
+    uvec4 cols[];
+} voxelSkyColumns;
+
 layout (location = 0) in vec4 vertexColor;
 layout (location = 1) in vec2 texCoord0;
 layout (location = 2) in vec3 worldNormal;
@@ -126,6 +130,44 @@ bool getTranslucentCamOverburdenGe6() {
     return (int(round(TranslucentEnvMeta4.x)) & 32) != 0;
 }
 
+bool getTranslucentHasFarCsm() {
+    return (int(round(TranslucentEnvMeta4.x)) & 64) != 0;
+}
+
+bool getTranslucentHasSkyColBuf() {
+    return (int(round(TranslucentEnvMeta4.x)) & 128) != 0;
+}
+
+uint skyColWordMask(uint a, uint b, uint wBase) {
+    if (b < wBase || a > wBase + 31u) {
+        return 0u;
+    }
+    uint lo = (a > wBase) ? (a - wBase) : 0u;
+    uint hi = (b < wBase + 31u) ? (b - wBase) : 31u;
+    uint n = hi - lo + 1u;
+    uint m = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    return m << lo;
+}
+
+uvec4 buildSkyColMask128(uint startBit, uint count) {
+    uint endExcl = startBit + count;
+    uint b0 = min(endExcl, 128u) - 1u;
+    uvec4 m = uvec4(
+        skyColWordMask(startBit, b0, 0u),
+        skyColWordMask(startBit, b0, 32u),
+        skyColWordMask(startBit, b0, 64u),
+        skyColWordMask(startBit, b0, 96u)
+    );
+    if (endExcl > 128u) {
+        uint b1 = endExcl - 129u;
+        m.x |= skyColWordMask(0u, b1, 0u);
+        m.y |= skyColWordMask(0u, b1, 32u);
+        m.z |= skyColWordMask(0u, b1, 64u);
+        m.w |= skyColWordMask(0u, b1, 96u);
+    }
+    return m;
+}
+
 void emitTranslucentOutput(vec3 addRgb, float reactiveAlpha, vec3 mulRgb) {
     vec3 safeAdd = sanitizeRgb(addRgb, HDR_CLAMP_MAX);
     vec3 safeMul = sanitizeMul(mulRgb);
@@ -153,7 +195,8 @@ bool isVoxelWater(vec3 posCamRel, bool fallbackUnderwater) {
 
 // Verifies whether a 3D air sample inside the 128^3 voxel window has an unobstructed ceiling above it
 // (strictly 0.0 under any solid/partial cave roof; returns 1.0 outside the 128^3 voxel window).
-// Uses fast strided 3D voxelOccupancy probes (0 hardware RT rays, preserving 0% cave_leak invariant).
+// Uses L2-resident 128x128 RGBA32UI VoxelSkyColumnBuf (1 load vs 28..84 random 3D VoxelOccupancy fetches;
+// tests EVERY Y slice in [vy0 + 1, vy0 + maxDy], preserving 0% cave_leak invariant).
 float evalTranslucentVoxelAirSkyOpen(vec3 posCamRel) {
     if (TranslucentCamTime4.y + posCamRel.y >= 320.0) {
         return 1.0;
@@ -167,6 +210,15 @@ float evalTranslucentVoxelAirSkyOpen(vec3 posCamRel) {
     int vy0 = int(floor(p.y));
     int tz = (int(floor(p.z)) + originMod.z) & 127;
     int maxDy = min(56, 127 - vy0);
+    if (maxDy <= 0) {
+        return 1.0;
+    }
+    if (getTranslucentHasSkyColBuf()) {
+        uint tyStart = uint((vy0 + 1 + originMod.y) & 127);
+        uvec4 col = voxelSkyColumns.cols[(uint(tz) << 7u) | uint(tx)];
+        uvec4 hit = col & buildSkyColMask128(tyStart, uint(maxDy));
+        return ((hit.x | hit.y | hit.z | hit.w) != 0u) ? 0.0 : 1.0;
+    }
     for (int dy = 1; dy <= maxDy; dy += (dy < 16 ? 1 : (dy < 36 ? 2 : 4))) {
         int ty = (vy0 + dy + originMod.y) & 127;
         uint occ = texelFetch(VoxelOccupancy, ivec3(tx, ty, tz), 0).r;
@@ -478,6 +530,7 @@ float traceWaterVoxelVis(vec3 startCamRel, vec3 targetCamRel, vec3 patchNormal, 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        if (gl_HelperInvocation) return 1.0;
         float origDist = length(startCamRel);
         vec3 toCam = -startCamRel / max(origDist, 1e-4);
         vec3 rtOrigCamRel = startCamRel + toCam * 0.015;
@@ -584,6 +637,9 @@ float traceTranslucentDynLightVis(vec3 startCamRel, vec3 surfN, vec3 lightPosCam
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u) {
+        if (gl_HelperInvocation) {
+            return 1.0;
+        }
         bool skipEnt = (dlFlags & (DYN_LIGHT_FLAG_PLAYER_HELD | DYN_LIGHT_FLAG_ENTITY_EMITTER)) != 0u;
         vec3 origTlas = startCamRel + surfN * 0.06 + TranslucentTlasOffset4.xyz;
         vec3 rtDelta = (lightPosCamRel + TranslucentTlasOffset4.xyz) - origTlas;
@@ -675,47 +731,173 @@ vec3 evalTranslucentDynamicLightsSpecularShadowed(vec3 posCamRel, vec3 specN, ve
 }
 
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+// TLAS-exit Far CSM query (matching direct_sun_rt.comp:sampleFarCsmAtExit):
+// Reuses ShadowMap (binding 6) + ShadowVP (with farCamOffset pre-baked) when RT skips Near CSM.
+float sampleTranslucentFarCsmAtExit(vec3 exitPos) {
+    int resFar = max(textureSize(ShadowMap, 0).x, 1);
+    vec4 sc = ShadowVP * vec4(exitPos, 1.0);
+    if (sc.w <= 1e-5) {
+        return 1.0;
+    }
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float refZ = ndc.z - 0.0004;
+    vec2 shadowPx = baseUV * float(resFar) - 0.5;
+    ivec2 basePx = ivec2(floor(shadowPx));
+    vec2 frac = shadowPx - vec2(basePx);
+    ivec2 maxPx = ivec2(resFar - 1);
+    float m00 = texelFetch(ShadowMap, clamp(basePx, ivec2(0), maxPx), 0).r;
+    float m10 = texelFetch(ShadowMap, clamp(basePx + ivec2(1, 0), ivec2(0), maxPx), 0).r;
+    float m01 = texelFetch(ShadowMap, clamp(basePx + ivec2(0, 1), ivec2(0), maxPx), 0).r;
+    float m11 = texelFetch(ShadowMap, clamp(basePx + ivec2(1, 1), ivec2(0), maxPx), 0).r;
+    float vis = mix(
+        mix((refZ <= m00) ? 1.0 : 0.0, (refZ <= m10) ? 1.0 : 0.0, frac.x),
+        mix((refZ <= m01) ? 1.0 : 0.0, (refZ <= m11) ? 1.0 : 0.0, frac.x),
+        frac.y
+    );
+    float zEdge = max(smoothstep(0.92, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.08, ndc.z));
+    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zEdge);
+    return mix(vis, 1.0, borderBlend);
+}
+
+// Surface Far CSM fallback beyond TLAS edge (cave-safe via skyLight <= 0.01 check).
+float sampleTranslucentFarCsmSurface(vec3 posCamRel, vec3 N, vec3 sunDir, float surfDist, float skyLight, float fallback) {
+    int resFar = max(textureSize(ShadowMap, 0).x, 1);
+    float ndotl = max(dot(N, sunDir), 0.0);
+    float farScaleXY = length(vec3(ShadowVP[0][0], ShadowVP[1][0], ShadowVP[2][0]));
+    float farTexelWorld = (farScaleXY > 1e-6) ? (2.0 / (farScaleXY * float(resFar))) : 0.5;
+    float farBiasDist = (farTexelWorld * 0.85 + 0.0005 * surfDist) * (1.25 - 0.55 * ndotl);
+    vec4 sc = ShadowVP * vec4(posCamRel + N * farBiasDist, 1.0);
+    if (sc.w <= 1e-5) {
+        return fallback;
+    }
+    vec3 ndc = sc.xyz / sc.w;
+    float edgeDist = max(abs(ndc.x), abs(ndc.y));
+    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return fallback;
+    }
+    vec2 baseUV = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    float bias = max(0.00055 * (1.0 - ndotl), 0.00020);
+    float refZ = ndc.z - bias;
+    vec2 shadowPx = baseUV * float(resFar) - 0.5;
+    ivec2 basePx = ivec2(floor(shadowPx));
+    vec2 frac = shadowPx - vec2(basePx);
+    ivec2 maxPx = ivec2(resFar - 1);
+    float m00 = texelFetch(ShadowMap, clamp(basePx, ivec2(0), maxPx), 0).r;
+    float m10 = texelFetch(ShadowMap, clamp(basePx + ivec2(1, 0), ivec2(0), maxPx), 0).r;
+    float m01 = texelFetch(ShadowMap, clamp(basePx + ivec2(0, 1), ivec2(0), maxPx), 0).r;
+    float m11 = texelFetch(ShadowMap, clamp(basePx + ivec2(1, 1), ivec2(0), maxPx), 0).r;
+    if (max(max(m00, m10), max(m01, m11)) >= 0.99999 && skyLight < 0.15) {
+        return smoothstep(0.05, 0.45, skyLight);
+    }
+    float vis = mix(
+        mix((refZ <= m00) ? 1.0 : 0.0, (refZ <= m10) ? 1.0 : 0.0, frac.x),
+        mix((refZ <= m01) ? 1.0 : 0.0, (refZ <= m11) ? 1.0 : 0.0, frac.x),
+        frac.y
+    );
+    float zEdge = max(smoothstep(0.92, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.08, ndc.z));
+    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zEdge);
+    return mix(vis, fallback, borderBlend);
+}
+
+// Applies exact direct_sun_rt.comp ray-cylinder exit Far CSM handoff so mountains beyond TLAS
+// cast shadows onto translucent surfaces inside the RT cylinder.
+float applyTranslucentTlasExitFarCsm(vec3 posCamRel, vec3 sunDir, float rtMaxDist, float rtSunTMax, float rtVis) {
+    if (rtVis <= 0.01) {
+        return rtVis;
+    }
+    float worldY = TranslucentCamTime4.y + posCamRel.y;
+    float tWorldTop = (sunDir.y > 0.02) ? max((320.0 - worldY) / sunDir.y, 0.0) : 512.0;
+    float exitRad = max(rtMaxDist - 16.0, 0.0);
+    float a = dot(sunDir.xz, sunDir.xz);
+    float b = dot(posCamRel.xz, sunDir.xz);
+    float c = dot(posCamRel.xz, posCamRel.xz) - exitRad * exitRad;
+    float tExit;
+    if (c >= 0.0) {
+        tExit = 0.0;
+    } else if (a > 1e-6) {
+        float disc = max(b * b - a * c, 0.0);
+        tExit = max((-b + sqrt(disc)) / a, 0.0);
+    } else {
+        tExit = 1e9;
+    }
+    tExit = min(tExit, rtSunTMax);
+    if (tExit < tWorldTop) {
+        vec3 exitPos = posCamRel + sunDir * max(tExit - 2.0, 0.0);
+        float exitFarVis = sampleTranslucentFarCsmAtExit(exitPos);
+        float exitWeight = smoothstep(0.0, 16.0, tWorldTop - tExit);
+        rtVis = min(rtVis, mix(1.0, exitFarVis, exitWeight));
+    }
+    return rtVis;
+}
+
 float evalTranslucentRtSunWithFade(
-    vec3 posCamRel, vec3 rtOrigTlas, vec3 sunDir,
-    float rtMaxDist, float rtSunTMax, uint rtFlags, bool allowCutoutAlpha, float fallback, out vec3 outColorTint
+    vec3 posCamRel, vec3 N, vec3 rtOrigTlas, vec3 sunDir, float surfDist,
+    float rtMaxDist, float rtSunTMax, uint rtFlags, bool allowCutoutAlpha, float skyLight, float fallback, out vec3 outColorTint
 ) {
     outColorTint = vec3(1.0);
+    if (gl_HelperInvocation) {
+        return fallback;
+    }
+    bool hasFarCsm = getTranslucentHasFarCsm();
     float rXZ = length(posCamRel.xz);
     if (rXZ >= rtMaxDist) {
-        return fallback;
+        return hasFarCsm ? sampleTranslucentFarCsmSurface(posCamRel, N, sunDir, surfDist, skyLight, fallback) : fallback;
     }
     float rtVis = rtEvalSunShadowTuring(
         VoxelOccupancy, VoxelAlbedoEmit, rtOrigTlas, sunDir, 0.002, rtSunTMax, rtFlags,
         VoxelCamOffset.xyz, TranslucentTlasOffset4.xyz, ivec3(VoxelOriginMod.xyz), allowCutoutAlpha, outColorTint);
+    if (hasFarCsm) {
+        rtVis = applyTranslucentTlasExitFarCsm(posCamRel, sunDir, rtMaxDist, rtSunTMax, rtVis);
+    }
     float edgeFade = smoothstep(max(rtMaxDist - 40.0, 0.0), rtMaxDist, rXZ);
     if (edgeFade > 0.001) {
+        float farFallback = hasFarCsm
+                ? sampleTranslucentFarCsmSurface(posCamRel, N, sunDir, surfDist, skyLight, fallback)
+                : fallback;
         outColorTint = mix(outColorTint, vec3(1.0), edgeFade);
+        return mix(rtVis, farFallback, edgeFade);
     }
-    return mix(rtVis, fallback, edgeFade);
+    return rtVis;
 }
 
-// Single fixed-function opaque RT sun shadow ray for MAT_WATER (320m reach matching seabed,
-// helper-invocation guarded, eliminates 128m shadow cutoff and 8-iter closest-hit overhead).
-float evalTranslucentWaterRtSunWithFade(
-    vec3 posCamRel, vec3 rtOrigTlas, vec3 sunDir,
-    float rtMaxDist, uint effRtFlags, float fallback
+// Single fixed-function opaque RT sun shadow ray for MAT_WATER & MAT_TRANSLUCENT_GEL (ice):
+// 320m reach, helper-invocation guarded, eliminates >64m RT_MASK_LEAVES grass-ridge light leaks
+// and 8-iter closest-hit overhead, with TLAS-exit Far CSM handoff when RT skips Near CSM.
+float evalTranslucentFastRtSunWithFade(
+    vec3 posCamRel, vec3 N, vec3 rtOrigTlas, vec3 sunDir, float surfDist,
+    float rtMaxDist, float tMin, uint effRtFlags, float skyLight, float fallback
 ) {
     if (gl_HelperInvocation) {
         return fallback;
     }
+    bool hasFarCsm = getTranslucentHasFarCsm();
     float rXZ = length(posCamRel.xz);
     if (rXZ >= rtMaxDist) {
-        return fallback;
+        return hasFarCsm ? sampleTranslucentFarCsmSurface(posCamRel, N, sunDir, surfDist, skyLight, fallback) : fallback;
     }
-    uint waterSunMask = RT_MASK_SOLID | RT_MASK_LEAVES
+    uint sunMask = RT_MASK_SOLID | RT_MASK_LEAVES
             | (((effRtFlags & RT_FLAG_HAS_ENTITIES) != 0u) ? RT_MASK_ENTITY : 0u);
-    float rtVis = rtIsOccludedOpaque(rtOrigTlas, sunDir, 0.05, 320.0, waterSunMask) ? 0.0 : 1.0;
+    float rtVis = rtIsOccludedOpaque(rtOrigTlas, sunDir, tMin, 320.0, sunMask) ? 0.0 : 1.0;
+    if (hasFarCsm) {
+        rtVis = applyTranslucentTlasExitFarCsm(posCamRel, sunDir, rtMaxDist, 320.0, rtVis);
+    }
     float edgeFade = smoothstep(max(rtMaxDist - 40.0, 0.0), rtMaxDist, rXZ);
-    return mix(rtVis, fallback, edgeFade);
+    if (edgeFade > 0.001) {
+        float farFallback = hasFarCsm
+                ? sampleTranslucentFarCsmSurface(posCamRel, N, sunDir, surfDist, skyLight, fallback)
+                : fallback;
+        return mix(rtVis, farFallback, edgeFade);
+    }
+    return rtVis;
 }
 #endif
 
-float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, bool allowGlassTint, bool isWater, float surfDist, out vec3 colorTint) {
+float evalSunShadow(vec3 posCamRel, vec3 N, vec3 toCam, float skyLight, bool allowGlassTint, bool isWater, bool isIce, bool isStainedGlass, float surfDist, out vec3 colorTint) {
     colorTint = vec3(1.0);
     if (TranslucentEnvMeta4.z < 0.5) return 0.0;
     if (dot(SunColorAndElev.rgb, vec3(1.0)) <= 0.001) return 0.0;
@@ -737,19 +919,26 @@ float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, bool allowGlassTint,
     if (SunColorAndElev.w < 0.0 || surfDist > 40.0) {
         effRtFlags &= ~RT_FLAG_HAS_ENTITIES;
     }
-    bool allowCutoutAlpha = !isWater;
+    // Issue #9 & multi-layer glass perf: switch MAT_WATER, MAT_STAINED_GLASS (no glass-on-glass tint),
+    // and MAT_TRANSLUCENT_GEL (ice when no colored glass or surfDist > 24m) to 1-shot fixed-function
+    // rtIsOccludedOpaque (avoids 8-iter cutout-alpha rayQuery on stacked glass & >64m grass light leaks).
+    bool useFastOpaqueSun = isWater || isStainedGlass || (isIce && (((rtFlags & RT_FLAG_HAS_COLORED_GLASS) == 0u) || (surfDist > 24.0)));
+    bool allowCutoutAlpha = !useFastOpaqueSun;
     float rtMaxDist = (VoxelOriginMod.w > 1.0) ? VoxelOriginMod.w : 256.0;
-    float rtSunTMax = isWater ? 320.0 : max(256.0, rtMaxDist * 1.5);
+    float rtSunTMax = useFastOpaqueSun ? 320.0 : max(256.0, rtMaxDist * 1.5);
     vec3 sunDir = normalize(TranslucentSunDir4.xyz);
     vec3 rtBiasDir = (dot(N, sunDir) >= 0.0) ? N : sunDir;
-    vec3 rtOrigTlas = posCamRel + rtBiasDir * 0.04 + TranslucentTlasOffset4.xyz;
+    // Distance-scaled camPull + rtNormalBias matching direct_sun_rt.comp (eliminates grazing-angle self-shadow bands).
+    float camPull = clamp(0.008 + surfDist * 0.00025, 0.008, 0.08);
+    float rtNormalBias = clamp(0.02 + surfDist * 0.00025, 0.02, 0.08);
+    vec3 rtOrigTlas = posCamRel + rtBiasDir * rtNormalBias + toCam * camPull + TranslucentTlasOffset4.xyz;
     if (((effRtFlags & RT_FLAG_FULL_SUN) != 0u) || allowUnderIslandRtSun) {
-        if (isWater) {
-            return evalTranslucentWaterRtSunWithFade(
-                posCamRel, rtOrigTlas, sunDir, rtMaxDist, effRtFlags, fallback);
+        if (useFastOpaqueSun) {
+            return evalTranslucentFastRtSunWithFade(
+                posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, isWater ? 0.05 : 0.02, effRtFlags, skyLight, fallback);
         }
         return evalTranslucentRtSunWithFade(
-            posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, fallback, colorTint);
+            posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, skyLight, fallback, colorTint);
     }
 #endif
     vec4 sc = ShadowVP * vec4(posCamRel + N * 0.05, 1.0);
@@ -758,12 +947,12 @@ float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, bool allowGlassTint,
     if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
         if ((effRtFlags & RT_FLAG_ACTIVE) != 0u) {
-            if (isWater) {
-                return evalTranslucentWaterRtSunWithFade(
-                    posCamRel, rtOrigTlas, sunDir, rtMaxDist, effRtFlags, fallback);
+            if (useFastOpaqueSun) {
+                return evalTranslucentFastRtSunWithFade(
+                    posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, isWater ? 0.05 : 0.02, effRtFlags, skyLight, fallback);
             }
             return evalTranslucentRtSunWithFade(
-                posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, fallback, colorTint);
+                posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, skyLight, fallback, colorTint);
         }
 #endif
         return fallback;
@@ -793,25 +982,25 @@ float evalSunShadow(vec3 posCamRel, vec3 N, float skyLight, bool allowGlassTint,
         bool hasGlassTint = false;
         float borderTarget = vis;
         if (borderBlend > 0.001) {
-            if (isWater) {
-                borderTarget = evalTranslucentWaterRtSunWithFade(
-                    posCamRel, rtOrigTlas, sunDir, rtMaxDist, effRtFlags, fallback);
+            if (useFastOpaqueSun) {
+                borderTarget = evalTranslucentFastRtSunWithFade(
+                    posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, isWater ? 0.05 : 0.02, effRtFlags, skyLight, fallback);
             } else {
                 vec3 borderTint;
                 borderTarget = evalTranslucentRtSunWithFade(
-                    posCamRel, rtOrigTlas, sunDir, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, fallback, borderTint);
+                    posCamRel, N, rtOrigTlas, sunDir, surfDist, rtMaxDist, rtSunTMax, effRtFlags, allowCutoutAlpha, skyLight, fallback, borderTint);
                 if (borderTarget > 0.001) {
                     colorTint = borderTint;
                     hasGlassTint = true;
                 }
             }
         }
-        if (borderBlend < 0.999 && vis > 0.01 && (effRtFlags & RT_FLAG_HAS_ENTITIES) != 0u
+        if (!gl_HelperInvocation && borderBlend < 0.999 && vis > 0.01 && (effRtFlags & RT_FLAG_HAS_ENTITIES) != 0u
                 && SunColorAndElev.w >= 0.0 && surfDist <= 40.0
                 && rtIsEntityOccluded(rtOrigTlas, sunDir, 0.02, 96.0)) {
             vis = 0.0;
         }
-        if (allowGlassTint && !hasGlassTint && vis > 0.01 && (effRtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+        if (!gl_HelperInvocation && allowGlassTint && !hasGlassTint && vis > 0.01 && (effRtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
             colorTint = rtEvalGlassSunTint(
                 VoxelAlbedoEmit, rtOrigTlas, sunDir, 0.002, 256.0,
                 VoxelCamOffset.xyz, TranslucentTlasOffset4.xyz, ivec3(VoxelOriginMod.xyz));
@@ -1042,17 +1231,22 @@ vec3 evalOpenSkyIrcFallback(float skyLight, int dimMode, vec3 envFogLin) {
 // smoothly blends low-weight solid-neighbor-contaminated IRC texels into live open-sky fallback
 // strictly when skyLight > 0.65 (eliminates frozen-ocean IRC seams); when dimMode == 0 && skyLight <= 0.65,
 // stays strictly cave-safe to preserve 0% cave_leak.
-vec3 sampleIrcAirSmooth(vec3 posCamRel, vec3 N, float skyLight, int dimMode, vec3 envFogLin) {
+vec3 sampleIrcAirSmooth(vec3 posCamRel, vec3 N, float skyLight, float surfDist, int dimMode, vec3 envFogLin) {
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
     uint rtFlags = uint(TranslucentTlasOffset4.w + 0.5);
     if ((rtFlags & (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE)) == (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE)) {
+        // Skip futile 2x 4-way random SSBO SHaRC hash probes on open-sky ice/glass (>8m),
+        // which miss ~95% because SHaRC is populated from opaque G-Buffer pixels.
+        if (dimMode == 0 && skyLight >= 0.90 && surfDist > 8.0) {
+            return evalOpenSkyIrcFallback(skyLight, dimMode, envFogLin);
+        }
         vec3 sharcRad;
         float sharcConf;
         bool hitSharc = sharcQuery(
                 ivec3(round(TranslucentTlasAnchor4.xyz)),
                 posCamRel + TranslucentTlasOffset4.xyz,
                 N,
-                length(posCamRel),
+                surfDist,
                 uint(round(TranslucentTlasAnchor4.w)) & SHARC_FRAME_MASK,
                 sharcRad, sharcConf);
         if (dimMode == 0 && skyLight <= 0.65) {
@@ -1488,13 +1682,6 @@ void main() {
     }
 
     vec2 uv = clamp(gl_FragCoord.xy / max(TranslucentRenderSize4.xy, vec2(1.0)), vec2(0.001), vec2(0.999));
-    float bgDepth = texture(GDepth, uv).r;
-    float thickness = 8.0;
-    vec3 bgCamRel = camRelPos;
-    if (bgDepth < 0.999999) {
-        bgCamRel = reconstructCamRelPos(InvCurrMVP, uv, bgDepth);
-        thickness = clamp(length(bgCamRel - eyeCamRel) - surfDist, 0.0, 48.0);
-    }
 
     bool isInnerCore = ((materialAttr & 0x10u) != 0u);
     float eyeSkyLight = clamp(TranslucentRenderSize4.w, 0.0, 1.0);
@@ -1600,6 +1787,15 @@ void main() {
         return;
     }
 
+    // Hoisted past MAT_EMISSIVE (Nether portals never read GDepth or reconstruct background position).
+    float bgDepth = texture(GDepth, uv).r;
+    float thickness = 8.0;
+    vec3 bgCamRel = camRelPos;
+    if (bgDepth < 0.999999) {
+        bgCamRel = reconstructCamRelPos(InvCurrMVP, uv, bgDepth);
+        thickness = clamp(length(bgCamRel - eyeCamRel) - surfDist, 0.0, 48.0);
+    }
+
     // Underwater water exits BEFORE evalSunShadow (avoids 5 unused shadow fetches).
     if (matId == MAT_WATER && isUnderwater) {
         vec3 Nw = evalWaveNormalAnalytical(worldPos, rawN, V, timeSec, surfDist, true);
@@ -1663,8 +1859,10 @@ void main() {
         }
         vec3 tirCol = vec3(0.0);
         if (tirMix > 0.01) {
-            vec4 ssr = traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + rawN * 0.04, R_tir, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy);
-            float ssrDistFade = exp2(-surfDist * 0.032);
+            vec4 ssr = (!gl_HelperInvocation && surfDist <= 44.0)
+                    ? traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + rawN * 0.04, R_tir, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy, 16)
+                    : vec4(0.0);
+            float ssrDistFade = exp2(-surfDist * 0.032) * (1.0 - smoothstep(32.0, 44.0, surfDist));
             vec3 tirBase = mix(uwHorizonCol, ssr.rgb, ssr.a * ssrDistFade);
             float missW = 1.0 - ssr.a * ssrDistFade;
             tirCol = tirBase * mix(1.0, surfFog.a, missW * 0.5) + surfFog.rgb * (missW * 0.5) + uwBlockFog * mix(0.35, 1.0, missW);
@@ -1703,7 +1901,7 @@ void main() {
     vec3 surfFogTrans = evalFroxelTransRgb(surfFog.a, dimMode, fogMode, isUnderwater);
     vec3 sunColorTint = vec3(1.0);
     bool skipDirectSunShadow = (matId == MAT_STAINED_GLASS) && (dot(N, sunDir) <= 0.0);
-    float sunVis = skipDirectSunShadow ? 0.0 : evalSunShadow(camRelPos, N, skyLight, (matId != MAT_STAINED_GLASS && matId != MAT_WATER), matId == MAT_WATER, surfDist, sunColorTint);
+    float sunVis = skipDirectSunShadow ? 0.0 : evalSunShadow(camRelPos, N, V, skyLight, (matId != MAT_STAINED_GLASS && matId != MAT_WATER), matId == MAT_WATER, matId == MAT_TRANSLUCENT_GEL, matId == MAT_STAINED_GLASS, surfDist, sunColorTint);
     float cachedBsmTrans = 1.0;
     if (sunVis > 0.001 && CloudShadowBounds.w > 0.5) {
         float bsmAltGate = 1.0 - smoothstep(190.0, 305.0, worldPos.y);
@@ -1860,8 +2058,9 @@ void main() {
         float directSunCap = (dimMode == 0) ? (sunLumaAtSurf * bgSun * max(skyCurve, outdoorEyeW)) : 0.0;
         float waterLocalLitLum = dot(waterLocalLit, vec3(0.2126, 0.7152, 0.0722));
         float outdoorDownCap = max(sunLumaAtSurf + 0.35 * dayFactor, mix(0.15, 1.2, dayFactor));
-        float downSunSkyCap = (dimMode == 0 && (skyLight > 0.01 || outdoorEyeW > 0.01))
-                ? max(outdoorDownCap - waterLocalLitLum, 0.0)
+        float downSkyGate = (dimMode == 0) ? smoothstep(0.0, 0.08, max(skyLight, outdoorEyeW)) : 0.0;
+        float downSunSkyCap = (downSkyGate > 0.001)
+                ? (max(outdoorDownCap - waterLocalLitLum, 0.0) * downSkyGate)
                 : 0.0;
         float downLitShare = (dimMode == 0 && rawBedLum > 1e-5 && downSunSkyCap > 1e-5)
                 ? clamp(downSunSkyCap / max(rawBedLum, downSunSkyCap), 0.0, 1.0)
@@ -1889,14 +2088,16 @@ void main() {
         vec3 refrCol = mix(foggedScatter, litBgFogMatched, vec3(viewTrans));
 
         vec3 R = reflect(-V, Nw);
+        vec3 R_flat = reflect(-V, rawN);
         float waterF = evalWaterFresnel(Nw, V, vec3(0.0), vec3(0.0));
-        // 7-mip Hi-Z SSR gated by helper invocation, upward sky angle, and low-Fresnel distant grazing.
+        float flatWaterF = evalWaterFresnel(rawN, V, vec3(0.0), vec3(0.0));
+        // 7-mip Hi-Z SSR gated by helper invocation and smooth geometric angle/Fresnel (never wavy Nw).
         vec4 ssr = vec4(0.0);
-        if (!gl_HelperInvocation && surfDist <= 64.0
-                && !(R.y > 0.45 && surfDist > 16.0)
-                && !(waterF < 0.035 && surfDist > 18.0)) {
-            ssr = traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + rawN * 0.03, R, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy);
-            ssr.a *= (1.0 - smoothstep(48.0, 64.0, surfDist));
+        if (!gl_HelperInvocation && surfDist <= 44.0
+                && !(R_flat.y > 0.45 && surfDist > 16.0)
+                && !(flatWaterF < 0.035 && surfDist > 18.0)) {
+            ssr = traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + rawN * 0.03, R, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy, 20);
+            ssr.a *= (1.0 - smoothstep(32.0, 44.0, surfDist));
         }
         float cloudTrans = 1.0;
         float voxelSkyVis = 1.0;
@@ -1905,45 +2106,88 @@ void main() {
         vec3 ssrFogged = ssr.rgb;
         vec3 foggedRefl = ssrFogged;
         if (ssr.a < 0.99) {
-            bool isCaveOrOverhang = (skyLight < 0.75);
             // Eliminate 2x2 helper-quad RT amplification (dFdx/dFdy already completed at top of main)
-            // and gate detailed RT reflection by Fresnel & distance for high ocean throughput.
-            bool skipRtRefl = gl_HelperInvocation || (surfDist > 28.0)
-                    || (waterF < 0.06 && outdoorEyeW > 0.5)
-                    || (!isCaveOrOverhang && R.y > 0.12 && surfDist > 12.0);
+            // and gate detailed RT reflection purely on smooth geometric Fresnel & distance (never wavy Nw).
+            bool skipRtRefl = gl_HelperInvocation || (surfDist > 20.0)
+                    || (flatWaterF < 0.05 && outdoorEyeW > 0.5);
             vec3 waterRtOrig = camRelPos + rawN * 0.025;
             vec3 voxRefl = vec3(0.0);
             vec3 R_rt = R;
             float rtMaxDist = (VoxelOriginMod.w > 1.0) ? VoxelOriginMod.w : 128.0;
-            float waterRtMax = (surfDist < 24.0) ? min(rtMaxDist, 72.0) : min(rtMaxDist, 48.0);
+            float waterRtMax = min(rtMaxDist, 64.0);
             if (!skipRtRefl) {
                 vec3 NwRt = normalize(mix(Nw, rawN, smoothstep(10.0, 44.0, surfDist) * 0.78));
                 R_rt = reflect(-V, NwRt);
                 voxRefl = traceWaterVoxelRefl(waterRtOrig, R_rt, dayFactor, skyLight, surfDist, waterRtMax, (surfDist > 16.0) ? 0 : 1, voxelSkyVis);
             }
+            vec3 escDir = !skipRtRefl ? R_rt : R;
             bool rtVerifiedSkyEscape = false;
-            bool escRayEligible = ((waterF >= 0.06 || skyLight < 0.90) && R.y > 0.02 && surfDist < 96.0 && (skyLight < 0.95 || R.y < 0.35));
+            float rtTlasFade = 1.0 - smoothstep(max(rtMaxDist - 24.0, 16.0), max(rtMaxDist - 8.0, 24.0), length(camRelPos.xz));
+            float escRangeFade = (1.0 - smoothstep(96.0, 112.0, surfDist)) * rtTlasFade;
+            bool escRayEligible = (escDir.y > 0.01 && escRangeFade > 0.001);
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
             uint rtFlagsW = uint(TranslucentTlasOffset4.w + 0.5);
             bool rtActiveW = (rtFlagsW & RT_FLAG_ACTIVE) != 0u;
-            // Smooth overhang reflection without binary skyLight==0.75 seam and without duplicate 256m escape rays:
-            // when traceWaterVoxelRefl already missed, trust it; when skipRtRefl skipped it on Fresnel-visible rays,
-            // run 1 fixed-function RT_MASK_SOLID ray (160m) to smoothly occlude sky reflections under tall overhangs.
+            // Smooth overhang/floating-island sky reflection without binary skyLight == 0.25 cliffs:
+            // when hardware RT proves the reflected ray escapes unobstructed within the active TLAS
+            // (plus an upward +Y open-sky check at the ray endpoint when skyLight < 0.25 && outdoorEyeW < 0.5),
+            // reflect open sky under high floating islands/bridges while keeping large sealed caverns/aquifers 0% cave_leak.
             if (!gl_HelperInvocation && dimMode == 0 && rtActiveW) {
+                bool lowSkyContext = (skyLight < 0.25 && outdoorEyeW < 0.5);
+                float checkDist = lowSkyContext
+                        ? min(160.0, max(rtMaxDist - 20.0 - length(waterRtOrig.xz), 16.0))
+                        : 160.0;
+                const uint ESC_MASK = RT_MASK_SOLID | RT_MASK_LEAVES;
                 if (!skipRtRefl) {
-                    if (voxelSkyVis > 0.5 && (outdoorEyeW > 0.001 || skyLight >= 0.25)) {
-                        rtVerifiedSkyEscape = true;
+                    if (voxelSkyVis > 0.5 && escDir.y > 0.01 && rtTlasFade > 0.001) {
+                        bool blocked = false;
+                        if (lowSkyContext && checkDist > waterRtMax) {
+                            vec3 escOrigTlas = waterRtOrig + TranslucentTlasOffset4.xyz;
+                            blocked = rtIsOccludedOpaque(escOrigTlas, escDir, max(waterRtMax - 0.5, 0.04), checkDist, ESC_MASK);
+                        }
+                        if (!blocked && lowSkyContext) {
+                            vec3 endCamRel = waterRtOrig + escDir * checkDist;
+                            float endWorldY = TranslucentCamTime4.y + endCamRel.y;
+                            bool endOpenSky = (endWorldY >= 320.0)
+                                    || (length(endCamRel.xz) < (rtMaxDist - 16.0)
+                                        && !rtIsOccludedOpaque(
+                                                endCamRel + TranslucentTlasOffset4.xyz,
+                                                vec3(0.0, 1.0, 0.0), 0.1, max(128.0, 320.0 - endWorldY),
+                                                RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY));
+                            if (!endOpenSky) {
+                                blocked = true;
+                            }
+                        }
+                        if (blocked) {
+                            voxelSkyVis = 0.0;
+                            voxRefl = vec3(waterIrc) * 0.28;
+                        } else {
+                            rtVerifiedSkyEscape = true;
+                        }
                     }
                 } else if (escRayEligible) {
                     vec3 escOrigTlas = waterRtOrig + TranslucentTlasOffset4.xyz;
-                    bool escBlocked = rtIsOccludedOpaque(escOrigTlas, R, 0.08, 160.0, RT_MASK_SOLID);
+                    bool escBlocked = rtIsOccludedOpaque(escOrigTlas, escDir, 0.04, checkDist, ESC_MASK);
+                    if (!escBlocked && lowSkyContext) {
+                        vec3 endCamRel = waterRtOrig + escDir * checkDist;
+                        float endWorldY = TranslucentCamTime4.y + endCamRel.y;
+                        bool endOpenSky = (endWorldY >= 320.0)
+                                || (length(endCamRel.xz) < (rtMaxDist - 16.0)
+                                    && !rtIsOccludedOpaque(
+                                            endCamRel + TranslucentTlasOffset4.xyz,
+                                            vec3(0.0, 1.0, 0.0), 0.1, max(128.0, 320.0 - endWorldY),
+                                            RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY));
+                        if (!endOpenSky) {
+                            escBlocked = true;
+                        }
+                    }
                     if (escBlocked) {
                         voxelSkyVis = 0.0;
                         voxRefl = vec3(waterIrc) * 0.28;
                         if (outdoorEyeW > 0.001) {
-                            voxRefl = max(voxRefl, sampleSkyCloudEnv(vec3(0.0, 0.2, 0.0)) * (0.06 * outdoorEyeW));
+                            voxRefl = max(voxRefl, sampleSkyCloudEnv(vec3(0.0, 0.25, 0.0)) * (0.14 * outdoorEyeW * max(skyLight, 0.25)));
                         }
-                    } else if (outdoorEyeW > 0.001 || skyLight >= 0.25) {
+                    } else {
                         rtVerifiedSkyEscape = true;
                     }
                 } else if (skyLight < 0.25 && eyeSkyLight < 0.15) {
@@ -1953,14 +2197,14 @@ void main() {
                 }
             }
 #endif
-            float rtBlend = 1.0 - smoothstep(18.0, 28.0, surfDist);
+            float rtBlend = 1.0 - smoothstep(13.0, 20.0, surfDist);
             vec3 fallbackCol;
             if (voxelSkyVis > 0.5) {
                 float effReflSkyGate = reflSkyGate;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-                if (rtVerifiedSkyEscape && R.y > 0.0) {
-                    float rtOpenSkyGate = max(reflSkyGate, max(smoothstep(0.02, 0.12, skyLight), outdoorEyeW) * smoothstep(-0.02, 0.08, R.y));
-                    effReflSkyGate = rtOpenSkyGate;
+                if (rtVerifiedSkyEscape && escDir.y > 0.01) {
+                    float rtOpenSkyGate = smoothstep(0.01, 0.10, escDir.y) * escRangeFade;
+                    effReflSkyGate = max(reflSkyGate, rtOpenSkyGate);
                 }
 #endif
                 vec3 skyCol = (dimMode != 0 || effReflSkyGate > 0.001)
@@ -1986,7 +2230,7 @@ void main() {
                         ? (vec3(waterIrc) * (0.28 * (1.0 - fadeSkyGate)))
                         : vec3(0.0);
                 if (dimMode == 0 && fadeSkyGate < 0.99 && outdoorEyeW > 0.001) {
-                    ircFallback = max(ircFallback, sampleSkyCloudEnv(vec3(0.0, 0.2, 0.0)) * (0.06 * outdoorEyeW * (1.0 - fadeSkyGate)));
+                    ircFallback = max(ircFallback, sampleSkyCloudEnv(vec3(0.0, 0.25, 0.0)) * (0.14 * outdoorEyeW * max(skyLight, 0.25) * (1.0 - fadeSkyGate)));
                 }
                 fallbackCol = mix(skyCol + ircFallback, voxRefl, rtBlend);
             } else {
@@ -2017,7 +2261,7 @@ void main() {
     }
 
     vec3 texLin = srgbToLinear(tex.rgb);
-    vec3 ircIrr = sampleIrcAirSmooth(camRelPos, N, skyLight, dimMode, envFogLin);
+    vec3 ircIrr = sampleIrcAirSmooth(camRelPos, N, skyLight, surfDist, dimMode, envFogLin);
     bool isSlimeOrHoney = (matId == MAT_SLIME || matId == MAT_HONEY);
     bool isIce = (matId == MAT_TRANSLUCENT_GEL);
     float rawSunNdotL = dot(N, sunDir);
@@ -2059,7 +2303,18 @@ void main() {
     } else {
         float reflGate = evalSkyGate(skyLight);
         if (reflGate > 0.001) {
-            skyRefl = sampleSkyCloudEnv(reflDir) * reflGate;
+            if (isIce) {
+                // Issue #9: replace raw 64x64 octahedral SkyCloudEnvLUT mirror on rough ice with
+                // smooth 192x108 SkyViewLUT blended with low-contrast hemisphere average so 45-deg
+                // octahedral cloud texels never stamp blurry sawtooth smudges onto flat ice.
+                vec3 smoothSky = sampleTranslucentSkyView(reflDir);
+                vec3 skyHemiAvg = sampleSkyCloudEnv(vec3(0.0, 1.0, 0.0)) * 0.40
+                        + (sampleSkyCloudEnv(vec3(0.835, 0.550, 0.0)) + sampleSkyCloudEnv(vec3(-0.835, 0.550, 0.0))) * 0.30;
+                float roughBlur = clamp(surfRough * 2.2, 0.25, 0.72);
+                skyRefl = mix(smoothSky, skyHemiAvg, roughBlur) * reflGate;
+            } else {
+                skyRefl = sampleSkyCloudEnv(reflDir) * reflGate;
+            }
         } else {
             skyRefl = vec3(0.0);
         }
@@ -2092,30 +2347,35 @@ void main() {
         float glassSkyGate = (dimMode == 0) ? evalSkyGate(skyLight) : 1.0;
         vec3 glassEnvFallback = skyRefl + ((dimMode == 0) ? (ircIrr * (0.45 * (1.0 - glassSkyGate))) : vec3(0.0));
         vec4 glassSsr = vec4(0.0);
-        if (surfDist < 48.0) {
-            glassSsr = traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + N * 0.04, reflDir, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy);
-            glassSsr.a *= (1.0 - smoothstep(32.0, 48.0, surfDist));
-        }
         float gelSkyVis = 1.0;
+        float gelRtBlend = 0.0;
         vec3 glassFallbackRefl = glassEnvFallback;
+        bool glassRtActive = false;
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-        // Eliminate 2x2 helper-quad RT amplification and restrict glass RT fallback to close grazing SSR misses;
-        // mid/distant glass uses 7-mip Hi-Z SSR + World-Locked SHaRC/SkyCloudEnv fallback.
-        float glassRtFresnelW = smoothstep(0.08, 0.18, fresnel);
-        if (!gl_HelperInvocation
-                && (uint(TranslucentTlasOffset4.w + 0.5) & RT_FLAG_ACTIVE) != 0u
-                && glassSsr.a < 0.90 && surfDist < 16.0 && glassRtFresnelW > 0.001) {
-            vec3 gelRtRefl = traceWaterVoxelRefl(
-                camRelPos + N * 0.06, reflDir, clamp((SunColorAndElev.w + 0.08) * 2.5, 0.0, 1.0),
-                skyLight, surfDist, 24.0, 1, gelSkyVis);
-            if (gelSkyVis < 0.5) {
-                float gelRtFade = (1.0 - smoothstep(10.0, 16.0, surfDist)) * glassRtFresnelW;
-                glassFallbackRefl = mix(glassEnvFallback, gelRtRefl, gelRtFade);
+        glassRtActive = ((uint(TranslucentTlasOffset4.w + 0.5) & RT_FLAG_ACTIVE) != 0u);
+        if (glassRtActive) {
+            // Multi-layer glass overdraw optimization (wp06_clear_tinted_glass):
+            // Gate detailed RT reflection to close oblique glass (surfDist < 14m, fresnel > 0.055)
+            // with smooth C1 fade over 10..14m and fresnel 0.055..0.10 into glassEnvFallback
+            // (eliminates perpendicular multi-layer glass RT rays with zero harsh cutout),
+            // maxRtDist = 16m, and lightGridMode = 0 (SHaRC + sun + ambient, 0 LightGrid loop).
+            if (!gl_HelperInvocation && surfDist < 14.0 && fresnel > 0.055) {
+                vec3 gelRtRefl = traceWaterVoxelRefl(
+                    camRelPos + N * 0.06, reflDir, clamp((SunColorAndElev.w + 0.08) * 2.5, 0.0, 1.0),
+                    skyLight, surfDist, 16.0, 0, gelSkyVis);
+                if (gelSkyVis < 0.5) {
+                    gelRtBlend = (1.0 - smoothstep(10.0, 14.0, surfDist)) * smoothstep(0.055, 0.10, fresnel);
+                    glassFallbackRefl = mix(glassEnvFallback, gelRtRefl, gelRtBlend);
+                }
             }
         }
 #endif
+        if (!glassRtActive && !gl_HelperInvocation && surfDist < 44.0) {
+            glassSsr = traceWaterSSRHiZ(HizDepth, GDepth, HdrOpaqueBg, MVP, InvCurrMVP, camRelPos + N * 0.04, reflDir, surfDist, gl_FragCoord.xy, uv, TranslucentRenderSize4.xy, 20);
+            glassSsr.a *= (1.0 - smoothstep(30.0, 44.0, surfDist));
+        }
         vec3 glassRefl = mix(glassFallbackRefl, glassSsr.rgb, glassSsr.a);
-        float extraIrcW = (glassSsr.a > 0.5 || gelSkyVis < 0.5) ? 0.0 : (0.25 * glassSkyGate * (1.0 - glassSsr.a));
+        float extraIrcW = (glassSsr.a > 0.5) ? 0.0 : (0.25 * glassSkyGate * (1.0 - glassSsr.a) * (1.0 - gelRtBlend));
         // Energy conservation (E-18): transmitted background T is attenuated by (1 - fresnel).
         float16_t f16 = float16_t(fresnel);
         f16vec3 effTrans = T * (1.0hf - f16);
@@ -2238,17 +2498,31 @@ void main() {
         gelTrans *= f16vec3(subWaterAtten);
     }
 
-    // Rough glacial ice relies on live skyRefl + ircIrr (no full-res RT reflection ray).
+    // Rough glacial ice relies on smooth SkyViewLUT + skyHemiAvg + ircIrr, with 1 cheap RT_MASK_SOLID
+    // mountain/cliff occlusion ray at grazing Fresnel (iceRoughF > 0.10) matching MAT_WATER's escRayEligible.
     // Submerged ice-water interface has near-zero Fresnel (n_ice=1.309 vs n_water=1.333 -> F0~8e-5).
     float iceRoughF = (surfF0Scalar + (max(1.0 - surfRough, surfF0Scalar) - surfF0Scalar) * fresnelPow5(ndotv))
             * (1.0 - submergedMask);
+    vec3 iceSkyRefl = skyRefl;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if (!gl_HelperInvocation && dimMode == 0 && !isUnderwater && iceRoughF > 0.10
+            && dot(skyRefl, vec3(1.0)) > 1e-4
+            && (uint(TranslucentTlasOffset4.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
+        float iceCamPull = clamp(0.008 + surfDist * 0.00025, 0.008, 0.08);
+        float iceNormBias = clamp(0.02 + surfDist * 0.00025, 0.02, 0.08);
+        vec3 iceReflOrigTlas = camRelPos + N * iceNormBias + V * iceCamPull + TranslucentTlasOffset4.xyz;
+        if (rtIsOccludedOpaque(iceReflOrigTlas, reflDir, 0.08, 128.0, RT_MASK_SOLID)) {
+            iceSkyRefl = ircIrr * 0.30;
+        }
+    }
+#endif
     f16vec3 effTrans = gelTrans * float16_t(1.0 - iceRoughF);
     f16vec3 oneMinusEff = f16vec3(1.0hf) - effTrans;
     float preTransLuma = dot(vec3(preAbsGelTrans), vec3(0.2126, 0.7152, 0.0722));
     float gelDiffWeight = clamp(1.0 - preTransLuma * 0.85, 0.55, 1.0);
     vec3 iceAlbedo = mix(texLin, texLin * vec3(0.86, 0.94, 1.04), 0.15);
-    float iceBacklitSun = pow(clamp(dot(V, -sunDir), 0.0, 1.0), 3.0);
-    vec3 iceFrostScatter = iceAlbedo * (blockIrr * 0.16 + SunColorAndElev.rgb * sunColorTint * (iceBacklitSun * 0.24 * sunVis));
+    float iceBacklitSun = pow(clamp(dot(V, -sunDir), 0.0, 1.0), 4.0) * mix(0.45, 1.0, smoothstep(0.05, 0.35, ndotv));
+    vec3 iceFrostScatter = iceAlbedo * (blockIrr * 0.16 + SunColorAndElev.rgb * sunColorTint * (iceBacklitSun * 0.18 * sunVis));
     vec3 iceSubmergedAtten = subWaterAtten * mix(1.0, 0.45, submergedMask);
     vec3 gelDiffuse = ((iceAlbedo * gelDiffWeight * (sunIrr + blockIrr + ircIrr * 0.95 + vec3(0.0025)) * 0.48 + iceFrostScatter) * iceSubmergedAtten
             + underIceWaterInscatter * subWaterAtten) * (1.0 - iceRoughF);
@@ -2256,7 +2530,7 @@ void main() {
     vec3 uwIceFog = (isUnderwater && dimMode == 0 && fogMode < 2)
             ? (sampleBlockFogHalfDepthAware(uv, uwDist, true) * clamp(uwDist / 16.0, 0.0, 1.0))
             : vec3(0.0);
-    vec3 apLit = ((gelDiffuse + skyRefl * iceRoughF + iceGlints + translucentLabEmit) * uwAbs) * apTrans + apScatter * vec3(oneMinusEff);
+    vec3 apLit = ((gelDiffuse + iceSkyRefl * iceRoughF + iceGlints + translucentLabEmit) * uwAbs) * apTrans + apScatter * vec3(oneMinusEff);
     vec3 add = apLit * surfFogTrans + (surfFog.rgb + max(frontBf, uwIceFog)) * vec3(oneMinusEff);
     f16vec3 M = mix(f16vec3(1.0hf), effTrans, float16_t(fadeFactor));
     vec3 safeM = sanitizeMul(vec3(M));

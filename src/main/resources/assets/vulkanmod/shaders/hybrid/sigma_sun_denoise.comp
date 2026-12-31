@@ -157,7 +157,14 @@ void main() {
             vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
             vec2 prevUV = uv - motion + jitterDeltaUV;
             if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-                vec2 prevSample = texture(sigmaSunHistPrev, prevUV).rg;
+                float motionPx = length(motion * vec2(size));
+                vec2 prevSample;
+                if (motionPx < 0.25) {
+                    ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
+                    prevSample = texelFetch(sigmaSunHistPrev, prevPx, 0).rg;
+                } else {
+                    prevSample = texture(sigmaSunHistPrev, prevUV).rg;
+                }
                 float prevVis = clamp(sanitizeFloat(prevSample.r), 0.0, 1.0);
                 float prevHist = clamp(sanitizeFloat(prevSample.g), 0.0, 16.0);
                 if (prevHist > 0.5 && abs(prevVis - uVis) < 0.02) {
@@ -191,15 +198,27 @@ void main() {
     vec3 V = -camRelPos / max(camDist, 1e-4);
     float grazingScale = 1.0 / clamp(abs(dot(N, V)), 0.20, 1.0);
 
-    // 1. Contact-hardening 3x3 neighborhood analysis from SMEM (0 global texture fetches, 0 mat4 multiplies)
+    // 1. Contact-hardening 3x3 neighborhood analysis from SMEM (0 global texture fetches, 0 extra mat4 multiplies)
     float minHitDist = centerHitDist;
     float m1 = centerVis;
     float m2 = centerVis * centerVis;
     float momW = 1.0;
 
-    float linZSigma = max(0.055, centerLinZ * 0.012 * grazingScale);
-    float invLinZSigma = 1.0 / linZSigma;
-    float linZMaxDiff = linZSigma * 2.5;
+    // Exact view-ray plane-distance projection from sLinZ + N (zero extra mat4 multiplies):
+    //   P(px + d, linZ) - P_c = rayC * (linZ - centerLinZ) + (dRx * dx + dRy * dy) * linZ
+    // stays 0 on flat grazing terrain while strictly rejecting parallel snow hills, stair terraces, and half-slab steps.
+    float centerW = invZ23 * depth + invZ33;
+    float sgnW = (centerW >= 0.0) ? 1.0 : -1.0;
+    vec3 eyeCamRel = (abs(invZ23) > 1e-6) ? (params.invCurrMVP[2].xyz / invZ23) : vec3(0.0);
+    vec3 rayC = (camRelPos - eyeCamRel) / max(centerLinZ, 1e-4);
+    float nDotRayC = dot(N, rayC);
+    float nDotdRx = dot(N, params.invCurrMVP[0].xyz) * (sgnW * (2.0 / float(size.x)));
+    float nDotdRy = dot(N, params.invCurrMVP[1].xyz) * (-sgnW * (2.0 / float(size.y)));
+
+    float planeSigma = max(0.035, centerLinZ * 0.0045);
+    float invPlaneSigma = 1.0 / planeSigma;
+    float planeMaxDiff = planeSigma * 2.5;
+    float linZSanityMax = max(1.5, centerLinZ * 0.25 * grazingScale);
     bool centerIsCave = (skyLight <= 0.01);
 
     float visSum3 = centerVis;
@@ -216,8 +235,13 @@ void main() {
             if (nbLinZ <= 0.0) {
                 continue;
             }
-            float absDz = abs(nbLinZ - centerLinZ);
-            if (absDz > linZMaxDiff) {
+            if (abs(nbLinZ - centerLinZ) > linZSanityMax) {
+                continue;
+            }
+            ivec2 actualOff = clamp(px + ivec2(dx, dy), ivec2(0), size - 1) - px;
+            float planeDist = abs(nDotRayC * (nbLinZ - centerLinZ)
+                    + (nDotdRx * float(actualOff.x) + nDotdRy * float(actualOff.y)) * nbLinZ);
+            if (planeDist > planeMaxDiff) {
                 continue;
             }
             uvec2 nbPackedNm = sNormMat[sy][sx];
@@ -248,7 +272,7 @@ void main() {
             float nd4 = nd2 * nd2;
             float nd8 = nd4 * nd4;
             float nd16 = nd8 * nd8;
-            float wGeom = exp(-absDz * invLinZSigma) * nd16;
+            float wGeom = exp(-planeDist * invPlaneSigma) * nd16;
             float wKernel = (dx == 0 || dy == 0) ? 0.5 : 0.25;
             float w = wGeom * wKernel;
             visSum3 += nbVis * w;
@@ -285,8 +309,9 @@ void main() {
         const ivec2 WIDE_OFF[4] = ivec2[](
             ivec2( 1,  0), ivec2(-1,  0), ivec2( 0,  1), ivec2( 0, -1)
         );
-        float wideLinZMax = linZSigma * (float(stepPx) * 1.25);
-        float invWideLinZSigma = invLinZSigma / float(stepPx);
+        float widePlaneMax = planeMaxDiff * 1.25;
+        float invWidePlaneSigma = invPlaneSigma / 1.25;
+        float wideLinZSanityMax = linZSanityMax * float(stepPx);
         float wWideSum = 1.0;
         float vWideSum = spatialVis;
         for (int k = 0; k < 4; ++k) {
@@ -296,8 +321,13 @@ void main() {
             if (nbLinZ <= 0.0) {
                 continue;
             }
-            float absDz = abs(nbLinZ - centerLinZ);
-            if (absDz > wideLinZMax) {
+            if (abs(nbLinZ - centerLinZ) > wideLinZSanityMax) {
+                continue;
+            }
+            ivec2 actualOff = nbPx - px;
+            float planeDist = abs(nDotRayC * (nbLinZ - centerLinZ)
+                    + (nDotdRx * float(actualOff.x) + nDotdRy * float(actualOff.y)) * nbLinZ);
+            if (planeDist > widePlaneMax) {
                 continue;
             }
             vec4 nbNm = texelFetch(gNormalMat, nbPx, 0);
@@ -318,14 +348,14 @@ void main() {
             float nd4 = nd2 * nd2;
             float nd8 = nd4 * nd4;
             float nd24 = nd8 * nd8 * nd8;
-            float w = exp(-absDz * invWideLinZSigma) * nd24 * 0.45;
+            float w = exp(-planeDist * invWidePlaneSigma) * nd24 * 0.45;
             vWideSum += nbVis * w;
             wWideSum += w;
         }
         spatialVis = vWideSum / max(wWideSum, 1e-4);
     }
 
-    // 2. SIGMA Temporal Accumulation with variance-clamped neighborhood AABB
+    // 2. SIGMA Temporal Accumulation with depth-guarded bilateral history & variance-clamped AABB
     float finalVis = spatialVis;
     float newHistLen = 1.0;
     bool histAllowed = (params.lightGridOriginCell.w != 0)
@@ -340,36 +370,96 @@ void main() {
         vec2 jitterDeltaUV = vec2(params.voxelCamOffset.w, params.lightGridCamOffset.w) / vec2(size);
         vec2 prevUV = uv - motion + jitterDeltaUV;
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
-            ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
-            float prevDist = texelFetch(prevDistHistory, prevPx, 0).r;
-            vec4 prevNm = texelFetch(prevNormalHistory, prevPx, 0);
-            uint prevMatId = unpackGNormalMatId(prevNm);
-            vec3 prevN = (prevMatId != GBUF_MAT_SKY) ? unpackGNormalMatNormal(prevNm) : vec3(0.0);
-
             float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
-            float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
             float motionPx = length(motion * vec2(size));
             float maxRelDistErr = isEntityMat(matId)
                     ? mix(0.12, 0.25, smoothstep(0.5, 4.0, motionPx))
                     : 0.10;
 
-            if (prevMatId != GBUF_MAT_SKY && prevDist > 0.0 && prevDist < 1e6
-                    && relDistErr < maxRelDistErr && dot(N, prevN) > 0.85 && sameMatClass(matId, prevMatId)) {
-                vec2 prevSample = texture(sigmaSunHistPrev, prevUV).rg;
-                float prevVis = clamp(sanitizeFloat(prevSample.r), 0.0, 1.0);
-                float prevLen = clamp(sanitizeFloat(prevSample.g), 0.0, 16.0);
-                if (prevLen > 0.5) {
-                    // Responsive variance clamp prevents shadow ghosting on moving mobs/doors/trees
-                    float clampK = isEntityMat(matId) ? 1.10 : mix(1.65, 1.15, smoothstep(0.25, 3.0, motionPx));
-                    float loClamp = clamp(mu - clampK * sigma - 0.02, 0.0, 1.0);
-                    float hiClamp = clamp(mu + clampK * sigma + 0.02, 0.0, 1.0);
-                    float clampedPrev = clamp(prevVis, loClamp, hiClamp);
+            bool prevValid = false;
+            float prevVis = 0.0;
+            float prevLen = 0.0;
 
-                    float maxHist = isEntityMat(matId) ? 4.0 : mix(12.0, 4.0, smoothstep(0.3, 3.5, motionPx));
-                    newHistLen = min(prevLen + 1.0, maxHist);
-                    float alpha = max(1.0 / newHistLen, isEntityMat(matId) ? 0.25 : 0.08);
-                    finalVis = mix(clampedPrev, spatialVis, alpha);
+            if (motionPx < 0.25) {
+                // Static / near-static: crisp single-texel fetch avoids hardware linear-filter silhouette smear.
+                ivec2 prevPx = clamp(ivec2(floor(prevUV * vec2(size))), ivec2(0), size - 1);
+                float prevDist = texelFetch(prevDistHistory, prevPx, 0).r;
+                vec4 prevNm = texelFetch(prevNormalHistory, prevPx, 0);
+                uint prevMatId = unpackGNormalMatId(prevNm);
+                vec3 prevN = (prevMatId != GBUF_MAT_SKY) ? unpackGNormalMatNormal(prevNm) : vec3(0.0);
+                float relDistErr = abs(expectedPrevDist - prevDist) / max(expectedPrevDist, 1.0);
+                if (prevMatId != GBUF_MAT_SKY && prevDist > 0.0 && prevDist < 1e6
+                        && relDistErr < maxRelDistErr && dot(N, prevN) > 0.85 && sameMatClass(matId, prevMatId)) {
+                    vec2 prevSample = texelFetch(sigmaSunHistPrev, prevPx, 0).rg;
+                    prevVis = clamp(sanitizeFloat(prevSample.r), 0.0, 1.0);
+                    prevLen = clamp(sanitizeFloat(prevSample.g), 0.0, 16.0);
+                    prevValid = (prevLen > 0.5);
                 }
+            } else {
+                // Moving: manual 2x2 bilateral bilinear tap rejecting taps across depth/normal discontinuities.
+                vec2 prevCoord = prevUV * vec2(size) - 0.5;
+                ivec2 p00 = ivec2(floor(prevCoord));
+                vec2 f = clamp(prevCoord - vec2(p00), vec2(0.0), vec2(1.0));
+                vec2 histSum = vec2(0.0);
+                float wHistSum = 0.0;
+                for (int dy = 0; dy <= 1; ++dy) {
+                    float wy = (dy == 0) ? (1.0 - f.y) : f.y;
+                    int py = p00.y + dy;
+                    if (py < 0 || py >= size.y) {
+                        continue;
+                    }
+                    for (int dx = 0; dx <= 1; ++dx) {
+                        float wx = (dx == 0) ? (1.0 - f.x) : f.x;
+                        int tx = p00.x + dx;
+                        if (tx < 0 || tx >= size.x) {
+                            continue;
+                        }
+                        ivec2 tp = ivec2(tx, py);
+                        float tapDist = texelFetch(prevDistHistory, tp, 0).r;
+                        if (tapDist <= 0.0 || tapDist >= 1e6) {
+                            continue;
+                        }
+                        float tapRelErr = abs(expectedPrevDist - tapDist) / max(expectedPrevDist, 1.0);
+                        if (tapRelErr >= maxRelDistErr) {
+                            continue;
+                        }
+                        vec4 tapNm = texelFetch(prevNormalHistory, tp, 0);
+                        uint tapMatId = unpackGNormalMatId(tapNm);
+                        if (tapMatId == GBUF_MAT_SKY || !sameMatClass(matId, tapMatId)) {
+                            continue;
+                        }
+                        vec3 tapN = unpackGNormalMatNormal(tapNm);
+                        if (dot(N, tapN) <= 0.85) {
+                            continue;
+                        }
+                        vec2 tapSample = texelFetch(sigmaSunHistPrev, tp, 0).rg;
+                        float tapLen = clamp(sanitizeFloat(tapSample.g), 0.0, 16.0);
+                        if (tapLen <= 0.5) {
+                            continue;
+                        }
+                        float bw = wx * wy;
+                        histSum += vec2(clamp(sanitizeFloat(tapSample.r), 0.0, 1.0), tapLen) * bw;
+                        wHistSum += bw;
+                    }
+                }
+                if (wHistSum > 0.05) {
+                    prevVis = histSum.x / wHistSum;
+                    prevLen = histSum.y / wHistSum;
+                    prevValid = true;
+                }
+            }
+
+            if (prevValid) {
+                // Responsive variance clamp prevents shadow ghosting on moving mobs/doors/trees
+                float clampK = isEntityMat(matId) ? 1.10 : mix(1.65, 1.15, smoothstep(0.25, 3.0, motionPx));
+                float loClamp = clamp(mu - clampK * sigma - 0.02, 0.0, 1.0);
+                float hiClamp = clamp(mu + clampK * sigma + 0.02, 0.0, 1.0);
+                float clampedPrev = clamp(prevVis, loClamp, hiClamp);
+
+                float maxHist = isEntityMat(matId) ? 4.0 : mix(12.0, 4.0, smoothstep(0.3, 3.5, motionPx));
+                newHistLen = min(prevLen + 1.0, maxHist);
+                float alpha = max(1.0 / newHistLen, isEntityMat(matId) ? 0.25 : 0.08);
+                finalVis = mix(clampedPrev, spatialVis, alpha);
             }
         }
     }
