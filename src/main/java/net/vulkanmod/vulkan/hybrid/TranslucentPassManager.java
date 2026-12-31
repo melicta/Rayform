@@ -80,6 +80,7 @@ public class TranslucentPassManager {
     private VulkanImage hdrOpaqueBg;
     private GraphicsPipeline translucentPipeline;
     private GraphicsPipeline translucentNoWaterPipeline;
+    private GraphicsPipeline translucentGlassOnlyPipeline;
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
     private StorageBufferDescriptor sectionMetaDesc;
@@ -204,6 +205,7 @@ public class TranslucentPassManager {
         List<AccelerationStructureDescriptor> asList = null;
         Map<String, String> defines;
         Map<String, String> noWaterDefines;
+        Map<String, String> glassOnlyDefines = null;
         StorageBufferDescriptor[] ssbos;
         if (useRt) {
             this.tlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -216,14 +218,24 @@ public class TranslucentPassManager {
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
                     "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
-                    "HYBRID_TRANSLUCENT_NO_WATER", "0"
+                    "HYBRID_TRANSLUCENT_NO_WATER", "0",
+                    "HYBRID_TRANSLUCENT_GLASS_ONLY", "0"
             );
             noWaterDefines = Map.of(
                     "HYBRID_USE_RT", "1",
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
                     "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
-                    "HYBRID_TRANSLUCENT_NO_WATER", "1"
+                    "HYBRID_TRANSLUCENT_NO_WATER", "1",
+                    "HYBRID_TRANSLUCENT_GLASS_ONLY", "0"
+            );
+            glassOnlyDefines = Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
+                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
+                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
+                    "HYBRID_TRANSLUCENT_NO_WATER", "1",
+                    "HYBRID_TRANSLUCENT_GLASS_ONLY", "1"
             );
             ssbos = new StorageBufferDescriptor[]{
                     this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc,
@@ -240,14 +252,16 @@ public class TranslucentPassManager {
                     "HYBRID_RT_POSITION_FETCH", "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
                     "HYBRID_SHARC_INT64_ATOMICS", "0",
-                    "HYBRID_TRANSLUCENT_NO_WATER", "0"
+                    "HYBRID_TRANSLUCENT_NO_WATER", "0",
+                    "HYBRID_TRANSLUCENT_GLASS_ONLY", "0"
             );
             noWaterDefines = Map.of(
                     "HYBRID_USE_RT", "0",
                     "HYBRID_RT_POSITION_FETCH", "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
                     "HYBRID_SHARC_INT64_ATOMICS", "0",
-                    "HYBRID_TRANSLUCENT_NO_WATER", "1"
+                    "HYBRID_TRANSLUCENT_NO_WATER", "1",
+                    "HYBRID_TRANSLUCENT_GLASS_ONLY", "0"
             );
             ssbos = new StorageBufferDescriptor[]{
                     this.lightsDesc, this.lightGridDesc, this.rippleGridDesc,
@@ -288,6 +302,27 @@ public class TranslucentPassManager {
                 desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             }
         }
+
+        if (glassOnlyDefines != null) {
+            this.translucentGlassOnlyPipeline = PipelineManager.createHybridPipeline(
+                    "terrain_translucent_glass_only",
+                    "hybrid",
+                    config,
+                    PipelineManager.getTerrainVertexFormat(),
+                    new int[]{VK_FORMAT_R16G16B16A16_SFLOAT},
+                    MrtGbuffer.DEPTH_FORMAT,
+                    asList,
+                    glassOnlyDefines,
+                    ssbos
+            );
+            for (var desc : this.translucentGlassOnlyPipeline.getImageDescriptors()) {
+                if (desc.getBinding() == 5) {
+                    desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+                }
+            }
+        } else {
+            this.translucentGlassOnlyPipeline = null;
+        }
     }
 
     public void rebuildPipelineForRt() {
@@ -301,6 +336,7 @@ public class TranslucentPassManager {
                 || this.pipelineInt64AtomicsEnabled != wantInt64Atomics) {
             this.translucentPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentPipeline);
             this.translucentNoWaterPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentNoWaterPipeline);
+            this.translucentGlassOnlyPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentGlassOnlyPipeline);
             createPipeline();
         }
     }
@@ -429,9 +465,13 @@ public class TranslucentPassManager {
                 && rtManager != null
                 && ((rtManager.getRtFlags() & RtBufferUtil.RT_FLAG_ACTIVE) != 0);
         boolean needOpaqueBgCopy = !glassRtActive || isUnderwater || hasVisibleWater;
-        GraphicsPipeline activePipeline = (!hasVisibleWater && !isUnderwater && this.translucentNoWaterPipeline != null)
-                ? this.translucentNoWaterPipeline
-                : this.translucentPipeline;
+        GraphicsPipeline waterPipe = this.translucentPipeline;
+        GraphicsPipeline noWaterPipe = (this.pipelineRtEnabled && !glassRtActive)
+                ? this.translucentPipeline
+                : this.translucentNoWaterPipeline;
+        GraphicsPipeline glassOnlyPipe = (glassRtActive && !isUnderwater)
+                ? this.translucentGlassOnlyPipeline
+                : null;
 
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
         boolean effectiveRippleActive = rippleGridActive && (rippleGridBuf != null);
@@ -489,8 +529,8 @@ public class TranslucentPassManager {
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(activePipeline, frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, lightGrid, rtManager, sharcCache, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
-                drawTranslucentGeometry(activePipeline, worldRenderer, camX, camY, camZ, modelView, projection);
+                bindTranslucentTexturesAndSsbos(waterPipe, frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, lightGrid, rtManager, sharcCache, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
+                drawTranslucentGeometry(waterPipe, noWaterPipe, glassOnlyPipe, worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
                     vkCmdEndRenderingKHR(cmd);
@@ -632,7 +672,9 @@ public class TranslucentPassManager {
     }
 
     private void drawTranslucentGeometry(
-            GraphicsPipeline activePipeline,
+            GraphicsPipeline waterPipe,
+            GraphicsPipeline noWaterPipe,
+            GraphicsPipeline glassOnlyPipe,
             WorldRenderer worldRenderer,
             double camX, double camY, double camZ,
             Matrix4f modelView, Matrix4f projection
@@ -662,7 +704,7 @@ public class TranslucentPassManager {
         VRenderSystem.setPrimitiveTopologyGL(GL11.GL_TRIANGLES);
         VRenderSystem.setPolygonModeGL(GL11.GL_FILL);
 
-        worldRenderer.renderHybridTranslucentPass(activePipeline, camX, camY, camZ, modelView, projection);
+        worldRenderer.renderHybridTranslucentPass(waterPipe, noWaterPipe, glassOnlyPipe, camX, camY, camZ, modelView, projection);
     }
 
     private void beginHdrTranslucentRendering(
@@ -1166,6 +1208,10 @@ public class TranslucentPassManager {
         if (this.translucentNoWaterPipeline != null) {
             this.translucentNoWaterPipeline.cleanUp();
             this.translucentNoWaterPipeline = null;
+        }
+        if (this.translucentGlassOnlyPipeline != null) {
+            this.translucentGlassOnlyPipeline.cleanUp();
+            this.translucentGlassOnlyPipeline = null;
         }
         freeTargets();
     }

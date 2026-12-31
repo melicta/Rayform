@@ -26,6 +26,7 @@ public class TerrainBufferBuilder implements VertexConsumer {
 
     private VertexBuilder vertexBuilder;
     private int materialAttr = HybridConfig.MAT_SOLID;
+    private int writtenMatMask = 0;
 
     public TerrainBufferBuilder(int size, int vertexSize, VertexBuilder vertexBuilder) {
         this.bufferPtr = ALLOCATOR.malloc(size);
@@ -70,6 +71,7 @@ public class TerrainBufferBuilder implements VertexConsumer {
     }
 
     public void vertex(float x, float y, float z, int color, float u, float v, int light, int packedNormal) {
+        this.writtenMatMask |= (1 << (this.materialAttr & 0xF));
         final long ptr = this.bufferPtr + this.nextElementByte;
         this.vertexBuilder.vertex(ptr, x, y, z, color, u, v, light, packedNormal, this.materialAttr);
         this.endVertex();
@@ -81,6 +83,11 @@ public class TerrainBufferBuilder implements VertexConsumer {
     public void clear() {
         this.nextElementByte = 0;
         this.vertices = 0;
+        this.writtenMatMask = 0;
+    }
+
+    public int getWrittenMatMask() {
+        return this.writtenMatMask;
     }
 
     public void free() {
@@ -105,6 +112,7 @@ public class TerrainBufferBuilder implements VertexConsumer {
 
 	@Override
 	public VertexConsumer addVertex(float x, float y, float z) {
+		this.writtenMatMask |= (1 << (this.materialAttr & 0xF));
 		this.ensureCapacity(this.vertexSize);
 		this.elementPtr = this.bufferPtr + this.nextElementByte;
 		this.endVertex();

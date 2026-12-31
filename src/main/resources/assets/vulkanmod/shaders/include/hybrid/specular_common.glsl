@@ -133,6 +133,14 @@ float evalRainPuddleMask(vec2 worldXZ) {
     return evalRainPuddleMaskGrad(worldXZ).x;
 }
 
+vec3 sampleRainPuddleMaskGradLut(sampler2D puddleLut, vec2 worldXZ) {
+    if (any(isnan(worldXZ)) || any(isinf(worldXZ))) {
+        return vec3(0.0);
+    }
+    vec3 s = textureLod(puddleLut, worldXZ * (1.0 / 32.0), 0.0).rgb;
+    return vec3(s.r, (s.gb * 2.0 - 1.0) * 0.75);
+}
+
 struct WetSurfaceState {
     float dampFilm;
     float meniscus;
@@ -759,7 +767,7 @@ vec3 evalGgxDirectSpecular(vec3 N, vec3 V, vec3 L, float roughness, vec3 F0) {
 
     vec3 F = evalFresnelSchlick(VdotH, F0);
     vec3 fSingle = F * (D * vis);
-    vec3 fMulti = evalSymmetricMsComp(F0, NdotV, NdotL, r);
+    vec3 fMulti = (max(F0.r, max(F0.g, F0.b)) > 0.12) ? evalSymmetricMsComp(F0, NdotV, NdotL, r) : vec3(0.0);
     vec3 res = (fSingle + fMulti) * NdotL;
     return sanitizeRgb(res, 24.0);
 }

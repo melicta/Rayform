@@ -125,6 +125,7 @@ public class GiManager {
     private boolean pipelinesPosFetchEnabled = false;
     private boolean pipelinesFullSunEnabled = false;
     private boolean pipelinesInt64AtomicsEnabled = false;
+    private boolean restirInitialIrcActive = isIrcActive();
 
     private ComputePipeline prefilterPipeline;
     private StorageBufferDescriptor pParamsDesc;
@@ -293,6 +294,7 @@ public class GiManager {
     }
 
     private void createPipelines() {
+        this.restirInitialIrcActive = isIrcActive();
         this.iParamsDesc = new StorageBufferDescriptor(0, "GiParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.iLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.iLightGridDesc = new StorageBufferDescriptor(2, "LightGridBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -493,7 +495,7 @@ public class GiManager {
             }
         } else if (!this.restirGiAllocated) {
             allocateRestirGiResources();
-        } else if (needDiffuseRebuild) {
+        } else if (needDiffuseRebuild || this.restirInitialIrcActive != wantIrc) {
             buildRestirGiPipelines();
             this.hasRestirGiHistory = false;
             this.restirGiPendingClear = true;
@@ -590,15 +592,18 @@ public class GiManager {
         boolean usePosFetch = HybridConfig.useRtPositionFetch();
         boolean useFullSun = HybridConfig.skipNearShadowMap();
         boolean useInt64Atomics = DeviceManager.shaderBufferInt64AtomicsEnabled;
+        boolean useIrc = isIrcActive();
+        this.restirInitialIrcActive = useIrc;
 
-        this.restirInitialPipeline = ComputePipeline.builder("gi_initial_sample")
+        ComputePipeline.Builder riBuilder = ComputePipeline.builder("gi_initial_sample")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/gi_initial_sample.comp")
                 .setPushConstantSize(16)
                 .setShaderDefines(Map.of(
                         "HYBRID_USE_RT", "1",
                         "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
                         "HYBRID_RT_FULL_SUN", useFullSun ? "1" : "0",
-                        "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
+                        "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
+                        "HYBRID_IRC_ACTIVE", useIrc ? "1" : "0"
                 ))
                 .addStorageBuffer(this.riParamsDesc)
                 .addStorageBuffer(this.riLightsDesc)
@@ -620,10 +625,12 @@ public class GiManager {
                 .addStorageBuffer(this.riSectionMetaDesc)
                 .addImageDescriptor(this.riBlockAtlasDesc)
                 .addStorageBuffer(this.riSharcKeysDesc)
-                .addStorageBuffer(this.riSharcResolvedDesc)
-                .addImageDescriptor(this.riIrcDesc)
-                .addImageDescriptor(this.riMotionDesc)
-                .build();
+                .addStorageBuffer(this.riSharcResolvedDesc);
+        if (useIrc) {
+            riBuilder.addImageDescriptor(this.riIrcDesc);
+        }
+        riBuilder.addImageDescriptor(this.riMotionDesc);
+        this.restirInitialPipeline = riBuilder.build();
 
         this.restirTemporalPipeline = ComputePipeline.builder("gi_restir_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/gi_restir_temporal.comp")
@@ -661,6 +668,7 @@ public class GiManager {
         }
         freeRestirGiReservoirBuffers();
         this.restirGiAllocated = false;
+        this.restirInitialIrcActive = isIrcActive();
         this.restirGiPendingClear = true;
         this.hasRestirGiHistory = false;
         this.lastFrameUsedRestirGi = false;
@@ -1258,7 +1266,9 @@ public class GiManager {
         this.riBlockAtlasDesc.setImage(HybridResourceUtil.resolveBlockAtlas(gbuffer.getAlbedo()));
         this.riSharcKeysDesc.setBuffer(sharcKeys != null ? sharcKeys : SharedDummyResources.getZeroBuffer());
         this.riSharcResolvedDesc.setBuffer(sharcResolved != null ? sharcResolved : SharedDummyResources.getZeroBuffer());
-        this.riIrcDesc.setImage(getIrcReadImage());
+        if (this.restirInitialIrcActive) {
+            this.riIrcDesc.setImage(getIrcReadImage());
+        }
         this.riMotionDesc.setImage(gbuffer.getMotion());
 
         this.restirInitialPipeline.bind(cmd, frameIndex);

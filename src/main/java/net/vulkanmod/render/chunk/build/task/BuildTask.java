@@ -68,6 +68,7 @@ public class BuildTask extends ChunkTask {
         compiledSection.blockEntities.addAll(compileResult.blockEntities);
         compiledSection.transparencyState = compileResult.transparencyState;
         compiledSection.isCompletelyEmpty = compileResult.renderedLayers.isEmpty();
+        compiledSection.translucentTier = compileResult.translucentTier;
         compileResult.compiledSection = compiledSection;
 
         if (this.cancelled.get() || this.section.getOriginGeneration() != this.originGeneration) {
@@ -496,11 +497,15 @@ public class BuildTask extends ChunkTask {
         }
 
         TerrainBuilder trasnlucentTerrainBuilder = bufferBuilders.builder(TerrainRenderType.TRANSLUCENT);
-        if (trasnlucentTerrainBuilder.getBufferBuilder(QuadFacing.UNDEFINED.ordinal()).getVertices() > 0) {
+        var translucentUndefBuilder = trasnlucentTerrainBuilder.getBufferBuilder(QuadFacing.UNDEFINED.ordinal());
+        int translucentMatMask = 0;
+        if (translucentUndefBuilder.getVertices() > 0) {
+            translucentMatMask = translucentUndefBuilder.getWrittenMatMask();
             trasnlucentTerrainBuilder.setupQuadSortingPoints();
             trasnlucentTerrainBuilder.setupQuadSorting(camX - (float) startBlockPos.getX(), camY - (float) startBlockPos.getY(), camZ - (float) startBlockPos.getZ());
             compileResult.transparencyState = trasnlucentTerrainBuilder.getSortState();
         }
+        compileResult.translucentTier = RenderSection.classifyTranslucentTier(translucentMatMask);
 
         for (TerrainRenderType renderType : TerrainRenderType.VALUES) {
             TerrainBuilder builder = bufferBuilders.builder(renderType);

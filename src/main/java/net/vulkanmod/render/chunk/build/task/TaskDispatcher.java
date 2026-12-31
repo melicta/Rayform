@@ -44,11 +44,25 @@ public class TaskDispatcher {
         this.fixedBuffers = new ThreadBuilderPack();
 
         this.stopThreads = true;
+        elevateRenderThreadPriority();
+    }
+
+    private static void elevateRenderThreadPriority() {
+        Thread current = Thread.currentThread();
+        if ("Render thread".equals(current.getName())) {
+            int targetPriority = Math.min(Thread.MAX_PRIORITY, Thread.NORM_PRIORITY + 2);
+            if (current.getPriority() < targetPriority) {
+                try {
+                    current.setPriority(targetPriority);
+                } catch (SecurityException ignored) {
+                }
+            }
+        }
     }
 
     private static int autoThreadCount() {
         int cores = Runtime.getRuntime().availableProcessors();
-        return Math.min(6, Math.max((cores - 1) / 2, 1));
+        return Math.min(4, Math.max((cores - 1) / 2, 1));
     }
 
     public void createThreads() {
@@ -68,7 +82,7 @@ public class TaskDispatcher {
             }
         }
 
-        // Auto select thread count (capped at 6 to prevent oversubscription alongside MC Worker-Main + ZGC)
+        // Auto select thread count (capped at 4 to prevent oversubscription alongside MC Worker-Main + ZGC)
         if (n == 0) {
             n = autoThreadCount();
         }

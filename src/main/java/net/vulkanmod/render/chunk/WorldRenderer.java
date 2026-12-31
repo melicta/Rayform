@@ -24,16 +24,11 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.BlockDestructionProgress;
-import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.util.profiling.Zone;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.chunk.LevelChunkSection;
-import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
@@ -68,7 +63,6 @@ import org.lwjgl.opengl.GL11;
 
 import java.util.*;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 
 public class WorldRenderer {
     private static WorldRenderer INSTANCE;
@@ -131,8 +125,10 @@ public class WorldRenderer {
     // Coarse section-level cull for non-global BlockEntities (vanilla max view distance is 64-68m;
     // global BEs like Beacons/EndGateways/StructureBlocks are rendered separately with no distance limit).
     private static final double SECTION_BE_MAX_DIST_SQ = 144.0D * 144.0D;
-    private static final Predicate<BlockState> IS_WATER_BLOCK =
-            state -> !state.getFluidState().isEmpty() && state.getFluidState().is(FluidTags.WATER);
+
+    private final GraphicsPipeline[] translucentTierPipes = new GraphicsPipeline[3];
+    private final UBO[] translucentTierSectionUbos = new UBO[3];
+    private final boolean[] translucentTierUploadedUbos = new boolean[3];
 
     private double xTransparentOld;
     private double yTransparentOld;
@@ -754,23 +750,16 @@ public class WorldRenderer {
     }
 
     /**
-     * Zero-allocation check for whether any frustum-visible section with translucent draws
-     * contains water (including waterlogged blocks). Conservatively returns {@code true} if
-     * level/chunk data is unavailable.
+     * Zero-allocation O(visible sections) check for whether any frustum-visible section with
+     * translucent draws contains water (via exact compile-time {@link RenderSection#hasWater()}).
      */
     public boolean hasVisibleWaterSections() {
         if (this.sectionGraph == null) {
             return false;
         }
-        if (this.level == null) {
-            return true;
-        }
         var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
         final int rtOrd = TerrainRenderType.TRANSLUCENT.ordinal();
         final int facing = DrawBuffers.UNDEFINED_FACING_IDX;
-        int lastCx = Integer.MIN_VALUE;
-        int lastCz = Integer.MIN_VALUE;
-        LevelChunk lastChunk = null;
 
         for (int a = areaQueue.size() - 1; a >= 0; a--) {
             ChunkArea chunkArea = areaQueue.get(a);
@@ -786,32 +775,11 @@ public class WorldRenderer {
             long basePtr = drawBuffers.getDrawParamsPtr();
             for (int i = size - 1; i >= 0; i--) {
                 RenderSection section = queue.get(i);
-                long ptr = DrawParametersBuffer.getParamsPtr(basePtr, section.inAreaIndex, rtOrd, facing);
-                if (DrawParametersBuffer.getIndexCount(ptr) <= 0) {
+                if (!section.hasWater()) {
                     continue;
                 }
-                int sx = section.xOffset >> 4;
-                int sy = section.yOffset >> 4;
-                int sz = section.zOffset >> 4;
-                LevelChunk chunk;
-                if (sx == lastCx && sz == lastCz) {
-                    chunk = lastChunk;
-                } else {
-                    if (!(this.level.getChunk(sx, sz, ChunkStatus.FULL, false) instanceof LevelChunk loaded)) {
-                        return true;
-                    }
-                    chunk = loaded;
-                    lastCx = sx;
-                    lastCz = sz;
-                    lastChunk = loaded;
-                }
-                int secIdx = this.level.getSectionIndexFromSectionY(sy);
-                LevelChunkSection[] sections = chunk.getSections();
-                if (secIdx < 0 || secIdx >= sections.length) {
-                    return true;
-                }
-                LevelChunkSection cs = sections[secIdx];
-                if (cs != null && !cs.hasOnlyAir() && cs.maybeHas(IS_WATER_BLOCK)) {
+                long ptr = DrawParametersBuffer.getParamsPtr(basePtr, section.inAreaIndex, rtOrd, facing);
+                if (DrawParametersBuffer.getIndexCount(ptr) > 0) {
                     return true;
                 }
             }
@@ -820,25 +788,38 @@ public class WorldRenderer {
     }
 
     public void renderHybridTranslucentPass(
-            GraphicsPipeline pipeline,
+            GraphicsPipeline waterPipe,
+            GraphicsPipeline noWaterPipe,
+            GraphicsPipeline glassOnlyPipe,
             double camX, double camY, double camZ,
             Matrix4f modelView, Matrix4f projection
     ) {
-        if (pipeline == null || this.sectionGraph == null) {
+        if (waterPipe == null || this.sectionGraph == null) {
             return;
         }
         this.sortTranslucentSections(camX, camY, camZ);
         VRenderSystem.applyMVP(modelView, projection);
 
-        Renderer renderer = Renderer.getInstance();
-        renderer.bindGraphicsPipeline(pipeline);
+        GraphicsPipeline resolvedNoWater = (noWaterPipe != null) ? noWaterPipe : waterPipe;
+        GraphicsPipeline resolvedGlassOnly = (glassOnlyPipe != null) ? glassOnlyPipe : resolvedNoWater;
 
+        final GraphicsPipeline[] pipes = this.translucentTierPipes;
+        final UBO[] sectionUbos = this.translucentTierSectionUbos;
+        final boolean[] uploadedUbos = this.translucentTierUploadedUbos;
+        pipes[RenderSection.TRANSLUCENT_TIER_GLASS_ONLY] = resolvedGlassOnly;
+        pipes[RenderSection.TRANSLUCENT_TIER_NO_WATER] = resolvedNoWater;
+        pipes[RenderSection.TRANSLUCENT_TIER_WATER] = waterPipe;
+        for (int t = 0; t < 3; t++) {
+            UBO sd = pipes[t].getUBO(2);
+            sd.setUseGlobalBuffer(false);
+            sectionUbos[t] = sd;
+            uploadedUbos[t] = false;
+        }
+
+        Renderer renderer = Renderer.getInstance();
         var cmd = Renderer.getCommandBuffer();
         IndexBuffer indexBuffer = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
         Renderer.getDrawer().bindIndexBuffer(cmd, indexBuffer, indexBuffer.indexType.value);
-
-        UBO sectionData = pipeline.getUBO(2);
-        sectionData.setUseGlobalBuffer(false);
 
         long currentTimeMs = System.currentTimeMillis();
         float fadeTime = this.minecraft.options.chunkSectionFadeInTime().get().floatValue();
@@ -851,9 +832,10 @@ public class WorldRenderer {
                 && currentFrame < this.indirectBuffers.length;
         final IndirectBuffer indirectBuffer = indirectDraw ? this.indirectBuffers[currentFrame] : null;
 
-        var pipelineUbos = pipeline.getBuffers();
-        boolean uploadedLayerUBOs = false;
+        final int rtOrd = TerrainRenderType.TRANSLUCENT.ordinal();
+        final int facing = DrawBuffers.UNDEFINED_FACING_IDX;
         var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
+        GraphicsPipeline boundPipe = null;
         try {
             for (int i = areaQueue.size() - 1; i >= 0; i--) {
                 ChunkArea chunkArea = areaQueue.get(i);
@@ -861,45 +843,85 @@ public class WorldRenderer {
                     continue;
                 }
                 var queue = chunkArea.sectionQueue;
+                int size = queue.size();
                 DrawBuffers drawBuffers = chunkArea.drawBuffers;
-                drawBuffers.bindBuffers(
-                        cmd, pipeline, TerrainRenderType.TRANSLUCENT,
-                        sectionData,
-                        camX, camY, camZ,
-                        currentTimeMs, fadeTimeMs, fadeTimeInv
-                );
-                renderer.uploadAndBindUBOs(pipeline);
-                if (!uploadedLayerUBOs) {
-                    uploadedLayerUBOs = true;
-                    for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
-                        UBO ub = pipelineUbos.get(u);
-                        if (ub.useGlobalBuffer()) {
-                            ub.setUpdate(false);
+                drawBuffers.bindTranslucentGeometryBuffers(cmd, currentTimeMs, fadeTimeMs, fadeTimeInv);
+
+                long basePtr = drawBuffers.getDrawParamsPtr();
+                GraphicsPipeline areaBoundPipe = null;
+                int runDrawCount = 0;
+
+                for (int s = size - 1; s >= 0; s--) {
+                    RenderSection section = queue.get(s);
+                    long paramPtr = DrawParametersBuffer.getParamsPtr(basePtr, section.inAreaIndex, rtOrd, facing);
+                    if (DrawParametersBuffer.getIndexCount(paramPtr) <= 0) {
+                        continue;
+                    }
+                    int tier = section.getTranslucentTier();
+                    if (tier < 0 || tier > 2) {
+                        tier = RenderSection.TRANSLUCENT_TIER_WATER;
+                    }
+                    GraphicsPipeline targetPipe = pipes[tier];
+                    if (targetPipe != areaBoundPipe) {
+                        if (runDrawCount > 0) {
+                            DrawBuffers.flushTranslucentIndirectBatch(cmd, indirectBuffer, runDrawCount);
+                            runDrawCount = 0;
                         }
+                        if (boundPipe != targetPipe) {
+                            renderer.bindGraphicsPipeline(targetPipe);
+                            boundPipe = targetPipe;
+                        }
+                        drawBuffers.bindTranslucentAreaUniforms(cmd, targetPipe, sectionUbos[tier], camX, camY, camZ);
+                        renderer.uploadAndBindUBOs(targetPipe);
+                        if (!uploadedUbos[tier]) {
+                            for (int k = 0; k < 3; k++) {
+                                if (pipes[k] == targetPipe) {
+                                    uploadedUbos[k] = true;
+                                }
+                            }
+                            var targetUbos = targetPipe.getBuffers();
+                            for (int u = 0, n = targetUbos.size(); u < n; u++) {
+                                UBO ub = targetUbos.get(u);
+                                if (ub.useGlobalBuffer()) {
+                                    ub.setUpdate(false);
+                                }
+                            }
+                        }
+                        areaBoundPipe = targetPipe;
+                    }
+                    if (indirectDraw) {
+                        runDrawCount = DrawBuffers.appendTranslucentIndirectCmd(runDrawCount, paramPtr);
+                    } else {
+                        DrawBuffers.drawTranslucentDirectCmd(cmd, paramPtr);
                     }
                 }
-                if (indirectDraw) {
-                    drawBuffers.buildDrawBatchesIndirect(cameraPos, indirectBuffer, queue, TerrainRenderType.TRANSLUCENT);
-                } else {
-                    drawBuffers.buildDrawBatchesDirect(cameraPos, queue, TerrainRenderType.TRANSLUCENT);
+
+                if (runDrawCount > 0) {
+                    DrawBuffers.flushTranslucentIndirectBatch(cmd, indirectBuffer, runDrawCount);
                 }
             }
         } finally {
-            if (uploadedLayerUBOs) {
-                for (int u = 0, n = pipelineUbos.size(); u < n; u++) {
-                    UBO ub = pipelineUbos.get(u);
-                    if (ub.useGlobalBuffer()) {
-                        ub.setUpdate(true);
+            for (int t = 0; t < 3; t++) {
+                if (uploadedUbos[t] && pipes[t] != null) {
+                    var targetUbos = pipes[t].getBuffers();
+                    for (int u = 0, n = targetUbos.size(); u < n; u++) {
+                        UBO ub = targetUbos.get(u);
+                        if (ub.useGlobalBuffer()) {
+                            ub.setUpdate(true);
+                        }
                     }
                 }
+                pipes[t] = null;
+                sectionUbos[t] = null;
+                uploadedUbos[t] = false;
             }
         }
 
         if (indirectDraw) {
             this.indirectBuffers[currentFrame].submitUploads();
-        } else {
+        } else if (boundPipe != null) {
             VRenderSystem.setModelOffset(0, 0, 0);
-            renderer.pushConstants(pipeline);
+            renderer.pushConstants(boundPipe);
         }
     }
 

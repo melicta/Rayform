@@ -18,6 +18,7 @@ import net.vulkanmod.render.chunk.cull.QuadFacing;
 import net.vulkanmod.render.chunk.graph.GraphDirections;
 import net.vulkanmod.render.chunk.util.Util;
 import net.vulkanmod.render.vertex.TerrainRenderType;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.hybrid.VoxelSectionData;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
@@ -29,6 +30,20 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class RenderSection {
+    public static final byte TRANSLUCENT_TIER_GLASS_ONLY = 0;
+    public static final byte TRANSLUCENT_TIER_NO_WATER = 1;
+    public static final byte TRANSLUCENT_TIER_WATER = 2;
+
+    public static byte classifyTranslucentTier(int matMask) {
+        if ((matMask & (1 << HybridConfig.MAT_WATER)) != 0) {
+            return TRANSLUCENT_TIER_WATER;
+        }
+        if (matMask == (1 << HybridConfig.MAT_STAINED_GLASS)) {
+            return TRANSLUCENT_TIER_GLASS_ONLY;
+        }
+        return TRANSLUCENT_TIER_NO_WATER;
+    }
+
     private ChunkArea chunkArea;
     public byte frustumIndex;
     public short lastFrame = -1;
@@ -48,6 +63,7 @@ public class RenderSection {
     private boolean completelyEmpty = true;
     private boolean containsBlockEntities = false;
     private byte rtUploadedMask = 0;
+    private byte translucentTier = TRANSLUCENT_TIER_WATER;
 
     public long visibility;
 
@@ -368,6 +384,18 @@ public class RenderSection {
         this.containsBlockEntities = b;
     }
 
+    public void setTranslucentTier(byte tier) {
+        this.translucentTier = tier;
+    }
+
+    public byte getTranslucentTier() {
+        return this.translucentTier;
+    }
+
+    public boolean hasWater() {
+        return this.translucentTier == TRANSLUCENT_TIER_WATER;
+    }
+
     public byte getDirections() {
         return directions;
     }
@@ -424,6 +452,7 @@ public class RenderSection {
         this.visibility = 0;
         this.completelyEmpty = true;
         this.containsBlockEntities = false;
+        this.translucentTier = TRANSLUCENT_TIER_GLASS_ONLY;
         if (this.voxelSectionData != null) {
             VoxelSectionData prev = this.voxelSectionData;
             this.voxelSectionData = null;

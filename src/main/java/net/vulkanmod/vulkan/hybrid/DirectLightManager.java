@@ -8,6 +8,7 @@ import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
 import net.vulkanmod.vulkan.hybrid.rt.TlasBuilder;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
@@ -17,7 +18,10 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
 
 import java.util.Map;
 
@@ -44,6 +48,11 @@ public class DirectLightManager {
     // + vec4 cloudShadowBounds (16) + mat4 currJitteredVP (64) + uvec4 entityShadowMask (16)
     // + vec4 glassSphere (16) = 544 bytes
     public static final int PARAMS_BYTES = 544;
+    // 4,096 B (1024 uints = 32,768 16x16 tiles) supports up to 4K (240x135 tiles) with zero resize.
+    public static final long TILE_MASK_BYTES = 4096L;
+    public static final int WIN_A_PRE_BARRIER_COUNT = 1;
+    public static final int WIN_AB_BARRIER_COUNT = 2;
+    public static final int POST_WIN_B_BARRIER_COUNT = 1;
     // Conservative NDC expansion (~2.56m on +-64m near CSM) covering ray normal/cam-pull bias and shadow-cell edges.
     private static final float ENTITY_SHADOW_NDC_PAD = 0.04f;
     private static final float DEFAULT_SUN_ANGULAR_RADIUS_RAD = 0.004653048f; // 0.2666 deg
@@ -69,6 +78,10 @@ public class DirectLightManager {
     private boolean dummySunInitialized = false;
     private boolean sigmaResourcesAllocated = false;
 
+    // P7 16x16 tile bitmasks (4,096 B DEVICE_LOCAL each, zero resize up to 4K)
+    private StorageBuffer restirActiveTileMask;
+    private StorageBuffer directTileMask;
+
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
 
@@ -90,6 +103,7 @@ public class DirectLightManager {
     private ImageDescriptor tStbnDesc;
     private StorageBufferDescriptor tRegirCellsDesc;
     private StorageBufferDescriptor tDynLightsDesc;
+    private StorageBufferDescriptor tRestirTileMaskDesc;
 
     private ComputePipeline directPipeline;
     private ComputePipeline directSigmaPipeline;
@@ -114,6 +128,8 @@ public class DirectLightManager {
     private ImageDescriptor dTransmittanceDesc;
     private ImageDescriptor dStbnDesc;
     private StorageBufferDescriptor dLightsDesc;
+    private StorageBufferDescriptor dDirectTileMaskDesc;
+    private StorageBufferDescriptor dRestirTileMaskDesc;
     private AccelerationStructureDescriptor dTlasDesc;
     private StorageBufferDescriptor dSectionMetaDesc;
     private ImageDescriptor dBlockAtlasDesc;
@@ -177,8 +193,28 @@ public class DirectLightManager {
         this.height = Math.max(1, height);
 
         createImages();
+        allocateTileMaskBuffers();
         allocateParamsBuffers(framesNum);
         createPipelines();
+    }
+
+    private void allocateTileMaskBuffers() {
+        freeTileMaskBuffers();
+        this.restirActiveTileMask = new StorageBuffer(
+                "Hybrid RestirActiveTileMask", TILE_MASK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+        this.directTileMask = new StorageBuffer(
+                "Hybrid DirectTileMask", TILE_MASK_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+    }
+
+    private void freeTileMaskBuffers() {
+        if (this.restirActiveTileMask != null) {
+            this.restirActiveTileMask.scheduleFree();
+            this.restirActiveTileMask = null;
+        }
+        if (this.directTileMask != null) {
+            this.directTileMask.scheduleFree();
+            this.directTileMask = null;
+        }
     }
 
     private void createImages() {
@@ -250,6 +286,7 @@ public class DirectLightManager {
         this.tRegirCellsDesc = new StorageBufferDescriptor(14, "RegirCellsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tDynLightsDesc = new StorageBufferDescriptor(15, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tVoxelMaskDesc = new ImageDescriptor(16, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.tRestirTileMaskDesc = new StorageBufferDescriptor(17, "RestirActiveTileMaskBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/restir_di_temporal.comp")
@@ -270,6 +307,7 @@ public class DirectLightManager {
                 .addStorageBuffer(this.tRegirCellsDesc)
                 .addStorageBuffer(this.tDynLightsDesc)
                 .addImageDescriptor(this.tVoxelMaskDesc)
+                .addStorageBuffer(this.tRestirTileMaskDesc)
                 .build();
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -293,6 +331,8 @@ public class DirectLightManager {
         this.dTransmittanceDesc = new ImageDescriptor(19, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dStbnDesc = new ImageDescriptor(22, "sampler3D", "stbnTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.dLightsDesc = new StorageBufferDescriptor(23, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dDirectTileMaskDesc = new StorageBufferDescriptor(24, "DirectTileMaskBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.dRestirTileMaskDesc = new StorageBufferDescriptor(25, "RestirActiveTileMaskBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.srParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.srDepthDesc = new ImageDescriptor(1, "sampler2D", "gDepth", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
@@ -368,7 +408,9 @@ public class DirectLightManager {
                 .addStorageBuffer(this.dDynLightsDesc)
                 .addImageDescriptor(this.dTransmittanceDesc)
                 .addImageDescriptor(this.dStbnDesc)
-                .addStorageBuffer(this.dLightsDesc);
+                .addStorageBuffer(this.dLightsDesc)
+                .addStorageBuffer(this.dDirectTileMaskDesc)
+                .addStorageBuffer(this.dRestirTileMaskDesc);
         if (useRt) {
             builder.addAccelerationStructure(this.dTlasDesc);
             builder.addStorageBuffer(this.dSectionMetaDesc);
@@ -673,6 +715,7 @@ public class DirectLightManager {
         this.tStbnDesc.setImage(stbn3D != null ? stbn3D : SharedDummyResources.getZero3D());
         this.tRegirCellsDesc.setBuffer(regirBuf != null ? regirBuf : SharedDummyResources.getZeroBuffer());
         this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+        this.tRestirTileMaskDesc.setBuffer(this.restirActiveTileMask != null ? this.restirActiveTileMask : SharedDummyResources.getZeroBuffer());
 
         this.temporalPipeline.dispatch(cmd, frameIndex, gx, gy, 1);
     }
@@ -782,6 +825,8 @@ public class DirectLightManager {
         this.dTransmittanceDesc.setImage(transmittanceLUT != null ? transmittanceLUT : SharedDummyResources.getWhite2D());
         this.dStbnDesc.setImage(stbn3D != null ? stbn3D : SharedDummyResources.getZero3D());
         this.dLightsDesc.setBuffer(lightGrid.getActiveEmissiveLightsBuffer(frameIndex));
+        this.dDirectTileMaskDesc.setBuffer(this.directTileMask != null ? this.directTileMask : SharedDummyResources.getZeroBuffer());
+        this.dRestirTileMaskDesc.setBuffer(this.restirActiveTileMask != null ? this.restirActiveTileMask : SharedDummyResources.getZeroBuffer());
         if (this.dTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -1011,6 +1056,132 @@ public class DirectLightManager {
         }
     }
 
+    /**
+     * Clears {@code restirActiveTileMask} before Window A's batched pre-barrier (1 WAR barrier + 4 KiB fill).
+     */
+    public void recordPreWindowAFill(VkCommandBuffer cmd) {
+        if (cmd == null || this.restirActiveTileMask == null) {
+            return;
+        }
+        try (MemoryStack stack = stackPush()) {
+            VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+            b.get(0)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.restirActiveTileMask.getId())
+                    .offset(0L)
+                    .size(TILE_MASK_BYTES);
+            VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pBufferMemoryBarriers(b);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
+        vkCmdFillBuffer(cmd, this.restirActiveTileMask.getId(), 0L, TILE_MASK_BYTES, 0);
+    }
+
+    /**
+     * Clears {@code directTileMask} before Window B's batched barrier (1 WAR barrier + 4 KiB fill).
+     */
+    public void recordPreWindowBFill(VkCommandBuffer cmd) {
+        if (cmd == null || this.directTileMask == null) {
+            return;
+        }
+        try (MemoryStack stack = stackPush()) {
+            VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+            b.get(0)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.directTileMask.getId())
+                    .offset(0L)
+                    .size(TILE_MASK_BYTES);
+            VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pBufferMemoryBarriers(b);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
+        vkCmdFillBuffer(cmd, this.directTileMask.getId(), 0L, TILE_MASK_BYTES, 0);
+    }
+
+    public int fillWindowAPreBarriers(VkBufferMemoryBarrier2.Buffer buf, int offset) {
+        if (buf == null || this.restirActiveTileMask == null) {
+            return offset;
+        }
+        buf.get(offset)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.restirActiveTileMask.getId())
+                .offset(0L)
+                .size(TILE_MASK_BYTES);
+        return offset + 1;
+    }
+
+    public int fillWindowABBarriers(VkBufferMemoryBarrier2.Buffer buf, int offset) {
+        if (buf == null) {
+            return offset;
+        }
+        int cur = offset;
+        if (this.restirActiveTileMask != null) {
+            buf.get(cur++)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.restirActiveTileMask.getId())
+                    .offset(0L)
+                    .size(TILE_MASK_BYTES);
+        }
+        if (this.directTileMask != null) {
+            buf.get(cur++)
+                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .buffer(this.directTileMask.getId())
+                    .offset(0L)
+                    .size(TILE_MASK_BYTES);
+        }
+        return cur;
+    }
+
+    public int fillPostWindowBBarriers(VkBufferMemoryBarrier2.Buffer buf, int offset) {
+        if (buf == null || this.directTileMask == null) {
+            return offset;
+        }
+        buf.get(offset)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.directTileMask.getId())
+                .offset(0L)
+                .size(TILE_MASK_BYTES);
+        return offset + 1;
+    }
+
     public void cleanUp() {
         this.temporalPipeline = HybridResourceUtil.cleanUpPipeline(this.temporalPipeline);
         this.directPipeline = HybridResourceUtil.cleanUpPipeline(this.directPipeline);
@@ -1018,7 +1189,16 @@ public class DirectLightManager {
         this.directSunRtPipeline = HybridResourceUtil.cleanUpPipeline(this.directSunRtPipeline);
         this.sigmaSunDenoisePipeline = HybridResourceUtil.cleanUpPipeline(this.sigmaSunDenoisePipeline);
         freeParamsBuffers();
+        freeTileMaskBuffers();
         freeImages();
+    }
+
+    public StorageBuffer getRestirActiveTileMask() {
+        return this.restirActiveTileMask;
+    }
+
+    public StorageBuffer getDirectTileMask() {
+        return this.directTileMask;
     }
 
     public VulkanImage getBlockIrradiance() {

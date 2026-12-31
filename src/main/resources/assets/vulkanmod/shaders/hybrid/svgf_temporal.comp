@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
@@ -32,6 +33,109 @@ layout (binding = 9) uniform sampler2D svgfMomentsPrev;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHistoryCurr;
 layout (binding = 11, rgba16f) uniform writeonly image2D outMomentsCurr;
+#if SVGF_STREAM == 0
+layout (binding = 12, std430) readonly buffer DirectTileMaskBuf {
+    uint directTileMask[];
+};
+layout (binding = 13, std430) readonly buffer DirectHistMaskPrevBuf {
+    uint directHistMaskPrev[];
+};
+layout (binding = 14, std430) buffer DirectHistMaskCurrBuf {
+    uint directHistMaskCurr[];
+};
+layout (binding = 15, std430) readonly buffer DirectHistMaskPrev2Buf {
+    uint directHistMaskPrev2[];
+};
+
+const uint DIRECT_TILE_MASK_WORDS = 1024u;
+
+void computeTileRowWords(uint rowBase, uint x0, uint x1, out uint w0, out uint w1, out uint m0, out uint m1) {
+    uint idx0 = rowBase + x0;
+    uint idx1 = rowBase + x1;
+    w0 = idx0 >> 5u;
+    w1 = idx1 >> 5u;
+    uint lo = idx0 & 31u;
+    uint hi = idx1 & 31u;
+    if (w0 == w1) {
+        m0 = ((1u << (hi - lo + 1u)) - 1u) << lo;
+        m1 = 0u;
+    } else {
+        m0 = (~0u) << lo;
+        m1 = (1u << (hi + 1u)) - 1u;
+    }
+}
+
+bool hasTile3x3_CurrDirect(uint cx, uint cy, uint tileCountX, uint tileCountY) {
+    uint x0 = (cx > 0u) ? (cx - 1u) : 0u;
+    uint x1 = min(cx + 1u, tileCountX - 1u);
+    uint y0 = (cy > 0u) ? (cy - 1u) : 0u;
+    uint y1 = min(cy + 1u, tileCountY - 1u);
+    for (uint ty = y0; ty <= y1; ++ty) {
+        uint w0, w1, m0, m1;
+        computeTileRowWords(ty * tileCountX, x0, x1, w0, w1, m0, m1);
+        if (w1 >= DIRECT_TILE_MASK_WORDS) {
+            return true;
+        }
+        if ((directTileMask[w0] & m0) != 0u) {
+            return true;
+        }
+        if (m1 != 0u && (directTileMask[w1] & m1) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasTile3x3_PrevHist(uint cx, uint cy, uint tileCountX, uint tileCountY) {
+    uint x0 = (cx > 0u) ? (cx - 1u) : 0u;
+    uint x1 = min(cx + 1u, tileCountX - 1u);
+    uint y0 = (cy > 0u) ? (cy - 1u) : 0u;
+    uint y1 = min(cy + 1u, tileCountY - 1u);
+    for (uint ty = y0; ty <= y1; ++ty) {
+        uint w0, w1, m0, m1;
+        computeTileRowWords(ty * tileCountX, x0, x1, w0, w1, m0, m1);
+        if (w1 >= DIRECT_TILE_MASK_WORDS) {
+            return true;
+        }
+        if ((directHistMaskPrev[w0] & m0) != 0u) {
+            return true;
+        }
+        if (m1 != 0u && (directHistMaskPrev[w1] & m1) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasTile3x3_Prev2Hist(uint cx, uint cy, uint tileCountX, uint tileCountY) {
+    uint x0 = (cx > 0u) ? (cx - 1u) : 0u;
+    uint x1 = min(cx + 1u, tileCountX - 1u);
+    uint y0 = (cy > 0u) ? (cy - 1u) : 0u;
+    uint y1 = min(cy + 1u, tileCountY - 1u);
+    for (uint ty = y0; ty <= y1; ++ty) {
+        uint w0, w1, m0, m1;
+        computeTileRowWords(ty * tileCountX, x0, x1, w0, w1, m0, m1);
+        if (w1 >= DIRECT_TILE_MASK_WORDS) {
+            return true;
+        }
+        if ((directHistMaskPrev2[w0] & m0) != 0u) {
+            return true;
+        }
+        if (m1 != 0u && (directHistMaskPrev2[w1] & m1) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void setDirectHistMaskBit(uint tx, uint ty, uint tileCountX) {
+    uint idx = ty * tileCountX + tx;
+    uint w = idx >> 5u;
+    if (w < DIRECT_TILE_MASK_WORDS) {
+        atomicOr(directHistMaskCurr[w], 1u << (idx & 31u));
+    }
+}
+#endif
 
 const uint MAT_CLASS_FOLIAGE = 1u;
 
@@ -164,6 +268,44 @@ void main() {
 
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     bool inBounds = (px.x < streamSize.x && px.y < streamSize.y);
+
+#if SVGF_STREAM == 0
+    // Wave P7C (G1): 16x16 tile-mask skip BEFORE any G-buffer/history fetch.
+    // Every 8x8 WG lies strictly inside 1 16x16 tile -> 100% warp-uniform L1 scalar reads.
+    uint tileCountX = (uint(renderSize.x) + 15u) >> 4u;
+    uint tileCountY = (uint(renderSize.y) + 15u) >> 4u;
+    uint tileX = gl_WorkGroupID.x >> 1u;
+    uint tileY = gl_WorkGroupID.y >> 1u;
+
+    bool tileActive = hasTile3x3_CurrDirect(tileX, tileY, tileCountX, tileCountY);
+    if (!tileActive && hasValidPrev) {
+        tileActive = hasTile3x3_PrevHist(tileX, tileY, tileCountX, tileCountY);
+        if (!tileActive) {
+            // Fast camera pan / rotation safety: sample 1 motion vector at WG center so rapid turns
+            // never miss reprojected direct-light history > 1 tile away.
+            ivec2 wgCenterPx = clamp(ivec2(gl_WorkGroupID.xy) * 8 + ivec2(4, 4), ivec2(0), renderSize - 1);
+            vec2 wgMotion = texelFetch(gMotion, wgCenterPx, 0).xy;
+            vec2 wgPrevPx = vec2(wgCenterPx) - wgMotion * vec2(renderSize) + params.jitterDelta.xy;
+            ivec2 prevTile = clamp(ivec2(floor(wgPrevPx)) >> 4, ivec2(0), ivec2(int(tileCountX) - 1, int(tileCountY) - 1));
+            if (uint(prevTile.x) != tileX || uint(prevTile.y) != tileY) {
+                tileActive = hasTile3x3_PrevHist(uint(prevTile.x), uint(prevTile.y), tileCountX, tileCountY);
+            }
+        }
+    }
+    if (!tileActive) {
+        // 3-slot ring zero-stale-data guarantee: dirHistCurr & dirMomCurr were last written 2 frames
+        // ago (Step-1 in frame N-1 only wrote when prev 3x3 != 0, which is false here).
+        // If prev2 3x3 == 0, both targets are ALREADY 0.0 -> 0 fetches, 0 stores, immediate return!
+        if (hasValidPrev && hasTile3x3_Prev2Hist(tileX, tileY, tileCountX, tileCountY)) {
+            if (inBounds) {
+                imageStore(outHistoryCurr, px, vec4(0.0));
+                imageStore(outMomentsCurr, px, vec4(0.0));
+            }
+        }
+        return;
+    }
+#endif
+
     ivec2 fullPx = inBounds ? streamFullPx(px, renderSize, subOff) : ivec2(0);
     float currDist = inBounds ? texelFetch(currDistHistory, fullPx, 0).r : 1e9;
     bool isValidGeo = (currDist <= 1e8);
@@ -280,18 +422,16 @@ void main() {
                 // Strict foliage normal dot check (> 0.35, NEVER -1.0!) prevents backface leaf/grass ghosting.
                 float16_t minNormDot = isFoliage ? 0.36hf : (currIsEntity ? 0.78hf : 0.85hf);
 
-                ivec2 prevBase = ivec2(floor(prevStreamPos));
-                f16vec2 pf = f16vec2(prevStreamPos - vec2(prevBase));
-
                 // Static/near-static exact-pixel snap: test exact `px` FIRST to prevent Halton/subOff
-                // bilinear feedback smear on stationary cameras, falling back to jitter-compensated
-                // nearest texel and then 2x2 bilateral gather on edges/disocclusions.
+                // bilinear feedback smear on stationary cameras, computing nearestPx lazily only if attempt 0 fails.
                 if (motionPx < 0.15) {
-                    ivec2 nearestPx = clamp(ivec2(round(prevStreamPos)), ivec2(0), streamSize - 1);
                     for (int attempt = 0; attempt < 2; ++attempt) {
-                        ivec2 snapPx = (attempt == 0) ? px : nearestPx;
-                        if (attempt == 1 && nearestPx == px) {
-                            break;
+                        ivec2 snapPx = px;
+                        if (attempt == 1) {
+                            snapPx = clamp(ivec2(round(prevStreamPos)), ivec2(0), streamSize - 1);
+                            if (snapPx == px) {
+                                break;
+                            }
                         }
                         ivec2 snapFullPx = streamFullPx(snapPx, renderSize, prevSubOff);
                         float prevDist = texelFetch(prevDistHistory, snapFullPx, 0).r;
@@ -332,13 +472,23 @@ void main() {
                 }
 
                 if (!validHistory) {
+                    ivec2 prevBase = ivec2(floor(prevStreamPos));
+                    f16vec2 pf = f16vec2(prevStreamPos - vec2(prevBase));
                     f16vec3 prevIrradSum = f16vec3(0.0hf);
                     vec4 prevMomSum = vec4(0.0);
                     float16_t validWeightSum = 0.0hf;
 
                     for (int dy = 0; dy <= 1; ++dy) {
                         float16_t py = (dy == 0) ? (1.0hf - pf.y) : pf.y;
+                        if (py < 0.02hf) {
+                            continue;
+                        }
                         for (int dx = 0; dx <= 1; ++dx) {
+                            // P6E: Cull negligible bilinear taps (< 2%) BEFORE 4 texture fetches.
+                            float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
+                            if (bw < 0.02hf) {
+                                continue;
+                            }
                             ivec2 pp = prevBase + ivec2(dx, dy);
                             if (pp.x < 0 || pp.y < 0 || pp.x >= streamSize.x || pp.y >= streamSize.y) {
                                 continue;
@@ -372,7 +522,6 @@ void main() {
                                 continue;
                             }
 
-                            float16_t bw = ((dx == 0) ? (1.0hf - pf.x) : pf.x) * py;
                             float bwf = float(bw);
                             vec4 hPrev = texelFetch(svgfHistoryPrev, pp, 0);
                             vec3 hPrevRgb = max(sanitizeVec3(hPrev.rgb), vec3(0.0));
@@ -584,11 +733,69 @@ void main() {
     float sigma = clamp(sqrt(max(sanitizeFloat(finalVar), 0.0)), 0.0, 250.0);
     float outVar = clamp(sigma * sigma, 0.0, 62500.0);
 
-    imageStore(outHistoryCurr, px, vec4(vec3(accumIrrad), outVar));
+    vec3 outRgb = vec3(accumIrrad);
+    imageStore(outHistoryCurr, px, vec4(outRgb, outVar));
     imageStore(outMomentsCurr, px, vec4(
         clamp(sanitizeFloat(m1), 0.0, 250.0),
         clamp(sanitizeFloat(fastM1), 0.0, 250.0),
         sigma,
         clamp(sanitizeFloat(historyLen), 1.0, 64.0)
     ));
+#if SVGF_STREAM == 0
+    bool isLit = any(greaterThan(outRgb, vec3(1e-5)));
+    if (subgroupAny(isLit)) {
+        if (subgroupElect()) {
+            setDirectHistMaskBit(tileX, tileY, tileCountX);
+        }
+        // Dilate 1 tile across boundaries ONLY when a lit pixel lies within the 3px A-Trous
+        // filter radius of the 16x16 tile edge, keeping volumetric_composite's 1-bit lookup
+        // 100% seam-free with zero cross-frame cascade (svgf_temporal reads pre-atrous history).
+        uint lx16 = uint(px.x) & 15u;
+        uint ly16 = uint(px.y) & 15u;
+        bool nearL = isLit && (lx16 < 3u) && (tileX > 0u);
+        bool nearR = isLit && (lx16 >= 13u) && (tileX + 1u < tileCountX);
+        bool nearU = isLit && (ly16 < 3u) && (tileY > 0u);
+        bool nearD = isLit && (ly16 >= 13u) && (tileY + 1u < tileCountY);
+        if (subgroupAny(nearL)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX - 1u, tileY, tileCountX);
+            }
+        }
+        if (subgroupAny(nearR)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX + 1u, tileY, tileCountX);
+            }
+        }
+        if (subgroupAny(nearU)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX, tileY - 1u, tileCountX);
+            }
+        }
+        if (subgroupAny(nearD)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX, tileY + 1u, tileCountX);
+            }
+        }
+        if (subgroupAny(nearL && nearU)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX - 1u, tileY - 1u, tileCountX);
+            }
+        }
+        if (subgroupAny(nearR && nearU)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX + 1u, tileY - 1u, tileCountX);
+            }
+        }
+        if (subgroupAny(nearL && nearD)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX - 1u, tileY + 1u, tileCountX);
+            }
+        }
+        if (subgroupAny(nearR && nearD)) {
+            if (subgroupElect()) {
+                setDirectHistMaskBit(tileX + 1u, tileY + 1u, tileCountX);
+            }
+        }
+    }
+#endif
 }

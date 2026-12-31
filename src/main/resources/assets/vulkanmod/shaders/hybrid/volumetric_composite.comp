@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifndef HYBRID_COMPOSITE_WET
@@ -53,18 +54,26 @@ layout (binding = 25, std430) readonly buffer VoxelSkyColumnBuf {
     uvec4 cols[16384];
 } voxelSkyColumns;
 layout (binding = 26) uniform sampler2D denoisedGiHalf;
+layout (binding = 27) uniform sampler2D puddleLut;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
 
 // Cooperative half-res block-fog tile (up to 6x6 = 36 texels for exact 2x2 bilateral taps),
-// cooperative 6x6 half-res denoised GI tile + G-Buffer geometry for joint-bilateral upsample,
-// per-subgroup fog-present flag, frame-uniform hoists, and 8x8 tile AABB capsule culling mask.
+// cooperative 6x6 half-res denoised GI + decoded geometry tile, cooperative 6x6 half-res
+// specular + decoded geometry tile (loaded only when wgHasSpec != 0),
+// per-subgroup flags, frame-uniform hoists, and 8x8 tile AABB capsule culling mask.
 shared vec4 sBf[36];
 shared f16vec3 sGiVal[36];
 shared float sGiDepth[36];
-shared uvec2 sGiNm[36];
+shared f16vec3 sGiNorm[36];
+shared uint sGiMeta[36];
+shared f16vec4 sSpec[36];
+shared float sSpecDepth[36];
+shared f16vec3 sSpecNorm[36];
+shared uint sSpecMeta[36];
 shared uint sBfSgFog[16];
 shared uint sOpaqueSg[16];
+shared uint sSpecSg[16];
 shared vec3 sFroxelExtRatios;
 shared vec3 sEyeCamRel;
 shared vec3 sSunDirNorm;
@@ -296,24 +305,16 @@ vec3 jointBilateralUpsampleGi(
             int lx = clamp(hx - giTileBase.x, 0, 5);
             int idx = rowOff + lx;
 
-            float td = sGiDepth[idx];
-            if (td >= 0.999999) {
+            uint meta = sGiMeta[idx];
+            uint tapClass = meta & 7u;
+            if (tapClass == 0u) {
                 continue;
             }
-            uvec2 pNm = sGiNm[idx];
-            vec4 tapNm = vec4(unpackUnorm2x16(pNm.x), unpackUnorm2x16(pNm.y));
-            if (!unpackGNormalMatValid(tapNm)) {
-                continue;
-            }
-            uint tapMatId = unpackGNormalMatId(tapNm);
-            if (tapMatId == GBUF_MAT_SKY || tapMatId == GBUF_MAT_PARTICLE) {
-                continue;
-            }
-            float tapSky = unpackGNormalMatSky(tapNm);
-            if (sealedCave && tapSky > 0.12) {
+            if (sealedCave && (meta >> 8u) > 7u) {
                 continue;
             }
 
+            float td = sGiDepth[idx];
             float relD = abs(td - centerDepth) * invDepthScale;
             f16vec3 tapGi = sGiVal[idx];
             if (relD < bestRelD) {
@@ -325,8 +326,11 @@ vec3 jointBilateralUpsampleGi(
                 continue;
             }
 
-            float16_t wDepth = float16_t(exp2(-relD * (14.0 * 1.44269504)));
-            f16vec3 tapN = f16vec3(unpackGNormalMatNormal(tapNm));
+            // Skip SFU exp2 on flat Minecraft faces (relD < 0.008 -> linear Taylor error < 0.006).
+            float16_t wDepth = (relD < 0.008)
+                    ? float16_t(1.0 - relD * 14.0)
+                    : float16_t(exp2(-relD * (14.0 * 1.44269504)));
+            f16vec3 tapN = sGiNorm[idx];
             float16_t nd = clamp(dot(cN, tapN), 0.0hf, 1.0hf);
             float16_t wNorm;
             if (isFoliage) {
@@ -335,7 +339,7 @@ vec3 jointBilateralUpsampleGi(
                 float16_t nd2 = nd * nd;
                 wNorm = nd2 * nd2;
             }
-            float16_t wMat = (giUpsampleMatClass(tapMatId) == centerClass) ? 1.0hf : 0.15hf;
+            float16_t wMat = (tapClass == centerClass) ? 1.0hf : 0.15hf;
             float16_t w = max(wx * wy, 0.05hf) * wDepth * wNorm * wMat;
             accum += tapGi * w;
             wSum += w;
@@ -637,10 +641,9 @@ vec2 selectCloudWorldWindXZ(vec3 cloudCamRel, float hitKm) {
     return clamp(cloudWindXZ / cloudScale, vec2(-45.0), vec2(45.0));
 }
 
-// Depth/normal/material-aware single-pass 2x2 upsample of half-res denoised specular reflections.
-// Decodes each half-res tap's actual traced full-res quad offset from s.a so 90-degree corners
-// and depth silhouettes never bleed across intra-quad edges; single-pass formulation eliminates
-// per-tap local arrays (~44 VGPRs) to recover Turing 50% shader occupancy across the entire pass.
+#if HYBRID_COMPOSITE_WET != 0
+// Fallback direct-fetch 2x2 specular upsample used ONLY when a rain-puddle ripple UV offset
+// steps outside the cooperatively loaded 6x6 SMEM tile.
 vec4 sampleSpecularUpsampledAt(
     vec2 uv,
     float centerDepth,
@@ -701,26 +704,160 @@ vec4 sampleSpecularUpsampledAt(
     outWSum = float(wSum);
     return (wSum > 1e-4hf) ? vec4(accum / wSum) : vec4(0.0);
 }
+#endif
 
+float applyGeometricSpecularAAVar(float roughness, float variance) {
+    float r = clamp(roughness, 0.02, 1.0);
+    return sqrt(clamp(r * r + min(2.0 * variance, 0.18), 0.004, 1.0));
+}
+
+// Cooperative 6x6 SMEM specular upsample (zero global texture fetches on in-tile lookups)
+// with flat-floor bilinear fast-path (maxRelD < 0.02, same matId, nd > 0.98 -> 0 exp2, 0 nd^16).
+// In WET != 0, falls back to sampleSpecularUpsampledAt only when a puddle ripple offset steps outside 6x6.
+vec4 sampleSpecularUpsampledSmem(
+    vec2 uv,
+    ivec2 centerPx,
+    float centerDepth,
+    vec3 centerN,
+    uint centerMatId,
+    bool centerIsPuddle,
+    ivec2 specTileBase,
+    out float outWSum
+) {
+    ivec2 renderMax = params.renderAndGiSize.xy - 1;
+    ivec2 halfSize = params.renderAndGiSize.zw;
+    ivec2 halfMax = halfSize - 1;
+    vec2 hp = uv * vec2(halfSize) - 0.5;
+    ivec2 base = ivec2(floor(hp));
+    f16vec2 f = f16vec2(clamp(hp - vec2(base), vec2(0.0), vec2(1.0)));
+
+    ivec2 t0 = clamp(base, ivec2(0), halfMax);
+    ivec2 t1 = clamp(base + ivec2(1), ivec2(0), halfMax);
+    ivec2 l0 = t0 - specTileBase;
+    ivec2 l1 = t1 - specTileBase;
+#if HYBRID_COMPOSITE_WET != 0
+    if (l0.x < 0 || l0.y < 0 || l1.x >= 6 || l1.y >= 6) {
+        return sampleSpecularUpsampledAt(uv, centerDepth, centerN, centerMatId, centerIsPuddle, outWSum);
+    }
+#else
+    l0 = clamp(l0, ivec2(0), ivec2(5));
+    l1 = clamp(l1, ivec2(0), ivec2(5));
+#endif
+
+    int i00 = l0.y * 6 + l0.x;
+    int i10 = l0.y * 6 + l1.x;
+    int i01 = l1.y * 6 + l0.x;
+    int i11 = l1.y * 6 + l1.x;
+
+    uint m00 = sSpecMeta[i00];
+    uint m10 = sSpecMeta[i10];
+    uint m01 = sSpecMeta[i01];
+    uint m11 = sSpecMeta[i11];
+
+    float invDepthScale = 1.0 / max(1.0 - centerDepth, 1e-4);
+    f16vec3 cN = f16vec3(centerN);
+
+    // Flat-floor bilinear fast-path: bit 7 (128u) = sValid, bit 4 (16u) = valid normal, bits 0..3 = matId.
+    if (((m00 & m10 & m01 & m11) & 144u) == 144u
+            && (m00 & 15u) == centerMatId
+            && (m10 & 15u) == centerMatId
+            && (m01 & 15u) == centerMatId
+            && (m11 & 15u) == centerMatId) {
+        float d00 = abs(sSpecDepth[i00] - centerDepth);
+        float d10 = abs(sSpecDepth[i10] - centerDepth);
+        float d01 = abs(sSpecDepth[i01] - centerDepth);
+        float d11 = abs(sSpecDepth[i11] - centerDepth);
+        float maxRelD = max(max(d00, d10), max(d01, d11)) * invDepthScale;
+        if (maxRelD < 0.02) {
+            float16_t minNd = min(
+                min(dot(cN, sSpecNorm[i00]), dot(cN, sSpecNorm[i10])),
+                min(dot(cN, sSpecNorm[i01]), dot(cN, sSpecNorm[i11]))
+            );
+            if (minNd > 0.98hf) {
+                float16_t fx0 = 1.0hf - f.x;
+                float16_t fy0 = 1.0hf - f.y;
+                outWSum = 1.0;
+                return vec4(
+                    sSpec[i00] * (fx0 * fy0)
+                    + sSpec[i10] * (f.x * fy0)
+                    + sSpec[i01] * (fx0 * f.y)
+                    + sSpec[i11] * (f.x * f.y)
+                );
+            }
+        }
+    }
+
+    float16_t matMismatchScale = centerIsPuddle ? 0.15hf : 0.35hf;
+    f16vec4 accum = f16vec4(0.0hf);
+    float16_t wSum = 0.0hf;
+    const int idxs[4] = int[4](i00, i10, i01, i11);
+    const uint metas[4] = uint[4](m00, m10, m01, m11);
+    const ivec2 taps[4] = ivec2[4](ivec2(t0.x, t0.y), ivec2(t1.x, t0.y), ivec2(t0.x, t1.y), ivec2(t1.x, t1.y));
+    float16_t fx0 = 1.0hf - f.x;
+    float16_t fy0 = 1.0hf - f.y;
+    const float16_t bw[4] = float16_t[4](fx0 * fy0, f.x * fy0, fx0 * f.y, f.x * f.y);
+    for (int k = 0; k < 4; ++k) {
+        uint meta = metas[k];
+        if ((meta & 128u) == 0u) {
+            continue;
+        }
+        int idx = idxs[k];
+        int tapQuad = int((meta >> 5u) & 3u);
+        ivec2 subPx = clamp(taps[k] * 2 + ivec2(tapQuad & 1, (tapQuad >> 1) & 1), ivec2(0), renderMax);
+        float16_t w = bw[k];
+        if (subPx != centerPx) {
+            float relDepth = abs(sSpecDepth[idx] - centerDepth) * invDepthScale;
+            if (relDepth > 0.85) {
+                continue;
+            }
+            float16_t wDepth = float16_t(exp2(-relDepth * (12.0 * 1.44269504)));
+            if ((meta & 15u) != centerMatId) {
+                wDepth *= matMismatchScale;
+            }
+            f16vec3 sN = ((meta & 16u) != 0u) ? sSpecNorm[idx] : cN;
+            float16_t nd = clamp(dot(cN, sN), 0.0hf, 1.0hf);
+            float16_t nd2 = nd * nd;
+            float16_t nd4 = nd2 * nd2;
+            float16_t nd8 = nd4 * nd4;
+            float16_t nd16 = nd8 * nd8;
+            w *= wDepth * max(nd16, 0.002hf);
+        }
+        accum += sSpec[idx] * w;
+        wSum += w;
+    }
+    outWSum = float(wSum);
+    return (wSum > 1e-4hf) ? vec4(accum / wSum) : vec4(0.0);
+}
+
+#if HYBRID_COMPOSITE_WET != 0
 vec4 sampleSpecularUpsampled(
     ivec2 px,
     vec2 uvOffsetPx,
     float centerDepth,
     vec3 centerN,
     uint centerMatId,
-    bool centerIsPuddle
+    bool centerIsPuddle,
+    ivec2 specTileBase
 ) {
     vec2 renderSizeF = vec2(params.renderAndGiSize.xy);
-    vec2 samplePx = clamp(vec2(px) + uvOffsetPx, vec2(0.0), renderSizeF - 1.0);
-    vec2 uv = (samplePx + 0.5) / renderSizeF;
-    float wSum;
-    vec4 res = sampleSpecularUpsampledAt(uv, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
-    if (wSum <= 1e-5 && dot(uvOffsetPx, uvOffsetPx) > 1e-4) {
-        vec2 baseUV = (vec2(px) + 0.5) / renderSizeF;
-        res = sampleSpecularUpsampledAt(baseUV, centerDepth, centerN, centerMatId, centerIsPuddle, wSum);
+    bool hasOffset = (dot(uvOffsetPx, uvOffsetPx) > 1e-4);
+    vec2 samplePx = hasOffset ? clamp(vec2(px) + uvOffsetPx, vec2(0.0), renderSizeF - 1.0) : vec2(px);
+    ivec2 centerPx = hasOffset ? clamp(ivec2(floor(samplePx)), ivec2(0), params.renderAndGiSize.xy - 1) : px;
+    vec4 res = vec4(0.0);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        vec2 uv = (samplePx + 0.5) / renderSizeF;
+        float wSum;
+        res = sampleSpecularUpsampledSmem(uv, centerPx, centerDepth, centerN, centerMatId, centerIsPuddle, specTileBase, wSum);
+        if (wSum > 1e-5 || !hasOffset) {
+            break;
+        }
+        samplePx = vec2(px);
+        centerPx = px;
+        hasOffset = false;
     }
     return res;
 }
+#endif
 
 // Reconstructs the exact effective sun denominator used by direct_lighting.comp so recovering
 // incident direct solar irradiance E = (sun / effDenom) * PI never blows up 5x-30x at grazing
@@ -1037,10 +1174,9 @@ void main() {
     bool blockFogActive = (params.blockFogParams.y > 0.5);
 #endif
 
-    // G5a: Classify sky vs opaque FIRST with 100% WG-uniform subgroup reduction so pure-sky
-    // workgroups skip 100% of GI and entity-capsule SMEM loads & culling barriers while still
-    // cooperatively caching half-res blockFogHalf (0.56 fetches/px, 0 tail ALU when empty)
-    // so outdoor volumetric torch/lantern halos extend seamlessly across sky without WG-edge clips.
+    // G5a + P6C: Classify sky vs opaque + specular presence BEFORE Barrier #1 so pure-sky WGs skip
+    // 100% of GI/specular/capsule SMEM loads and opaque WGs load sSpec[36] alongside sGi[36] with
+    // zero extra barriers. Opaque gNormalMat is decoded once here and reused for SpecAA & shading.
     ivec2 renderMaxSafe = max(renderSize - ivec2(1), ivec2(0));
     vec2 renderSizeF = vec2(max(renderSize, ivec2(1)));
     bool inBounds = (px.x < renderSize.x && px.y < renderSize.y);
@@ -1048,17 +1184,57 @@ void main() {
     float depth = inBounds ? texelFetch(gDepth, px, 0).r : 1.0;
     bool isSky = !inBounds || (depth >= 0.999999);
 
+    vec3 N = vec3(0.0, 1.0, 0.0);
+    float gDryRough = 1.0;
+    uint gLabPbrG = 0u;
+    uint matId = 0u;
+    float surfSkyLight = 0.0;
+    float gPorSss = 0.0;
+    if (!isSky) {
+        vec4 nm = texelFetch(gNormalMat, px, 0);
+        unpackGNormalMatUnorm16(nm, N, gDryRough, gLabPbrG, matId, surfSkyLight, gPorSss);
+    }
+
+    bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
+#if HYBRID_COMPOSITE_WET != 0
+    float rainWetnessWg = (dimMode == 0 && !isUnderwater && fogMode < 2)
+            ? clamp(params.blockFogFrac.w, 0.0, 1.0)
+            : 0.0;
+    float linZPre = !isSky
+            ? (1.0 / max(abs((params.invCurrMVP[2][3] + params.invCurrMVP[3][3]) - params.invCurrMVP[2][3] * (1.0 - depth)), 1e-6))
+            : 1e6;
+    bool mightNeedSpec = !isSky && specPassEnabled
+            && (isDryPbrSpecular(matId, gDryRough, gLabPbrG)
+                || (rainWetnessWg > 0.02
+                    && ((matId == SPEC_MAT_ENTITY && surfSkyLight > 0.55 && N.y > -0.15 && linZPre < 40.0)
+                        || (matId == 1u && N.y > 0.92 && surfSkyLight > 0.76 && linZPre < SPEC_PUDDLE_FADE_END))));
+#else
+    bool mightNeedSpec = !isSky && specPassEnabled && isDryPbrSpecular(matId, gDryRough, gLabPbrG);
+#endif
+
     uint sgHasOpaque = subgroupAny(!isSky) ? 1u : 0u;
+    uint sgHasSpec = subgroupAny(mightNeedSpec) ? 1u : 0u;
     if (subgroupElect() && gl_SubgroupID < 16u) {
         sOpaqueSg[gl_SubgroupID] = sgHasOpaque;
+        sSpecSg[gl_SubgroupID] = sgHasSpec;
     }
     if (lid < 16u) {
         sBfSgFog[lid] = 0u;
     }
+    // Parallelize lid == 0..3 frame-uniform setup across Warp 0 lanes to cut Barrier #1 stall.
     if (lid == 0u) {
         sFroxelExtRatios = evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0));
         sEyeCamRel = extractEyeCamRel(params.invCurrMVP);
         sSunDirNorm = normalize(params.sunDirAndElev.xyz);
+        sTileMinX = 0x7F7FFFFF;
+        sTileMinY = 0x7F7FFFFF;
+        sTileMinZ = 0x7F7FFFFF;
+        sTileMaxX = int(0x80800000u);
+        sTileMaxY = int(0x80800000u);
+        sTileMaxZ = int(0x80800000u);
+        sTileHasNearOpaque = 0u;
+        sTileCapsuleMask = 0u;
+    } else if (lid == 1u) {
         vec2 jitterUv = vec2(0.0);
         if (atmo.atmoFlagsAndFrame.w > 0) {
             vec4 cw = params.invCurrMVP * vec4(0.0, 0.0, 0.5, 1.0);
@@ -1075,10 +1251,12 @@ void main() {
             }
         }
         sJitterUv = jitterUv;
+    } else if (lid == 2u) {
         float cm = length(params.cameraDeltaAndNear.xyz) * 24.0;
-        sCamMovePx = (isnan(cm) || isinf(cm)) ? 0.0 : cm;
+        float safeCm = (isnan(cm) || isinf(cm)) ? 0.0 : cm;
+        sCamMovePx = safeCm;
         uint camStatic = 0u;
-        if (sCamMovePx < 0.05 && atmo.atmoFlagsAndFrame.w > 0) {
+        if (safeCm < 0.05 && atmo.atmoFlagsAndFrame.w > 0) {
             vec3 r0 = reconstructSkyRay(params.invCurrMVP, vec2(0.5, 0.5));
             vec3 r1 = reconstructSkyRay(params.invCurrMVP, vec2(0.9, 0.9));
             vec4 c0 = atmo.currUnjitteredVP * vec4(r0 * 100.0, 1.0);
@@ -1099,38 +1277,55 @@ void main() {
             }
         }
         sCamIsStatic = camStatic;
+    }
 #if HYBRID_COMPOSITE_WET >= 2
+    else if (lid == 3u) {
         vec3 envLin = srgbToLinear(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)));
         sEnvFogLin = envLin;
         sDimBackdrop = getDimBackdrop(dimMode, envLin);
-#endif
-        sTileMinX = 0x7F7FFFFF;
-        sTileMinY = 0x7F7FFFFF;
-        sTileMinZ = 0x7F7FFFFF;
-        sTileMaxX = int(0x80800000u);
-        sTileMaxY = int(0x80800000u);
-        sTileMaxZ = int(0x80800000u);
-        sTileHasNearOpaque = 0u;
-        sTileCapsuleMask = 0u;
     }
+#endif
     memoryBarrierShared();
     barrier();
 
     uint numSg = min(gl_NumSubgroups, 16u);
     uint wgHasOpaqueU = 0u;
+    uint wgHasSpecU = 0u;
     for (uint s = 0u; s < numSg; ++s) {
         wgHasOpaqueU |= sOpaqueSg[s];
+        wgHasSpecU |= sSpecSg[s];
     }
     bool wgHasOpaque = (wgHasOpaqueU != 0u);
+    bool wgHasSpec = (wgHasSpecU != 0u);
 
     ivec2 wgPx0 = min(ivec2(gl_WorkGroupID.xy) * 8, renderMaxSafe);
     ivec2 bfTileBase = ivec2(0);
     ivec2 bfTileSize = ivec2(1);
     ivec2 giTileBase = (wgPx0 >> 1) - ivec2(1);
+    ivec2 specTileBase = ivec2(0);
     vec3 preCamRelPos = vec3(0.0);
+    float geoSpecAaVar = 0.0;
     uint capCnt = min(entityCapsules.meta.x, 32u);
 
     if (wgHasOpaque) {
+        // Register-only Kaplanyan (2016) SpecAA normal derivatives via warp-converged subgroupShuffleXor
+        // (lane ^ 1u = horizontal neighbor, lane ^ 8u = vertical neighbor within same 32-lane warp;
+        // eliminates 4 global gDepth/gNormalMat fetches + 2 octDecodes on every specular/entity pixel).
+        if (gl_SubgroupSize >= 16u) {
+            float dNbX = subgroupShuffleXor(depth, 1u);
+            float dNbY = subgroupShuffleXor(depth, 8u);
+            uint matNbX = subgroupShuffleXor(matId, 1u);
+            uint matNbY = subgroupShuffleXor(matId, 8u);
+            vec3 nNbX = subgroupShuffleXor(N, 1u);
+            vec3 nNbY = subgroupShuffleXor(N, 8u);
+            if (!isSky) {
+                float depthTol = max(1.0 - depth, 1e-4) * 0.04;
+                vec3 dNx = (abs(dNbX - depth) < depthTol && matNbX == matId) ? (nNbX - N) : vec3(0.0);
+                vec3 dNy = (abs(dNbY - depth) < depthTol && matNbY == matId) ? (nNbY - N) : vec3(0.0);
+                geoSpecAaVar = 0.15 * (dot(dNx, dNx) + dot(dNy, dNy));
+            }
+        }
+
         // Cooperative half-res block-fog tile load (up to 6x6 = 36 texels for exact 2x2 bilateral taps)
         if (blockFogActive) {
             ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
@@ -1159,16 +1354,59 @@ void main() {
             }
         }
 
-        // Cooperative 6x6 half-res denoised GI + G-Buffer geometry tile for joint-bilateral upsample
+        // Cooperative 6x6 half-res denoised GI + decoded G-Buffer geometry tile (36 octDecodes/WG vs 256!)
         if (lid < 36u) {
             uint lyG = lid / 6u;
             uint lxG = lid - lyG * 6u;
             ivec2 hTap = clamp(giTileBase + ivec2(int(lxG), int(lyG)), ivec2(0), halfMax);
             ivec2 fTap = clamp(hTap * 2 + giSubOff, ivec2(0), renderMaxSafe);
-            sGiVal[lid] = f16vec3(sanitizeRgb(texelFetch(denoisedGiHalf, hTap, 0).rgb, 60000.0));
-            sGiDepth[lid] = texelFetch(gDepth, fTap, 0).r;
-            vec4 gNm = texelFetch(gNormalMat, fTap, 0);
-            sGiNm[lid] = uvec2(packUnorm2x16(gNm.xy), packUnorm2x16(gNm.zw));
+            float gD = texelFetch(gDepth, fTap, 0).r;
+            sGiDepth[lid] = gD;
+            if (gD < 0.999999) {
+                sGiVal[lid] = f16vec3(sanitizeRgb(texelFetch(denoisedGiHalf, hTap, 0).rgb, 60000.0));
+                vec4 gNm = texelFetch(gNormalMat, fTap, 0);
+                uint a16 = uint(round(clamp(gNm.a, 0.0, 1.0) * 65535.0));
+                uint tClass = giUpsampleMatClass(a16 & 0xFu);
+                uint tSky6 = (a16 >> 4u) & 0x3Fu;
+                sGiMeta[lid] = tClass | (tSky6 << 8u);
+                sGiNorm[lid] = (tClass != 0u) ? f16vec3(octDecode(gNm.xy)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+            } else {
+                sGiVal[lid] = f16vec3(0.0hf);
+                sGiMeta[lid] = 0u;
+                sGiNorm[lid] = f16vec3(0.0hf, 1.0hf, 0.0hf);
+            }
+        }
+
+        // Cooperative 6x6 half-res specular + geometry tile (loaded ONLY on WGs with specular/puddle pixels)
+        if (wgHasSpec) {
+            specTileBase = clamp(
+                ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * vec2(halfSizeI) - 0.5)),
+                ivec2(0), halfMax
+            );
+            if (lid < 36u) {
+                uint lyS = lid / 6u;
+                uint lxS = lid - lyS * 6u;
+                ivec2 hTapS = clamp(specTileBase + ivec2(int(lxS), int(lyS)), ivec2(0), halfMax);
+                vec4 sp = texelFetch(specularHalf, hTapS, 0);
+                bool sValid = !(sp.a <= 0.001 && dot(sp.rgb, vec3(1.0)) <= 1e-6);
+                if (sValid) {
+                    int tapQuad = clamp(int(floor(sp.a)), 0, 3);
+                    float16_t tapReactive = float16_t(clamp((fract(sp.a) - 0.005) * (1.0 / 0.98), 0.0, 1.0));
+                    sSpec[lid] = f16vec4(f16vec3(min(sp.rgb, vec3(60000.0))), tapReactive);
+                    ivec2 subPx = clamp(hTapS * 2 + ivec2(tapQuad & 1, (tapQuad >> 1) & 1), ivec2(0), renderMaxSafe);
+                    sSpecDepth[lid] = texelFetch(gDepth, subPx, 0).r;
+                    vec4 tapNm = texelFetch(gNormalMat, subPx, 0);
+                    uint tMat = unpackGNormalMatId(tapNm);
+                    bool tValid = (tMat != GBUF_MAT_SKY);
+                    sSpecNorm[lid] = tValid ? f16vec3(octDecode(tapNm.xy)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+                    sSpecMeta[lid] = tMat | (tValid ? 16u : 0u) | (uint(tapQuad) << 5u) | 128u;
+                } else {
+                    sSpec[lid] = f16vec4(0.0hf);
+                    sSpecDepth[lid] = 1.0;
+                    sSpecNorm[lid] = f16vec3(0.0hf, 1.0hf, 0.0hf);
+                    sSpecMeta[lid] = 0u;
+                }
+            }
         }
 
         // Overlap opaque world-pos reconstruction + near-tile AABB reduction with GI/BlockFog loads.
@@ -1265,8 +1503,6 @@ void main() {
     float cylDist = 0.0;
     vec3 surfCamRel = vec3(0.0);
     vec3 emissive = vec3(0.0);
-    float surfSkyLight = 0.0;
-    uint matId = 0u;
     float specReactive = 0.0;
     float cloudReactive = 0.0;
     bool skyCloudsComposited = false;
@@ -1493,12 +1729,6 @@ void main() {
         fogSliceW = maxFroxelW;
     } else {
         vec4 albedoSample = texelFetch(gAlbedo, px, 0);
-        vec4 nm = texelFetch(gNormalMat, px, 0);
-        vec3 N;
-        float gDryRough;
-        uint gLabPbrG;
-        float gPorSss;
-        unpackGNormalMatUnorm16(nm, N, gDryRough, gLabPbrG, matId, surfSkyLight, gPorSss);
         vec3 sunDir = sSunDirNorm;
         vec3 albedoLinear = srgbToLinear(albedoSample.rgb);
         vec3 sun = vec3(0.0);
@@ -1540,7 +1770,6 @@ void main() {
 #endif
         } else {
             sun = texelFetch(sunIrradiance, px, 0).rgb;
-            vec3 denoisedDirectRgb = sanitizeRgb(texelFetch(denoisedDirect, px, 0).rgb, 60000.0);
             vec3 denoisedGiRgb = jointBilateralUpsampleGi(px, depth, N, matId, surfSkyLight, giTileBase, giSubOff);
             emissive = texelFetch(gEmissive, px, 0).rgb;
             vec3 ambientIrr = vec3(0.005);
@@ -1556,6 +1785,7 @@ void main() {
             // are separate; apply indirect capsule AO cleanly to GI + ambient and lightly damp direct block light.
             bool rtActive = (uint(params.tlasCamOffset.w + 0.5) & 1u) != 0u;
             float baseCapVis = mix(1.0, capVis, rtActive ? 0.45 : 0.85);
+            vec3 denoisedDirectRgb = sanitizeRgb(texelFetch(denoisedDirect, px, 0).rgb, 60000.0);
             float directLum = dot(denoisedDirectRgb, vec3(0.2126, 0.7152, 0.0722));
             float brightBlockDamp = 1.0 / (1.0 + max(directLum - 0.8, 0.0) * 0.45);
             float directCapVis = mix(1.0, baseCapVis, brightBlockDamp * 0.55);
@@ -1578,27 +1808,37 @@ void main() {
                 ws.puddleDepth = 0.0;
                 ws.edgeGrad = vec2(0.0);
                 ws.porosity = 0.0;
-                // G5a: Gate terrain wet-puddle procedural noise & sheen cues to upward-facing, sky-lit
-                // near surfaces (N.y > 0.85 && skyLight > 0.65 && worldDist < 40.0) so vertical walls,
-                // ceilings, interiors, and far distant terrain skip 100% of wet-composite ALU.
+                // G5a + P8B: Gate terrain wet-puddle LUT & voxelOccupancy curb fetches strictly to
+                // upward-facing, sky-lit outdoor surfaces (N.y > 0.85 && skyLight > 0.65 && worldDist < 40.0
+                // for puddleLut; N.y > 0.92 && skyLight > 0.76 && worldDist < SPEC_PUDDLE_FADE_END && basin >= 0.42
+                // for voxelOccupancy curb cues, matching spec_tile_classify/spec_ssr_half) so vertical walls,
+                // wooden stalls, overhangs, interiors, foliage, and distant terrain skip 100% of puddle/curb fetches.
                 bool nearPuddleDetail = (worldDist < 40.0);
+                bool isWetTerrainMat = (matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL);
                 bool wetEligible = (dimMode == 0 && rainWetness > 0.02 && nearPuddleDetail
                         && ((isEntityMat(matId) && skyLight > 0.55 && N.y > -0.15)
-                            || (N.y > 0.85 && skyLight > 0.65)));
+                            || (isWetTerrainMat && N.y > 0.85 && skyLight > 0.65)));
                 if (wetEligible) {
                     float effRainWetness = rainWetness * (1.0 - smoothstep(32.0, 40.0, worldDist));
                     if (effRainWetness > 0.02) {
                         if (isEntityMat(matId)) {
-                            ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, effRainWetness, wPosXZ, dimMode, 0.0, 0.0, false, gPorSss);
-                        } else if (matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL) {
-                            vec3 basinValGrad = evalRainPuddleMaskGrad(wPosXZ);
+                            ws = evalWetSurfaceStateFromBasin(matId, albedoLinear, N, skyLight, effRainWetness, vec3(0.0), dimMode, 0.0, 0.0, false, gPorSss);
+                        } else {
+                            vec3 basinValGrad = sampleRainPuddleMaskGradLut(puddleLut, wPosXZ);
                             float voxelPoolBias = 0.0;
                             float voxelRoofBlock = 0.0;
-                            if (N.y > 0.92) {
-                                bool needCurbCues = (basinValGrad.x >= 0.42 && basinValGrad.x <= 0.56 && worldDist < 26.0);
+                            if ((matId == 1u || matId == SPEC_MAT_POLISHED)
+                                    && N.y > 0.92 && skyLight > 0.76 && worldDist < SPEC_PUDDLE_FADE_END
+                                    && basinValGrad.x >= 0.42) {
+                                bool needCurbCues = (basinValGrad.x <= 0.56);
                                 evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, needCurbCues, voxelPoolBias, voxelRoofBlock);
                             }
                             ws = evalWetSurfaceStateFromBasin(matId, albedoLinear, N, skyLight, effRainWetness, basinValGrad, dimMode, voxelPoolBias, voxelRoofBlock, true, gPorSss);
+                            if (ws.puddle > 0.0) {
+                                float puddleDistFade = evalRainPuddleSpecDistFade(worldDist);
+                                ws.puddle *= puddleDistFade;
+                                ws.puddleDepth *= puddleDistFade;
+                            }
                         }
                     }
                 }
@@ -1667,7 +1907,7 @@ void main() {
 
                 bool needWetN = (matId == 1u || matId == SPEC_MAT_POLISHED) && (ws.puddle > 0.02 || ws.meniscus > 0.04);
                 vec3 wetN = N;
-                if (ws.dampFilm > 0.02 || ws.meniscus > 0.02 || needWetN) {
+                if (!isEntityMat(matId) && (ws.dampFilm > 0.02 || ws.meniscus > 0.02 || needWetN)) {
                     if (worldDist <= 16.0) {
                         // Remap [10..16] -> [10..22] so evalWetMicroBumpNormal fades C1-smoothly to 0 at 16m.
                         float bumpDist = (worldDist <= 10.0) ? worldDist : (10.0 + (worldDist - 10.0) * 2.0);
@@ -1699,29 +1939,10 @@ void main() {
                         : vec3(0.0);
                 bool hasDirectSun = dot(sunVisRad, vec3(1.0)) > 1e-4;
 
-                // Kaplanyan (2016) geometric specular anti-aliasing for terrain metals, polished/LabPBR glossy, and entities.
-                // Guard neighbor fetches by depth + matId so thin silhouettes never inherit background normal variance.
-                vec3 geoNx = N;
-                vec3 geoNy = N;
+                // Kaplanyan (2016) geometric specular anti-aliasing using warp-shuffled normal variance.
                 bool needSpecAA = isEntityMat(matId) || isDryPbrSpecular(matId, gDryRough, gLabPbrG);
-                if (needSpecAA) {
-                    float depthTol = max(1.0 - depth, 1e-4) * 0.04;
-                    ivec2 pxX = min(px + ivec2(1, 0), renderSize - 1);
-                    ivec2 pxY = min(px + ivec2(0, 1), renderSize - 1);
-                    float dNbX = texelFetch(gDepth, pxX, 0).r;
-                    vec4 nmNbX = texelFetch(gNormalMat, pxX, 0);
-                    if (abs(dNbX - depth) < depthTol && unpackGNormalMatId(nmNbX) == matId) {
-                        geoNx = unpackGNormalMatNormal(nmNbX);
-                    }
-                    float dNbY = texelFetch(gDepth, pxY, 0).r;
-                    vec4 nmNbY = texelFetch(gNormalMat, pxY, 0);
-                    if (abs(dNbY - depth) < depthTol && unpackGNormalMatId(nmNbY) == matId) {
-                        geoNy = unpackGNormalMatNormal(nmNbY);
-                    }
-                }
 
                 // Specular reflections & strict energy-conserving diffuse/specular composite
-                bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
                 float specRoughness;
                 vec3 specF0;
                 float specMetallic;
@@ -1732,7 +1953,7 @@ void main() {
 
                 if (isSpecMat) {
                     if (needSpecAA && !(ws.puddle > 0.02)) {
-                        specRoughness = applyGeometricSpecularAA(specRoughness, N, geoNx, geoNy);
+                        specRoughness = applyGeometricSpecularAAVar(specRoughness, geoSpecAaVar);
                     }
                     float NdotV = max(dot(specN, V), 1e-4);
                     vec3 totalRefl;
@@ -1743,7 +1964,7 @@ void main() {
                     vec3 kD = (vec3(1.0) - effRefl) * (1.0 - specMetallic);
                     diffuseHdr *= kD;
 
-                    // Indirect specular reflection from half-res RT/SSR denoised buffer
+                    // Indirect specular reflection from cooperative 6x6 SMEM specular tile
                     if (specPassEnabled) {
                         vec2 specUvOffPx = vec2(0.0);
                         if (ws.puddle > 0.02 && worldDist < 20.0) {
@@ -1764,7 +1985,7 @@ void main() {
                                 }
                             }
                         }
-                        vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
+                        vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02, specTileBase);
                         vec3 indirectSpec = sanitizeRgb(specSample.rgb, 60000.0) * (vndfCompWeight * specWeight);
                         diffuseHdr += indirectSpec;
                         specAddedForReactive += indirectSpec;
@@ -1784,7 +2005,7 @@ void main() {
                     if (ws.dampFilm > 0.02 || ws.meniscus > 0.02) {
                         float filmWeight = max(ws.dampFilm, ws.meniscus) * dryFilmAtten;
                         float glintRough = isEntityMat(matId)
-                                ? applyGeometricSpecularAA(mix(0.42, 0.14, ws.dampFilm), N, geoNx, geoNy)
+                                ? applyGeometricSpecularAAVar(mix(0.42, 0.14, ws.dampFilm), geoSpecAaVar)
                                 : mix(0.42, 0.15, ws.meniscus);
                         vec3 filmN = isEntityMat(matId) ? N : wetN;
                         vec3 wetF = evalFresnelSchlick(clamp(dot(filmN, V), 0.0, 1.0), vec3(0.02037));
@@ -1875,23 +2096,8 @@ void main() {
                 float specWeight;
                 bool isSpecMat = evalSpecularMaterialPbrWet(matId, albedoLinear, gDryRough, gLabPbrG, dryWs, specRoughness, specF0, specMetallic, specWeight);
                 if (isSpecMat) {
-                    // Kaplanyan (2016) geometric specular anti-aliasing for dry metals, polished/LabPBR glossy, and entity metals.
-                    vec3 geoNx = N;
-                    vec3 geoNy = N;
-                    float depthTol = max(1.0 - depth, 1e-4) * 0.04;
-                    ivec2 pxX = min(px + ivec2(1, 0), renderSize - 1);
-                    ivec2 pxY = min(px + ivec2(0, 1), renderSize - 1);
-                    float dNbX = texelFetch(gDepth, pxX, 0).r;
-                    vec4 nmNbX = texelFetch(gNormalMat, pxX, 0);
-                    if (abs(dNbX - depth) < depthTol && unpackGNormalMatId(nmNbX) == matId) {
-                        geoNx = unpackGNormalMatNormal(nmNbX);
-                    }
-                    float dNbY = texelFetch(gDepth, pxY, 0).r;
-                    vec4 nmNbY = texelFetch(gNormalMat, pxY, 0);
-                    if (abs(dNbY - depth) < depthTol && unpackGNormalMatId(nmNbY) == matId) {
-                        geoNy = unpackGNormalMatNormal(nmNbY);
-                    }
-                    specRoughness = applyGeometricSpecularAA(specRoughness, N, geoNx, geoNy);
+                    // Kaplanyan (2016) geometric specular anti-aliasing via warp-shuffled normal variance.
+                    specRoughness = applyGeometricSpecularAAVar(specRoughness, geoSpecAaVar);
 
                     float NdotV = max(dot(N, V), 1e-4);
                     vec3 totalRefl;
@@ -1900,12 +2106,11 @@ void main() {
                     vec3 kD = (vec3(1.0) - effRefl) * (1.0 - specMetallic);
                     diffuseHdr *= kD;
 
-                    bool specPassEnabled = (textureSize(specularHalf, 0).x > 1);
                     vec3 specAddedForReactive = vec3(0.0);
                     float rawSpecReactive = 0.0;
                     if (specPassEnabled) {
                         float wSumSpec;
-                        vec4 specSample = sampleSpecularUpsampledAt(uv, depth, N, matId, false, wSumSpec);
+                        vec4 specSample = sampleSpecularUpsampledSmem(uv, px, depth, N, matId, false, specTileBase, wSumSpec);
                         vec3 indirectSpec = sanitizeRgb(specSample.rgb, 60000.0) * (vndfCompWeight * specWeight);
                         diffuseHdr += indirectSpec;
                         specAddedForReactive += indirectSpec;
@@ -2182,9 +2387,17 @@ void main() {
         float nearFade = smoothstep(0.0, minFroxelW, rawFogSliceW);
         fog = mix(vec4(0.0, 0.0, 0.0, 1.0), fog, nearFade);
     }
-    f16vec3 fogTransRgb = (isOverworldClear && fog.a < 0.9999)
-            ? f16vec3(exp2(log2(clamp(fog.a, 1e-5, 1.0)) * sFroxelExtRatios))
-            : f16vec3(float16_t(clamp(fog.a, 0.0, 1.0)));
+    f16vec3 fogTransRgb;
+    if (isOverworldClear && fog.a < 0.9999) {
+        if (fog.a >= 0.995) {
+            // Linear Taylor expansion for near geometry: fog.a^c ~= 1 - (1 - fog.a) * c (error < 2e-5, 0 SFU ops).
+            fogTransRgb = f16vec3(clamp(vec3(1.0) - (1.0 - fog.a) * sFroxelExtRatios, vec3(0.0), vec3(1.0)));
+        } else {
+            fogTransRgb = f16vec3(exp2(log2(clamp(fog.a, 1e-5, 1.0)) * sFroxelExtRatios));
+        }
+    } else {
+        fogTransRgb = f16vec3(float16_t(clamp(fog.a, 0.0, 1.0)));
+    }
     hdr = hdr * vec3(fogTransRgb) + fog.rgb;
 #if HYBRID_COMPOSITE_WET >= 1
     if (hasLightning && fogMode == 0 && !isUnderwater) {

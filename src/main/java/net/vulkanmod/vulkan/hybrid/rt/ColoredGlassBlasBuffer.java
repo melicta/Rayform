@@ -12,6 +12,7 @@ import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.vulkanmod.render.chunk.build.UploadBuffer;
 import net.vulkanmod.render.chunk.buffer.UploadManager;
+import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.memory.MemoryManager;
@@ -37,6 +38,12 @@ public final class ColoredGlassBlasBuffer {
 
     public static final int INITIAL_CAPACITY_BYTES = 4 * 1024 * 1024;
     public static final int QUAD_BYTES = RtBufferUtil.TERRAIN_VERTEX_STRIDE * 4;
+    public static final float LOCAL_AABB_MIN = -0.5f;
+    public static final float LOCAL_AABB_SPAN = 17.0f;
+    private static final int LOCAL_AABB_MASK = 0x3FF;
+    private static final long LOCAL_AABB_VALID_BIT = 1L << 60;
+    private static final float LOCAL_AABB_SCALE = 1023.0f / LOCAL_AABB_SPAN;
+    private static final float LOCAL_AABB_INV_SCALE = LOCAL_AABB_SPAN / 1023.0f;
     private static final int INITIAL_SCRATCH_BYTES = 64 * 1024;
     private static final int INITIAL_FREE_BLOCKS = 256;
     private static final int INITIAL_SLOT_CAPACITY = 256;
@@ -99,18 +106,70 @@ public final class ColoredGlassBlasBuffer {
                     | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                     | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
+    /**
+     * Conservatively packs a section-local AABB over {@code [-0.5, 16.5]} into 6x10-bit fixed-point
+     * coordinates (floor on min, ceil on max, ~1.66 cm precision). Returns {@code 0L} on invalid bounds
+     * so callers fall back to the full {@code [0, 16]^3} section cube.
+     */
+    public static long packLocalAabb(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
+        if (!Float.isFinite(minX) || !Float.isFinite(minY) || !Float.isFinite(minZ)
+                || !Float.isFinite(maxX) || !Float.isFinite(maxY) || !Float.isFinite(maxZ)
+                || minX > maxX || minY > maxY || minZ > maxZ) {
+            return 0L;
+        }
+        int qMinX = Math.clamp((int) Math.floor((minX - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        int qMinY = Math.clamp((int) Math.floor((minY - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        int qMinZ = Math.clamp((int) Math.floor((minZ - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        int qMaxX = Math.clamp((int) Math.ceil((maxX - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        int qMaxY = Math.clamp((int) Math.ceil((maxY - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        int qMaxZ = Math.clamp((int) Math.ceil((maxZ - LOCAL_AABB_MIN) * LOCAL_AABB_SCALE), 0, LOCAL_AABB_MASK);
+        return LOCAL_AABB_VALID_BIT
+                | ((long) qMinX)
+                | (((long) qMinY) << 10)
+                | (((long) qMinZ) << 20)
+                | (((long) qMaxX) << 30)
+                | (((long) qMaxY) << 40)
+                | (((long) qMaxZ) << 50);
+    }
+
+    public static float unpackLocalMinX(long packed) {
+        return packed == 0L ? 0.0f : (LOCAL_AABB_MIN + ((int) (packed & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
+    public static float unpackLocalMinY(long packed) {
+        return packed == 0L ? 0.0f : (LOCAL_AABB_MIN + ((int) ((packed >>> 10) & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
+    public static float unpackLocalMinZ(long packed) {
+        return packed == 0L ? 0.0f : (LOCAL_AABB_MIN + ((int) ((packed >>> 20) & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
+    public static float unpackLocalMaxX(long packed) {
+        return packed == 0L ? 16.0f : (LOCAL_AABB_MIN + ((int) ((packed >>> 30) & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
+    public static float unpackLocalMaxY(long packed) {
+        return packed == 0L ? 16.0f : (LOCAL_AABB_MIN + ((int) ((packed >>> 40) & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
+    public static float unpackLocalMaxZ(long packed) {
+        return packed == 0L ? 16.0f : (LOCAL_AABB_MIN + ((int) ((packed >>> 50) & LOCAL_AABB_MASK)) * LOCAL_AABB_INV_SCALE);
+    }
+
     /** Reusable view returned by {@link #uploadSection} and {@link #getEntry} (zero per-upload allocation). */
     public static final class Entry {
         private long bufferId;
         private long deviceAddress;
         private int byteOffset;
         private int vertexCount;
+        private long packedLocalAabb;
 
-        void set(long bufferId, long deviceAddress, int byteOffset, int vertexCount) {
+        void set(long bufferId, long deviceAddress, int byteOffset, int vertexCount, long packedLocalAabb) {
             this.bufferId = bufferId;
             this.deviceAddress = deviceAddress;
             this.byteOffset = byteOffset;
             this.vertexCount = vertexCount;
+            this.packedLocalAabb = packedLocalAabb;
         }
 
         public long bufferId() {
@@ -128,13 +187,19 @@ public final class ColoredGlassBlasBuffer {
         public int vertexCount() {
             return this.vertexCount;
         }
+
+        public long packedLocalAabb() {
+            return this.packedLocalAabb;
+        }
     }
 
     private final Long2IntOpenHashMap keyToSlot = new Long2IntOpenHashMap(INITIAL_SLOT_CAPACITY);
     private long[] slotKeys = new long[INITIAL_SLOT_CAPACITY];
     private int[] slotByteOffsets = new int[INITIAL_SLOT_CAPACITY];
     private int[] slotVertexCounts = new int[INITIAL_SLOT_CAPACITY];
+    private long[] slotLocalAabbs = new long[INITIAL_SLOT_CAPACITY];
     private boolean[] slotOccupied = new boolean[INITIAL_SLOT_CAPACITY];
+    private long lastExtractedLocalAabb = 0L;
     private int[] freeSlots = new int[INITIAL_SLOT_CAPACITY];
     private int freeSlotTop = 0;
     private int slotHighWater = 0;
@@ -206,7 +271,8 @@ public final class ColoredGlassBlasBuffer {
                 this.gpuBuffer.getId(),
                 this.gpuBuffer.getDeviceAddress(),
                 this.slotByteOffsets[slot],
-                this.slotVertexCounts[slot]
+                this.slotVertexCounts[slot],
+                this.slotLocalAabbs[slot]
         );
         return this.scratchEntry;
     }
@@ -272,14 +338,16 @@ public final class ColoredGlassBlasBuffer {
         UploadManager.INSTANCE.recordUpload(this.gpuBuffer, dstOffset, extractedBytes, this.scratch);
 
         int vertexCount = extractedBytes / RtBufferUtil.TERRAIN_VERTEX_STRIDE;
+        long packedAabb = this.lastExtractedLocalAabb;
         int slot = acquireSlot();
         this.slotKeys[slot] = key;
         this.slotByteOffsets[slot] = dstOffset;
         this.slotVertexCounts[slot] = vertexCount;
+        this.slotLocalAabbs[slot] = packedAabb;
         this.slotOccupied[slot] = true;
         this.keyToSlot.put(key, slot);
 
-        this.scratchEntry.set(this.gpuBuffer.getId(), this.gpuBuffer.getDeviceAddress(), dstOffset, vertexCount);
+        this.scratchEntry.set(this.gpuBuffer.getId(), this.gpuBuffer.getDeviceAddress(), dstOffset, vertexCount, packedAabb);
         return this.scratchEntry;
     }
 
@@ -347,6 +415,7 @@ public final class ColoredGlassBlasBuffer {
             this.slotKeys = Arrays.copyOf(this.slotKeys, newCap);
             this.slotByteOffsets = Arrays.copyOf(this.slotByteOffsets, newCap);
             this.slotVertexCounts = Arrays.copyOf(this.slotVertexCounts, newCap);
+            this.slotLocalAabbs = Arrays.copyOf(this.slotLocalAabbs, newCap);
             this.slotOccupied = Arrays.copyOf(this.slotOccupied, newCap);
         }
         return slot;
@@ -371,6 +440,10 @@ public final class ColoredGlassBlasBuffer {
 
     private int extractGlassQuads(ByteBuffer[] vertexBuffers) {
         int outBytes = 0;
+        this.lastExtractedLocalAabb = 0L;
+        final boolean trackAabb = !this.waterMode;
+        short minSx = Short.MAX_VALUE, minSy = Short.MAX_VALUE, minSz = Short.MAX_VALUE;
+        short maxSx = Short.MIN_VALUE, maxSy = Short.MIN_VALUE, maxSz = Short.MIN_VALUE;
         for (ByteBuffer bb : vertexBuffers) {
             if (bb == null || !bb.isDirect()) {
                 continue;
@@ -384,17 +457,45 @@ public final class ColoredGlassBlasBuffer {
             for (int q = 0; q < quadCount; q++) {
                 long qPtr = srcBase + (long) q * QUAD_BYTES;
                 int packedAttr = MemoryUtil.memGetInt(qPtr + 16L);
-                int matId = (packedAttr >>> 24) & 0xF;
+                int matAttr = (packedAttr >>> 24) & 0xFF;
+                if (matAttr == TerrainBuilder.CLEAR_GLASS_ATTR) {
+                    continue;
+                }
+                int matId = matAttr & 0xF;
                 boolean matches = this.waterMode
                         ? isWaterMaterial(matId)
                         : isColoredTranslucentMaterial(matId);
                 if (!matches) {
                     continue;
                 }
+                if (trackAabb) {
+                    for (int v = 0; v < 4; v++) {
+                        long vPtr = qPtr + (long) v * RtBufferUtil.TERRAIN_VERTEX_STRIDE;
+                        short sx = MemoryUtil.memGetShort(vPtr);
+                        short sy = MemoryUtil.memGetShort(vPtr + 2L);
+                        short sz = MemoryUtil.memGetShort(vPtr + 4L);
+                        if (sx < minSx) minSx = sx;
+                        if (sx > maxSx) maxSx = sx;
+                        if (sy < minSy) minSy = sy;
+                        if (sy > maxSy) maxSy = sy;
+                        if (sz < minSz) minSz = sz;
+                        if (sz > maxSz) maxSz = sz;
+                    }
+                }
                 ensureScratchCapacity(outBytes + QUAD_BYTES);
                 MemoryUtil.memCopy(qPtr, this.scratchAddr + outBytes, QUAD_BYTES);
                 outBytes += QUAD_BYTES;
             }
+        }
+        if (trackAabb && outBytes > 0 && minSx <= maxSx && minSy <= maxSy && minSz <= maxSz) {
+            this.lastExtractedLocalAabb = packLocalAabb(
+                    RtBufferUtil.snormToSectionLocal(minSx),
+                    RtBufferUtil.snormToSectionLocal(minSy),
+                    RtBufferUtil.snormToSectionLocal(minSz),
+                    RtBufferUtil.snormToSectionLocal(maxSx),
+                    RtBufferUtil.snormToSectionLocal(maxSy),
+                    RtBufferUtil.snormToSectionLocal(maxSz)
+            );
         }
         return outBytes;
     }

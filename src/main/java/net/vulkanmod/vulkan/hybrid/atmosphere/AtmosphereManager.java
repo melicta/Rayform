@@ -735,7 +735,7 @@ public class AtmosphereManager {
         this.pendingEnvOctDirty = !this.envOctInitialized
                 || skyViewDirty
                 || envCamMoved
-                || this.envOctSkipCount >= 1;
+                || this.envOctSkipCount >= 3;
 
         this.activeThisFrame = true;
         return true;

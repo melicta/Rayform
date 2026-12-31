@@ -41,6 +41,39 @@ layout (binding = 13, std430) readonly buffer WeatherParams {
     HYBRID_WEATHER_PARAMS_FIELDS
 } weather;
 layout (binding = 14) uniform sampler3D stbnTex;
+layout (binding = 15, std430) readonly buffer VoxelSkyColumnBuf {
+    uvec4 cols[16384];
+} voxelSkyColumns;
+
+uint skyColWordMask(uint a, uint b, uint wBase) {
+    if (b < wBase || a > wBase + 31u) {
+        return 0u;
+    }
+    uint lo = (a > wBase) ? (a - wBase) : 0u;
+    uint hi = (b < wBase + 31u) ? (b - wBase) : 31u;
+    uint n = hi - lo + 1u;
+    uint m = (n >= 32u) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    return m << lo;
+}
+
+uvec4 buildSkyColMask128(uint startBit, uint count) {
+    uint endExcl = startBit + count;
+    uint b0 = min(endExcl, 128u) - 1u;
+    uvec4 m = uvec4(
+        skyColWordMask(startBit, b0, 0u),
+        skyColWordMask(startBit, b0, 32u),
+        skyColWordMask(startBit, b0, 64u),
+        skyColWordMask(startBit, b0, 96u)
+    );
+    if (endExcl > 128u) {
+        uint b1 = endExcl - 129u;
+        m.x |= skyColWordMask(0u, b1, 0u);
+        m.y |= skyColWordMask(0u, b1, 32u);
+        m.z |= skyColWordMask(0u, b1, 64u);
+        m.w |= skyColWordMask(0u, b1, 96u);
+    }
+    return m;
+}
 
 float hash21Mist(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -65,76 +98,38 @@ float smoothValueNoise2DPeriodic16(vec2 p) {
     return smoothValueNoise2DPeriodic(p, 16.0);
 }
 
+// O(1) vertical solid-ceiling visibility via L2-resident VoxelSkyColumnBuf (SOLID_CEILING_VTYPE_MASK = 0x132,
+// exact match to volumetric_composite.comp:157-159; zero RT rays, 0% cave_leak invariant).
 float evalCeilingSkyFactor(vec3 camRelPos, float eyeSkyLight, float worldY, bool isDryAir) {
     if (isDryAir && eyeSkyLight < 0.08 && worldY < 320.0) {
         return 0.0;
     }
-    vec3 pWin = camRelPos + params.voxelCamOffset.xyz;
-    bool inVoxWin = all(greaterThanEqual(pWin, vec3(0.0))) && all(lessThan(pWin, vec3(128.0)));
-    // G6: High open outdoor sky fast-skip (>16 m above camera, eyeSkyLight >= 0.90, above sea level):
-    // outside the 128^3 voxel window return 1.0 immediately with 0 rays/fetches; inside the voxel window
-    // use a single-shot opaque RT solid query (skips 6-iter foliage loop while still catching floating stone
-    // overhangs). Never triggers for cave_leak / cave_sealed (eyeSkyLight < 0.85) or near-terrain froxels.
-    bool highOpenSky = isDryAir && (eyeSkyLight >= 0.90) && (worldY >= 62.0)
-            && (worldY > params.camWorldPosAndTime.y + 16.0);
-    if (highOpenSky && !inVoxWin) {
+    if (worldY >= 320.0) {
         return 1.0;
     }
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    float rtMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
-    // Open-sky outdoor froxels outside the +-64m voxel box skip the 192m upward RT ray
-    // (handled cleanly by the zero-fetch analytical sky gate below); inside +-64m or whenever
-    // eyeSkyLight < 0.85 or worldY < 62.0, keep full RT ceiling verification (0% cave_leak).
-    bool skipFarOpenSkyRt = isDryAir && (eyeSkyLight >= 0.85) && (worldY >= 62.0) && !inVoxWin;
-    if (!skipFarOpenSkyRt
-            && ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u)
-            && (length(camRelPos.xz) < rtMaxDist)) {
-        float upTMax = clamp(320.0 - worldY, 0.1, 192.0);
-        if (highOpenSky) {
-            return rtIsOccludedOpaque(
-                camRelPos + params.tlasCamOffset.xyz,
-                vec3(0.0, 1.0, 0.0), 0.05, upTMax, RT_MASK_SOLID) ? 0.0 : 1.0;
-        }
-        return rtIsSolidOrOpaqueCutoutOccluded(
-            voxelOccupancy,
-            camRelPos + params.tlasCamOffset.xyz,
-            vec3(0.0, 1.0, 0.0), 0.05, upTMax, RT_MASK_SOLID,
-            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz) ? 0.0 : 1.0;
-    }
-#endif
-    vec3 p = pWin;
-    if (!inVoxWin) {
-        if (worldY >= 320.0) {
+    vec3 pWin = camRelPos + params.voxelCamOffset.xyz;
+    bool inVoxWin = all(greaterThanEqual(pWin, vec3(0.0))) && all(lessThan(pWin, vec3(128.0)));
+    if (inVoxWin) {
+        ivec3 originMod = params.voxelOriginMod.xyz;
+        int tx = (int(floor(pWin.x)) + originMod.x) & 127;
+        int vy0 = int(floor(pWin.y));
+        int tz = (int(floor(pWin.z)) + originMod.z) & 127;
+        int maxDy = min(56, 127 - vy0);
+        if (maxDy <= 0) {
             return 1.0;
         }
-        if (eyeSkyLight >= 0.85 && worldY >= 62.0) {
-            return 1.0;
-        }
-        if (worldY < 54.0) {
-            return 0.0;
-        }
-        return smoothstep(54.0, 62.0, worldY) * smoothstep(0.50, 0.85, eyeSkyLight);
+        uint tyStart = uint((vy0 + 1 + originMod.y) & 127);
+        uvec4 col = voxelSkyColumns.cols[(uint(tz) << 7u) | uint(tx)];
+        uvec4 hit = col & buildSkyColMask128(tyStart, uint(maxDy));
+        return ((hit.x | hit.y | hit.z | hit.w) != 0u) ? 0.0 : 1.0;
     }
-    ivec3 originMod = params.voxelOriginMod.xyz;
-    int vx = int(floor(p.x));
-    int vy0 = int(floor(p.y));
-    int vz = int(floor(p.z));
-    // Dense 1-block upward march up to +24m catches 1-block cave ceilings, then 2-block steps to +56m.
-    for (int dy = 1; dy <= 56; dy += (dy < 24 ? 1 : 2)) {
-        int vy = vy0 + dy;
-        if (vy >= 128) {
-            break;
-        }
-        ivec3 texCoord = (ivec3(vx, vy, vz) + originMod) & 127;
-        uint occ = texelFetch(voxelOccupancy, texCoord, 0).r;
-        if (occ != 0u) {
-            uint vtype = occ >> 28u;
-            if (vtype != 2u && vtype != 3u && vtype != 7u) {
-                return 0.0;
-            }
-        }
+    if (eyeSkyLight >= 0.85 && worldY >= 62.0) {
+        return 1.0;
     }
-    return 1.0;
+    if (worldY < 54.0) {
+        return 0.0;
+    }
+    return smoothstep(54.0, 62.0, worldY) * smoothstep(0.50, 0.85, eyeSkyLight);
 }
 
 float evalUnblockedSunFallback(float worldY, float eyeSkyLight) {
@@ -176,110 +171,150 @@ float evalVoxelSunFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     return evalUnblockedSunFallback(worldY, eyeSkyLight);
 }
 
-float evalFarFallback(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_ACTIVE) != 0u) {
-        float worldY = params.camWorldPosAndTime.y + camRelPos.y;
-        float fallback = evalUnblockedSunFallback(worldY, eyeSkyLight);
-        if (fallback <= 0.0) {
-            return 0.0;
-        }
-        // Outside near CSM (>64m, macro froxel scale): 1-shot fixed-function opaque RT query
-        // avoids 6-iter RT_MASK_LEAVES foliage stepping outside [0,128)^3 while preserving 0% cave_leak.
-        return rtIsOccludedOpaque(
-            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, 384.0,
-            RT_MASK_SOLID) ? 0.0 : fallback;
-    }
-#endif
-    return evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
-}
-
-float evalFarShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
-    bool allowFarMap = (params.farShadowCamOffset.w >= 0.5);
-    if (!allowFarMap) {
-        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
-    }
-    vec4 sc = params.shadowVP_far * vec4(camRelPos + params.farShadowCamOffset.xyz, 1.0);
-    vec3 ndc = sc.xyz / sc.w;
-    float edgeDist = max(abs(ndc.x), abs(ndc.y));
-    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
-    }
-    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (any(lessThan(suv, vec2(0.002))) || any(greaterThan(suv, vec2(0.998)))) {
-        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
-    }
-    float mapZ = texture(shadowMapFar, suv).r;
-    if (mapZ >= 0.99999) {
-        float sampleWorldY = params.camWorldPosAndTime.y + camRelPos.y;
-        if (sampleWorldY >= 62.0 && eyeSkyLight >= 0.5) {
-            return 1.0;
-        }
-        return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
-    }
-    float vis = ((ndc.z - 0.00055) <= mapZ) ? 1.0 : 0.0;
-    float zFade = max(smoothstep(0.88, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.12, ndc.z));
-    float borderBlend = max(smoothstep(0.88, 1.0, edgeDist), zFade);
-    float fallback = (borderBlend > 0.001) ? evalFarFallback(camRelPos, sunDir, eyeSkyLight) : 0.0;
-    return mix(vis, fallback, borderBlend);
-}
-
+// Unified near/far CSM + RT/voxel shadow tap collapsed to 1 single OpRayQueryInitializeKHR call site
+// across the entire shader (eliminates 29-RQ / 191.7 KB SPIR-V inlining blowup on Turing).
 float evalShadowSingleTap(vec3 camRelPos, vec3 sunDir, float eyeSkyLight) {
     if (params.sunColorAndIntensity.w <= 0.001) {
         return 0.0;
     }
+
+    float worldY = params.camWorldPosAndTime.y + camRelPos.y;
+    float csmVis = 0.0;
+    float fallbackWeight = 1.0;
+    bool needRt = false;
+    float rtTMax = 384.0;
+    uint rtMask = RT_MASK_SOLID;
+    float rtFallbackVal = 1.0;
+
 #if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-    if ((uint(params.tlasCamOffset.w + 0.5) & RT_FLAG_FULL_SUN) != 0u) {
-        float worldY = params.camWorldPosAndTime.y + camRelPos.y;
+    uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
+    bool rtActive = (rtFlags & RT_FLAG_ACTIVE) != 0u;
+    bool rtFullSun = (rtFlags & RT_FLAG_FULL_SUN) != 0u;
+#else
+    const bool rtActive = false;
+    const bool rtFullSun = false;
+#endif
+
+    bool tryFarCsm = false;
+    if (rtFullSun) {
         if (eyeSkyLight < 0.08 && worldY < 320.0) {
             return 0.0;
         }
         float tlasMaxDist = min(max(params.blockFogParams.z - 16.0, 48.0), 96.0);
         float distXZ = length(camRelPos.xz);
         bool hasFarCsm = (params.farShadowCamOffset.w >= 0.5);
-        // G6: Beyond 32 m (where froxels are coarse) or outside TLAS range, hand off to Far CSM.
+        // Beyond 32 m (coarse froxels), hand off to Far CSM.
         if (hasFarCsm && distXZ > 32.0) {
-            return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
+            tryFarCsm = true;
+        } else if (distXZ < tlasMaxDist) {
+            float fb = (eyeSkyLight >= 0.08) ? 1.0 : evalUnblockedSunFallback(worldY, eyeSkyLight);
+            if (fb <= 0.0) {
+                return 0.0;
+            }
+            needRt = true;
+            rtTMax = min(tlasMaxDist + 64.0, 256.0);
+            rtMask = RT_MASK_SOLID | RT_MASK_LEAVES;
+            rtFallbackVal = fb;
         }
-        bool inRtRange = (distXZ < tlasMaxDist);
-        if (!inRtRange) {
-            return evalFarFallback(camRelPos, sunDir, eyeSkyLight);
+    } else {
+        vec4 sc = params.shadowVP * vec4(camRelPos, 1.0);
+        vec3 ndc = sc.xyz / sc.w;
+        float edgeDist = max(abs(ndc.x), abs(ndc.y));
+        if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            tryFarCsm = true;
+        } else {
+            vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            float mapZ = texture(shadowMap, suv).r;
+            if (mapZ >= 0.99999) {
+                if (worldY >= 62.0 && eyeSkyLight >= 0.5) {
+                    return 1.0;
+                }
+                tryFarCsm = true;
+            } else {
+                csmVis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
+                float xyFade = smoothstep(0.86, 1.0, edgeDist);
+                float zFade = max(smoothstep(0.86, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.14, ndc.z));
+                float borderBlend = max(xyFade, zFade);
+                if (borderBlend <= 0.001) {
+                    return csmVis;
+                }
+                fallbackWeight = borderBlend;
+                tryFarCsm = true;
+            }
         }
-        bool inRtOpen = (eyeSkyLight >= 0.08);
-        float fallback = inRtOpen ? 1.0 : evalUnblockedSunFallback(worldY, eyeSkyLight);
-        if (fallback <= 0.0) {
-            return 0.0;
+    }
+
+    float farRes = 0.0;
+    bool needFarFallback = false;
+    float farFbWeight = 1.0;
+    if (tryFarCsm) {
+        if (params.farShadowCamOffset.w < 0.5) {
+            needFarFallback = true;
+        } else {
+            vec4 scF = params.shadowVP_far * vec4(camRelPos + params.farShadowCamOffset.xyz, 1.0);
+            vec3 ndcF = scF.xyz / scF.w;
+            float edgeDistF = max(abs(ndcF.x), abs(ndcF.y));
+            if (edgeDistF >= 1.0 || ndcF.z <= 0.0 || ndcF.z >= 1.0) {
+                needFarFallback = true;
+            } else {
+                vec2 suvF = vec2(ndcF.x * 0.5 + 0.5, 0.5 - ndcF.y * 0.5);
+                if (any(lessThan(suvF, vec2(0.002))) || any(greaterThan(suvF, vec2(0.998)))) {
+                    needFarFallback = true;
+                } else {
+                    float mapZF = texture(shadowMapFar, suvF).r;
+                    if (mapZF >= 0.99999) {
+                        if (worldY >= 62.0 && eyeSkyLight >= 0.5) {
+                            farRes = 1.0;
+                        } else {
+                            needFarFallback = true;
+                        }
+                    } else {
+                        float visF = ((ndcF.z - 0.00055) <= mapZF) ? 1.0 : 0.0;
+                        float zFadeF = max(smoothstep(0.88, 1.0, ndcF.z), 1.0 - smoothstep(0.0, 0.12, ndcF.z));
+                        float borderBlendF = max(smoothstep(0.88, 1.0, edgeDistF), zFadeF);
+                        farRes = visF;
+                        if (borderBlendF > 0.001) {
+                            needFarFallback = true;
+                            farFbWeight = borderBlendF;
+                        }
+                    }
+                }
+            }
         }
-        // G6: Fast 1-shot fixed-function any-hit RT query (replaces 6-iter rtEvalSecondarySunVis loop).
-        // Keeps RT_MASK_LEAVES so forest crepuscular shafts still filter through tree canopies, and
-        // bounds ray length at TLAS exit (~tlasMaxDist + 64m).
-        float rtTMax = min(tlasMaxDist + 64.0, 256.0);
-        return rtIsOccludedOpaque(
-            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, rtTMax,
-            RT_MASK_SOLID | RT_MASK_LEAVES) ? 0.0 : fallback;
+    } else if (!needRt) {
+        needFarFallback = true;
+    }
+
+    if (needFarFallback) {
+        if (rtActive) {
+            float fb = evalUnblockedSunFallback(worldY, eyeSkyLight);
+            if (fb > 0.0) {
+                needRt = true;
+                rtTMax = 384.0;
+                rtMask = RT_MASK_SOLID;
+                rtFallbackVal = fb;
+            } else {
+                farRes = mix(farRes, 0.0, farFbWeight);
+            }
+        } else {
+            float vFb = evalVoxelSunFallback(camRelPos, sunDir, eyeSkyLight);
+            farRes = mix(farRes, vFb, farFbWeight);
+        }
+    }
+
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if (needRt) {
+        float rtVis = rtIsOccludedOpaque(
+            camRelPos + params.tlasCamOffset.xyz, sunDir, 0.05, rtTMax, rtMask) ? 0.0 : rtFallbackVal;
+        if (needFarFallback) {
+            farRes = mix(farRes, rtVis, farFbWeight);
+        } else {
+            return rtVis;
+        }
     }
 #endif
-    vec4 sc = params.shadowVP * vec4(camRelPos, 1.0);
-    vec3 ndc = sc.xyz / sc.w;
-    float edgeDist = max(abs(ndc.x), abs(ndc.y));
-    if (edgeDist >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
-    }
-    vec2 suv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    float mapZ = texture(shadowMap, suv).r;
-    if (mapZ >= 0.99999) {
-        float sampleWorldY = params.camWorldPosAndTime.y + camRelPos.y;
-        if (sampleWorldY >= 62.0 && eyeSkyLight >= 0.5) {
-            return 1.0;
-        }
-        return evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight);
-    }
-    float vis = ((ndc.z - 0.00075) <= mapZ) ? 1.0 : 0.0;
-    float xyFade = smoothstep(0.86, 1.0, edgeDist);
-    float zFade = max(smoothstep(0.86, 1.0, ndc.z), 1.0 - smoothstep(0.0, 0.14, ndc.z));
-    float borderBlend = max(xyFade, zFade);
-    float fallback = (borderBlend > 0.001) ? evalFarShadowSingleTap(camRelPos, sunDir, eyeSkyLight) : 0.0;
-    return mix(vis, fallback, borderBlend);
+
+    return mix(csmVis, farRes, fallbackWeight);
 }
 
 float evalCapsuleDirectionalShadowMasked(vec3 camRelPos, vec3 lightDir, float tanHalfAngle, uint capMask) {
@@ -637,10 +672,11 @@ void main() {
             return;
         }
 
-        // F-09: Distant Z-slice temporal stagger (z >= 16 -> >~21.7m; zero near-field lag, 0% cave_leak).
+        // F-09 / P6C / P7D: Distant Z-slice temporal stagger (z >= 8 -> >~5.5m; zero near-field lag, 0% cave_leak).
         // Alternate (x + y + z + frame) & 1 updates when temporal history is valid (!cameraCut)
-        // and the reprojected sample lies in-bounds with low screen-space pan velocity.
-        if (fCoord.z >= 16 && params.lightGridOriginCell.w != 0
+        // and the reprojected sample lies in-bounds with low screen-space pan velocity
+        // (< 0.020 UV for z=8..11, < 0.045 UV for z >= 12 during smooth walks).
+        if (fCoord.z >= 8 && params.lightGridOriginCell.w != 0
                 && ((uint(fCoord.x + fCoord.y + fCoord.z + frameCounter) & 1u) != 0u)) {
             float tStagger = (float(fCoord.z) + 0.5) / float(fSize.z);
             float distStagger = nearD + (farD - nearD) * (tStagger * tStagger);
@@ -652,7 +688,8 @@ void main() {
                 vec2 prevUVS = vec2(prevNdcS.x * 0.5 + 0.5, 0.5 - prevNdcS.y * 0.5);
                 if (all(greaterThanEqual(prevUVS, vec2(0.0))) && all(lessThan(prevUVS, vec2(1.0)))) {
                     vec2 currUVS = (vec2(fCoord.xy) + 0.5) / vec2(fSize.xy);
-                    if (length(prevUVS - currUVS) < 0.025) {
+                    float maxPanUv = (fCoord.z >= 12) ? 0.045 : 0.020;
+                    if (length(prevUVS - currUVS) < maxPanUv) {
                         float minPrevWS = 0.5 / float(max(fSize.z, 1));
                         float maxPrevWS = 1.0 - minPrevWS;
                         float prevWS = clamp(sqrt(clamp((prevDistS - nearD) / (farD - nearD), 0.0, 1.0)), minPrevWS, maxPrevWS);
@@ -708,15 +745,8 @@ void main() {
         vec3 sampleCamRelPos = sampleRayDir * dist;
         float sampleWorldY = params.camWorldPosAndTime.y + sampleCamRelPos.y;
 
-        // Above Overworld build height (Y > 320): no terrain/ceiling can occlude an upward sun/sky ray.
-        float sunVis = (sampleWorldY > 320.0 && shadowDir.y > 0.0)
-                ? ((params.sunColorAndIntensity.w > 0.001) ? 1.0 : 0.0)
-                : evalShadowSingleTap(sampleCamRelPos, shadowDir, eyeSkyLight);
-        float geomSunVis = sunVis;
-        if (dist < 24.0 && sunVis > 0.01 && sTileCapMask != 0u) {
-            sunVis *= evalCapsuleDirectionalShadowMasked(sampleCamRelPos, shadowDir, 0.06, sTileCapMask);
-        }
-
+        // Evaluate BSM transmittance BEFORE shadow RT/CSM so storm-night froxels with
+        // negligible direct celestial contribution (< 0.015) skip the shadow ray completely.
         float16_t bsmVis = 1.0hf;
         if (atmo.cloudShadowBounds.w > 0.5) {
             float16_t bsmHeightFade = 1.0hf - float16_t(smoothstep(sCloudBaseWorldY + 2.0, sCloudBaseWorldY + 122.0, sampleWorldY));
@@ -725,6 +755,20 @@ void main() {
                 float16_t rawBsmVis = float16_t(clamp(bsmRG.r, 0.0, 1.0)) * mix(1.0hf, float16_t(clamp(bsmRG.g, 0.0, 1.0)), 0.70hf);
                 bsmVis = mix(1.0hf, rawBsmVis, bsmHeightFade);
             }
+        }
+
+        // Above Overworld build height (Y > 320): no terrain/ceiling can occlude an upward sun/sky ray.
+        float sunVis;
+        if (sampleWorldY > 320.0 && shadowDir.y > 0.0) {
+            sunVis = (params.sunColorAndIntensity.w > 0.001) ? 1.0 : 0.0;
+        } else if (params.sunColorAndIntensity.w * float(bsmVis) < 0.015) {
+            sunVis = 0.0;
+        } else {
+            sunVis = evalShadowSingleTap(sampleCamRelPos, shadowDir, eyeSkyLight);
+        }
+        float geomSunVis = sunVis;
+        if (dist < 24.0 && sunVis > 0.01 && sTileCapMask != 0u) {
+            sunVis *= evalCapsuleDirectionalShadowMasked(sampleCamRelPos, shadowDir, 0.06, sTileCapMask);
         }
 
         float16_t skyOpen = (sampleWorldY > 320.0 || (geomSunVis > 0.5 && eyeSkyLight > 0.5 && sampleWorldY >= 62.0))

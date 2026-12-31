@@ -261,13 +261,16 @@ float evalCumulusOpticalDepth(
 ) {
     float rTop = cuBaseR + cuEffThick;
     // Match exact 2.10 * cuThick total shadow span for 6-step (g=2.0), deep 4-step (g=2.5),
-    // and dark-storm-night 2-step (g=2.5) marches so step transitions have zero optical-depth pop.
-    float stepGrowth = (stepCount == 4 || stepCount == 2) ? 2.5 : 2.0;
+    // clear-dark-night 3-step (g=2.5), and dark-storm-night 2-step (g=2.5) marches so step transitions
+    // have zero optical-depth pop.
+    float stepGrowth = (stepCount <= 4) ? 2.5 : 2.0;
     float stepLength = (stepCount == 4)
         ? ((2.10 / 63.4375) * cuThick)
-        : ((stepCount == 2)
-            ? ((2.10 / 8.75) * cuThick)
-            : (0.1 * cuThick / float(max(stepCount, 1))));
+        : ((stepCount == 3)
+            ? ((2.10 / 24.375) * cuThick)
+            : ((stepCount == 2)
+                ? ((2.10 / 8.75) * cuThick)
+                : (0.1 * cuThick / float(max(stepCount, 1)))));
     vec3 rayPos = roM;
     vec4 rayStep = vec4(rd, 1.0) * stepLength;
     float tau = 0.0;
@@ -313,10 +316,12 @@ float evalAltocumulusOpticalDepth(
     vec2 camCloudXZ
 ) {
     float rTop = acBaseR + acThick;
-    float stepGrowth = (match4StepSpan && stepCount == 2) ? 2.5 : 2.0;
-    float stepLength = (match4StepSpan && stepCount == 2)
-        ? ((2.25 / 8.75) * acThick)
-        : (0.30 * acThick / float(max(stepCount, 1)));
+    float stepGrowth = (match4StepSpan && stepCount <= 3) ? 2.5 : 2.0;
+    float stepLength = (match4StepSpan && stepCount == 3)
+        ? ((2.25 / 24.375) * acThick)
+        : ((match4StepSpan && stepCount == 2)
+            ? ((2.25 / 8.75) * acThick)
+            : (0.30 * acThick / float(max(stepCount, 1))));
     vec3 rayPos = roM;
     vec4 rayStep = vec4(rd, 1.0) * stepLength;
     float tau = 0.0;
@@ -817,6 +822,9 @@ void main() {
     // twilight, and clear moonlight (rain <= 0.4) remain 100% untouched. Preserves cloudTrans, hitKm,
     // and ambientScatter (scat.y) for lightning flashes.
     bool darkStormNight = (sunElev < -0.06) && (lightLum < 0.12) && (rain > 0.4);
+    // P7D: Extend 3-step light march to clear/partly-cloudy dark night (sun below nautical twilight &
+    // dim moonlight), keeping daytime 6-step light march 100% untouched.
+    bool clearDarkNight = !darkStormNight && (sunElev < -0.06) && (lightLum < 0.15);
     float effMinTrans = darkStormNight ? 0.10 : MIN_CLOUD_TRANSMITTANCE;
     float congBlend = clamp(weather.l1Params.w, 0.0, 1.0);
     CloudLayerResult result = makeEmptyCloudResult();
@@ -986,10 +994,10 @@ void main() {
                         float stepT = exp(-density * extCoeff * stepLen);
                         vec2 lh = stepLightJitter(lightDither, stepIdx + seg * 32);
                         bool farOrDeep = darkStormNight || (trueDistM > 12000.0) || (float(trans) < 0.45);
-                        int sunSteps = darkStormNight ? 2 : (farOrDeep ? 4 : 6);
-                        int simpleFromStep = darkStormNight ? 0 : ((trueDistM > 20000.0 || float(trans) < 0.25) ? 0 : (farOrDeep ? 1 : 2));
+                        int sunSteps = darkStormNight ? 2 : (clearDarkNight ? 3 : (farOrDeep ? 4 : 6));
+                        int simpleFromStep = darkStormNight ? 0 : (clearDarkNight ? 1 : ((trueDistM > 20000.0 || float(trans) < 0.25) ? 0 : (farOrDeep ? 1 : 2)));
                         float tauLight = evalCumulusOpticalDepth(rayPos, lightDir, lh.x, sunSteps, simpleFromStep, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
-                        float tauSky = evalCumulusSkyOpticalDepth(rayPos, lh.y, farOrDeep, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
+                        float tauSky = evalCumulusSkyOpticalDepth(rayPos, lh.y, farOrDeep || clearDarkNight, cuBaseR, cuThick, cuEffThick, camCloudXZ, midBankAmt, windL0Dir);
                         float altFrac = clamp((rPos - cuBaseR) / cuThick, 0.0, 1.0);
                         float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * cuThick;
 
@@ -1100,9 +1108,9 @@ void main() {
 
                         float stepT = exp(-density * extCoeff * stepLen);
                         vec2 lh = stepLightJitter(lightDither, i);
-                        int acSunSteps = darkStormNight ? 2 : 4;
+                        int acSunSteps = darkStormNight ? 2 : (clearDarkNight ? 3 : 4);
                         int acSimpleFrom = darkStormNight ? 0 : 1;
-                        float tauLight = evalAltocumulusOpticalDepth(rayPos, lightDir, lh.x, acSunSteps, acSimpleFrom, darkStormNight, acBaseR, acThick, rain, camCloudXZ);
+                        float tauLight = evalAltocumulusOpticalDepth(rayPos, lightDir, lh.x, acSunSteps, acSimpleFrom, darkStormNight || clearDarkNight, acBaseR, acThick, rain, camCloudXZ);
                         float tauSky = evalAltocumulusOpticalDepth(rayPos, vec3(0.0, 1.0, 0.0), lh.y, 2, 0, false, acBaseR, acThick, rain, camCloudXZ);
                         float altFrac = clamp((length(rayPos) - acBaseR) / acThick, 0.0, 1.0);
                         float tauGround = mix(density, 1.0, clamp(altFrac * 2.0 - 1.0, 0.0, 1.0)) * altFrac * acThick;
@@ -1396,8 +1404,16 @@ void main() {
     float raysIntensity = clamp(sanitizeFloat(vol.fogParams.y), 0.0, 3.0);
     float meanCov = clamp(weather.highCloudAmounts.w, 0.0, 1.0);
     float crepHorizFade = smoothstep(0.035, 0.18, rayDir.y);
+    float crepCosSun = dot(rayDir, sunDir);
+    float crepCosMoon = dot(rayDir, moonDir);
+    float crepCosTheta = max(
+        (dot(sCrepSunRad, vec3(1.0)) > 1e-5) ? crepCosSun : -1.0,
+        (dot(sCrepMoonRad, vec3(1.0)) > 1e-5) ? crepCosMoon : -1.0
+    );
+    // P7D: Early-out crepuscular ray loops on opaque clouds (trans < 0.05) & anti-solar sky (cosTheta < 0.25).
     if (!hasGeomLimit && rCamM < cuBaseR && crepBelowCu > 1e-3 && raysIntensity > 1e-3
-        && atmo.cloudShadowBounds.w > 0.5 && crepHorizFade > 1e-3) {
+        && atmo.cloudShadowBounds.w > 0.5 && crepHorizFade > 1e-3
+        && result.transmittance >= 0.05 && crepCosTheta >= 0.25) {
         float tBase0, tBase1;
         if (intersectCloudSphereM(roCloudM, rayDir, cuBaseR, tBase0, tBase1) && tBase1 > 0.0) {
             float tBaseWorld = tBase1 * (1.0 / CLOUD_SCALE);
@@ -1406,8 +1422,8 @@ void main() {
             float tStartWorld = max(froxelSkyEnd, 16.0);
             float tEndWorld = min(tBaseWorld + tOverlapWorld, 1400.0);
             if (tEndWorld > tStartWorld + 8.0) {
-                float sunPhase = evalFroxelMiePhase(clamp(dot(rayDir, sunDir), -1.0, 1.0), rain);
-                float moonPhaseP = evalFroxelMiePhase(clamp(dot(rayDir, moonDir), -1.0, 1.0), rain);
+                float sunPhase = evalFroxelMiePhase(clamp(crepCosSun, -1.0, 1.0), rain);
+                float moonPhaseP = evalFroxelMiePhase(clamp(crepCosMoon, -1.0, 1.0), rain);
                 float turbidity = clamp(atmo.sunRadianceAndTurb.w, 0.30, 6.0);
                 float dryTurb = max(turbidity - 1.35 * rain - 0.85 * thunder, 0.35);
                 float dryTurbNorm = clamp(dryTurb / 0.42, 0.5, 4.0);
@@ -1416,7 +1432,7 @@ void main() {
                 vec3 extRatios = evalFroxelSpectralExtRatios(rain);
                 float cloudBaseWorldY = CLOUD_SEA_LEVEL_Y + (cuBaseR - CLOUD_PLANET_RADIUS_M) * (1.0 / CLOUD_SCALE);
                 vec3 directRad = sCrepSunRad * sunPhase + sCrepMoonRad * moonPhaseP;
-                float crepWeight = crepBelowCu * crepHorizFade;
+                float crepWeight = crepBelowCu * crepHorizFade * smoothstep(0.25, 0.35, crepCosTheta);
                 float span = tEndWorld - tStartWorld;
                 float directLum = dot(directRad, vec3(0.2126, 0.7152, 0.0722));
                 // Anti-solar low-Mie early-out: skip BSM shaft march when max possible in-scatter is < 0.0015.

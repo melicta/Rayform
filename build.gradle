@@ -329,7 +329,7 @@ tasks.withType(JavaExec).configureEach {
 	}
 	def benchGc = System.getProperty("vulkanmod.bench.gc", "").trim().toLowerCase(java.util.Locale.ROOT)
 	if (benchGc == "zgc") {
-		jvmArgs("-Xms8g", "-Xmx16g", "-XX:+UseZGC", "-XX:+ZGenerational")
+		jvmArgs("-Xms8g", "-Xmx16g", "-XX:+UseZGC", "-XX:+ZGenerational", "-XX:ConcGCThreads=3", "-XX:ParallelGCThreads=4")
 	} else if (benchGc == "g1") {
 		jvmArgs("-XX:+UseG1GC")
 	}

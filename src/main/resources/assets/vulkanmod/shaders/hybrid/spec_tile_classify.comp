@@ -44,6 +44,8 @@ layout (binding = 7, std430) buffer SpecIndirectArgsBuf {
     uint denoisePad;
 } indirectArgs;
 
+layout (binding = 8) uniform sampler2D puddleLut;
+
 shared uint sTileActive;
 shared uint sTileExtraFlags;
 
@@ -78,13 +80,15 @@ void main() {
     vec2 gatherUV = (vec2(basePx) + 1.0) / vec2(renderSize);
 
     // Single 2x2 depth gather shared across cloud visibility classification, geo presence, and specular check.
+    // Swizzle .wzxy aligns gather lanes with idx = 0..3 -> ivec2(idx & 1, idx >> 1) = (0,0),(1,0),(0,1),(1,1).
+    vec4 d4 = vec4(1.0);
     bvec4 validD = bvec4(false);
     bool hasCloudVis = false;
     bool hasGeo = false;
     float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
     float invWSlope = params.invCurrMVP[2][3];
     if (inBounds) {
-        vec4 d4 = textureGather(gDepth, gatherUV, 0);
+        d4 = textureGather(gDepth, gatherUV, 0).wzxy;
         validD = lessThan(d4, vec4(0.999999));
         bool anySky = !all(validD);
         hasGeo = any(validD);
@@ -108,80 +112,75 @@ void main() {
         bool hasSpec = false;
         uint puddleMask = 0u;
 
-        // Pass 1: fast classification for unconditionally specular materials (vanilla + LabPBR) and wet entities.
-        if (!checkRain) {
-            if (inBounds && hasGeo) {
-                vec4 nmA4 = textureGather(gNormalMat, gatherUV, 3);
-                vec4 nmB4 = textureGather(gNormalMat, gatherUV, 2);
-                uvec4 mat4v = uvec4(round(clamp(nmA4, 0.0, 1.0) * 65535.0)) & 0xFu;
-                uvec4 b16v = uvec4(round(clamp(nmB4, 0.0, 1.0) * 65535.0));
-                vec4 rough4 = vec4(b16v & 0xFFu) * (1.0 / 255.0);
-                uvec4 labG4 = (b16v >> 8u) & 0xFFu;
-                bvec4 isSpec4 = bvec4(
-                    validD.x && isDryPbrSpecular(mat4v.x, rough4.x, labG4.x),
-                    validD.y && isDryPbrSpecular(mat4v.y, rough4.y, labG4.y),
-                    validD.z && isDryPbrSpecular(mat4v.z, rough4.z, labG4.z),
-                    validD.w && isDryPbrSpecular(mat4v.w, rough4.w, labG4.w)
+        // Pass 1: unified textureGather classification for dry PBR specular, wet entities, and puddle candidates.
+        if (inBounds && hasGeo) {
+            vec4 nmA4 = textureGather(gNormalMat, gatherUV, 3).wzxy;
+            vec4 nmB4 = textureGather(gNormalMat, gatherUV, 2).wzxy;
+            uvec4 a16v = uvec4(round(clamp(nmA4, 0.0, 1.0) * 65535.0));
+            uvec4 mat4v = a16v & 0xFu;
+            uvec4 b16v = uvec4(round(clamp(nmB4, 0.0, 1.0) * 65535.0));
+            vec4 rough4 = vec4(b16v & 0xFFu) * (1.0 / 255.0);
+            uvec4 labG4 = (b16v >> 8u) & 0xFFu;
+            bvec4 isSpec4 = bvec4(
+                validD.x && isDryPbrSpecular(mat4v.x, rough4.x, labG4.x),
+                validD.y && isDryPbrSpecular(mat4v.y, rough4.y, labG4.y),
+                validD.z && isDryPbrSpecular(mat4v.z, rough4.z, labG4.z),
+                validD.w && isDryPbrSpecular(mat4v.w, rough4.w, labG4.w)
+            );
+            hasSpec = any(isSpec4);
+            if (checkRain && !hasSpec) {
+                vec4 sky4 = vec4((a16v >> 4u) & 0x3Fu) * (1.0 / 63.0);
+                bvec4 isEnt4 = bvec4(
+                    validD.x && mat4v.x == SPEC_MAT_ENTITY && sky4.x > 0.55,
+                    validD.y && mat4v.y == SPEC_MAT_ENTITY && sky4.y > 0.55,
+                    validD.z && mat4v.z == SPEC_MAT_ENTITY && sky4.z > 0.55,
+                    validD.w && mat4v.w == SPEC_MAT_ENTITY && sky4.w > 0.55
                 );
-                hasSpec = any(isSpec4);
-            }
-            if (subgroupAny(hasSpec)) {
-                if (subgroupElect()) {
-                    atomicOr(sTileActive, 1u);
-                }
-            }
-        } else {
-            for (int idx = 0; idx < 4; ++idx) {
-                if (inBounds && hasGeo) {
-                    ivec2 candPx = min(basePx + ivec2(idx & 1, idx >> 1), maxPx);
-                    float candDepth = texelFetch(gDepth, candPx, 0).r;
-                    if (candDepth < 0.999999) {
-                        vec4 candNm = texelFetch(gNormalMat, candPx, 0);
-                        vec3 candN;
-                        float candRough;
-                        uint candLabG;
-                        uint candMatId;
-                        float candSky;
-                        float candPorSss;
-                        unpackGNormalMatUnorm16(candNm, candN, candRough, candLabG, candMatId, candSky, candPorSss);
-                        if (isDryPbrSpecular(candMatId, candRough, candLabG)) {
-                            hasSpec = true;
-                        } else if (candMatId == SPEC_MAT_ENTITY || candMatId == 1u) {
-                            if (candMatId == SPEC_MAT_ENTITY) {
-                                if (candSky > 0.55 && candN.y > -0.15) {
-                                    float wetMask = rainWetness
-                                            * smoothstep(0.55, 0.92, candSky)
-                                            * smoothstep(-0.15, 0.45, candN.y);
-                                    if (wetMask > 0.08) {
-                                        hasSpec = true;
-                                    }
+                vec4 linZ4 = 1.0 / max(abs(vec4(invWAtFar) - vec4(invWSlope) * (1.0 - d4)), vec4(1e-6));
+                bvec4 isPud4 = bvec4(
+                    validD.x && mat4v.x == 1u && sky4.x > 0.76 && linZ4.x < SPEC_PUDDLE_FADE_END,
+                    validD.y && mat4v.y == 1u && sky4.y > 0.76 && linZ4.y < SPEC_PUDDLE_FADE_END,
+                    validD.z && mat4v.z == 1u && sky4.z > 0.76 && linZ4.z < SPEC_PUDDLE_FADE_END,
+                    validD.w && mat4v.w == 1u && sky4.w > 0.76 && linZ4.w < SPEC_PUDDLE_FADE_END
+                );
+                if (any(isEnt4) || any(isPud4)) {
+                    vec4 nmR4 = textureGather(gNormalMat, gatherUV, 0).wzxy;
+                    vec4 nmG4 = textureGather(gNormalMat, gatherUV, 1).wzxy;
+                    for (int idx = 0; idx < 4; ++idx) {
+                        if (isEnt4[idx]) {
+                            vec3 candN = octDecode(vec2(nmR4[idx], nmG4[idx]));
+                            if (candN.y > -0.15) {
+                                float wetMask = rainWetness
+                                        * smoothstep(0.55, 0.92, sky4[idx])
+                                        * smoothstep(-0.15, 0.45, candN.y);
+                                if (wetMask > 0.08) {
+                                    hasSpec = true;
+                                    break;
                                 }
-                            } else if (candSky > 0.76 && candN.y > 0.92) {
-                                // T5: Euclidean camDist >= candLinZ, so distant >36m puddles never enter Pass 2 noise/voxel work.
-                                float candLinZ = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - candDepth)), 1e-6);
-                                if (candLinZ < SPEC_PUDDLE_FADE_END) {
-                                    float puddleEnvMax = rainWetness
-                                            * smoothstep(0.76, 0.95, candSky)
-                                            * smoothstep(0.92, 0.98, candN.y)
-                                            * evalRainPuddleSpecDistFade(candLinZ);
-                                    if (puddleEnvMax > 0.02) {
-                                        puddleMask |= (1u << uint(idx));
-                                    }
+                            }
+                        } else if (isPud4[idx]) {
+                            vec3 candN = octDecode(vec2(nmR4[idx], nmG4[idx]));
+                            if (candN.y > 0.92) {
+                                float puddleEnvMax = rainWetness
+                                        * smoothstep(0.76, 0.95, sky4[idx])
+                                        * smoothstep(0.92, 0.98, candN.y)
+                                        * evalRainPuddleSpecDistFade(linZ4[idx]);
+                                if (puddleEnvMax > 0.02) {
+                                    puddleMask |= (1u << uint(idx));
                                 }
                             }
                         }
                     }
                 }
-                if (subgroupAny(hasSpec)) {
-                    if (subgroupElect()) {
-                        atomicOr(sTileActive, 1u);
-                    }
-                    break;
-                }
+            }
+        }
+        if (subgroupAny(hasSpec)) {
+            if (subgroupElect()) {
+                atomicOr(sTileActive, 1u);
             }
         }
 
-        // Pass 2 (workgroup-uniform rain gate): only evaluate voxel/noise puddles if Pass 1 did not activate the tile.
+        // Pass 2 (workgroup-uniform rain gate): sample puddleLut FIRST with [0.42, 0.56] basin-first voxel-cue gate.
         if (checkRain) {
             barrier();
             if (sTileActive == 0u && subgroupAny(puddleMask != 0u)) {
@@ -192,11 +191,17 @@ void main() {
                     }
                     if ((puddleMask & (1u << uint(idx))) != 0u) {
                         ivec2 candPx = min(basePx + ivec2(idx & 1, idx >> 1), maxPx);
-                        float candDepth = texelFetch(gDepth, candPx, 0).r;
+                        float candDepth = d4[idx];
                         vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
                         vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
                         float candDist = length(candPos - eyeCamRel);
                         if (candDist >= SPEC_PUDDLE_FADE_END) {
+                            continue;
+                        }
+                        vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
+                        vec3 basinValGrad = sampleRainPuddleMaskGradLut(puddleLut, candWorldXZ);
+                        // Basin-first gate: max localWater = basin + 0.012 + 0.065 < 0.52 whenever basin < 0.42.
+                        if (basinValGrad.x < 0.42) {
                             continue;
                         }
                         vec4 candNm = texelFetch(gNormalMat, candPx, 0);
@@ -208,15 +213,15 @@ void main() {
                         float candPorSss;
                         unpackGNormalMatUnorm16(candNm, candN, candRough, candLabG, candMatId, candSky, candPorSss);
                         vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
-                        vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                         float poolBias = 0.0;
                         float roofBlock = 0.0;
+                        bool needCurbCues = (basinValGrad.x <= 0.56);
                         evalVoxelPuddleCues(
                                 voxelOccupancy, candPos, params.voxelCamOffset.xyz,
-                                params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
-                        WetSurfaceState ws = evalWetSurfaceState(
+                                params.voxelOriginMod.xyz, candN, needCurbCues, poolBias, roofBlock);
+                        WetSurfaceState ws = evalWetSurfaceStateFromBasin(
                                 1u, candAlbLin, candN, candSky, rainWetness,
-                                candWorldXZ, dimMode, poolBias, roofBlock, false, candPorSss);
+                                basinValGrad, dimMode, poolBias, roofBlock, false, candPorSss);
                         float cR, cM, cW;
                         vec3 cF0;
                         if (evalSpecularMaterialPbrWetDist(1u, candAlbLin, candRough, candLabG, ws, candDist, cR, cF0, cM, cW)) {

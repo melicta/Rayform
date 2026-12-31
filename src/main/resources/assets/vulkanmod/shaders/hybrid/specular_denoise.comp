@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/specular_common.glsl"
@@ -67,6 +68,9 @@ shared float16_t sHitT[SPEC_SMEM_ELEMS];   // Pass 1/2: filteredHitT from RGBA16
 #if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 0
 shared mat4 sInvPrevVP;        // workgroup-shared inverse(prevUnjitteredVP) for plane-distance virtual reprojection
 shared vec3 sPrevEyeCamRel;    // workgroup-shared previous-frame view-bobbed camera eye offset
+#endif
+#if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 2
+shared uint sNeedsPass2;       // workgroup-wide vote for Pass 2 pre-SMEM early-out (saves 576 fetches/tile)
 #endif
 
 vec4 loadSmemNormMat(int idx) {
@@ -291,12 +295,76 @@ void main() {
         return;
     }
 
+    int localIdx = int(gl_LocalInvocationIndex);
+
+    // Pass 2 pre-SMEM early-out: check center pixel first and workgroup-vote across all 64 lanes.
+    // On sharp mirrors, contact reflections, and >90% of rain-puddle tiles where every lane skips
+    // Pass 2 spatial filtering, store center and return BEFORE the 12x12 SMEM load (saves 576 fetches + barrier).
+#if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 2
+    bool p2LaneNeedsFilter = false;
+    vec3 p2CenterRgb = vec3(0.0);
+    float p2CenterA = 0.0;
+    vec4 p2CenterMom = vec4(0.0);
+    float p2CenterLinD = 1.0;
+    float p2SpatialStrength = 0.0;
+    if (passIdx == 2) {
+        if (localIdx == 0) {
+            sNeedsPass2 = 0u;
+        }
+        barrier();
+
+        if (hPx.x < halfSize.x && hPx.y < halfSize.y) {
+            vec4 cSpec = texelFetch(inSpecHistory, hPx, 0);
+            p2CenterA = cSpec.a;
+            if (p2CenterA > 0.001) {
+                p2CenterRgb = sanitizeRgb(cSpec.rgb, 60000.0);
+                float p2Rough = clamp(texelFetch(inSpecRough, hPx, 0).r, 0.02, 1.0);
+                p2CenterMom = sanitizeSpecMoments(texelFetch(inSpecMoments, hPx, 0));
+                float histLen = max(p2CenterMom.z, 1.0);
+                // Fast upper bound: cHitT / (centerLinD + cHitT) < 1.0, so p2Rough * 6.0 < 0.15 guarantees lobeFactor < 0.15
+                // without even fetching gDepth (hits >90% of rain puddles).
+                if (!(p2Rough * 6.0 < 0.15 && histLen >= 4.0)) {
+                    float cHitT = clamp(p2CenterMom.w, 0.25, SPEC_MAX_DIST);
+                    ivec2 cFullPx = decodeQuadFullPx(hPx, p2CenterA, renderSize);
+                    float cDepth = texelFetch(gDepth, cFullPx, 0).r;
+                    float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
+                    float invWSlope = params.invCurrMVP[2][3];
+                    p2CenterLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - cDepth)), 1e-6);
+                    float lobeFactor = clamp(p2Rough * (cHitT / max(p2CenterLinD + cHitT, 0.1)) * 6.0, 0.0, 1.0);
+                    if (!(lobeFactor < 0.15 && histLen >= 4.0)) {
+                        float centerLuma = dot(p2CenterRgb, vec3(0.2126, 0.7152, 0.0722));
+                        float lowHistBoost = 1.0 - smoothstep(1.0, 6.0, histLen);
+                        float relNoise = clamp(p2CenterMom.y / max(centerLuma + 0.06, 0.06), 0.0, 1.5);
+                        float lobeWeight = max(smoothstep(0.06, 0.35, lobeFactor), lowHistBoost * 0.70);
+                        p2SpatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * lobeFactor, 0.12, 1.0), 0.0, 1.0);
+                        if (p2SpatialStrength > 0.03) {
+                            p2LaneNeedsFilter = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (subgroupAny(p2LaneNeedsFilter)) {
+            if (subgroupElect()) {
+                atomicOr(sNeedsPass2, 1u);
+            }
+        }
+        barrier();
+
+        if (sNeedsPass2 == 0u) {
+            if (hPx.x < halfSize.x && hPx.y < halfSize.y) {
+                imageStore(outSpecHistory, hPx, (p2CenterA > 0.001) ? vec4(p2CenterRgb, p2CenterA) : vec4(0.0));
+            }
+            return;
+        }
+    }
+#endif
+
     // Workgroup-uniform active tile: cooperatively load 10x10 (pass 0/1) or 12x12 (pass 2) into SMEM.
     int halo = (passIdx == 2) ? 2 : 1;
     int tileDim = 8 + halo * 2;
     int tileElems = tileDim * tileDim;
     ivec2 tileOrigin = tileCoord * 8 - halo;
-    int localIdx = int(gl_LocalInvocationIndex);
 #if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 0
     if (passIdx == 0 && localIdx == 0) {
         sInvPrevVP = inverse(params.prevUnjitteredVP);
@@ -379,7 +447,8 @@ void main() {
     uint currMatId = unpackGNormalMatId(centerNm);
     // G3b: Read exact precomputed effective roughness (incl. wet puddles + geometric SpecAA)
     // written once by spec_ssr_half.comp into L2-resident R8_UNORM inSpecRough (0 noise octaves here).
-    float roughness = clamp(texelFetch(inSpecRough, hPx, 0).r, 0.02, 1.0);
+    // Pass 2 already fetched inSpecRough during the pre-SMEM vote and does not use roughness below.
+    float roughness = (passIdx != 2) ? clamp(texelFetch(inSpecRough, hPx, 0).r, 0.02, 1.0) : 0.02;
 
     // =========================================================================
     // PASS 1 (step = 1, 3x3) & PASS 2 (step = 2, 5-tap + cross):
@@ -389,36 +458,51 @@ void main() {
     // =========================================================================
 #if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS != 0
     if (passIdx != 0) {
-        vec3 centerRgb = vec3(center16.rgb);
-        float centerLuma = dot(centerRgb, vec3(0.2126, 0.7152, 0.0722));
-        vec4 cMom = sanitizeSpecMoments(texelFetch(inSpecMoments, hPx, 0));
-        float stdDev = cMom.y;
-        float histLen = max(cMom.z, 1.0);
-        float cHitT = clamp(cMom.w, 0.25, SPEC_MAX_DIST);
-
+        vec3 centerRgb;
+        float centerLuma;
+        vec4 cMom;
+        float stdDev;
+        float cHitT;
         float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
         float invWSlope = params.invCurrMVP[2][3];
-        float centerLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - centerDepth)), 1e-6);
+        float centerLinD;
+        float spatialStrength;
 
-        // Hit-distance lobe footprint: razor-sharp on mirrors / close contact, smooth on rough/distant GGX lobes.
-        float lobeFactor = clamp(roughness * (cHitT / max(centerLinD + cHitT, 0.1)) * 6.0, 0.0, 1.0);
+#if !defined(SPEC_DENOISE_PASS) || SPEC_DENOISE_PASS == 2
+        if (passIdx == 2) {
+            if (!p2LaneNeedsFilter) {
+                imageStore(outSpecHistory, hPx, vec4(p2CenterRgb, p2CenterA));
+                return;
+            }
+            centerRgb = p2CenterRgb;
+            centerLuma = dot(centerRgb, vec3(0.2126, 0.7152, 0.0722));
+            cMom = p2CenterMom;
+            stdDev = cMom.y;
+            cHitT = clamp(cMom.w, 0.25, SPEC_MAX_DIST);
+            centerLinD = p2CenterLinD;
+            spatialStrength = p2SpatialStrength;
+        } else
+#endif
+        {
+            centerRgb = vec3(center16.rgb);
+            centerLuma = dot(centerRgb, vec3(0.2126, 0.7152, 0.0722));
+            cMom = sanitizeSpecMoments(texelFetch(inSpecMoments, hPx, 0));
+            stdDev = cMom.y;
+            float histLen = max(cMom.z, 1.0);
+            cHitT = clamp(cMom.w, 0.25, SPEC_MAX_DIST);
+            centerLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - centerDepth)), 1e-6);
 
-        // Pass 2 early-out on razor-sharp mirrors & contact reflections (zero unnecessary blur).
-        if (passIdx == 2 && lobeFactor < 0.15 && histLen >= 4.0) {
-            imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(centerRgb, 60000.0), centerA));
-            return;
-        }
+            // Hit-distance lobe footprint: razor-sharp on mirrors / close contact, smooth on rough/distant GGX lobes.
+            float lobeFactor = clamp(roughness * (cHitT / max(centerLinD + cHitT, 0.1)) * 6.0, 0.0, 1.0);
+            float lowHistBoost = 1.0 - smoothstep(1.0, 6.0, histLen);
+            float relNoise = clamp(stdDev / max(centerLuma + 0.06, 0.06), 0.0, 1.5);
+            float lobeWeight = max(lobeFactor, lowHistBoost * 0.85);
+            spatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * lobeFactor, 0.12, 1.0), 0.0, 1.0);
 
-        float lowHistBoost = 1.0 - smoothstep(1.0, 6.0, histLen);
-        float relNoise = clamp(stdDev / max(centerLuma + 0.06, 0.06), 0.0, 1.5);
-        float lobeWeight = (passIdx == 2)
-                ? max(smoothstep(0.06, 0.35, lobeFactor), lowHistBoost * 0.70)
-                : max(lobeFactor, lowHistBoost * 0.85);
-        float spatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * lobeFactor, 0.12, 1.0), 0.0, 1.0);
-
-        if (spatialStrength <= 0.03) {
-            imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(centerRgb, 60000.0), centerA));
-            return;
+            if (spatialStrength <= 0.03) {
+                imageStore(outSpecHistory, hPx, vec4(sanitizeRgb(centerRgb, 60000.0), centerA));
+                return;
+            }
         }
 
         int stepSize = (passIdx == 2) ? 2 : 1;
@@ -613,17 +697,26 @@ void main() {
                    - params.jitterDeltaAndEnv.zw / vec2(renderSize);
     }
 
-    vec3 virtRgb = vec3(0.0);
-    vec4 virtMom = vec4(0.0, 0.0, 0.0, reprojHitT);
-    bool virtValid = hasHistory && (domFactor > 0.10) && gatherBilateralHistory(
-            prevVirtUV, uv, renderSize, halfSize, camRelPos, currN, currMatId,
-            expectedPrevDist, distTol, planeTol, minNormDot, true,
-            virtRgb, virtMom);
-
     float surfMotionPx = length((prevSurfUV - uv) * vec2(renderSize));
     float parallaxPx = (all(greaterThanEqual(prevVirtUV, vec2(0.0))) && all(lessThan(prevVirtUV, vec2(1.0))))
             ? length((prevVirtUV - prevSurfUV) * vec2(renderSize))
             : surfMotionPx;
+
+    vec3 virtRgb = vec3(0.0);
+    vec4 virtMom = vec4(0.0, 0.0, 0.0, reprojHitT);
+    bool virtValid = false;
+    if (hasHistory && (domFactor > 0.10)) {
+        if (surfValid && parallaxPx < 0.25) {
+            virtValid = true;
+            virtRgb = surfRgb;
+            virtMom = surfMom;
+        } else {
+            virtValid = gatherBilateralHistory(
+                    prevVirtUV, uv, renderSize, halfSize, camRelPos, currN, currMatId,
+                    expectedPrevDist, distTol, planeTol, minNormDot, true,
+                    virtRgb, virtMom);
+        }
+    }
 
     // Exclusive selection: prefer virtValid exclusively (NO mix(surf, virt, 0.33) double-image smear!).
     // On fallback to surfValid, decay prevHistLen by exp(-parallaxPx * 0.35).

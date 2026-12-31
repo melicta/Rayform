@@ -73,40 +73,53 @@ float evalEmissionMask(uint matId, vec3 texRgb) {
     return 1.0;
 }
 
+// Fast cubic sRGB -> linear (0 SFU ops, max error 0.00167 < 0.43 LSB in R8G8B8A8_UNORM).
+vec3 fastSrgbToLinear(vec3 c) {
+    c = max(c, vec3(0.0));
+    return c * (c * (c * 0.305306 + 0.682171) + 0.012523);
+}
+
 vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFinalUV) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
+    vec2 finalUV = uv;
+    outLod = 1.0;
     // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip log2 and
     // pixel-art snap ALU entirely while keeping unconditional quad derivatives before discard.
-    if (farFromCam) {
-        outLod = 0.0;
-        outFinalUV = uv;
-        return textureGrad(Sampler0, uv, du, dv);
-    }
-    vec2 texSize = max(vec2(TextureSize), vec2(1.0));
-    vec2 duTex = du * texSize;
-    vec2 dvTex = dv * texSize;
-    float maxDerivSq = max(dot(duTex, duTex), dot(dvTex, dvTex));
-    outLod = max(0.0, 0.5 * log2(max(maxDerivSq, 1e-12)));
-    float snapWeight = 1.0;
-    if (AlphaCutout > 0.01) {
-        // Smoothly disable hard UV snap as cutout texels approach mip 1 so 1px glass streaks and
-        // iron bars don't oscillate across the discard edge under Halton jitter.
-        snapWeight = 1.0 - smoothstep(0.25, 0.90, outLod);
-        if (snapWeight <= 0.001) {
-            outFinalUV = uv;
-            return textureGrad(Sampler0, uv, du, dv);
+    if (!farFromCam) {
+        vec2 texSize = max(vec2(TextureSize), vec2(1.0));
+        vec2 duTex = du * texSize;
+        vec2 dvTex = dv * texSize;
+        float maxDerivSq = max(dot(duTex, duTex), dot(dvTex, dvTex));
+        float snapWeight = 1.0;
+        if (maxDerivSq <= 1.0) {
+            // LOD == 0.0 -> skip log2 and smoothstep completely.
+            outLod = 0.0;
+        } else if (AlphaCutout > 0.01 && maxDerivSq >= 3.4822) {
+            // 2^(2 * 0.90) = 3.4822 -> snapWeight == 0.0: skip inversesqrt & UV-snap BEFORE discard
+            // (runs 3-5x/px under kelp/seagrass/grass/leaves overdraw); >= 8.0 clamps effCutout LOD to 1.5.
+            outLod = (maxDerivSq >= 8.0) ? 1.5 : (0.5 * log2(maxDerivSq));
+            snapWeight = 0.0;
+        } else {
+            outLod = 0.5 * log2(maxDerivSq);
+            if (AlphaCutout > 0.01) {
+                // Smoothly disable hard UV snap as cutout texels approach mip 1 so 1px glass streaks and
+                // iron bars don't oscillate across the discard edge under Halton jitter.
+                snapWeight = 1.0 - smoothstep(0.25, 0.90, outLod);
+            }
+        }
+        if (snapWeight > 0.001) {
+            vec2 safePixelSize = max(TexelSize, vec2(1e-6));
+            vec2 uvTexelCoords = uv * texSize;
+            vec2 texelCenter = round(uvTexelCoords) - 0.5;
+            vec2 texelOffset = uvTexelCoords - texelCenter;
+
+            vec2 invFootprint = inversesqrt(max(du * du + dv * dv, vec2(1e-12)));
+            texelOffset = clamp((texelOffset - 0.5) * safePixelSize * invFootprint + 0.5, 0.0, 1.0);
+            vec2 snappedUV = (texelCenter + texelOffset) * safePixelSize;
+            finalUV = mix(uv, snappedUV, snapWeight);
         }
     }
-    vec2 safePixelSize = max(TexelSize, vec2(1e-6));
-    vec2 uvTexelCoords = uv * texSize;
-    vec2 texelCenter = round(uvTexelCoords) - 0.5;
-    vec2 texelOffset = uvTexelCoords - texelCenter;
-
-    vec2 invFootprint = inversesqrt(max(du * du + dv * dv, vec2(1e-12)));
-    texelOffset = clamp((texelOffset - 0.5) * safePixelSize * invFootprint + 0.5, 0.0, 1.0);
-    vec2 snappedUV = (texelCenter + texelOffset) * safePixelSize;
-    vec2 finalUV = mix(uv, snappedUV, snapWeight);
     outFinalUV = finalUV;
     return textureGrad(Sampler0, finalUV, du, dv);
 }
@@ -127,10 +140,10 @@ void main() {
         discard;
     }
     // Keep vertexColor in raw sRGB across VS->FS interpolation so AO corners match exact sRGB
-    // shading, while untinted non-emissive fragments (~70-85% of terrain) bypass all pow() ops.
+    // shading, while untinted non-emissive fragments (~70-85% of terrain) bypass all conversion ops.
     bool isUntinted = (min(vertexColor.r, min(vertexColor.g, vertexColor.b)) >= 0.996);
-    vec3 texLin = isUntinted ? vec3(0.0) : srgbToLinear(texSample.rgb);
-    vec3 albedoSrgb = isUntinted ? texSample.rgb : linearToSrgb(texLin * srgbToLinear(vertexColor.rgb));
+    vec3 texLin = isUntinted ? vec3(0.0) : fastSrgbToLinear(texSample.rgb);
+    vec3 albedoSrgb = isUntinted ? texSample.rgb : linearToSrgb(texLin * fastSrgbToLinear(vertexColor.rgb));
 
     // terrain_gbuffer.vsh already outputs unit normals; flat block faces stay unit-length across interpolation.
     float nLenSq = dot(worldNormal, worldNormal);
@@ -160,13 +173,16 @@ void main() {
         emissionStrength = 1.0;
     }
 
-    // G5b: Skip LabPBR uMaterialAtlas fetch beyond 64 m for non-emissive distant RD=32 terrain
-    // (gl_FragCoord.w == 1 / eyeDepth -> eyeDepth <= 64 m iff gl_FragCoord.w >= 1/64).
-    // Emissive blocks (emissionStrength > 0) keep exact per-texel emission masks at any distance,
-    // while distant non-emissive chunks fall back to clean vanilla default roughness/F0/porSss.
-    bool nearMatAtlas = (gl_FragCoord.w >= (1.0 / 64.0)) || (emissionStrength > 0.0);
+    // Mipmapped & distance-gated LabPBR uMaterialAtlas fetch:
+    //   - <24m (!farFromCam): all materials
+    //   - 24..64m: MAT_SPECULAR (polished/metal) and emissive blocks
+    //   - >64m: emissive blocks only
+    // Sample via full-rate textureLod using texLod across 5 LabPBR mip levels (avoids half-rate TXD on NEAREST sampler).
+    bool nearMatAtlas = !farFromCam
+            || (emissionStrength > 0.0)
+            || (materialId == MAT_SPECULAR && gl_FragCoord.w >= (1.0 / 64.0));
     bool hasMaterialAtlas = nearMatAtlas && (textureSize(uMaterialAtlas, 0).x > 1);
-    vec4 matSample = hasMaterialAtlas ? textureLod(uMaterialAtlas, finalUV, 0.0) : vec4(0.0);
+    vec4 matSample = hasMaterialAtlas ? textureLod(uMaterialAtlas, finalUV, texLod) : vec4(0.0);
     float effEmission = 0.0;
     vec3 emissiveColor = vec3(0.0);
     if (emissionStrength > 0.0) {

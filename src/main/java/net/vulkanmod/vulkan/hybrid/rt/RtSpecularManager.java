@@ -62,7 +62,7 @@ public final class RtSpecularManager {
 
     // 3 mat4 (192) + 7 vec4 (112) + 4 ivec4 (64) + 1 vec4 (16) + 1 ivec4 (16) = 400 bytes (lockstep with HYBRID_SPECULAR_PARAMS_FIELDS)
     public static final int PARAMS_BYTES = 400;
-    public static final int WINDOW_A_PRE_BARRIER_COUNT = 3;
+    public static final int WINDOW_A_PRE_BARRIER_COUNT = 4;
     private static final int HIZ_MIP_COUNT = 7;
     /** Exact std430 stride of {@code SpecMissRay} (6 uint32 words = 24 bytes/ray). */
     private static final long MISS_RAY_STRIDE_BYTES = 24L;
@@ -101,6 +101,7 @@ public final class RtSpecularManager {
 
     private VulkanImage prevHdrColor;
     private boolean prevHdrValid = false;
+    private VulkanImage puddleLut;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
@@ -129,6 +130,7 @@ public final class RtSpecularManager {
     private StorageBufferDescriptor tcTileListDesc;
     private StorageBufferDescriptor tcTileFlagsDesc;
     private StorageBufferDescriptor tcIndirectArgsDesc;
+    private ImageDescriptor tcPuddleLutDesc;
 
     // Semi-Wavefront Pass 1: spec_ssr_half.comp (Hi-Z SSR + subgroupBallot miss compaction)
     private ComputePipeline ssrPipeline;
@@ -146,6 +148,7 @@ public final class RtSpecularManager {
     private ImageDescriptor sVoxelOccDesc;
     private ImageDescriptor sStbnDesc;
     private StorageBufferDescriptor sTileListDesc;
+    private ImageDescriptor sPuddleLutDesc;
     private ImageDescriptor sOutSpecRawDesc;
     private StorageBufferDescriptor sMissQueueDesc;
     private StorageBufferDescriptor sMissIndirectArgsDesc;
@@ -332,6 +335,7 @@ public final class RtSpecularManager {
         this.tcTileListDesc = new StorageBufferDescriptor(5, "SpecTileListBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tcTileFlagsDesc = new StorageBufferDescriptor(6, "SpecTileFlagsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tcIndirectArgsDesc = new StorageBufferDescriptor(7, "SpecIndirectArgsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tcPuddleLutDesc = new ImageDescriptor(8, "sampler2D", "puddleLut", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.sParamsDesc = new StorageBufferDescriptor(0, "SpecularParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.sLightsDesc = new StorageBufferDescriptor(1, "EmissiveLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -347,6 +351,7 @@ public final class RtSpecularManager {
         this.sVoxelOccDesc = new ImageDescriptor(11, "usampler3D", "voxelOccupancy", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.sStbnDesc = new ImageDescriptor(12, "sampler3D", "stbnTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.sTileListDesc = new StorageBufferDescriptor(13, "SpecTileListBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.sPuddleLutDesc = new ImageDescriptor(14, "sampler2D", "puddleLut", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.sOutSpecRawDesc = new ImageDescriptor(15, "image2D", "outSpecRaw", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.sMissQueueDesc = new StorageBufferDescriptor(16, "SpecMissRayQueueBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.sMissIndirectArgsDesc = new StorageBufferDescriptor(17, "SpecMissIndirectArgsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -436,6 +441,7 @@ public final class RtSpecularManager {
                 .addStorageBuffer(this.tcTileListDesc)
                 .addStorageBuffer(this.tcTileFlagsDesc)
                 .addStorageBuffer(this.tcIndirectArgsDesc)
+                .addImageDescriptor(this.tcPuddleLutDesc)
                 .build();
 
         this.ssrPipeline = ComputePipeline.builder("spec_ssr_half")
@@ -455,6 +461,7 @@ public final class RtSpecularManager {
                 .addImageDescriptor(this.sVoxelOccDesc)
                 .addImageDescriptor(this.sStbnDesc)
                 .addStorageBuffer(this.sTileListDesc)
+                .addImageDescriptor(this.sPuddleLutDesc)
                 .addImageDescriptor(this.sOutSpecRawDesc)
                 .addStorageBuffer(this.sMissQueueDesc)
                 .addStorageBuffer(this.sMissIndirectArgsDesc)
@@ -627,6 +634,10 @@ public final class RtSpecularManager {
         this.prevHdrValid = prevHdrValid;
     }
 
+    public void setPuddleLut(VulkanImage lut) {
+        this.puddleLut = lut;
+    }
+
     public boolean isActive() {
         return this.pipelinesActive && HybridConfig.isSpecularPassActive();
     }
@@ -641,6 +652,10 @@ public final class RtSpecularManager {
      */
     public StorageBuffer getSpecTileFlags() {
         return this.preparedThisFrame ? this.specTileFlags : null;
+    }
+
+    public StorageBuffer getTileFlagsBuffer() {
+        return getSpecTileFlags();
     }
 
     public VulkanImage getDenoisedSpecular() {
@@ -804,31 +819,49 @@ public final class RtSpecularManager {
             return;
         }
         boolean clearFlags = this.pendingFlagsClear && this.specTileFlags != null;
-        if (this.indirectArgsInitialized) {
+        boolean fillMiss = this.specMissIndirectArgs != null;
+        int preBarrierCount = (this.indirectArgsInitialized ? (clearFlags ? 2 : 1) : 0)
+                + ((fillMiss && this.missIndirectArgsInitialized) ? 1 : 0);
+        if (preBarrierCount > 0) {
             try (MemoryStack stack = stackPush()) {
-                int count = clearFlags ? 2 : 1;
-                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(count, stack);
-                b.get(0)
-                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                        .srcStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                        .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
-                        .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.specIndirectArgs.getId())
-                        .offset(0L)
-                        .size(VK_WHOLE_SIZE);
-                if (clearFlags) {
-                    b.get(1)
+                VkBufferMemoryBarrier2KHR.Buffer b = VkBufferMemoryBarrier2KHR.calloc(preBarrierCount, stack);
+                int idx = 0;
+                if (this.indirectArgsInitialized) {
+                    b.get(idx++)
                             .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                            .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .srcStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
                             .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
                             .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
                             .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
                             .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
                             .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                            .buffer(this.specTileFlags.getId())
+                            .buffer(this.specIndirectArgs.getId())
+                            .offset(0L)
+                            .size(VK_WHOLE_SIZE);
+                    if (clearFlags) {
+                        b.get(idx++)
+                                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                                .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                                .srcAccessMask(VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                                .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                                .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                                .buffer(this.specTileFlags.getId())
+                                .offset(0L)
+                                .size(VK_WHOLE_SIZE);
+                    }
+                }
+                if (fillMiss && this.missIndirectArgsInitialized) {
+                    b.get(idx++)
+                            .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                            .srcStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                            .srcAccessMask(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                            .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                            .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                            .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                            .buffer(this.specMissIndirectArgs.getId())
                             .offset(0L)
                             .size(VK_WHOLE_SIZE);
                 }
@@ -837,7 +870,8 @@ public final class RtSpecularManager {
                         .pBufferMemoryBarriers(b);
                 vkCmdPipelineBarrier2KHR(cmd, dep);
             }
-        } else {
+        }
+        if (!this.indirectArgsInitialized) {
             vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 4L, 8L, 1);
             vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 12L, 4L, 0);
             vkCmdFillBuffer(cmd, this.specIndirectArgs.getId(), 20L, 8L, 1);
@@ -852,6 +886,14 @@ public final class RtSpecularManager {
             this.flagsClearedThisFrame = true;
         } else {
             this.flagsClearedThisFrame = false;
+        }
+        if (fillMiss) {
+            if (!this.missIndirectArgsInitialized) {
+                vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 4L, 8L, 1);
+                this.missIndirectArgsInitialized = true;
+            }
+            vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 0L, 4L, 0);
+            vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 12L, 4L, 0);
         }
     }
 
@@ -932,17 +974,20 @@ public final class RtSpecularManager {
         this.tcTileListDesc.setBuffer(this.specTileList);
         this.tcTileFlagsDesc.setBuffer(this.specTileFlags);
         this.tcIndirectArgsDesc.setBuffer(this.specIndirectArgs);
+        this.tcPuddleLutDesc.setImage(this.puddleLut != null ? this.puddleLut : SharedDummyResources.getBlack2D());
         this.tileClassifyPipeline.dispatch(cmd, frameIndex, this.tileCountX, this.tileCountY, 1);
     }
 
     /**
-     * Populates 3 targeted {@code VkBufferMemoryBarrier2KHR} entries transitioning Pre-WinA 1b
+     * Populates 4 targeted {@code VkBufferMemoryBarrier2KHR} entries transitioning Pre-WinA 1b
      * {@code spec_tile_classify.comp} outputs ({@code specIndirectArgs}, {@code specTileList},
-     * {@code specTileFlags}) to read-ready inside Window A's single batched {@code vkCmdPipelineBarrier2KHR}
-     * (enabling zero-barrier Window A {@code cloud_raymarch.comp} cave-tile skip AND downstream specular trace/denoise).
+     * {@code specTileFlags}) plus pre-filled {@code specMissIndirectArgs} ({@code TRANSFER -> COMPUTE})
+     * inside Window A's single batched {@code vkCmdPipelineBarrier2KHR} (eliminating 1 full pipeline
+     * barrier inside {@code RT_SPECULAR}).
      */
     public int fillWindowAPreBarriers(VkBufferMemoryBarrier2KHR.Buffer barriers, int offset) {
-        if (barriers == null || this.specIndirectArgs == null || this.specTileList == null || this.specTileFlags == null) {
+        if (barriers == null || this.specIndirectArgs == null || this.specTileList == null
+                || this.specTileFlags == null || this.specMissIndirectArgs == null) {
             return offset;
         }
         barriers.get(offset)
@@ -978,7 +1023,18 @@ public final class RtSpecularManager {
                 .buffer(this.specTileFlags.getId())
                 .offset(0L)
                 .size(VK_WHOLE_SIZE);
-        return offset + 3;
+        barriers.get(offset + 3)
+                .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                .dstStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
+                .dstAccessMask(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(this.specMissIndirectArgs.getId())
+                .offset(0L)
+                .size(VK_WHOLE_SIZE);
+        return offset + 4;
     }
 
     public void dispatchWindowAPrep(VkCommandBuffer cmd, int frameIndex, MrtGbuffer gbuffer, VoxelWorldManager voxelWorld) {
@@ -1163,49 +1219,14 @@ public final class RtSpecularManager {
                 this.pendingHistoryClear = false;
             }
 
-            // 1a. Reset SpecMissIndirectArgs (groupCountX = 0, groupCountY = 1, groupCountZ = 1, rayCount = 0)
-            if (this.missIndirectArgsInitialized) {
-                VkBufferMemoryBarrier2KHR.Buffer resetBarrier = VkBufferMemoryBarrier2KHR.calloc(1, stack);
-                resetBarrier.get(0)
-                        .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                        .srcStageMask(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                        .srcAccessMask(VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                        .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
-                        .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-                        .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                        .buffer(this.specMissIndirectArgs.getId())
-                        .offset(0L)
-                        .size(VK_WHOLE_SIZE);
-                VkDependencyInfoKHR resetDep = VkDependencyInfoKHR.calloc(stack)
-                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
-                        .pBufferMemoryBarriers(resetBarrier);
-                vkCmdPipelineBarrier2KHR(cmd, resetDep);
-            } else {
-                vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 4L, 8L, 1);
-                this.missIndirectArgsInitialized = true;
-            }
-            vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 0L, 4L, 0);
-            vkCmdFillBuffer(cmd, this.specMissIndirectArgs.getId(), 12L, 4L, 0);
-
-            // 1b. Pre-Pass-1 batched barrier: specularRawHalf + specularRoughHalf -> GENERAL + specMissIndirectArgs + specMissRayQueue WAR
+            // 1. Pre-Pass-1 batched barrier: specularRawHalf + specularRoughHalf -> GENERAL + specMissRayQueue WAR
+            //    (specMissIndirectArgs was pre-filled in recordPreWindowAFill and transitioned in fillWindowAPreBarriers).
             VkImageMemoryBarrier2KHR.Buffer rawImgBarrier = VkImageMemoryBarrier2KHR.calloc(2, stack);
             fillComputeWriteImageBarrier(rawImgBarrier.get(0), this.specularRawHalf);
             fillComputeWriteImageBarrier(rawImgBarrier.get(1), this.specularRoughHalf);
 
-            VkBufferMemoryBarrier2KHR.Buffer preP1Bufs = VkBufferMemoryBarrier2KHR.calloc(2, stack);
+            VkBufferMemoryBarrier2KHR.Buffer preP1Bufs = VkBufferMemoryBarrier2KHR.calloc(1, stack);
             preP1Bufs.get(0)
-                    .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
-                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
-                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
-                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
-                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
-                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
-                    .buffer(this.specMissIndirectArgs.getId())
-                    .offset(0L)
-                    .size(VK_WHOLE_SIZE);
-            preP1Bufs.get(1)
                     .sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
                     .srcStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR)
                     .srcAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
@@ -1248,6 +1269,7 @@ public final class RtSpecularManager {
             this.sVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
             this.sStbnDesc.setImage(resolvedStbn);
             this.sTileListDesc.setBuffer(this.specTileList);
+            this.sPuddleLutDesc.setImage(this.puddleLut != null ? this.puddleLut : SharedDummyResources.getBlack2D());
             this.sOutSpecRawDesc.setImage(this.specularRawHalf);
             this.sMissQueueDesc.setBuffer(this.specMissRayQueue);
             this.sMissIndirectArgsDesc.setBuffer(this.specMissIndirectArgs);
@@ -1687,6 +1709,7 @@ public final class RtSpecularManager {
         this.pipelinesUseRt = false;
         this.pipelinesPosFetch = false;
         this.pipelinesInt64Atomics = false;
+        this.puddleLut = null;
         if (this.paramsBuffers != null) {
             this.paramsBuffers.free();
             this.paramsBuffers = null;

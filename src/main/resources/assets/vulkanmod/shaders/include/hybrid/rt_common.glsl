@@ -800,6 +800,7 @@ bool rtTraceVisibilityCombined(
     ivec3 voxelOriginMod,
     float glassTintStrength,
     bool allowCutoutAlpha,
+    int maxIters,
     out vec3 outCutoutTrans,
     out vec3 outGlassTint
 ) {
@@ -820,94 +821,39 @@ bool rtTraceVisibilityCombined(
     ivec3 lastGlassVoxel = ivec3(-999999);
     bool cleared = false;
 
-#ifdef RT_CUTOUT_ALPHA_TEST
-    // Keep pixel-exact cutout/leaf alpha-testing nearby (8m local lights, 16m sun/long rays)
-    // in a SINGLE TLAS traversal over [tCur, tMax] (eliminates 2-pass rqFar split & cuts
-    // OpRayQueryInitializeKHR to 1 per visibility query for higher TU104 SM occupancy).
-    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 16.0 : 8.0;
-#endif
-
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < maxIters; ++iter) {
         bool hasHit = false;
         float hitT = tMax;
         uint sbtOffset = 0u;
         uint hitCustomIndex = 0u;
+#ifdef RT_CUTOUT_ALPHA_TEST
+        uint hitGeomIndex = 0u;
+        uint hitPrimIndex = 0u;
+        vec2 hitBary = vec2(0.0);
+#endif
 
+        // Pure fixed-function hardware gl_RayFlagsOpaqueEXT traversal (zero SM candidate callback
+        // divergence!). Cutout alpha testing runs once on committed sbtOffset==1u hits < 8m only.
         {
             rayQueryEXT rq;
-#ifdef RT_CUTOUT_ALPHA_TEST
-            bool useAlpha = allowCutoutAlpha && (tCur < cutoutAlphaMaxDist);
-            uint rFlags = gl_RayFlagsCullBackFacingTrianglesEXT
-                    | (useAlpha ? 0u : gl_RayFlagsOpaqueEXT);
-            rayQueryInitializeEXT(rq, tlas, rFlags, mask, originTlas, tCur, dir, tMax);
-            if (useAlpha) {
-                while (rayQueryProceedEXT(rq)) {
-                    if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-                        float candT = rayQueryGetIntersectionTEXT(rq, false);
-                        if (candT >= cutoutAlphaMaxDist) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                            continue;
-                        }
-                        uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
-                        if (!rtIsValidTerrainCustomIndex(cIdx)
-                                || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                            continue;
-                        }
-                        // Check L1-resident voxelOccupancy BEFORE BDA/atlas fetches:
-                        // vtype 1 (solid grass_block) and 4 (emissive) never need per-texel alpha.
-                        vec3 candWin = originWin + dir * (candT + 0.001);
-                        if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
-                            uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                            if (candVType == 1u || candVType == 4u) {
-                                rayQueryConfirmIntersectionEXT(rq);
-                                continue;
-                            }
-                            if (candVType == 0u) {
-                                vec3 candBackWin = originWin + dir * max(candT - 0.001, tCur);
-                                if (all(greaterThanEqual(candBackWin, vec3(0.0))) && all(lessThan(candBackWin, vec3(128.0)))) {
-                                    uint candBackType = texelFetch(voxelOccupancy, (ivec3(floor(candBackWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                                    if (candBackType == 1u || candBackType == 4u) {
-                                        rayQueryConfirmIntersectionEXT(rq);
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        RtSectionVertexMeta meta = sectionMeta[cIdx & RT_TERRAIN_SLOT_MASK];
-                        if ((meta.addrAndMeta.x | meta.addrAndMeta.y) == 0u || (meta.addrAndMeta.w & 3u) != 1u) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                            continue;
-                        }
-                        uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
-                        if (gIdx == 0u && uint(meta.secOrigin.w) != meta.addrAndMeta.z) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                            continue;
-                        }
-                        uint pIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                        vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                        vec2 uv = rtInterpolateVertexUv(meta, gIdx, pIdx, b);
-                        if (textureLod(blockAtlas, uv, 0.0).a >= 0.5) {
-                            rayQueryConfirmIntersectionEXT(rq);
-                        }
-                    }
-                }
-            } else {
-                while (rayQueryProceedEXT(rq)) {}
-            }
-#else
             rayQueryInitializeEXT(
                 rq, tlas,
                 gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
                 mask, originTlas, tCur, dir, tMax
             );
             while (rayQueryProceedEXT(rq)) {}
-#endif
             if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
                 hasHit = true;
                 hitT = rayQueryGetIntersectionTEXT(rq, true);
                 sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
                 hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+#ifdef RT_CUTOUT_ALPHA_TEST
+                if (sbtOffset == 1u && allowCutoutAlpha && hitT < 8.0) {
+                    hitGeomIndex = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+                    hitPrimIndex = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+                    hitBary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+                }
+#endif
             }
         }
         if (!hasHit) {
@@ -1016,46 +962,59 @@ bool rtTraceVisibilityCombined(
             continue;
         }
 
-        // sbtOffset == 1u: CUTOUT/LEAVES terrain -> alpha-tested within cutoutAlphaMaxDist (when RT_CUTOUT_ALPHA_TEST is enabled),
-        // falling back to voxelOccupancy classification beyond cutoutAlphaMaxDist or for dappled leaves.
+        // sbtOffset == 1u: CUTOUT/LEAVES terrain -> committed-hit alpha test when allowCutoutAlpha && hitT < 8.0
+        // (after vtype 1/4 fast-reject), falling back to voxelOccupancy classification otherwise.
         vec3 hitWin = originWin + dir * (hitT + 0.001);
         if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
             ivec3 vCoord = ivec3(floor(hitWin));
             ivec3 tc = (vCoord + voxelOriginMod) & 127;
             uint occ = texelFetch(voxelOccupancy, tc, 0).r;
             uint vtype = occ >> 28u;
-#ifdef RT_CUTOUT_ALPHA_TEST
-            if (allowCutoutAlpha && hitT < cutoutAlphaMaxDist) {
-                uint effType = vtype;
-                if (effType == 0u) {
-                    vec3 backWinA = originWin + dir * max(hitT - 0.001, tCur);
-                    if (all(greaterThanEqual(backWinA, vec3(0.0))) && all(lessThan(backWinA, vec3(128.0)))) {
-                        uint backTypeA = texelFetch(voxelOccupancy, (ivec3(floor(backWinA)) + voxelOriginMod) & 127, 0).r >> 28u;
-                        if (backTypeA == 7u) {
-                            effType = 7u;
-                        }
-                    }
-                }
-                if (effType != 7u) {
-                    // Opaque alpha-tested leaf/cutout texel (leaves, iron bars, sunflower, cobweb, doors, trapdoors, grates, etc.).
-                    outCutoutTrans = vec3(0.0);
-                    return false;
-                }
-            }
-#endif
-            if (vtype == 1u || vtype == 4u || vtype == 5u || vtype == 8u) {
+            if (vtype == 1u || vtype == 4u) {
                 outCutoutTrans = vec3(0.0);
                 return false;
             }
+            uint backType = 0u;
             if (vtype == 0u || vtype == 3u) {
                 vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
                 if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
-                    uint backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
-                    if (backType == 1u || backType == 4u || backType == 5u || backType == 8u) {
+                    backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    if (backType == 1u || backType == 4u) {
                         outCutoutTrans = vec3(0.0);
                         return false;
                     }
                 }
+            }
+#ifdef RT_CUTOUT_ALPHA_TEST
+            uint effType = (vtype == 0u && backType == 7u) ? 7u : vtype;
+            if (allowCutoutAlpha && hitT < 8.0 && effType != 7u) {
+                bool alphaOpaque = true;
+                if (rtIsValidTerrainCustomIndex(hitCustomIndex)
+                        && ((hitCustomIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) == 1u) {
+                    RtSectionVertexMeta meta = sectionMeta[hitCustomIndex & RT_TERRAIN_SLOT_MASK];
+                    if ((meta.addrAndMeta.x | meta.addrAndMeta.y) != 0u && (meta.addrAndMeta.w & 3u) == 1u
+                            && !(hitGeomIndex == 0u && uint(meta.secOrigin.w) != meta.addrAndMeta.z)) {
+                        vec2 uv = rtInterpolateVertexUv(meta, hitGeomIndex, hitPrimIndex, hitBary);
+                        alphaOpaque = (textureLod(blockAtlas, uv, 0.0).a >= 0.5);
+                    }
+                }
+                if (alphaOpaque) {
+                    // Opaque alpha-tested leaf/cutout texel (leaves, iron bars, sunflower, cobweb, doors, trapdoors, grates, etc.).
+                    outCutoutTrans = vec3(0.0);
+                    return false;
+                }
+                // Transparent cutout texel: step cleanly past this triangle without blocking.
+                tCur = hitT + 0.004;
+                if (tCur >= tMax) {
+                    cleared = true;
+                    break;
+                }
+                continue;
+            }
+#endif
+            if (vtype == 5u || vtype == 8u || backType == 5u || backType == 8u) {
+                outCutoutTrans = vec3(0.0);
+                return false;
             }
             if (vtype == 0u) {
                 tCur = hitT + 0.004;
@@ -1124,7 +1083,29 @@ bool rtTraceVisibilityCombined(
     return true;
 }
 
-// Backwards-compatible overload defaulting allowCutoutAlpha = true.
+// Backwards-compatible overloads defaulting maxIters = 4 and allowCutoutAlpha = true.
+bool rtTraceVisibilityCombined(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength,
+    bool allowCutoutAlpha,
+    out vec3 outCutoutTrans,
+    out vec3 outGlassTint
+) {
+    return rtTraceVisibilityCombined(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, allowCutoutAlpha, 4,
+        outCutoutTrans, outGlassTint);
+}
+
 bool rtTraceVisibilityCombined(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -1142,7 +1123,7 @@ bool rtTraceVisibilityCombined(
 ) {
     return rtTraceVisibilityCombined(
         voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
-        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, true,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, true, 4,
         outCutoutTrans, outGlassTint);
 }
 
@@ -1158,16 +1139,35 @@ vec3 rtTraceVisibilityTuring(
     vec3 voxelCamOffset,
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod,
-    bool allowCutoutAlpha
+    bool allowCutoutAlpha,
+    int maxIters
 ) {
     vec3 cutoutTrans;
     vec3 glassTint;
     if (!rtTraceVisibilityCombined(
             voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, allowCutoutAlpha, cutoutTrans, glassTint)) {
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, allowCutoutAlpha, maxIters, cutoutTrans, glassTint)) {
         return vec3(0.0);
     }
     return cutoutTrans * glassTint;
+}
+
+vec3 rtTraceVisibilityTuring(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    bool allowCutoutAlpha
+) {
+    return rtTraceVisibilityTuring(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, allowCutoutAlpha, 4);
 }
 
 vec3 rtTraceVisibilityTuring(

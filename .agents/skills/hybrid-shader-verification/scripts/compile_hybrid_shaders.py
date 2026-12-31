@@ -386,6 +386,43 @@ def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
                         ],
                     )
                 )
+        if "HYBRID_TRANSLUCENT_GLASS_ONLY" in src:
+            variants.append(
+                (
+                    "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=0,HYBRID_TRANSLUCENT_NO_WATER=1,HYBRID_TRANSLUCENT_GLASS_ONLY=1",
+                    [
+                        ("HYBRID_USE_RT", "1"),
+                        ("HYBRID_RT_POSITION_FETCH", "0"),
+                        ("HYBRID_TRANSLUCENT_NO_WATER", "1"),
+                        ("HYBRID_TRANSLUCENT_GLASS_ONLY", "1"),
+                    ],
+                )
+            )
+            if "HYBRID_RT_POSITION_FETCH" in src:
+                variants.append(
+                    (
+                        "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_TRANSLUCENT_NO_WATER=1,HYBRID_TRANSLUCENT_GLASS_ONLY=1",
+                        [
+                            ("HYBRID_USE_RT", "1"),
+                            ("HYBRID_RT_POSITION_FETCH", "1"),
+                            ("HYBRID_TRANSLUCENT_NO_WATER", "1"),
+                            ("HYBRID_TRANSLUCENT_GLASS_ONLY", "1"),
+                        ],
+                    )
+                )
+            if "HYBRID_SHARC_INT64_ATOMICS" in src:
+                variants.append(
+                    (
+                        "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_SHARC_INT64_ATOMICS=1,HYBRID_TRANSLUCENT_NO_WATER=1,HYBRID_TRANSLUCENT_GLASS_ONLY=1",
+                        [
+                            ("HYBRID_USE_RT", "1"),
+                            ("HYBRID_RT_POSITION_FETCH", "1"),
+                            ("HYBRID_SHARC_INT64_ATOMICS", "1"),
+                            ("HYBRID_TRANSLUCENT_NO_WATER", "1"),
+                            ("HYBRID_TRANSLUCENT_GLASS_ONLY", "1"),
+                        ],
+                    )
+                )
         return variants
     if "HYBRID_SHARC_INT64_ATOMICS" in src:
         return [

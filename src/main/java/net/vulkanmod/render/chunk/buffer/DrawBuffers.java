@@ -285,9 +285,10 @@ public class DrawBuffers {
                 Renderer.getDrawer().getQuadsIndexBuffer().checkCapacity(size / vertexSize);
             }
             if (renderType == TerrainRenderType.CUTOUT && vertexSize == 20 && buffer.autoIndices) {
-                // P1-C: Partition CUTOUT quads into [Geom 0: opaque-cutout (grass_block) | Geom 1: alpha-cutout (leaves/flowers/bars)]
-                // while preserving 6-way QuadFacing culling for opaque-cutout quads and stripping the transient
-                // 0x00 opaque-cutout marker back to MAT_SOLID (0x01) before GPU upload.
+                // P1-C: Partition CUTOUT quads into 2 contiguous slices:
+                //   [0 .. opaqueBytes):    Geom 0 opaque-cutout (grass_block, 0x00 -> MAT_SOLID)
+                //   [opaqueBytes .. size): Geom 1 alpha-cutout (leaves/flowers/bars)
+                // while preserving 6-way QuadFacing culling for opaque-cutout quads and full raster coverage.
                 ByteBuffer coalesced = ensureUploadCoalesceBuffer(size);
                 ensureCutoutAlphaScratchBuffer(size);
                 boolean hasAxisFacing = false;
@@ -337,17 +338,23 @@ public class DrawBuffers {
                         int rem = undefVb.remaining();
                         if (rem > 0) {
                             long srcBase = MemoryUtil.memAddress(undefVb);
-                            long dstBase = cutoutAlphaScratchAddr + alphaBytes;
-                            MemoryUtil.memCopy(srcBase, dstBase, rem);
                             int pos = 0;
                             while (pos + quadBytes <= rem) {
-                                int packedAttr = MemoryUtil.memGetInt(dstBase + pos + 16L);
-                                if (((packedAttr >>> 24) & 0xFF) == 0) {
-                                    stripOpaqueCutoutTag(dstBase + pos, vertexSize);
+                                int packedAttr = MemoryUtil.memGetInt(srcBase + pos + 16L);
+                                int matAttr = (packedAttr >>> 24) & 0xFF;
+                                long dstPtr = cutoutAlphaScratchAddr + alphaBytes;
+                                MemoryUtil.memCopy(srcBase + pos, dstPtr, quadBytes);
+                                if (matAttr == 0) {
+                                    stripOpaqueCutoutTag(dstPtr, vertexSize);
                                 }
+                                alphaBytes += quadBytes;
                                 pos += quadBytes;
                             }
-                            alphaBytes += rem;
+                            if (pos < rem) {
+                                int tail = rem - pos;
+                                MemoryUtil.memCopy(srcBase + pos, cutoutAlphaScratchAddr + alphaBytes, tail);
+                                alphaBytes += tail;
+                            }
                         }
                     }
                     if (alphaBytes > 0) {
@@ -1074,6 +1081,65 @@ public class DrawBuffers {
                 Renderer.getDrawer().bindIndexBuffer(commandBuffer, autoIdx, autoIdx.indexType.value);
             }
         }
+    }
+
+    public void bindTranslucentGeometryBuffers(
+            VkCommandBuffer commandBuffer,
+            long currentTime, int fadeTimeMs, float fadeTimeInv
+    ) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            var vertexBuffer = getAreaBuffer(TerrainRenderType.TRANSLUCENT);
+            nvkCmdBindVertexBuffers(commandBuffer, 0, 1, stack.npointer(vertexBuffer.getId()), stack.npointer(0));
+        }
+        ensureSharedSectionData(this.index);
+        this.updateFadeUniform(currentTime, fadeTimeMs, fadeTimeInv);
+        if (this.indexBuffer != null) {
+            vkCmdBindIndexBuffer(commandBuffer, this.indexBuffer.getId(), 0, VK_INDEX_TYPE_UINT16);
+        } else {
+            IndexBuffer autoIdx = Renderer.getDrawer().getQuadsIndexBuffer().getIndexBuffer();
+            Renderer.getDrawer().bindIndexBuffer(commandBuffer, autoIdx, autoIdx.indexType.value);
+        }
+    }
+
+    public void bindTranslucentAreaUniforms(
+            VkCommandBuffer commandBuffer, Pipeline pipeline, UBO sectionData,
+            double camX, double camY, double camZ
+    ) {
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            updateChunkAreaOrigin(commandBuffer, pipeline, camX, camY, camZ, stack);
+        }
+        UniformBuffer sectionBuf = ensureSharedSectionData(this.index);
+        sectionData.getBufferSlice().set(sectionBuf, (long) this.index * sharedSectionDataStride, SECTION_DATA_BYTES);
+    }
+
+    public static int appendTranslucentIndirectCmd(int drawCount, long drawParamsPtr) {
+        long ptr = cmdBufferPtr + (long) drawCount * CMD_STRIDE;
+        MemoryUtil.memPutInt(ptr, DrawParametersBuffer.getIndexCount(drawParamsPtr));
+        MemoryUtil.memPutInt(ptr + 4L, 1);
+        MemoryUtil.memPutInt(ptr + 8L, DrawParametersBuffer.getFirstIndex(drawParamsPtr));
+        MemoryUtil.memPutInt(ptr + 12L, DrawParametersBuffer.getVertexOffset(drawParamsPtr));
+        MemoryUtil.memPutInt(ptr + 16L, DrawParametersBuffer.getBaseInstance(drawParamsPtr));
+        return drawCount + 1;
+    }
+
+    public static void flushTranslucentIndirectBatch(VkCommandBuffer commandBuffer, IndirectBuffer indirectBuffer, int drawCount) {
+        if (drawCount <= 0) {
+            return;
+        }
+        cmdByteBuffer.limit(drawCount * CMD_STRIDE).position(0);
+        indirectBuffer.recordCopyCmd(cmdByteBuffer);
+        vkCmdDrawIndexedIndirect(commandBuffer, indirectBuffer.getId(), indirectBuffer.getOffset(), drawCount, CMD_STRIDE);
+    }
+
+    public static void drawTranslucentDirectCmd(VkCommandBuffer commandBuffer, long drawParamsPtr) {
+        vkCmdDrawIndexed(
+                commandBuffer,
+                DrawParametersBuffer.getIndexCount(drawParamsPtr),
+                1,
+                DrawParametersBuffer.getFirstIndex(drawParamsPtr),
+                DrawParametersBuffer.getVertexOffset(drawParamsPtr),
+                DrawParametersBuffer.getBaseInstance(drawParamsPtr)
+        );
     }
 
     public void bindBuffers(VkCommandBuffer commandBuffer, Pipeline pipeline, TerrainRenderType terrainRenderType,

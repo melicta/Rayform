@@ -29,6 +29,7 @@ public class CompileResult {
     QuadSorter.SortState transparencyState;
     CompiledSection compiledSection;
     VoxelSectionData voxelSectionData;
+    byte translucentTier = RenderSection.TRANSLUCENT_TIER_NO_WATER;
 
     CompileResult(RenderSection renderSection, boolean fullUpdate) {
         this(renderSection, fullUpdate,
@@ -73,6 +74,7 @@ public class CompileResult {
         this.renderSection.setVisibility(((VisibilitySetExtended)visibilitySet).getVisibility());
         this.renderSection.setCompletelyEmpty(compiledSection.isCompletelyEmpty);
         this.renderSection.setContainsBlockEntities(!blockEntities.isEmpty());
+        this.renderSection.setTranslucentTier(compiledSection.translucentTier);
         VoxelSectionData prev = this.renderSection.getVoxelSectionData();
         this.renderSection.setVoxelSectionData(voxelSectionData);
         if (prev != voxelSectionData) {

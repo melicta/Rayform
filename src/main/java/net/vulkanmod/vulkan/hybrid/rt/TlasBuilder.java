@@ -1447,10 +1447,13 @@ public final class TlasBuilder {
     }
 
     private void recomputeCanonicalGlassBounds(SectionBlasPool blasPool, int refSecX, int refSecY, int refSecZ) {
+        final float glassBoundsMargin = 0.15f;
         int glassCount = 0;
         float minX = Float.POSITIVE_INFINITY, minY = Float.POSITIVE_INFINITY, minZ = Float.POSITIVE_INFINITY;
         float maxX = Float.NEGATIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY, maxZ = Float.NEGATIVE_INFINITY;
         float sumX = 0.0f, sumY = 0.0f, sumZ = 0.0f;
+        float singleHx = 0.0f, singleHy = 0.0f, singleHz = 0.0f;
+        float maxHalfDiag = 0.0f;
         for (int slot = 0; slot < this.canonicalTerrainCount; slot++) {
             int e = this.tlasSlotToEntry[slot];
             if (blasPool.getEntryLayer(e) != SectionBlasPool.LAYER_COLORED_GLASS) {
@@ -1462,13 +1465,30 @@ public final class TlasBuilder {
             if (Math.abs(secX - refSecX) <= COLORED_GLASS_NEARBY_CHUNKS
                     && Math.abs(secY - refSecY) <= COLORED_GLASS_NEARBY_CHUNKS
                     && Math.abs(secZ - refSecZ) <= COLORED_GLASS_NEARBY_CHUNKS) {
-                float sMinX = (float) (secX * 16.0 - this.anchorX);
-                float sMinY = (float) (secY * 16.0 - this.anchorY);
-                float sMinZ = (float) (secZ * 16.0 - this.anchorZ);
-                float cx = sMinX + SECTION_HALF_EXTENT;
-                float cy = sMinY + SECTION_HALF_EXTENT;
-                float cz = sMinZ + SECTION_HALF_EXTENT;
+                long packedAabb = blasPool.getEntryLocalAabb(e);
+                float baseX = (float) (secX * 16.0 - this.anchorX);
+                float baseY = (float) (secY * 16.0 - this.anchorY);
+                float baseZ = (float) (secZ * 16.0 - this.anchorZ);
+                float sMinX = baseX + ColoredGlassBlasBuffer.unpackLocalMinX(packedAabb);
+                float sMinY = baseY + ColoredGlassBlasBuffer.unpackLocalMinY(packedAabb);
+                float sMinZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMinZ(packedAabb);
+                float sMaxX = baseX + ColoredGlassBlasBuffer.unpackLocalMaxX(packedAabb);
+                float sMaxY = baseY + ColoredGlassBlasBuffer.unpackLocalMaxY(packedAabb);
+                float sMaxZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMaxZ(packedAabb);
+                float cx = 0.5f * (sMinX + sMaxX);
+                float cy = 0.5f * (sMinY + sMaxY);
+                float cz = 0.5f * (sMinZ + sMaxZ);
+                float hx = 0.5f * (sMaxX - sMinX);
+                float hy = 0.5f * (sMaxY - sMinY);
+                float hz = 0.5f * (sMaxZ - sMinZ);
+                float halfDiag = (float) Math.sqrt(hx * hx + hy * hy + hz * hz);
+                if (halfDiag > maxHalfDiag) {
+                    maxHalfDiag = halfDiag;
+                }
                 if (glassCount == 0) {
+                    singleHx = hx;
+                    singleHy = hy;
+                    singleHz = hz;
                     for (int k = 0; k < 6; k++) {
                         this.glassExtX[k] = cx;
                         this.glassExtY[k] = cy;
@@ -1489,9 +1509,9 @@ public final class TlasBuilder {
                 minX = Math.min(minX, sMinX);
                 minY = Math.min(minY, sMinY);
                 minZ = Math.min(minZ, sMinZ);
-                maxX = Math.max(maxX, sMinX + 16.0f);
-                maxY = Math.max(maxY, sMinY + 16.0f);
-                maxZ = Math.max(maxZ, sMinZ + 16.0f);
+                maxX = Math.max(maxX, sMaxX);
+                maxY = Math.max(maxY, sMaxY);
+                maxZ = Math.max(maxZ, sMaxZ);
             }
         }
         this.canonicalTerrainHasGlass = (glassCount > 0);
@@ -1513,11 +1533,11 @@ public final class TlasBuilder {
             this.canonicalGlassSphereCx = sumX;
             this.canonicalGlassSphereCy = sumY;
             this.canonicalGlassSphereCz = sumZ;
-            this.canonicalGlassSphereR = SECTION_HALF_DIAG + 0.25f;
+            this.canonicalGlassSphereR = (float) Math.sqrt(singleHx * singleHx + singleHy * singleHy + singleHz * singleHz) + glassBoundsMargin;
             return;
         }
 
-        // Ritter Step 1: farthest pair among the 6 extremal section centers.
+        // Ritter Step 1: farthest pair among the 6 extremal exact glass AABB centers.
         int bestA = 0, bestB = 1;
         float bestDist2 = -1.0f;
         for (int i = 0; i < 6; i++) {
@@ -1536,9 +1556,9 @@ public final class TlasBuilder {
         float rcx = 0.5f * (this.glassExtX[bestA] + this.glassExtX[bestB]);
         float rcy = 0.5f * (this.glassExtY[bestA] + this.glassExtY[bestB]);
         float rcz = 0.5f * (this.glassExtZ[bestA] + this.glassExtZ[bestB]);
-        float rr = 0.5f * (float) Math.sqrt(Math.max(bestDist2, 0.0f)) + SECTION_HALF_DIAG;
+        float rr = 0.5f * (float) Math.sqrt(Math.max(bestDist2, 0.0f)) + maxHalfDiag;
 
-        // Ritter Step 2: expand minimally around every actual glass section's farthest corner.
+        // Ritter Step 2: expand minimally around every actual glass section's farthest tight AABB corner.
         for (int slot = 0; slot < this.canonicalTerrainCount; slot++) {
             int e = this.tlasSlotToEntry[slot];
             if (blasPool.getEntryLayer(e) != SectionBlasPool.LAYER_COLORED_GLASS) {
@@ -1552,12 +1572,25 @@ public final class TlasBuilder {
                     || Math.abs(secZ - refSecZ) > COLORED_GLASS_NEARBY_CHUNKS) {
                 continue;
             }
-            float bx = (float) (secX * 16.0 - this.anchorX) + SECTION_HALF_EXTENT;
-            float by = (float) (secY * 16.0 - this.anchorY) + SECTION_HALF_EXTENT;
-            float bz = (float) (secZ * 16.0 - this.anchorZ) + SECTION_HALF_EXTENT;
-            float fx = bx + (bx >= rcx ? SECTION_HALF_EXTENT : -SECTION_HALF_EXTENT);
-            float fy = by + (by >= rcy ? SECTION_HALF_EXTENT : -SECTION_HALF_EXTENT);
-            float fz = bz + (bz >= rcz ? SECTION_HALF_EXTENT : -SECTION_HALF_EXTENT);
+            long packedAabb = blasPool.getEntryLocalAabb(e);
+            float baseX = (float) (secX * 16.0 - this.anchorX);
+            float baseY = (float) (secY * 16.0 - this.anchorY);
+            float baseZ = (float) (secZ * 16.0 - this.anchorZ);
+            float sMinX = baseX + ColoredGlassBlasBuffer.unpackLocalMinX(packedAabb);
+            float sMinY = baseY + ColoredGlassBlasBuffer.unpackLocalMinY(packedAabb);
+            float sMinZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMinZ(packedAabb);
+            float sMaxX = baseX + ColoredGlassBlasBuffer.unpackLocalMaxX(packedAabb);
+            float sMaxY = baseY + ColoredGlassBlasBuffer.unpackLocalMaxY(packedAabb);
+            float sMaxZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMaxZ(packedAabb);
+            float bx = 0.5f * (sMinX + sMaxX);
+            float by = 0.5f * (sMinY + sMaxY);
+            float bz = 0.5f * (sMinZ + sMaxZ);
+            float hx = 0.5f * (sMaxX - sMinX);
+            float hy = 0.5f * (sMaxY - sMinY);
+            float hz = 0.5f * (sMaxZ - sMinZ);
+            float fx = bx + (bx >= rcx ? hx : -hx);
+            float fy = by + (by >= rcy ? hy : -hy);
+            float fz = bz + (bz >= rcz ? hz : -hz);
             float dx = fx - rcx;
             float dy = fy - rcy;
             float dz = fz - rcz;
@@ -1572,7 +1605,7 @@ public final class TlasBuilder {
             }
         }
 
-        // Exact verification pass: compare Ritter, centroid, and AABB midpoint against all 8 corners
+        // Exact verification pass: compare Ritter, centroid, and AABB midpoint against all 8 tight AABB corners
         // of every nearby glass section and pick the tightest guaranteed-enclosing sphere.
         float invN = 1.0f / glassCount;
         float mcx = sumX * invN, mcy = sumY * invN, mcz = sumZ * invN;
@@ -1591,23 +1624,36 @@ public final class TlasBuilder {
                     || Math.abs(secZ - refSecZ) > COLORED_GLASS_NEARBY_CHUNKS) {
                 continue;
             }
-            float bx = (float) (secX * 16.0 - this.anchorX) + SECTION_HALF_EXTENT;
-            float by = (float) (secY * 16.0 - this.anchorY) + SECTION_HALF_EXTENT;
-            float bz = (float) (secZ * 16.0 - this.anchorZ) + SECTION_HALF_EXTENT;
+            long packedAabb = blasPool.getEntryLocalAabb(e);
+            float baseX = (float) (secX * 16.0 - this.anchorX);
+            float baseY = (float) (secY * 16.0 - this.anchorY);
+            float baseZ = (float) (secZ * 16.0 - this.anchorZ);
+            float sMinX = baseX + ColoredGlassBlasBuffer.unpackLocalMinX(packedAabb);
+            float sMinY = baseY + ColoredGlassBlasBuffer.unpackLocalMinY(packedAabb);
+            float sMinZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMinZ(packedAabb);
+            float sMaxX = baseX + ColoredGlassBlasBuffer.unpackLocalMaxX(packedAabb);
+            float sMaxY = baseY + ColoredGlassBlasBuffer.unpackLocalMaxY(packedAabb);
+            float sMaxZ = baseZ + ColoredGlassBlasBuffer.unpackLocalMaxZ(packedAabb);
+            float bx = 0.5f * (sMinX + sMaxX);
+            float by = 0.5f * (sMinY + sMaxY);
+            float bz = 0.5f * (sMinZ + sMaxZ);
+            float hx = 0.5f * (sMaxX - sMinX);
+            float hy = 0.5f * (sMaxY - sMinY);
+            float hz = 0.5f * (sMaxZ - sMinZ);
 
-            float drx = Math.abs(bx - rcx) + SECTION_HALF_EXTENT;
-            float dry = Math.abs(by - rcy) + SECTION_HALF_EXTENT;
-            float drz = Math.abs(bz - rcz) + SECTION_HALF_EXTENT;
+            float drx = Math.abs(bx - rcx) + hx;
+            float dry = Math.abs(by - rcy) + hy;
+            float drz = Math.abs(bz - rcz) + hz;
             maxR2Ritter = Math.max(maxR2Ritter, drx * drx + dry * dry + drz * drz);
 
-            float dmx = Math.abs(bx - mcx) + SECTION_HALF_EXTENT;
-            float dmy = Math.abs(by - mcy) + SECTION_HALF_EXTENT;
-            float dmz = Math.abs(bz - mcz) + SECTION_HALF_EXTENT;
+            float dmx = Math.abs(bx - mcx) + hx;
+            float dmy = Math.abs(by - mcy) + hy;
+            float dmz = Math.abs(bz - mcz) + hz;
             maxR2Mean = Math.max(maxR2Mean, dmx * dmx + dmy * dmy + dmz * dmz);
 
-            float dax = Math.abs(bx - acx) + SECTION_HALF_EXTENT;
-            float day = Math.abs(by - acy) + SECTION_HALF_EXTENT;
-            float daz = Math.abs(bz - acz) + SECTION_HALF_EXTENT;
+            float dax = Math.abs(bx - acx) + hx;
+            float day = Math.abs(by - acy) + hy;
+            float daz = Math.abs(bz - acz) + hz;
             maxR2Aabb = Math.max(maxR2Aabb, dax * dax + day * day + daz * daz);
         }
 
@@ -1615,17 +1661,17 @@ public final class TlasBuilder {
             this.canonicalGlassSphereCx = mcx;
             this.canonicalGlassSphereCy = mcy;
             this.canonicalGlassSphereCz = mcz;
-            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Mean) + 0.25f;
+            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Mean) + glassBoundsMargin;
         } else if (maxR2Ritter <= maxR2Aabb) {
             this.canonicalGlassSphereCx = rcx;
             this.canonicalGlassSphereCy = rcy;
             this.canonicalGlassSphereCz = rcz;
-            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Ritter) + 0.25f;
+            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Ritter) + glassBoundsMargin;
         } else {
             this.canonicalGlassSphereCx = acx;
             this.canonicalGlassSphereCy = acy;
             this.canonicalGlassSphereCz = acz;
-            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Aabb) + 0.25f;
+            this.canonicalGlassSphereR = (float) Math.sqrt(maxR2Aabb) + glassBoundsMargin;
         }
     }
 

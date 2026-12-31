@@ -59,7 +59,8 @@ public final class SharcRadianceCache {
     public static final int PROBE_GRID_Y_BURST = 96;  // 64x96 = 6,144 probes/frame on fast turns/cuts (8x12x1 WGs)
     public static final int PROBE_GRID_Y = PROBE_GRID_Y_BURST;
     public static final int RESOLVE_LOCAL_SIZE = 256;
-    public static final int BARRIER_BUFFER_COUNT = 3;
+    public static final int DIRTY_WORD_COUNT = CAPACITY >>> 5; // 16,384 uints (64 KiB bitmask)
+    public static final int BARRIER_BUFFER_COUNT = 4;
 
     // Camera-motion thresholds triggering 64x96 burst warm-up (keeps wp01_subfloor_dark_turn 2x warm-up).
     private static final float TURN_BURST_COS_THRESHOLD = 0.9993908f; // cos(2.0 deg) per frame
@@ -73,10 +74,12 @@ public final class SharcRadianceCache {
     private static final long KEYS_BYTES = (long) CAPACITY * 8L;      // 4 MB
     private static final long ACCUM_BYTES = (long) CAPACITY * 16L;    // 8 MB
     private static final long RESOLVED_BYTES = (long) CAPACITY * 16L; // 8 MB
+    private static final long DIRTY_BITS_BYTES = (long) DIRTY_WORD_COUNT * 4L; // 64 KiB
 
     private StorageBuffer keysBuffer;
     private StorageBuffer accumBuffer;
     private StorageBuffer resolvedBuffer;
+    private StorageBuffer dirtyBitsBuffer;
 
     private PerFrameParamBuffer paramsBuffers;
     private final ParamWriter paramWriter = new ParamWriter();
@@ -101,12 +104,14 @@ public final class SharcRadianceCache {
     private ImageDescriptor uBeerShadowDesc;
     private StorageBufferDescriptor uAtmoParamsDesc;
     private StorageBufferDescriptor uDynLightsDesc;
+    private StorageBufferDescriptor uDirtyBitsDesc;
 
     private ComputePipeline resolvePipeline;
     private StorageBufferDescriptor rParamsDesc;
     private StorageBufferDescriptor rKeysDesc;
     private StorageBufferDescriptor rAccumDesc;
     private StorageBufferDescriptor rResolvedDesc;
+    private StorageBufferDescriptor rDirtyBitsDesc;
 
     private boolean active = false;
     private boolean pipelinesPosFetch = false;
@@ -163,11 +168,13 @@ public final class SharcRadianceCache {
         this.uBeerShadowDesc = new ImageDescriptor(15, "sampler2D", "beerShadowMap", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.uAtmoParamsDesc = new StorageBufferDescriptor(16, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.uDynLightsDesc = new StorageBufferDescriptor(17, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.uDirtyBitsDesc = new StorageBufferDescriptor(18, "SharcDirtyBitsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.rParamsDesc = new StorageBufferDescriptor(0, "SharcParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rKeysDesc = new StorageBufferDescriptor(1, "SharcKeysBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rAccumDesc = new StorageBufferDescriptor(2, "SharcAccumBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.rResolvedDesc = new StorageBufferDescriptor(3, "SharcResolvedBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.rDirtyBitsDesc = new StorageBufferDescriptor(4, "SharcDirtyBitsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
     }
 
     private void allocateActiveResources() {
@@ -177,6 +184,8 @@ public final class SharcRadianceCache {
                 "Hybrid SharcAccum", ACCUM_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
         this.resolvedBuffer = new StorageBuffer(
                 "Hybrid SharcResolved", RESOLVED_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
+        this.dirtyBitsBuffer = new StorageBuffer(
+                "Hybrid SharcDirtyBits", DIRTY_BITS_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT, MemoryTypes.GPU_MEM);
 
         buildPipelines();
         this.active = true;
@@ -223,6 +232,7 @@ public final class SharcRadianceCache {
                 .addImageDescriptor(this.uBeerShadowDesc)
                 .addStorageBuffer(this.uAtmoParamsDesc)
                 .addStorageBuffer(this.uDynLightsDesc)
+                .addStorageBuffer(this.uDirtyBitsDesc)
                 .build();
 
         this.resolvePipeline = ComputePipeline.builder("sharc_resolve")
@@ -234,6 +244,7 @@ public final class SharcRadianceCache {
                 .addStorageBuffer(this.rKeysDesc)
                 .addStorageBuffer(this.rAccumDesc)
                 .addStorageBuffer(this.rResolvedDesc)
+                .addStorageBuffer(this.rDirtyBitsDesc)
                 .build();
     }
 
@@ -252,6 +263,10 @@ public final class SharcRadianceCache {
         if (this.resolvedBuffer != null) {
             this.resolvedBuffer.scheduleFree();
             this.resolvedBuffer = null;
+        }
+        if (this.dirtyBitsBuffer != null) {
+            this.dirtyBitsBuffer.scheduleFree();
+            this.dirtyBitsBuffer = null;
         }
         this.hasAnchor = false;
         this.hasHistory = false;
@@ -333,7 +348,8 @@ public final class SharcRadianceCache {
         }
         SharedDummyResources.ensureCleared(cmd);
         boolean clearActive = this.active && this.pendingClear
-                && this.keysBuffer != null && this.accumBuffer != null && this.resolvedBuffer != null;
+                && this.keysBuffer != null && this.accumBuffer != null
+                && this.resolvedBuffer != null && this.dirtyBitsBuffer != null;
         if (clearActive) {
             try (MemoryStack stack = stackPush()) {
                 recordBufferBarriers(stack, cmd,
@@ -344,6 +360,7 @@ public final class SharcRadianceCache {
                 vkCmdFillBuffer(cmd, this.keysBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
                 vkCmdFillBuffer(cmd, this.accumBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
                 vkCmdFillBuffer(cmd, this.resolvedBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
+                vkCmdFillBuffer(cmd, this.dirtyBitsBuffer.getId(), 0L, VK_WHOLE_SIZE, 0);
                 this.pendingClear = false;
                 this.hasHistory = false;
                 recordBufferBarriers(stack, cmd,
@@ -591,6 +608,7 @@ public final class SharcRadianceCache {
         this.uBeerShadowDesc.setImage(bsmImg);
         this.uAtmoParamsDesc.setBuffer(atmoBuf);
         this.uDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
+        this.uDirtyBitsDesc.setBuffer(this.dirtyBitsBuffer);
 
         this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID_X / 8, this.currentProbeGridY / 8, 1);
     }
@@ -620,15 +638,17 @@ public final class SharcRadianceCache {
         this.rKeysDesc.setBuffer(this.keysBuffer);
         this.rAccumDesc.setBuffer(this.accumBuffer);
         this.rResolvedDesc.setBuffer(this.resolvedBuffer);
+        this.rDirtyBitsDesc.setBuffer(this.dirtyBitsBuffer);
 
-        this.resolvePipeline.dispatch(cmd, frameIndex, HybridResourceUtil.divUp(CAPACITY, RESOLVE_LOCAL_SIZE), 1, 1);
+        // 64 WGs (16,384 threads, 32x fewer than 2,048 WGs): each thread drains its 32-slot dirty word + 1 GC slot.
+        this.resolvePipeline.dispatch(cmd, frameIndex, HybridResourceUtil.divUp(DIRTY_WORD_COUNT, RESOLVE_LOCAL_SIZE), 1, 1);
         this.hasHistory = true;
     }
 
     /**
-     * Populates 3 targeted {@code VkBufferMemoryBarrier2KHR} entries for {@code keysBuffer},
-     * {@code accumBuffer}, and {@code resolvedBuffer} starting at {@code offset}.
-     * Returns the updated offset ({@code offset + 3}, or {@code offset} if inactive).
+     * Populates 4 targeted {@code VkBufferMemoryBarrier2KHR} entries for {@code keysBuffer},
+     * {@code accumBuffer}, {@code resolvedBuffer}, and {@code dirtyBitsBuffer} starting at {@code offset}.
+     * Returns the updated offset ({@code offset + 4}, or {@code offset} if inactive).
      */
     public int fillBufferBarriers(
             VkBufferMemoryBarrier2KHR.Buffer barriers,
@@ -638,13 +658,15 @@ public final class SharcRadianceCache {
             long dstStage,
             long dstAccess
     ) {
-        if (!isActive() || this.keysBuffer == null || this.accumBuffer == null || this.resolvedBuffer == null) {
+        if (!isActive() || this.keysBuffer == null || this.accumBuffer == null
+                || this.resolvedBuffer == null || this.dirtyBitsBuffer == null) {
             return offset;
         }
         fillBufferBarrier(barriers.get(offset), this.keysBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
         fillBufferBarrier(barriers.get(offset + 1), this.accumBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
         fillBufferBarrier(barriers.get(offset + 2), this.resolvedBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
-        return offset + 3;
+        fillBufferBarrier(barriers.get(offset + 3), this.dirtyBitsBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        return offset + 4;
     }
 
     public int getFrameCounter() {
@@ -670,13 +692,15 @@ public final class SharcRadianceCache {
             long dstStage,
             long dstAccess
     ) {
-        if (this.keysBuffer == null || this.accumBuffer == null || this.resolvedBuffer == null) {
+        if (this.keysBuffer == null || this.accumBuffer == null
+                || this.resolvedBuffer == null || this.dirtyBitsBuffer == null) {
             return;
         }
-        VkBufferMemoryBarrier2KHR.Buffer barriers = VkBufferMemoryBarrier2KHR.calloc(3, stack);
+        VkBufferMemoryBarrier2KHR.Buffer barriers = VkBufferMemoryBarrier2KHR.calloc(4, stack);
         fillBufferBarrier(barriers.get(0), this.keysBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
         fillBufferBarrier(barriers.get(1), this.accumBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
         fillBufferBarrier(barriers.get(2), this.resolvedBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
+        fillBufferBarrier(barriers.get(3), this.dirtyBitsBuffer.getId(), srcStage, srcAccess, dstStage, dstAccess);
         VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
                 .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
                 .pBufferMemoryBarriers(barriers);

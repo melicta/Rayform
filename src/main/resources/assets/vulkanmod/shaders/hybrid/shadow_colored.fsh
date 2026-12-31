@@ -12,8 +12,12 @@ layout (location = 0) out vec4 outColor;
 const uint MAT_STAINED_GLASS = 6u;
 const uint MAT_SLIME = 9u;
 const uint MAT_HONEY = 10u;
+const uint CLEAR_GLASS_ATTR = 0x16u;
 
 void main() {
+    if ((materialAttr & 0xFFu) == CLEAR_GLASS_ATTR) {
+        discard;
+    }
     uint matId = materialAttr & 0xFu;
     if (matId != MAT_STAINED_GLASS && matId != MAT_SLIME && matId != MAT_HONEY) {
         discard;

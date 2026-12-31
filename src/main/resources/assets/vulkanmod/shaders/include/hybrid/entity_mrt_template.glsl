@@ -163,13 +163,9 @@ void main() {
         _prevPos = _rotRel - _entityDelta + HybridCamDelta4.xyz;
     }
 
+    // Unjittered screen UV directly from rasterized fragCoord + HybridRenderSize4.zw (currJitter / renderSize):
+    // ndcJitter = (-2*jx/W, +2*jy/H) with inverted-Y viewport shifts uv by (-jx/W, -jy/H), so _uv + (jx/W, jy/H) is exact.
     vec2 _currUV = _uv + HybridRenderSize4.zw;
-#ifdef HYBRID_HAS_CAMREL_POS
-    vec4 _currClip = CurrUnjitteredVP * vec4(_camRel, 1.0);
-    if (_currClip.w > 1e-5) {
-        _currUV = vec2(_currClip.x, -_currClip.y) / _currClip.w * 0.5 + 0.5;
-    }
-#endif
 
     vec2 _motion;
     if (_isFirstFrame) {

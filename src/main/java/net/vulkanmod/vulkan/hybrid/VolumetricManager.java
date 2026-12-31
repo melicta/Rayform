@@ -10,22 +10,30 @@ import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.atmosphere.CelestialState;
 import net.vulkanmod.vulkan.hybrid.atmosphere.WeatherSimulationManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.memory.buffer.StagingBuffer;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.AccelerationStructureDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
 import net.vulkanmod.vulkan.shader.descriptor.StorageBufferDescriptor;
+import net.vulkanmod.vulkan.texture.ImageUtil;
 import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 
+import java.nio.ByteBuffer;
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -59,8 +67,13 @@ public class VolumetricManager {
     // cos(0.3 deg) ~= 0.9999863 -> immediate full BSM rebuild on sun jump > 0.3 deg.
     private static final float BSM_SUN_DOT_REBUILD = 0.999986f;
     private static final int BSM_CADENCE_FRAMES = 3;
+    private static final int BSM_CADENCE_FRAMES_NIGHT = 6;
     // Aligned with CelestialState.MIN_SHADOW_ELEVATION (0.14f) so cloud shadows match terrain shadows.
     private static final float BSM_MIN_LIGHT_Y = 0.14f;
+    // 256x256 RGBA8_UNORM tileable puddle LUT over [0, 32.0)^2 blocks (exact GCD = 32 period).
+    public static final int PUDDLE_LUT_DIM = 256;
+    private static final float PUDDLE_LUT_PERIOD_BLOCKS = 32.0f;
+    private static final float PUDDLE_LUT_GRAD_SCALE = 0.75f;
 
     // VolumetricParams std430 size: 3 mat4 (192) + 6 vec4 (96) + 3 ivec4 (48) + vec4 (16) + ivec4 (16)
     // + block-fog tail: ivec4 (16) + 3 vec4 (48) + envFogColorAndStrength vec4 (16)
@@ -84,6 +97,11 @@ public class VolumetricManager {
     private final VulkanImage[] cloudMeta = new VulkanImage[2];
     private VulkanImage beerShadowMap;
     private boolean bsmInitialized = false;
+
+    // 1-time 256x256 RGBA8_UNORM tileable rain puddle LUT (.r = basin, .gb = gradW, .a = 1.0)
+    private VulkanImage puddleLut;
+    private byte[] puddleLutPixels;
+    private boolean puddleLutUploaded = false;
 
     // Froxel & HDR targets
     private final VulkanImage[] froxelRaw = new VulkanImage[2];
@@ -163,7 +181,7 @@ public class VolumetricManager {
     private ImageDescriptor crStbnDesc;
     private StorageBufferDescriptor crTileFlagsDesc;
 
-    // cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
+    // cloud_temporal_resolve.comp (16 B PC, bindings 0..10)
     private ComputePipeline cloudResolvePipeline;
     private StorageBufferDescriptor ctVolParamsDesc;
     private StorageBufferDescriptor ctAtmoParamsDesc;
@@ -175,6 +193,7 @@ public class VolumetricManager {
     private ImageDescriptor ctInMetaPrevDesc;
     private ImageDescriptor ctOutResolvedDesc;
     private ImageDescriptor ctOutMetaDesc;
+    private StorageBufferDescriptor ctTileFlagsDesc;
 
     // froxel_inject.comp
     private ComputePipeline froxelInjectPipeline;
@@ -192,6 +211,7 @@ public class VolumetricManager {
     private ImageDescriptor fTransDesc;
     private StorageBufferDescriptor fWeatherParamsDesc;
     private ImageDescriptor fStbnDesc;
+    private StorageBufferDescriptor fSkyColumnsDesc;
     private boolean froxelPipelineRtEnabled = false;
 
     // froxel_raymarch.comp
@@ -228,6 +248,7 @@ public class VolumetricManager {
         final StorageBufferDescriptor entityCapsulesDesc = new StorageBufferDescriptor(24, "EntityCapsulesBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         final StorageBufferDescriptor voxelSkyColumnsDesc = new StorageBufferDescriptor(25, "VoxelSkyColumnBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         final ImageDescriptor denoisedGiHalfDesc = new ImageDescriptor(26, "sampler2D", "denoisedGiHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        final ImageDescriptor puddleLutDesc = new ImageDescriptor(27, "sampler2D", "puddleLut", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
 
     // volumetric_composite.comp (3 cached variants:
@@ -258,6 +279,7 @@ public class VolumetricManager {
     private boolean prevCloudsEnabled = true;
     private boolean pendingUnderwater = false;
     private int pendingActiveLightCount = 0;
+    private int pendingActiveDynLightCount = 0;
     private int pendingDimensionMode = EnvironmentState.DIM_OVERWORLD;
     private int pendingFogMode = EnvironmentState.FOG_NONE;
     private boolean pendingCloudsEnabled = true;
@@ -265,6 +287,10 @@ public class VolumetricManager {
     private float rainLevel = 0.0f;
     private int giSubOffsetPacked = 0;
     private final float[] envFogRgbScratch = new float[3];
+
+    public void setActiveDynamicLightCount(int count) {
+        this.pendingActiveDynLightCount = Math.max(0, count);
+    }
 
     public void setGiSubOffsetPacked(int packed) {
         this.giSubOffsetPacked = packed & 3;
@@ -283,6 +309,7 @@ public class VolumetricManager {
         updateDimensions(renderWidth, renderHeight);
         createFroxelImages();
         createBsmImage();
+        createPuddleLut();
         createScreenTargets();
         allocateParamsBuffers(framesNum);
         createPipelines();
@@ -342,6 +369,180 @@ public class VolumetricManager {
         this.bsmOriginZ = 0.0;
         this.bsmTileIdx = 0;
         this.covPhase = 0;
+    }
+
+    private void createPuddleLut() {
+        this.puddleLut = VulkanImage.builder(PUDDLE_LUT_DIM, PUDDLE_LUT_DIM)
+                .setName("Hybrid RainPuddleLut256")
+                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(true)
+                .setClamp(false)
+                .createVulkanImage();
+        this.puddleLutPixels = generatePuddleLutPixels();
+        this.puddleLutUploaded = false;
+    }
+
+    private static float puddleFract(float x) {
+        return x - (float) Math.floor(x);
+    }
+
+    private static float puddleHash21(float px, float py) {
+        float qx = puddleFract((px + 17.31f) * 0.1031f);
+        float qy = puddleFract((py + 41.17f) * 0.1030f);
+        float d = qx * (qy + 33.33f) + qy * (qx + 33.33f);
+        qx += d;
+        qy += d;
+        return puddleFract((qx + qy) * qx);
+    }
+
+    private static void puddleWetNoise2DGrad(float px, float py, float period, float[] out3) {
+        float ix = (float) Math.floor(px);
+        float iy = (float) Math.floor(py);
+        float fx = px - ix;
+        float fy = py - iy;
+        float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+        float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+        float dux = 30.0f * fx * fx * (fx * (fx - 2.0f) + 1.0f);
+        float duy = 30.0f * fy * fy * (fy * (fy - 2.0f) + 1.0f);
+        float invPeriod = 1.0f / period;
+        float i0x = ix - period * (float) Math.floor(ix * invPeriod);
+        float i0y = iy - period * (float) Math.floor(iy * invPeriod);
+        float ip1x = ix + 1.0f;
+        float ip1y = iy + 1.0f;
+        float i1x = ip1x - period * (float) Math.floor(ip1x * invPeriod);
+        float i1y = ip1y - period * (float) Math.floor(ip1y * invPeriod);
+        float a = puddleHash21(i0x, i0y);
+        float b = puddleHash21(i1x, i0y);
+        float c = puddleHash21(i0x, i1y);
+        float d = puddleHash21(i1x, i1y);
+        float k1 = b - a;
+        float k2 = c - a;
+        float k3 = a - b - c + d;
+        out3[0] = a + k1 * ux + k2 * uy + k3 * ux * uy;
+        out3[1] = (k1 + k3 * uy) * dux;
+        out3[2] = (k2 + k3 * ux) * duy;
+    }
+
+    /**
+     * Generates the 256x256 RGBA8_UNORM tileable puddle LUT over {@code [0, 32.0)^2} blocks.
+     * Frequencies {@code 64/1024, 96/1024, 224/1024, 480/1024} have exact integer lattice periods
+     * {@code 2, 3, 7, 15} over 32 blocks, guaranteeing seamless C2 tiling under {@code REPEAT} + {@code LINEAR}.
+     */
+    private static byte[] generatePuddleLutPixels() {
+        byte[] rgba = new byte[PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4];
+        final float sWarp = 64.0f / 1024.0f; // 2 cycles / 32 blocks
+        final float s1 = 96.0f / 1024.0f;    // 3 cycles / 32 blocks
+        final float s2 = 224.0f / 1024.0f;   // 7 cycles / 32 blocks
+        final float s3 = 480.0f / 1024.0f;   // 15 cycles / 32 blocks
+        final float step = PUDDLE_LUT_PERIOD_BLOCKS / (float) PUDDLE_LUT_DIM;
+        final float invGradScale = 0.5f / PUDDLE_LUT_GRAD_SCALE;
+        float[] wx = new float[3];
+        float[] wz = new float[3];
+        float[] n1 = new float[3];
+        float[] n2 = new float[3];
+        float[] n3 = new float[3];
+
+        for (int iy = 0; iy < PUDDLE_LUT_DIM; iy++) {
+            float wzBlock = (iy + 0.5f) * step;
+            int rowOff = iy * PUDDLE_LUT_DIM * 4;
+            for (int ix = 0; ix < PUDDLE_LUT_DIM; ix++) {
+                float wxBlock = (ix + 0.5f) * step;
+
+                puddleWetNoise2DGrad(wxBlock * sWarp + 11.0f, wzBlock * sWarp + 3.0f, 2.0f, wx);
+                puddleWetNoise2DGrad(wxBlock * sWarp + 37.0f, wzBlock * sWarp + 29.0f, 2.0f, wz);
+                float px = wxBlock + (wx[0] - 0.5f) * 3.5f;
+                float pz = wzBlock + (wz[0] - 0.5f) * 3.5f;
+
+                puddleWetNoise2DGrad(px * s1, pz * s1, 3.0f, n1);
+                puddleWetNoise2DGrad(px * s2 + 17.0f, pz * s2 + 41.0f, 7.0f, n2);
+                puddleWetNoise2DGrad(px * s3 + 61.0f, pz * s3 + 13.0f, 15.0f, n3);
+
+                float val = Math.clamp(n1[0] * 0.55f + n2[0] * 0.30f + n3[0] * 0.15f, 0.0f, 1.0f);
+                float gradPx = n1[1] * (0.55f * s1) + n2[1] * (0.30f * s2) + n3[1] * (0.15f * s3);
+                float gradPz = n1[2] * (0.55f * s1) + n2[2] * (0.30f * s2) + n3[2] * (0.15f * s3);
+                float gradWx = gradPx + (gradPx * wx[1] + gradPz * wz[1]) * (3.5f * sWarp);
+                float gradWz = gradPz + (gradPx * wx[2] + gradPz * wz[2]) * (3.5f * sWarp);
+
+                float encGx = Math.clamp(gradWx * invGradScale + 0.5f, 0.0f, 1.0f);
+                float encGz = Math.clamp(gradWz * invGradScale + 0.5f, 0.0f, 1.0f);
+
+                int o = rowOff + ix * 4;
+                rgba[o]     = (byte) Math.round(val * 255.0f);
+                rgba[o + 1] = (byte) Math.round(encGx * 255.0f);
+                rgba[o + 2] = (byte) Math.round(encGz * 255.0f);
+                rgba[o + 3] = (byte) 255;
+            }
+        }
+        return rgba;
+    }
+
+    private void uploadPuddleLut(VkCommandBuffer cmd) {
+        if (this.puddleLut == null || this.puddleLutPixels == null || cmd == null) {
+            return;
+        }
+        long byteSize = (long) PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4L;
+        StagingBuffer staging = new StagingBuffer(byteSize);
+        ByteBuffer dst = MemoryUtil.memByteBuffer(staging.getDataPtr(), (int) byteSize);
+        dst.put(0, this.puddleLutPixels, 0, (int) byteSize);
+
+        try (MemoryStack stack = stackPush()) {
+            VkImageMemoryBarrier2KHR.Buffer toDst = VkImageMemoryBarrier2KHR.calloc(1, stack);
+            VkImageMemoryBarrier2 b0 = toDst.get(0);
+            b0.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR)
+                    .srcAccessMask(0L)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .oldLayout(VK_IMAGE_LAYOUT_UNDEFINED)
+                    .newLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .image(this.puddleLut.getId());
+            b0.subresourceRange()
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .baseMipLevel(0)
+                    .levelCount(1)
+                    .baseArrayLayer(0)
+                    .layerCount(1);
+            VkDependencyInfoKHR dep0 = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pImageMemoryBarriers(toDst);
+            vkCmdPipelineBarrier2KHR(cmd, dep0);
+
+            ImageUtil.copyBufferToImageCmd(
+                    stack, cmd, staging.getId(), this.puddleLut.getId(),
+                    0, 0, PUDDLE_LUT_DIM, PUDDLE_LUT_DIM, 0, 0, 0, PUDDLE_LUT_DIM, PUDDLE_LUT_DIM
+            );
+
+            VkImageMemoryBarrier2KHR.Buffer toRead = VkImageMemoryBarrier2KHR.calloc(1, stack);
+            VkImageMemoryBarrier2 b1 = toRead.get(0);
+            b1.sType(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2_KHR)
+                    .srcStageMask(VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                    .srcAccessMask(VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                    .dstStageMask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR)
+                    .dstAccessMask(VK_ACCESS_2_SHADER_READ_BIT_KHR)
+                    .oldLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                    .newLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                    .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                    .image(this.puddleLut.getId());
+            b1.subresourceRange()
+                    .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
+                    .baseMipLevel(0)
+                    .levelCount(1)
+                    .baseArrayLayer(0)
+                    .layerCount(1);
+            VkDependencyInfoKHR dep1 = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pImageMemoryBarriers(toRead);
+            vkCmdPipelineBarrier2KHR(cmd, dep1);
+            this.puddleLut.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        } finally {
+            staging.scheduleFree();
+        }
+        this.puddleLutUploaded = true;
+        this.puddleLutPixels = null;
     }
 
     private void createCloudTargets() {
@@ -440,7 +641,7 @@ public class VolumetricManager {
                 .addStorageBuffer(this.crTileFlagsDesc)
                 .build();
 
-        // 3. cloud_temporal_resolve.comp (16 B PC, bindings 0..9)
+        // 3. cloud_temporal_resolve.comp (16 B PC, bindings 0..10)
         this.ctVolParamsDesc = new StorageBufferDescriptor(0, "VolumetricParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.ctAtmoParamsDesc = new StorageBufferDescriptor(1, "AtmosphereParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.ctWeatherParamsDesc = new StorageBufferDescriptor(2, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -451,6 +652,7 @@ public class VolumetricManager {
         this.ctInMetaPrevDesc = new ImageDescriptor(7, "sampler2D", "inCloudMetaPrev", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.ctOutResolvedDesc = new ImageDescriptor(8, "image2D", "outCloudResolved", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         this.ctOutMetaDesc = new ImageDescriptor(9, "image2D", "outCloudMeta", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        this.ctTileFlagsDesc = new StorageBufferDescriptor(10, "SpecTileFlagsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         this.cloudResolvePipeline = ComputePipeline.builder("cloud_temporal_resolve")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/cloud_temporal_resolve.comp")
@@ -465,6 +667,7 @@ public class VolumetricManager {
                 .addImageDescriptor(this.ctInMetaPrevDesc)
                 .addImageDescriptor(this.ctOutResolvedDesc)
                 .addImageDescriptor(this.ctOutMetaDesc)
+                .addStorageBuffer(this.ctTileFlagsDesc)
                 .build();
 
         buildFroxelInjectPipeline();
@@ -518,6 +721,7 @@ public class VolumetricManager {
                 .addStorageBuffer(d.entityCapsulesDesc)
                 .addStorageBuffer(d.voxelSkyColumnsDesc)
                 .addImageDescriptor(d.denoisedGiHalfDesc)
+                .addImageDescriptor(d.puddleLutDesc)
                 .addImageDescriptor(d.outHdrDesc)
                 .build();
     }
@@ -540,6 +744,7 @@ public class VolumetricManager {
         this.fTransDesc = new ImageDescriptor(12, "sampler2D", "transmittanceLUT", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.fWeatherParamsDesc = new StorageBufferDescriptor(13, "WeatherParams", VK_SHADER_STAGE_COMPUTE_BIT);
         this.fStbnDesc = new ImageDescriptor(14, "sampler3D", "stbnTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        this.fSkyColumnsDesc = new StorageBufferDescriptor(15, "VoxelSkyColumnBuf", VK_SHADER_STAGE_COMPUTE_BIT);
 
         ComputePipeline.Builder builder = ComputePipeline.builder("froxel_inject")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/froxel_inject.comp")
@@ -555,7 +760,8 @@ public class VolumetricManager {
                 .addImageDescriptor(this.fSkyIrradianceDesc)
                 .addImageDescriptor(this.fTransDesc)
                 .addStorageBuffer(this.fWeatherParamsDesc)
-                .addImageDescriptor(this.fStbnDesc);
+                .addImageDescriptor(this.fStbnDesc)
+                .addStorageBuffer(this.fSkyColumnsDesc);
         if (useRt) {
             this.fTlasDesc = new AccelerationStructureDescriptor(6, "tlas", VK_SHADER_STAGE_COMPUTE_BIT);
             builder.addAccelerationStructure(this.fTlasDesc);
@@ -824,6 +1030,9 @@ public class VolumetricManager {
                     this.bsmInitialized = true;
                 }
             }
+            if (!this.puddleLutUploaded && this.puddleLut != null && this.puddleLutPixels != null) {
+                uploadPuddleLut(cmd);
+            }
         }
 
         if (this.blockFog != null) {
@@ -885,14 +1094,20 @@ public class VolumetricManager {
             this.covForceFull = true;
         }
 
-        // Wave 3B / 4D BSM cadence polish: run full un-amortized 768x768 seamless 5x5 SMEM BSM
-        // + full 512x512 coverage immediately on sun jump (>0.3 deg), anchor snap, weather change,
-        // fast camera movement, or world reset, and at smooth 25 Hz (every 3rd frame) for cloud wind drift.
-        // On skipped frames, keep beerShadowMap & cloudCoverageMap in SHADER_READ_ONLY_OPTIMAL (0 VVL errors).
+        // Wave 3B / 4D / P6C BSM cadence polish: run full un-amortized 768x768 seamless 5x5 SMEM BSM
+        // immediately on sun jump (>0.3 deg), anchor snap, weather change, or world reset, and at
+        // 3-frame daytime / 6-frame nighttime cadence for cloud wind drift. Decouple covCamMoved
+        // (1.5m walk) from 768x768 BSM: when !bsmDirty && !cadenceHit, dispatch 32x32 WGs with
+        // bsmMode = 1 (coverage-only) instead of 64x64 full BSM.
         boolean bsmDirty = this.bsmForceFull || !this.cloudPrepDoneOnce;
         boolean covDirty = this.covForceFull || !this.cloudPrepDoneOnce;
-        boolean cadenceHit = (this.frameCounter % BSM_CADENCE_FRAMES) == 0;
-        if (!bsmDirty && !covDirty && !cadenceHit) {
+        CelestialState celestial = (this.frameContext != null) ? this.frameContext.celestial : null;
+        int bsmCadence = (celestial != null && celestial.isMoonActive())
+                ? BSM_CADENCE_FRAMES_NIGHT
+                : BSM_CADENCE_FRAMES;
+        boolean cadenceHit = (this.frameCounter % bsmCadence) == 0;
+        boolean runBsm = bsmDirty || cadenceHit;
+        if (!runBsm && !covDirty) {
             if (coverageMap.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
                     || this.beerShadowMap.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 this.prepWriteBatch[0] = coverageMap;
@@ -916,26 +1131,26 @@ public class VolumetricManager {
         this.pOutBsmDesc.setImage(this.beerShadowMap);
         this.pWorleyBubblyDesc.setImage(worleyBubbly);
 
-        int bsmMode = 0; // Always full un-amortized 768x768 seamless 5x5 SMEM blur (no 2x2 tearing)
+        int bsmMode = runBsm ? 0 : 1; // 0 = full 768x768 BSM; 1 = coverage-only skip Task B
         int bsmPhase = 0;
-        int covMode = 0; // Full 512x512 coverage rides inside the 64x64 BSM dispatch with zero extra WGs
+        int covMode = 0; // Full 512x512 coverage
         int covPhaseCur = 0;
 
-        int bsmWgX = HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM);
-        int bsmWgY = HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM);
         int covWgX = HybridResourceUtil.divUp(WeatherSimulationManager.COVERAGE_MAP_DIM, 16);
         int covWgY = HybridResourceUtil.divUp(WeatherSimulationManager.COVERAGE_MAP_DIM, 16);
-        int gx = Math.max(bsmWgX, covWgX);
-        int gy = Math.max(bsmWgY, covWgY);
+        int gx = runBsm ? Math.max(HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM), covWgX) : covWgX;
+        int gy = runBsm ? Math.max(HybridResourceUtil.divUp(BSM_DIM, BSM_TILE_OUT_DIM), covWgY) : covWgY;
 
         this.cloudPrepPipeline.bind(cmd, frameIndex);
         this.cloudPrepPipeline.pushConstantsInt4(cmd, bsmMode, bsmPhase, covMode, covPhaseCur);
         this.cloudPrepPipeline.dispatch(cmd, gx, gy, 1);
 
         this.cloudPrepDoneOnce = true;
-        this.bsmForceFull = false;
+        if (runBsm) {
+            this.bsmForceFull = false;
+            this.bsmTileIdx = 0;
+        }
         this.covForceFull = false;
-        this.bsmTileIdx = 0;
         this.covPhase = 0;
         this.lastCovCamX = this.pendingCamX;
         this.lastCovCamZ = this.pendingCamZ;
@@ -1044,6 +1259,17 @@ public class VolumetricManager {
             WeatherSimulationManager weatherMgr,
             AtmosphereManager atmoMgr
     ) {
+        dispatchCloudResolveWindowB(cmd, frameIndex, gbuffer, weatherMgr, atmoMgr, null);
+    }
+
+    public void dispatchCloudResolveWindowB(
+            VkCommandBuffer cmd,
+            int frameIndex,
+            MrtGbuffer gbuffer,
+            WeatherSimulationManager weatherMgr,
+            AtmosphereManager atmoMgr,
+            StorageBuffer specTileFlags
+    ) {
         if (this.cloudResolvePipeline == null || gbuffer == null
                 || weatherMgr == null || !weatherMgr.isReady()
                 || atmoMgr == null || !atmoMgr.isReady()) {
@@ -1056,6 +1282,8 @@ public class VolumetricManager {
             return;
         }
 
+        SharedDummyResources.ensureCleared(cmd);
+        boolean hasTileFlags = (specTileFlags != null);
         int prevPing = 1 - this.ping;
         this.ctVolParamsDesc.setBuffer(volBuf);
         this.ctAtmoParamsDesc.setBuffer(atmoBuf);
@@ -1067,15 +1295,17 @@ public class VolumetricManager {
         this.ctInMetaPrevDesc.setImage(this.cloudMeta[prevPing]);
         this.ctOutResolvedDesc.setImage(this.cloudHistory[this.ping]);
         this.ctOutMetaDesc.setImage(this.cloudMeta[this.ping]);
+        this.ctTileFlagsDesc.setBuffer(hasTileFlags ? specTileFlags : SharedDummyResources.getZeroBuffer());
 
         int gx = HybridResourceUtil.divUp(this.cloudTargetW, 8);
         int gy = HybridResourceUtil.divUp(this.cloudTargetH, 8);
+        int pcZ = (this.allocatedCloudQuality.checkerDim & 0xFF) | (hasTileFlags ? (1 << 8) : 0);
         this.cloudResolvePipeline.bind(cmd, frameIndex);
         this.cloudResolvePipeline.pushConstantsInt4(
                 cmd,
                 this.cloudTargetW,
                 this.cloudTargetH,
-                this.allocatedCloudQuality.checkerDim,
+                pcZ,
                 this.hasHistory ? 1 : 0
         );
         this.cloudResolvePipeline.dispatch(cmd, gx, gy, 1);
@@ -1195,6 +1425,10 @@ public class VolumetricManager {
         this.fTransDesc.setImage(transImg);
         this.fWeatherParamsDesc.setBuffer(weatherBuf);
         this.fStbnDesc.setImage(stbn3D != null ? stbn3D : SharedDummyResources.getZero3D());
+        StorageBuffer skyColBuf = (voxelWorld.getSkyColumnBuffer() != null)
+                ? voxelWorld.getSkyColumnBuffer()
+                : SharedDummyResources.getZeroBuffer();
+        this.fSkyColumnsDesc.setBuffer(skyColBuf);
         if (this.fTlasDesc != null) {
             long tlasHandle = rtManager != null ? rtManager.getCurrentTlasHandle(frameIndex) : VK_NULL_HANDLE;
             long tlasGen = rtManager != null ? rtManager.getCurrentTlasGeneration(frameIndex) : 0L;
@@ -1452,6 +1686,7 @@ public class VolumetricManager {
             cd.entityCapsulesDesc.setBuffer(entityCapsulesBuf != null ? entityCapsulesBuf : SharedDummyResources.getZeroBuffer());
             cd.voxelSkyColumnsDesc.setBuffer(skyColBuf);
             cd.denoisedGiHalfDesc.setImage(svgf.getDenoisedGiHalf() != null ? svgf.getDenoisedGiHalf() : SharedDummyResources.getBlack2D());
+            cd.puddleLutDesc.setImage(this.puddleLutUploaded && this.puddleLut != null ? this.puddleLut : SharedDummyResources.getBlack2D());
             cd.outHdrDesc.setImage(this.hdrColor);
 
             int fullGx = HybridResourceUtil.divUp(this.renderWidth, 8);
@@ -1570,10 +1805,14 @@ public class VolumetricManager {
                 // offset 400: blockFogFrac (camera position inside its 0.5-block cell; w = rainWetness)
                 .putVec4(this.camFracCellX, this.camFracCellY, this.camFracCellZ,
                         this.frameContext != null ? this.frameContext.rainWetness : 0.0f)
-                // offset 416: blockFogParams (x = calibration, y = enabled, z = renderDistanceBlocks, w = eyeSkyLight)
+                // offset 416: blockFogParams (x = calibration, y = active march gate, z = renderDistanceBlocks, w = eyeSkyLight)
+                // Gate blockFogParams.y by active lights or underwater so daylight/zero-light scenes skip
+                // all 36 RGBA16F blockFogHalf SMEM fetches/WG in volumetric_composite.comp.
                 .putVec4(
                         HybridConfig.BLOCK_FOG_CALIBRATION,
-                        HybridConfig.BLOCK_FOG_ENABLED ? 1.0f : 0.0f,
+                        (HybridConfig.BLOCK_FOG_ENABLED
+                                && (this.pendingActiveLightCount > 0 || this.pendingActiveDynLightCount > 0 || isUnderwater))
+                                ? 1.0f : 0.0f,
                         renderDistanceBlocks,
                         eyeSkyLight)
                 // offset 432: envFogColorAndStrength (rgb = VRenderSystem.shaderFogColor, w = nightVisionScale)
@@ -1677,6 +1916,9 @@ public class VolumetricManager {
         freeScreenTargets();
         this.beerShadowMap = HybridResourceUtil.freeImage(this.beerShadowMap);
         this.bsmInitialized = false;
+        this.puddleLut = HybridResourceUtil.freeImage(this.puddleLut);
+        this.puddleLutPixels = null;
+        this.puddleLutUploaded = false;
         for (int i = 0; i < 2; i++) {
             this.froxelRaw[i] = HybridResourceUtil.freeImage(this.froxelRaw[i]);
         }
@@ -1753,6 +1995,10 @@ public class VolumetricManager {
 
     public VulkanImage getBeerShadowMap() {
         return this.beerShadowMap;
+    }
+
+    public VulkanImage getPuddleLut() {
+        return this.puddleLutUploaded ? this.puddleLut : null;
     }
 
     public Matrix4f getCloudShadowVP() {

@@ -360,34 +360,36 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
         if (int(lightIdx) >= totalLights) {
             continue;
         }
-        EmissiveLight l = lights[lightIdx];
-        vec2 fogProf = unpackEmissiveFog(l);
-        float strength = fogProf.x;
-        float radius = fogProf.y;
+        // Pre-cull fogStrength/radius (8 B) BEFORE fetching the remaining 56 B of EmissiveLight.
+        uvec2 extZW = lights[lightIdx].tangentExtFlags.zw;
+        float strength = max(unpackHalf2x16(extZW.x).y, 0.0);
+        float radius = float(extZW.y >> 16u) * (1.0 / 256.0);
         if (strength <= 0.0 || radius <= 0.0) {
             continue;
         }
-        vec3 lPosCamRel = l.posAndRadius.xyz - params.lightGridCamOffset.xyz;
+        vec3 lPosCamRel = lights[lightIdx].posAndRadius.xyz - params.lightGridCamOffset.xyz;
         vec3 toL = lPosCamRel - centerRel;
         float distSq = dot(toL, toL);
         if (distSq >= radius * radius) {
             continue;
         }
+        vec4 normArea = lights[lightIdx].normalAndArea;
         float invD = inversesqrt(max(distSq, 1e-4));
         vec3 lightToCell = -toL * invD;
-        float dirW = evalPatchDirectionWeight(l.normalAndArea.xyz, getEmissiveLightFlags(l), lightToCell);
+        float dirW = evalPatchDirectionWeight(normArea.xyz, extZW.y & 0xFFFFu, lightToCell);
         if (dirW <= 0.001) {
             continue;
         }
+        vec4 colPow = lights[lightIdx].colorAndPower;
         float window = scatterWindow(distSq, radius);
-        float denom = distSq + max(l.normalAndArea.w * 0.31831, 0.16) + 0.65;
-        float score = (l.colorAndPower.w * strength / denom) * window * dirW;
+        float denom = distSq + max(normArea.w * 0.31831, 0.16) + 0.65;
+        float score = (colPow.w * strength / denom) * window * dirW;
         if (score <= bestScore[MAX_CANDIDATES - 1]) {
             continue;
         }
         bestScore[MAX_CANDIDATES - 1] = score;
         bestPosRel[MAX_CANDIDATES - 1] = lPosCamRel;
-        bestColor[MAX_CANDIDATES - 1] = l.colorAndPower.rgb;
+        bestColor[MAX_CANDIDATES - 1] = colPow.rgb;
         for (int k = MAX_CANDIDATES - 1; k > 0; --k) {
             if (bestScore[k] > bestScore[k - 1]) {
                 float ts = bestScore[k];
@@ -404,8 +406,9 @@ vec3 gatherBlockScatter(vec3 centerRel, ivec3 worldCell) {
     }
 
     vec3 accum = vec3(0.0);
+    float minTraceScore = bestScore[0] * 0.10;
     for (int k = 0; k < MAX_CANDIDATES; ++k) {
-        if (bestScore[k] <= 0.0) {
+        if (bestScore[k] <= 0.0 || (k > 0 && bestScore[k] < minTraceScore)) {
             break;
         }
         vec3 vis = traceVoxelVisibility(centerRel, startWin, bestPosRel[k]);

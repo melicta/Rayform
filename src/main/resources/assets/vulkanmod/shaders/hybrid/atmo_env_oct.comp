@@ -140,325 +140,188 @@ void main() {
         float rCamM = length(roCloud);
         CloudLayerResult result = makeEmptyCloudResult();
 
-        // Simplified Photon L0 Cumulus layer (10 steps + 2 calibrated light taps).
-        float cuTopR = cuBaseR + cuEffThick;
-        float tNear = 0.0;
-        float tFar = 0.0;
-        if (hasL0 && intersectCloudShellM(roCloud, dir, cuBaseR, cuTopR, tNear, tFar)) {
+        // Unified L0 Cumulus (10 steps + 2 light taps) + L1 Altocumulus (4 steps + 1 light tap)
+        // loop sharing a SINGLE evalCloudScattering8OctPrecomp() call site (10 inlined copies -> 1).
+        for (int layer = 0; layer < 2; ++layer) {
+            bool isL0 = (layer == 0);
+            if (isL0 ? !hasL0 : (!hasL1 || result.transmittance <= 0.04)) {
+                continue;
+            }
+            float baseR = isL0 ? cuBaseR : weather.layerRadiiM.z;
+            float effThick = isL0 ? cuEffThick : max(weather.layerRadiiM.w, 1.0);
+            float tNear = 0.0;
+            float tFar = 0.0;
+            if (!intersectCloudShellM(roCloud, dir, baseR, baseR + effThick, tNear, tFar)) {
+                continue;
+            }
             const float maxRayLen = 20000.0;
             float rayLen = clamp(tFar - tNear, 0.0, maxRayLen);
-            if (rayLen > 1e-3) {
-                float dt = rayLen * 0.10;
-                vec3 sunRadL0, moonRadL0;
-                float sunFadeL0, moonFadeL0;
-                evalStaggeredSunMoonRad(
-                    sunElev, -0.025, sunDir, moonDir,
-                    (cuBaseR + 0.5 * cuEffThick) * 0.001, l1UpperTrans,
-                    sunRadL0, moonRadL0, sunFadeL0, moonFadeL0
-                );
-                bool useSunL0 = (sunFadeL0 > 1e-4);
-                bool useMoonL0 = (moonFadeL0 > 1e-4);
-                float sunShareL0 = sunFadeL0 / max(sunFadeL0 + moonFadeL0, 1e-5);
-                float cosSun = dot(dir, sunDir);
-                float cosMoon = dot(dir, moonDir);
-                float basePhaseSun = useSunL0 ? evalCloudPhaseSingle(cosSun) : 0.0;
-                float basePhaseMoon = useMoonL0 ? evalCloudPhaseSingle(cosMoon) : 0.0;
-                float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float extCoeff = max(weather.l0OpticsAndShadow.x, 1e-4);
-                float scatCoeff = max(weather.l0OpticsAndShadow.y, 0.0);
-                float l0Shadow = clamp(weather.l0OpticsAndShadow.z, 0.0, 1.0);
-                float stratusBlend = clamp(weather.l0CoverageAndBlend.z, 0.0, 1.0);
+            if (rayLen <= 1e-3) {
+                continue;
+            }
 
-                float l0T = 1.0;
-                float l0ScatSun = 0.0;
-                float l0ScatMoon = 0.0;
-                float l0ScatAmb = 0.0;
-                float distSum = 0.0;
-                float distWeight = 0.0;
-                for (int i = 0; i < 10; ++i) {
-                    if (l0T < MIN_CLOUD_TRANSMITTANCE) {
-                        break;
-                    }
-                    float t = tNear + (float(i) + 0.5) * dt;
-                    vec3 posCloud = roCloud + dir * t;
-                    float dens = sanitizeFloatMax(
-                        evalCumulusDensitySimple(posCloud, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                        1.0
-                    );
-                    if (dens <= 0.004) {
-                        continue;
-                    }
-                    float distSample = (float(i) + 0.5) * dt;
-                    dens *= (1.0 - smoothstep(0.95, 1.0, distSample / maxRayLen));
+            int stepCount = isL0 ? 10 : 4;
+            float dt = rayLen * (isL0 ? 0.10 : 0.25);
+            float upperTrans = isL0 ? l1UpperTrans : exp(-rain * 0.65 - thunder * 0.35);
+            vec3 sunRad, moonRad;
+            float sunFade, moonFade;
+            evalStaggeredSunMoonRad(
+                sunElev, -0.025, sunDir, moonDir,
+                (baseR + 0.5 * effThick) * 0.001, upperTrans,
+                sunRad, moonRad, sunFade, moonFade
+            );
+
+            bool useSun = (sunFade > 1e-4);
+            bool useMoon = (moonFade > 1e-4);
+            float sunShare = sunFade / max(sunFade + moonFade, 1e-5);
+            float cosSun = dot(dir, sunDir);
+            float cosMoon = dot(dir, moonDir);
+            float basePhaseSun = useSun ? evalCloudPhaseSingle(cosSun) : 0.0;
+            float basePhaseMoon = useMoon ? evalCloudPhaseSingle(cosMoon) : 0.0;
+            float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+            float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
+
+            float sb = clamp(weather.l1Params.z, 0.0, 1.0);
+            float extCoeff = isL0
+                ? max(weather.l0OpticsAndShadow.x, 1e-4)
+                : (mix(0.08, 0.16, dayFactor) * (2.0 - sb) * mix(1.0, 1.55, rain));
+            float scatCoeff = isL0
+                ? max(weather.l0OpticsAndShadow.y, 0.0)
+                : (extCoeff * mix(0.999, 0.990, rain));
+            float layerShadow = isL0 ? clamp(weather.l0OpticsAndShadow.z, 0.0, 1.0) : 0.0;
+            float layerStratus = isL0 ? clamp(weather.l0CoverageAndBlend.z, 0.0, 1.0) : (1.5 + 3.5 * sb);
+            float anisoDecay = isL0 ? 0.80 : 0.70;
+            float extDecay = isL0 ? 0.40 : 0.45;
+            float octScale = isL0 ? 0.55 : 0.50;
+            float tauSkyScale = isL0 ? 1.0 : 0.30;
+
+            float layerTrans = 1.0;
+            float scatSun = 0.0;
+            float scatMoon = 0.0;
+            float scatAmb = 0.0;
+            float distSum = 0.0;
+            float distWeight = 0.0;
+            for (int i = 0; i < stepCount; ++i) {
+                if (layerTrans < MIN_CLOUD_TRANSMITTANCE) {
+                    break;
+                }
+                float distSample = (float(i) + 0.5) * dt;
+                float t = tNear + distSample;
+                vec3 posCloud = roCloud + dir * t;
+                float dens = sanitizeFloatMax(
+                    isL0
+                        ? evalCumulusDensitySimple(posCloud, weather.l0CoverageAndBlend, baseR, effThick, cloudCoverageMap, midBankAmt)
+                        : evalAltocumulusDensitySimple(
+                            posCloud, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
+                            weather.l1Params, baseR, effThick, cloudNoise2D
+                        ),
+                    1.0
+                );
+                if (dens <= 0.004) {
+                    continue;
+                }
+                dens *= (1.0 - smoothstep(0.95, 1.0, distSample / maxRayLen));
+                if (isL0) {
                     float distXZ = length(posCloud.xz);
                     dens *= (1.0 - smoothstep(0.90, 1.0, distXZ / (0.5 * CLOUD_COVERAGE_MAP_SCALE)));
-                    if (dens <= 0.004) {
+                }
+                if (dens <= 0.004) {
+                    continue;
+                }
+
+                float h = clamp((length(posCloud) - baseR) / effThick, 0.0, 1.0);
+                float tauGround = mix(dens, 1.0, clamp(h * 2.0 - 1.0, 0.0, 1.0)) * h * effThick;
+                float stepT = exp(-dens * extCoeff * dt);
+
+                float dL0S = 0.0;
+                float tauLS = 1e4;
+                float dL0M = 0.0;
+                float tauLM = 1e4;
+                for (int lp = 0; lp < 2; ++lp) {
+                    bool isSunPass = (lp == 0);
+                    if (isSunPass ? !useSun : !useMoon) {
                         continue;
                     }
-
-                    float h = clamp((length(posCloud) - cuBaseR) / cuEffThick, 0.0, 1.0);
-                    float tauGround = mix(dens, 1.0, clamp(h * 2.0 - 1.0, 0.0, 1.0)) * h * cuEffThick;
-                    float stepT = exp(-dens * extCoeff * dt);
-
-                    if (useSunL0 && useMoonL0) {
-                        float dL0S = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + sunDir * 80.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL1S = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + sunDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL0M = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + moonDir * 80.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL1M = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + moonDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL0Blend = mix(dL0M, dL0S, sunShareL0);
-                        float tauSky = (dens * 0.5 + dL0Blend * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sSun = evalCloudScattering8OctPrecomp(
-                            dens, dL0S * 90.0 + dL1S * 180.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseSun
-                        );
-                        vec2 sMoon = evalCloudScattering8OctPrecomp(
-                            dens, dL0M * 90.0 + dL1M * 180.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseMoon
-                        );
-                        l0ScatSun += sSun.x * l0T;
-                        l0ScatMoon += sMoon.x * l0T;
-                        l0ScatAmb += mix(sMoon.y, sSun.y, sunShareL0) * l0T;
-                    } else if (useSunL0) {
-                        float dL0 = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + sunDir * 80.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL1 = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + sunDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sSun = evalCloudScattering8OctPrecomp(
-                            dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseSun
-                        );
-                        l0ScatSun += sSun.x * l0T;
-                        l0ScatAmb += sSun.y * l0T;
-                    } else if (useMoonL0) {
-                        float dL0 = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + moonDir * 80.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float dL1 = sanitizeFloatMax(
-                            evalCumulusDensitySimple(posCloud + moonDir * 260.0, weather.l0CoverageAndBlend, cuBaseR, cuEffThick, cloudCoverageMap, midBankAmt),
-                            1.0
-                        );
-                        float tauSky = (dens * 0.5 + dL0 * 0.5) * (1.0 - h) * cuEffThick;
-                        vec2 sMoon = evalCloudScattering8OctPrecomp(
-                            dens, dL0 * 90.0 + dL1 * 180.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, basePhaseMoon
-                        );
-                        l0ScatMoon += sMoon.x * l0T;
-                        l0ScatAmb += sMoon.y * l0T;
-                    } else {
-                        float tauSky = dens * (1.0 - h) * cuEffThick;
-                        vec2 sAmb = evalCloudScattering8OctPrecomp(
-                            dens, 1e4, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, 0.0, 0.0,
-                            l0Shadow, stratusBlend, 0.80, 0.40, 0.55, 1.0 / (4.0 * ATMO_PI)
-                        );
-                        l0ScatAmb += sAmb.y * l0T;
-                    }
-
-                    l0T *= stepT;
-                    distSum += t * dens;
-                    distWeight += dens;
-                }
-
-                if (distWeight > 1e-6) {
-                    float layerT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, l0T);
-                    vec3 layerScatter = l0ScatSun * sunRadL0 + l0ScatMoon * moonRadL0 + l0ScatAmb * skyAmbColor;
-                    float appDist = distSum / distWeight;
-                    vec3 hitPos = roCloud + dir * appDist;
-                    layerScatter = evalCloudAerialPerspective(
-                        layerScatter, layerT, roCloud, hitPos, dir,
-                        clearSky, params.sunRadianceAndTurb.w, rain
-                    );
-
-                    CloudLayerResult l0Res;
-                    l0Res.scattering = sanitizeRgb(layerScatter, 32.0);
-                    l0Res.ambientScatter = sanitizeFloatMax(l0ScatAmb, 16.0);
-                    l0Res.transmittance = layerT;
-                    l0Res.apparentDistM = appDist;
-                    result = blendCloudLayers(result, l0Res);
-                }
-            }
-        }
-
-        // Simplified Photon L1 Altocumulus layer (4 steps + 1 light tap).
-        float acBaseR = weather.layerRadiiM.z;
-        float acThick = max(weather.layerRadiiM.w, 1.0);
-        float acTopR = acBaseR + acThick;
-        if (result.transmittance > 0.04 && hasL1 && intersectCloudShellM(roCloud, dir, acBaseR, acTopR, tNear, tFar)) {
-            const float maxRayLen = 20000.0;
-            float rayLen = clamp(tFar - tNear, 0.0, maxRayLen);
-            if (rayLen > 1e-3) {
-                float dt = rayLen * 0.25;
-                vec3 sunRadL1, moonRadL1;
-                float sunFadeL1, moonFadeL1;
-                float l1StormUpperTrans = exp(-rain * 0.65 - thunder * 0.35);
-                evalStaggeredSunMoonRad(
-                    sunElev, -0.025, sunDir, moonDir,
-                    (acBaseR + 0.5 * acThick) * 0.001, l1StormUpperTrans,
-                    sunRadL1, moonRadL1, sunFadeL1, moonFadeL1
-                );
-
-                bool useSunL1 = (sunFadeL1 > 1e-4);
-                bool useMoonL1 = (moonFadeL1 > 1e-4);
-                float sunShareL1 = sunFadeL1 / max(sunFadeL1 + moonFadeL1, 1e-5);
-                float cosSun = dot(dir, sunDir);
-                float cosMoon = dot(dir, moonDir);
-                float basePhaseSunL1 = useSunL1 ? evalCloudPhaseSingle(cosSun) : 0.0;
-                float basePhaseMoonL1 = useMoonL1 ? evalCloudPhaseSingle(cosMoon) : 0.0;
-                float bounceSun = groundAlb * max(sunDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float bounceMoon = groundAlb * max(moonDir.y, 0.0) * ATMO_INV_PI * mix(1.0, 0.35, rain);
-                float sb = clamp(weather.l1Params.z, 0.0, 1.0);
-                float extCoeff = mix(0.08, 0.16, dayFactor) * (2.0 - sb) * mix(1.0, 1.55, rain);
-                float scatCoeff = extCoeff * mix(0.999, 0.990, rain);
-
-                float l1T = 1.0;
-                float l1ScatSun = 0.0;
-                float l1ScatMoon = 0.0;
-                float l1ScatAmb = 0.0;
-                float distSum = 0.0;
-                float distWeight = 0.0;
-                for (int i = 0; i < 4; ++i) {
-                    if (l1T < MIN_CLOUD_TRANSMITTANCE) {
-                        break;
-                    }
-                    float t = tNear + (float(i) + 0.5) * dt;
-                    vec3 posCloud = roCloud + dir * t;
-                    float dens = sanitizeFloatMax(
-                        evalAltocumulusDensitySimple(
-                            posCloud, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
-                            weather.l1Params, acBaseR, acThick, cloudNoise2D
-                        ),
+                    vec3 lDir = isSunPass ? sunDir : moonDir;
+                    float d0 = sanitizeFloatMax(
+                        isL0
+                            ? evalCumulusDensitySimple(posCloud + lDir * 80.0, weather.l0CoverageAndBlend, baseR, effThick, cloudCoverageMap, midBankAmt)
+                            : evalAltocumulusDensitySimple(
+                                posCloud + lDir * 240.0, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
+                                weather.l1Params, baseR, effThick, cloudNoise2D
+                            ),
                         1.0
                     );
-                    if (dens <= 0.004) {
-                        continue;
-                    }
-                    float distSample = (float(i) + 0.5) * dt;
-                    dens *= (1.0 - smoothstep(0.95, 1.0, distSample / maxRayLen));
-                    if (dens <= 0.004) {
-                        continue;
-                    }
-
-                    float h = clamp((length(posCloud) - acBaseR) / acThick, 0.0, 1.0);
-                    float tauGround = mix(dens, 1.0, clamp(h * 2.0 - 1.0, 0.0, 1.0)) * h * acThick;
-                    float stepT = exp(-dens * extCoeff * dt);
-
-                    if (useSunL1 && useMoonL1) {
-                        float dLS = sanitizeFloatMax(
-                            evalAltocumulusDensitySimple(
-                                posCloud + sunDir * 240.0, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
-                                weather.l1Params, acBaseR, acThick, cloudNoise2D
-                            ),
+                    float tauL;
+                    if (isL0) {
+                        float d1 = sanitizeFloatMax(
+                            evalCumulusDensitySimple(posCloud + lDir * 260.0, weather.l0CoverageAndBlend, baseR, effThick, cloudCoverageMap, midBankAmt),
                             1.0
                         );
-                        float dLM = sanitizeFloatMax(
-                            evalAltocumulusDensitySimple(
-                                posCloud + moonDir * 240.0, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
-                                weather.l1Params, acBaseR, acThick, cloudNoise2D
-                            ),
-                            1.0
-                        );
-                        float dLBlend = mix(dLM, dLS, sunShareL1);
-                        float tauSky = (dens * 0.5 + dLBlend * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sSun = evalCloudScattering8OctPrecomp(
-                            dens, dens * 120.0 + dLS * 320.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseSunL1
-                        );
-                        vec2 sMoon = evalCloudScattering8OctPrecomp(
-                            dens, dens * 120.0 + dLM * 320.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseMoonL1
-                        );
-                        l1ScatSun += sSun.x * l1T;
-                        l1ScatMoon += sMoon.x * l1T;
-                        l1ScatAmb += mix(sMoon.y, sSun.y, sunShareL1) * l1T;
-                    } else if (useSunL1) {
-                        float dL = sanitizeFloatMax(
-                            evalAltocumulusDensitySimple(
-                                posCloud + sunDir * 240.0, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
-                                weather.l1Params, acBaseR, acThick, cloudNoise2D
-                            ),
-                            1.0
-                        );
-                        float tauSky = (dens * 0.5 + dL * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sSun = evalCloudScattering8OctPrecomp(
-                            dens, dens * 120.0 + dL * 320.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosSun, bounceSun,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseSunL1
-                        );
-                        l1ScatSun += sSun.x * l1T;
-                        l1ScatAmb += sSun.y * l1T;
-                    } else if (useMoonL1) {
-                        float dL = sanitizeFloatMax(
-                            evalAltocumulusDensitySimple(
-                                posCloud + moonDir * 240.0, weather.camCloudPosAndScale.xz, weather.advectL0AndL1XZ.zw,
-                                weather.l1Params, acBaseR, acThick, cloudNoise2D
-                            ),
-                            1.0
-                        );
-                        float tauSky = (dens * 0.5 + dL * 0.5) * (1.0 - h) * acThick * 0.30;
-                        vec2 sMoon = evalCloudScattering8OctPrecomp(
-                            dens, dens * 120.0 + dL * 320.0, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, cosMoon, bounceMoon,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, basePhaseMoonL1
-                        );
-                        l1ScatMoon += sMoon.x * l1T;
-                        l1ScatAmb += sMoon.y * l1T;
+                        tauL = d0 * 90.0 + d1 * 180.0;
                     } else {
-                        float tauSky = dens * (1.0 - h) * acThick * 0.30;
-                        vec2 sAmb = evalCloudScattering8OctPrecomp(
-                            dens, 1e4, tauSky, tauGround,
-                            extCoeff, scatCoeff, stepT, 0.0, 0.0,
-                            0.0, 1.5 + 3.5 * sb, 0.70, 0.45, 0.50, 1.0 / (4.0 * ATMO_PI)
-                        );
-                        l1ScatAmb += sAmb.y * l1T;
+                        tauL = dens * 120.0 + d0 * 320.0;
                     }
-
-                    l1T *= stepT;
-                    distSum += t * dens;
-                    distWeight += dens;
+                    if (isSunPass) {
+                        dL0S = d0;
+                        tauLS = tauL;
+                    } else {
+                        dL0M = d0;
+                        tauLM = tauL;
+                    }
                 }
 
-                if (distWeight > 1e-6) {
-                    float layerT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, l1T);
-                    vec3 layerScatter = l1ScatSun * sunRadL1 + l1ScatMoon * moonRadL1 + l1ScatAmb * skyAmbColor;
-                    float appDist = distSum / distWeight;
-                    vec3 hitPos = roCloud + dir * appDist;
-                    layerScatter = evalCloudAerialPerspective(
-                        layerScatter, layerT, roCloud, hitPos, dir,
-                        clearSky, params.sunRadianceAndTurb.w, rain
+                float dL0ForSky = (useSun && useMoon)
+                    ? mix(dL0M, dL0S, sunShare)
+                    : (useSun ? dL0S : (useMoon ? dL0M : dens));
+                float tauSky = (dens * 0.5 + dL0ForSky * 0.5) * (1.0 - h) * effThick * tauSkyScale;
+
+                int passCount = (useSun && useMoon) ? 2 : 1;
+                for (int lp = 0; lp < passCount; ++lp) {
+                    bool doSun = (lp == 0) && useSun;
+                    bool doMoon = (lp == 1) || (!useSun && useMoon);
+                    float tauL = doSun ? tauLS : (doMoon ? tauLM : 1e4);
+                    float cosL = doSun ? cosSun : (doMoon ? cosMoon : 0.0);
+                    float bounceL = doSun ? bounceSun : (doMoon ? bounceMoon : 0.0);
+                    float phaseL = doSun ? basePhaseSun : (doMoon ? basePhaseMoon : (1.0 / (4.0 * ATMO_PI)));
+
+                    vec2 s = evalCloudScattering8OctPrecomp(
+                        dens, tauL, tauSky, tauGround,
+                        extCoeff, scatCoeff, stepT, cosL, bounceL,
+                        layerShadow, layerStratus, anisoDecay, extDecay, octScale, phaseL
                     );
-
-                    CloudLayerResult l1Res;
-                    l1Res.scattering = sanitizeRgb(layerScatter, 32.0);
-                    l1Res.ambientScatter = sanitizeFloatMax(l1ScatAmb, 16.0);
-                    l1Res.transmittance = layerT;
-                    l1Res.apparentDistM = appDist;
-                    result = blendCloudLayers(result, l1Res);
+                    if (doSun) {
+                        scatSun += s.x * layerTrans;
+                        scatAmb += s.y * (useMoon ? sunShare : 1.0) * layerTrans;
+                    } else if (doMoon) {
+                        scatMoon += s.x * layerTrans;
+                        scatAmb += s.y * (useSun ? (1.0 - sunShare) : 1.0) * layerTrans;
+                    } else {
+                        scatAmb += s.y * layerTrans;
+                    }
                 }
+
+                layerTrans *= stepT;
+                distSum += t * dens;
+                distWeight += dens;
+            }
+
+            if (distWeight > 1e-6) {
+                float outT = cloudLinearStep(MIN_CLOUD_TRANSMITTANCE, 1.0, layerTrans);
+                vec3 layerScatter = scatSun * sunRad + scatMoon * moonRad + scatAmb * skyAmbColor;
+                float appDist = distSum / distWeight;
+                vec3 hitPos = roCloud + dir * appDist;
+                layerScatter = evalCloudAerialPerspective(
+                    layerScatter, outT, roCloud, hitPos, dir,
+                    clearSky, params.sunRadianceAndTurb.w, rain
+                );
+
+                CloudLayerResult layerRes;
+                layerRes.scattering = sanitizeRgb(layerScatter, 32.0);
+                layerRes.ambientScatter = sanitizeFloatMax(scatAmb, 16.0);
+                layerRes.transmittance = outT;
+                layerRes.apparentDistM = appDist;
+                result = blendCloudLayers(result, layerRes);
             }
         }
 

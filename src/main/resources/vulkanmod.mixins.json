@@ -11,6 +11,7 @@
     "window.WindowMixin",
     "window.WindowAccessor",
 
+    "chunk.ChunkBatchSizeCalculatorMixin",
     "chunk.ClientPacketListenerM",
     "chunk.ClientChunkCacheM",
     "chunk.DirectionMixin",

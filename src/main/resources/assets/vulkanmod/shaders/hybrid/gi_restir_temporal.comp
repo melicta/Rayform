@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
@@ -130,38 +131,38 @@ float evalGiJacobian(vec3 srcSurfPos, vec3 dstSurfPos, vec3 hitPos, vec3 hitN, b
 }
 
 void main() {
-    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 giSize = restir.renderAndGiSize.zw;
-    if (giPx.x >= giSize.x || giPx.y >= giSize.y) {
-        return;
-    }
-
     int packedFlags = restir.flagsAndFrame.z;
     bool hasHistory = (packedFlags & 1) != 0;
     if (!hasHistory) {
         return;
     }
 
+    ivec2 giPx = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 giSize = restir.renderAndGiSize.zw;
+    bool inBounds = (giPx.x < giSize.x && giPx.y < giSize.y);
+
     ivec2 renderSize = restir.renderAndGiSize.xy;
     ivec2 currSubOff = ivec2((packedFlags >> 12) & 1, (packedFlags >> 13) & 1);
     ivec2 prevSubOff = ivec2((packedFlags >> 8) & 1, (packedFlags >> 9) & 1);
-    ivec2 fullPx = clamp(giPx * 2 + currSubOff, ivec2(0), renderSize - 1);
+    ivec2 fullPx = inBounds ? clamp(giPx * 2 + currSubOff, ivec2(0), renderSize - 1) : ivec2(0);
 
-    float depth = texelFetch(gDepth, fullPx, 0).r;
-    if (depth >= 0.999999) {
+    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    vec4 nm = vec4(0.0);
+    uint matId = GBUF_MAT_SKY;
+    bool isSkyOrInvalid = !inBounds || (depth >= 0.999999);
+    if (!isSkyOrInvalid) {
+        nm = texelFetch(gNormalMat, fullPx, 0);
+        matId = unpackGNormalMatId(nm);
+        isSkyOrInvalid = (matId == GBUF_MAT_SKY || matId == GBUF_MAT_PARTICLE);
+    }
+
+    // (8,4,1) single-warp pure-sky early-out before history/reprojection math.
+    if (subgroupAll(isSkyOrInvalid)) {
         return;
     }
-    vec4 nm = texelFetch(gNormalMat, fullPx, 0);
-    uint matId = unpackGNormalMatId(nm);
-    if (matId == GBUF_MAT_SKY || matId == GBUF_MAT_PARTICLE) {
+    if (isSkyOrInvalid) {
         return;
     }
-
-    vec3 N = unpackGNormalMatNormal(nm);
-    float skyLight = unpackGNormalMatSky(nm);
-    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
-    vec3 camRelPos = reconstructCamRelPos(restir.invCurrMVP, fullUV, depth);
-    float camDist = length(camRelPos);
 
     uint idx = uint(giPx.y) * uint(giSize.x) + uint(giPx.x);
     GiReservoir cRes = currRes[idx];
@@ -172,6 +173,9 @@ void main() {
         return;
     }
 
+    vec3 N = unpackGNormalMatNormal(nm);
+    float skyLight = unpackGNormalMatSky(nm);
+    vec2 fullUV = (vec2(fullPx) + 0.5) / vec2(renderSize);
     int dimMode = restir.flagsAndFrame.y;
     bool currCave = (dimMode == 0 && skyLight <= 0.02);
 
@@ -202,22 +206,11 @@ void main() {
     bool isEnt = isEntityMat(matId);
     bool currBacklit = (cRes.flags_age & GI_FLAG_BACKLIT) != 0u;
     vec3 camDelta = restir.cameraDeltaAndNv.xyz;
-    vec3 prevEye = extractEyeCamRel(restir.prevInvMVP);
-    float expectedPrevRayDist = length((camRelPos + camDelta) - prevEye);
-    vec3 viewDir = -camRelPos / max(camDist, 1e-4);
-    float grazing = 1.0 - clamp(abs(dot(N, viewDir)), 0.0, 1.0);
-    // Exact 3D prevInvMVP point-to-plane error is ~0 on flat floors even at steep grazing angles,
-    // so keep maxPlaneErr tight (< 0.22 m up to 10 m) to strictly reject foreground lantern tops
-    // (0.44..0.56 m height, matching (0,1,0) normal) when floor pixels are disoccluded behind them.
-    float grazingScale = 1.0 + 0.5 * grazing;
-    float maxPlaneErr = (isEnt ? max(0.18, camDist * 0.05) : max(0.075, camDist * 0.015)) * grazingScale;
-    float maxRelDistErr = isEnt ? 0.22 : (0.10 + 0.08 * grazing);
 
     // Exact half-res sub-pixel reprojection accounting for -0.5 texel center and prevSubOff
     // (matches svgf_temporal.comp). Test exact giPx on stationary cameras, or exact nearest
     // round(prevGiExact) during movement (avoiding STBN random-walk shredding of floor lighting),
-    // falling back across the distance-sorted 2x2 neighborhood + 5th cardinal tap on failure.
-    vec4 stbn = sampleStbn4(stbnTex, giPx, uint(restir.flagsAndFrame.x));
+    // falling back across the distance-sorted 2x2 neighborhood on failure.
     bool rtActive = (uint(restir.tlasCamOffset.w + 0.5) & 1u) != 0u;
     vec2 prevFullPos = prevUV * vec2(renderSize) - 0.5;
     vec2 prevGiExact = (prevFullPos - vec2(prevSubOff)) * 0.5;
@@ -227,6 +220,15 @@ void main() {
     vec2 fracGi = prevGiExact - vec2(basePrevGi);
     ivec2 stepGi = ivec2(fracGi.x >= 0.0 ? 1 : -1, fracGi.y >= 0.0 ? 1 : -1);
     bool xCloserGi = (abs(fracGi.x) >= abs(fracGi.y));
+
+    // Lazy geometry reconstruction hoisted AFTER material/normal/cave/skyLight/reservoir checks
+    // so disoccluded & rejected pixels skip invCurrMVP + prevInvMVP mat4 multiplies completely.
+    bool haveGeom = false;
+    vec3 camRelPos = vec3(0.0);
+    vec3 prevEye = vec3(0.0);
+    float expectedPrevRayDist = 0.0;
+    float maxPlaneErr = 0.0;
+    float maxRelDistErr = 0.0;
 
     GiReservoir pRes;
     vec3 prevPosInCurrCam = vec3(0.0);
@@ -286,6 +288,18 @@ void main() {
         float prevSurfRayDist = unpackSurfRayDist16(candRes.flags_age);
         if (prevSurfRayDist > 60000.0 || prevSurfRayDist <= 1e-4) {
             continue;
+        }
+        if (!haveGeom) {
+            camRelPos = reconstructCamRelPos(restir.invCurrMVP, fullUV, depth);
+            float camDist = length(camRelPos);
+            prevEye = extractEyeCamRel(restir.prevInvMVP);
+            expectedPrevRayDist = length((camRelPos + camDelta) - prevEye);
+            vec3 viewDir = -camRelPos / max(camDist, 1e-4);
+            float grazing = 1.0 - clamp(abs(dot(N, viewDir)), 0.0, 1.0);
+            float grazingScale = 1.0 + 0.5 * grazing;
+            maxPlaneErr = (isEnt ? max(0.18, camDist * 0.05) : max(0.075, camDist * 0.015)) * grazingScale;
+            maxRelDistErr = isEnt ? 0.22 : (0.10 + 0.08 * grazing);
+            haveGeom = true;
         }
         float relDistErr = abs(expectedPrevRayDist - prevSurfRayDist) / max(expectedPrevRayDist, 1.0);
         if (relDistErr > maxRelDistErr) {
@@ -400,6 +414,7 @@ void main() {
 
     float wTotal = wCurr + wPrev;
     uint mergedM = min(uint(round(currM + prevMClamped)), 20u);
+    vec4 stbn = sampleStbn4(stbnTex, giPx, uint(restir.flagsAndFrame.x));
 
     GiReservoir outR;
     if (wPrev > 0.0 && (wCurr <= 0.0 || stbn.a * wTotal < wPrev)) {

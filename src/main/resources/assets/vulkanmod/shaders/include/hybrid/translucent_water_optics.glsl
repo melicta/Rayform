@@ -32,6 +32,7 @@ vec3 sanitizeMul(vec3 m) {
     );
 }
 
+#if !defined(HYBRID_TRANSLUCENT_NO_WATER) || !HYBRID_TRANSLUCENT_NO_WATER
 // Height-correlated Smith GGX sparkle BRDF * NdotL for water surface glints (pure dielectric WATER_F0).
 float evalWaterSunGGX(vec3 N, vec3 V, vec3 L, float roughness) {
     float ndotl = max(dot(N, L), 0.0);
@@ -64,7 +65,9 @@ float evalWaterFresnel(vec3 Nw, vec3 V, vec3 refrCol, vec3 refl) {
     float ndotv = clamp(dot(Nw, V), 0.0, 1.0);
     return clamp(WATER_F0 + (1.0 - WATER_F0) * fresnelPow5(ndotv), 0.0, 1.0);
 }
+#endif
 
+#if !defined(HYBRID_TRANSLUCENT_GLASS_ONLY) || !HYBRID_TRANSLUCENT_GLASS_ONLY
 void initWaterDda(vec3 p, vec3 dir, out ivec3 voxel, out ivec3 stepDir, out vec3 tMax, out vec3 tDelta) {
     voxel = ivec3(floor(p));
     stepDir = ivec3(dir.x >= 0.0 ? 1 : -1, dir.y >= 0.0 ? 1 : -1, dir.z >= 0.0 ? 1 : -1);
@@ -89,12 +92,16 @@ void initWaterDda(vec3 p, vec3 dir, out ivec3 voxel, out ivec3 stepDir, out vec3
         abs(dir.z) > 1e-5 ? abs(invDir.z) : 1e30
     );
 }
+#endif
 
+#if !defined(HYBRID_TRANSLUCENT_NO_WATER) || !HYBRID_TRANSLUCENT_NO_WATER
 // Analytical wave-Hessian Jacobian caustics with depth-focused chromatic dispersion.
 vec3 evalFastWaterCausticsRgb(vec2 xz, float depthM, float timeSec) {
     return evalWaveHessianCausticsRgb(xz, depthM, timeSec);
 }
+#endif
 
+#if (!defined(HYBRID_TRANSLUCENT_NO_WATER) || !HYBRID_TRANSLUCENT_NO_WATER) || !(defined(HYBRID_USE_RT) && HYBRID_USE_RT)
 // Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
 // Continues marching past foreground occluders instead of terminating on the first failed thickness check.
 vec4 traceWaterSSR(
@@ -448,5 +455,6 @@ vec4 traceWaterSSRHiZ(
             hizDepthTex, gDepthTex, hdrOpaqueBgTex, mvp, invCurrMVP,
             originCamRel, R, surfDist, fragCoord, uv0, renderSizeF, 24);
 }
+#endif
 
 #endif

@@ -345,6 +345,7 @@ public final class SectionBlasPool {
     private int[] dormantVertCount = new int[DORMANT_INITIAL_CAPACITY];
     private int[] dormantOpaqueVertCount = new int[DORMANT_INITIAL_CAPACITY];
     private byte[] dormantFlags = new byte[DORMANT_INITIAL_CAPACITY];
+    private long[] dormantLocalAabb = new long[DORMANT_INITIAL_CAPACITY];
     private int[] dormantAreaPrev = new int[DORMANT_INITIAL_CAPACITY];
     private int[] dormantAreaNext = new int[DORMANT_INITIAL_CAPACITY];
     private int dormantCount = 0;
@@ -381,6 +382,7 @@ public final class SectionBlasPool {
     private final int[] entrySlot = new int[MAX_ENTRIES];
     private final int[] entryExtSlot = new int[MAX_ENTRIES];
     private final byte[] entryMetaFlags = new byte[MAX_ENTRIES];
+    private final long[] entryLocalAabb = new long[MAX_ENTRIES];
     private final boolean[] entryIsCluster = new boolean[MAX_ENTRIES];
     private final int[] entryClusterId = new int[MAX_ENTRIES];
 
@@ -725,6 +727,27 @@ public final class SectionBlasPool {
             int opaqueVertCount,
             int metaFlags
     ) {
+        return enqueueBuild(
+                areaIndex, inAreaIndex, secX, secY, secZ, layer,
+                vertDevAddr, vertBufSize, firstVert, vertCount, opaqueVertCount, metaFlags, 0L
+        );
+    }
+
+    public int enqueueBuild(
+            int areaIndex,
+            int inAreaIndex,
+            int secX,
+            int secY,
+            int secZ,
+            int layer,
+            long vertDevAddr,
+            long vertBufSize,
+            int firstVert,
+            int vertCount,
+            int opaqueVertCount,
+            int metaFlags,
+            long packedLocalAabb
+    ) {
         if (!this.initialized || vertDevAddr == 0L || vertCount < 4 || (vertCount & 3) != 0) {
             return INVALID_ENTRY;
         }
@@ -745,7 +768,7 @@ public final class SectionBlasPool {
         int e = this.keyToEntry.get(key);
         if (e == INVALID_ENTRY) {
             if (isSectionBeyondEvictRadius(secX, secZ)) {
-                storeDormant(key, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags);
+                storeDormant(key, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags, packedLocalAabb);
                 return INVALID_ENTRY;
             }
             if (shouldUseFarCluster(secX, secZ, layer)) {
@@ -759,13 +782,13 @@ public final class SectionBlasPool {
                 }
             }
             if (this.freeEntryTop == 0) {
-                storeDormant(key, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags);
+                storeDormant(key, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags, packedLocalAabb);
                 return INVALID_ENTRY;
             }
             removeDormant(key);
             e = activateEntry(key, areaIndex, inAreaIndex, layer);
         }
-        return assignSlotAndQueue(e, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags);
+        return assignSlotAndQueue(e, secX, secY, secZ, vertDevAddr, vertBufSize, firstVert, vertCount, clampedOpaque, metaFlags, packedLocalAabb);
     }
 
     private int activateEntry(long key, int areaIndex, int inAreaIndex, int layer) {
@@ -778,6 +801,7 @@ public final class SectionBlasPool {
         this.entryLayer[e] = layer;
         this.entrySlot[e] = -1;
         this.entryExtSlot[e] = -1;
+        this.entryLocalAabb[e] = 0L;
         this.entryIsCluster[e] = false;
         this.entryClusterId[e] = -1;
         this.entryActive[e] = true;
@@ -810,6 +834,7 @@ public final class SectionBlasPool {
         this.entrySlot[e] = -1;
         this.entryExtSlot[e] = -1;
         this.entryMetaFlags[e] = (byte) (layer & 0x3);
+        this.entryLocalAabb[e] = 0L;
         this.entryIsCluster[e] = true;
         this.entryClusterId[e] = cid;
         this.clusterSubMask[cid] = 0;
@@ -894,7 +919,8 @@ public final class SectionBlasPool {
     }
 
     private int assignSlotAndQueue(int e, int secX, int secY, int secZ, long vertDevAddr, long vertBufSize,
-                                   int firstVert, int vertCount, int opaqueVertCount, int metaFlags) {
+                                   int firstVert, int vertCount, int opaqueVertCount, int metaFlags,
+                                   long packedLocalAabb) {
         int slot = this.entrySlot[e];
         if (slot < 0 && this.slotHost != null) {
             slot = this.slotHost.acquireSlot();
@@ -904,6 +930,7 @@ public final class SectionBlasPool {
         this.entrySecY[e] = secY;
         this.entrySecZ[e] = secZ;
         this.entryMetaFlags[e] = (byte) metaFlags;
+        this.entryLocalAabb[e] = packedLocalAabb;
         this.pendingVertDevAddr[e] = vertDevAddr;
         this.pendingVertBufSize[e] = vertBufSize;
         this.pendingFirstVert[e] = firstVert;
@@ -1128,6 +1155,10 @@ public final class SectionBlasPool {
 
     public int getEntrySlot(int e) {
         return this.entrySlot[e];
+    }
+
+    public long getEntryLocalAabb(int e) {
+        return this.entryLocalAabb[e];
     }
 
     public boolean isEntryFarCluster(int e) {
@@ -3264,7 +3295,8 @@ public final class SectionBlasPool {
                                     this.pendingFirstVert[e],
                                     vCount,
                                     this.pendingOpaqueVertCount[e],
-                                    this.entryMetaFlags[e] & 0xFF
+                                    this.entryMetaFlags[e] & 0xFF,
+                                    this.entryLocalAabb[e]
                             );
                         }
                         this.keyToEntry.remove(key);
@@ -3359,6 +3391,7 @@ public final class SectionBlasPool {
                 int vCount = this.dormantVertCount[d];
                 int opaqueCount = this.dormantOpaqueVertCount[d];
                 int flags = this.dormantFlags[d] & 0xFF;
+                long localAabb = this.dormantLocalAabb[d];
                 removeDormantAt(d);
                 if (vAddr == 0L || vCount < 4) {
                     continue;
@@ -3380,7 +3413,7 @@ public final class SectionBlasPool {
                     }
                 }
                 int e = activateEntry(key, areaIndex, inAreaIndex, layer);
-                assignSlotAndQueue(e, secX, secY, secZ, vAddr, vBufSize, firstVert, vCount, opaqueCount, flags);
+                assignSlotAndQueue(e, secX, secY, secZ, vAddr, vBufSize, firstVert, vCount, opaqueCount, flags, localAabb);
                 if (System.nanoTime() >= deadlineNs && d > 0) {
                     this.residencyDormantCursor = d - 1;
                     return;
@@ -3413,7 +3446,8 @@ public final class SectionBlasPool {
                     this.pendingFirstVert[e],
                     vCount,
                     this.pendingOpaqueVertCount[e],
-                    this.entryMetaFlags[e] & 0xFF
+                    this.entryMetaFlags[e] & 0xFF,
+                    this.entryLocalAabb[e]
             );
         }
         this.keyToEntry.remove(key);
@@ -3450,7 +3484,8 @@ public final class SectionBlasPool {
                             this.clusterSubFirstVert[base + sub],
                             vCount,
                             this.clusterSubOpaqueVertCount[base + sub],
-                            this.clusterSubMetaFlags[base + sub] & 0xFF
+                            this.clusterSubMetaFlags[base + sub] & 0xFF,
+                            0L
                     );
                 }
             }
@@ -3522,7 +3557,8 @@ public final class SectionBlasPool {
                     this.tmpSplitFirstVert[k],
                     vCount,
                     this.tmpSplitOpaqueVertCount[k],
-                    this.tmpSplitFlags[k]
+                    this.tmpSplitFlags[k],
+                    0L
             );
         }
         return true;
@@ -3567,7 +3603,7 @@ public final class SectionBlasPool {
     }
 
     private void storeDormant(long key, int secX, int secY, int secZ, long vertDevAddr, long vertBufSize,
-                              int firstVert, int vertCount, int opaqueVertCount, int flags) {
+                              int firstVert, int vertCount, int opaqueVertCount, int flags, long packedLocalAabb) {
         int d = this.keyToDormant.get(key);
         if (d < 0) {
             if (this.dormantCount == this.dormantKey.length) {
@@ -3595,6 +3631,7 @@ public final class SectionBlasPool {
         this.dormantVertCount[d] = vertCount;
         this.dormantOpaqueVertCount[d] = opaqueVertCount;
         this.dormantFlags[d] = (byte) flags;
+        this.dormantLocalAabb[d] = packedLocalAabb;
     }
 
     private boolean growDormantArrays() {
@@ -3613,6 +3650,7 @@ public final class SectionBlasPool {
         this.dormantVertCount = Arrays.copyOf(this.dormantVertCount, next);
         this.dormantOpaqueVertCount = Arrays.copyOf(this.dormantOpaqueVertCount, next);
         this.dormantFlags = Arrays.copyOf(this.dormantFlags, next);
+        this.dormantLocalAabb = Arrays.copyOf(this.dormantLocalAabb, next);
         this.dormantAreaPrev = Arrays.copyOf(this.dormantAreaPrev, next);
         this.dormantAreaNext = Arrays.copyOf(this.dormantAreaNext, next);
         Arrays.fill(this.dormantAreaPrev, cur, next, -1);
@@ -3646,6 +3684,7 @@ public final class SectionBlasPool {
             this.dormantVertCount[d] = this.dormantVertCount[last];
             this.dormantOpaqueVertCount[d] = this.dormantOpaqueVertCount[last];
             this.dormantFlags[d] = this.dormantFlags[last];
+            this.dormantLocalAabb[d] = this.dormantLocalAabb[last];
             this.keyToDormant.put(movedKey, d);
             linkDormantToArea(d, movedArea);
         }

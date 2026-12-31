@@ -456,10 +456,16 @@ void main() {
     GiReservoir nbRes[3];
     int nbCount = 0;
 
-    // P4.2: Adaptive spatial neighbor loop (K = 2 when cMInt >= 12u, K = 3 otherwise).
-    int numSpatialTaps = (cMInt >= 12u) ? 2 : 3;
-    float invNumTaps = (cMInt >= 12u) ? 0.5 : (1.0 / 3.0);
-    float angStep = (cMInt >= 12u) ? 3.14159265 : 2.0943951;
+    // P6E + P8C: Adaptive spatial neighbor loop:
+    //   - K = 1 for well-converged stationary/slow-walk reservoirs (cMInt >= 14u && motionLevel <= 1u)
+    //   - K = 2 for moderately converged reservoirs (cMInt >= 8u)
+    //   - K = 3 for fresh / disoccluded / fast-moving reservoirs
+    // + cheap 1.0 - nbDepth linear-Z reject (> 20%) BEFORE gNormalMat & reconstructCamRelPos.
+    // Preserves 100% mandatory RT validation on selSpatiallyReused, currCave && selIsSky, and hitDist < 1.5 m.
+    int numSpatialTaps = (cMInt >= 14u && motionLevel <= 1u) ? 1 : ((cMInt >= 8u) ? 2 : 3);
+    float invNumTaps = (numSpatialTaps == 1) ? 1.0 : ((numSpatialTaps == 2) ? 0.5 : (1.0 / 3.0));
+    float angStep = (numSpatialTaps == 2) ? 3.14159265 : 2.0943951;
+    float currInvZ = 1.0 - depth;
     for (int k = 0; k < numSpatialTaps; ++k) {
         float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) * invNumTaps);
         float ang = baseAngle + float(k) * angStep;
@@ -472,6 +478,9 @@ void main() {
         ivec2 nbFullPx = clamp(nbGiPx * 2 + currSubOff, ivec2(0), renderSize - 1);
         float nbDepth = texelFetch(gDepth, nbFullPx, 0).r;
         if (nbDepth >= 0.999999) {
+            continue;
+        }
+        if (camDist >= 1.0 && abs((1.0 - nbDepth) - currInvZ) > currInvZ * 0.20) {
             continue;
         }
         vec4 nbNm = texelFetch(gNormalMat, nbFullPx, 0);
@@ -555,10 +564,11 @@ void main() {
         }
         float cosTheta = max(dot(currBacklit ? -N : N, omega), 0.0);
 
-        // P4.2 + P5.2B: Split spatial vs canonical temporal validation.
-        // Spatial reuse traces mandatory rtValidateGiVisibility (0% cave_leak).
-        // Canonical temporal reuse re-validates every 4th frame ((selAge & 3u) == 0u), or ALWAYS
-        // when currCave && selIsSky, hitDist < 1.5 m, or fastMoving.
+        // P4.2 + P5.2B + P6E: Split spatial vs canonical temporal validation.
+        // Spatial reuse traces 100% mandatory rtValidateGiVisibility (0% cave_leak).
+        // Canonical temporal reuse re-validates every 4th frame ((selAge & 3u) == 0u), every 2nd frame
+        // at high strafe speed (motionLevel >= 3u && (selAge & 1u) == 0u), or ALWAYS when
+        // currCave && selIsSky or hitDist < 1.5 m.
         // P5.2B: Skip rtValidateGiVisibility on pitch-dark non-cave sky samples (NEVER skip for currCave).
         bool skipDarkOpenSkyRt = !currCave && selIsSky && (giRadianceLuma(selRad) * selFinalW < 0.008);
         bool needValidateRt = !skipDarkOpenSkyRt && (selSpatiallyReused
@@ -566,7 +576,7 @@ void main() {
                         ((selAge & 3u) == 0u)
                         || (currCave && selIsSky)
                         || (!selIsSky && selHitDist2 < 2.25)
-                        || fastMoving)));
+                        || (motionLevel >= 3u && (selAge & 1u) == 0u))));
 
         if (cosTheta <= 1e-4) {
             occluded = true;

@@ -948,14 +948,17 @@ public final class LabPbrAtlasLoader {
 
         try {
             byte[] rgba = synthesizeMaterialAtlasPixels(blockAtlas, rm, atlasW, atlasH);
+            int maxDimMips = 32 - Integer.numberOfLeadingZeros(Math.max(1, Math.min(atlasW, atlasH)));
+            int mipLevels = Math.min(5, Math.max(1, maxDimMips));
             VulkanImage newAtlas = VulkanImage.builder(atlasW, atlasH)
                     .setName("Hybrid BlockMaterialAtlas")
                     .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                    .setMipLevels(mipLevels)
                     .setUsage(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
                     .setLinearFiltering(false)
                     .setClamp(true)
                     .createVulkanImage();
-            uploadRgba8Image(cmd, newAtlas, rgba, atlasW, atlasH);
+            uploadRgba8ImageMipmapped(cmd, newAtlas, rgba, atlasW, atlasH, mipLevels);
 
             materialAtlasImage = HybridResourceUtil.freeImage(materialAtlasImage);
             materialAtlasImage = newAtlas;
@@ -1128,17 +1131,111 @@ public final class LabPbrAtlasLoader {
         return rgba;
     }
 
-    private static void uploadRgba8Image(
+    private static byte[] downsampleLabPbrMip(byte[] src, int srcW, int srcH, int dstW, int dstH) {
+        byte[] dst = new byte[dstW * dstH * 4];
+        for (int dy = 0; dy < dstH; dy++) {
+            int sy0 = dy << 1;
+            int sy1 = Math.min(sy0 + 1, srcH - 1);
+            int row0 = sy0 * srcW;
+            int row1 = sy1 * srcW;
+            int dstRow = dy * dstW;
+            for (int dx = 0; dx < dstW; dx++) {
+                int sx0 = dx << 1;
+                int sx1 = Math.min(sx0 + 1, srcW - 1);
+
+                int o0 = (row0 + sx0) * 4;
+                int o1 = (row0 + sx1) * 4;
+                int o2 = (row1 + sx0) * 4;
+                int o3 = (row1 + sx1) * 4;
+
+                int r = ((src[o0] & 0xFF) + (src[o1] & 0xFF) + (src[o2] & 0xFF) + (src[o3] & 0xFF) + 2) >>> 2;
+                int a = ((src[o0 + 3] & 0xFF) + (src[o1 + 3] & 0xFF) + (src[o2 + 3] & 0xFF) + (src[o3 + 3] & 0xFF) + 2) >>> 2;
+
+                // LabPBR 1.3 G channel: never average metal IDs (>= 230) with dielectrics (< 230) or across metal IDs.
+                int g0 = src[o0 + 1] & 0xFF;
+                int g1 = src[o1 + 1] & 0xFF;
+                int g2 = src[o2 + 1] & 0xFF;
+                int g3 = src[o3 + 1] & 0xFF;
+                int metalCount = 0;
+                int metalRep = 0;
+                int dielSum = 0;
+                int dielCount = 0;
+                if (g0 >= 230) { metalCount++; metalRep = g0; } else { dielSum += g0; dielCount++; }
+                if (g1 >= 230) { metalCount++; if (metalRep == 0) metalRep = g1; } else { dielSum += g1; dielCount++; }
+                if (g2 >= 230) { metalCount++; if (metalRep == 0) metalRep = g2; } else { dielSum += g2; dielCount++; }
+                if (g3 >= 230) { metalCount++; if (metalRep == 0) metalRep = g3; } else { dielSum += g3; dielCount++; }
+                int g;
+                if (metalCount >= 2) {
+                    if (g0 >= 230 && (g0 == g1 || g0 == g2 || g0 == g3)) {
+                        g = g0;
+                    } else if (g1 >= 230 && (g1 == g2 || g1 == g3)) {
+                        g = g1;
+                    } else if (g2 >= 230 && g2 == g3) {
+                        g = g2;
+                    } else {
+                        g = metalRep;
+                    }
+                } else {
+                    g = Math.clamp((dielSum + (dielCount >>> 1)) / Math.max(1, dielCount), 0, 229);
+                }
+
+                // LabPBR 1.3 B channel: never blend across porosity (0..64) / SSS (65..255) boundary.
+                int b0 = src[o0 + 2] & 0xFF;
+                int b1 = src[o1 + 2] & 0xFF;
+                int b2 = src[o2 + 2] & 0xFF;
+                int b3 = src[o3 + 2] & 0xFF;
+                int sssSum = 0;
+                int sssCount = 0;
+                int porSum = 0;
+                int porCount = 0;
+                if (b0 >= 65) { sssSum += b0; sssCount++; } else { porSum += b0; porCount++; }
+                if (b1 >= 65) { sssSum += b1; sssCount++; } else { porSum += b1; porCount++; }
+                if (b2 >= 65) { sssSum += b2; sssCount++; } else { porSum += b2; porCount++; }
+                if (b3 >= 65) { sssSum += b3; sssCount++; } else { porSum += b3; porCount++; }
+                int b = (sssCount >= 2)
+                        ? Math.clamp((sssSum + (sssCount >>> 1)) / sssCount, 65, 255)
+                        : Math.clamp((porSum + (porCount >>> 1)) / Math.max(1, porCount), 0, 64);
+
+                int dstOff = (dstRow + dx) * 4;
+                dst[dstOff] = (byte) r;
+                dst[dstOff + 1] = (byte) g;
+                dst[dstOff + 2] = (byte) b;
+                dst[dstOff + 3] = (byte) a;
+            }
+        }
+        return dst;
+    }
+
+    private static void uploadRgba8ImageMipmapped(
             VkCommandBuffer cmd,
             VulkanImage targetImage,
-            byte[] rgbaBytes,
+            byte[] mip0Bytes,
             int width,
-            int height
+            int height,
+            int mipLevels
     ) {
-        long byteSize = (long) width * height * 4L;
-        StagingBuffer staging = new StagingBuffer(byteSize);
-        ByteBuffer dst = MemoryUtil.memByteBuffer(staging.getDataPtr(), (int) byteSize);
-        dst.put(0, rgbaBytes, 0, (int) byteSize);
+        int levels = Math.max(1, mipLevels);
+        byte[][] mips = new byte[levels][];
+        int[] mipW = new int[levels];
+        int[] mipH = new int[levels];
+        int[] mipOffsets = new int[levels];
+        mips[0] = mip0Bytes;
+        mipW[0] = width;
+        mipH[0] = height;
+        long totalBytes = (long) width * height * 4L;
+        for (int m = 1; m < levels; m++) {
+            mipW[m] = Math.max(1, mipW[m - 1] >>> 1);
+            mipH[m] = Math.max(1, mipH[m - 1] >>> 1);
+            mipOffsets[m] = (int) totalBytes;
+            mips[m] = downsampleLabPbrMip(mips[m - 1], mipW[m - 1], mipH[m - 1], mipW[m], mipH[m]);
+            totalBytes += (long) mipW[m] * mipH[m] * 4L;
+        }
+
+        StagingBuffer staging = new StagingBuffer(totalBytes);
+        ByteBuffer dst = MemoryUtil.memByteBuffer(staging.getDataPtr(), (int) totalBytes);
+        for (int m = 0; m < levels; m++) {
+            dst.put(mipOffsets[m], mips[m], 0, mips[m].length);
+        }
 
         try (MemoryStack stack = stackPush()) {
             VkImageMemoryBarrier2KHR.Buffer toDst = VkImageMemoryBarrier2KHR.calloc(1, stack);
@@ -1156,7 +1253,7 @@ public final class LabPbrAtlasLoader {
             b0.subresourceRange()
                     .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                     .baseMipLevel(0)
-                    .levelCount(1)
+                    .levelCount(levels)
                     .baseArrayLayer(0)
                     .layerCount(1);
             VkDependencyInfoKHR dep0 = VkDependencyInfoKHR.calloc(stack)
@@ -1164,10 +1261,12 @@ public final class LabPbrAtlasLoader {
                     .pImageMemoryBarriers(toDst);
             vkCmdPipelineBarrier2KHR(cmd, dep0);
 
-            ImageUtil.copyBufferToImageCmd(
-                    stack, cmd, staging.getId(), targetImage.getId(),
-                    0, 0, width, height, 0, 0, 0, width, height
-            );
+            for (int m = 0; m < levels; m++) {
+                ImageUtil.copyBufferToImageCmd(
+                        stack, cmd, staging.getId(), targetImage.getId(),
+                        0, m, mipW[m], mipH[m], 0, 0, mipOffsets[m], mipW[m], mipH[m]
+                );
+            }
 
             VkImageMemoryBarrier2KHR.Buffer toRead = VkImageMemoryBarrier2KHR.calloc(1, stack);
             VkImageMemoryBarrier2 b1 = toRead.get(0);
@@ -1184,7 +1283,7 @@ public final class LabPbrAtlasLoader {
             b1.subresourceRange()
                     .aspectMask(VK_IMAGE_ASPECT_COLOR_BIT)
                     .baseMipLevel(0)
-                    .levelCount(1)
+                    .levelCount(levels)
                     .baseArrayLayer(0)
                     .layerCount(1);
             VkDependencyInfoKHR dep1 = VkDependencyInfoKHR.calloc(stack)
@@ -1195,5 +1294,15 @@ public final class LabPbrAtlasLoader {
         } finally {
             staging.scheduleFree();
         }
+    }
+
+    private static void uploadRgba8Image(
+            VkCommandBuffer cmd,
+            VulkanImage targetImage,
+            byte[] rgbaBytes,
+            int width,
+            int height
+    ) {
+        uploadRgba8ImageMipmapped(cmd, targetImage, rgbaBytes, width, height, 1);
     }
 }

@@ -129,7 +129,7 @@ vec3 sampleEmissivePatchPoint(EmissiveLight l, vec2 xi) {
         return P + vec3(sinT * cos(phi), z, sinT * sin(phi)) * (r * 0.55);
     }
 
-    vec3 N = normalize(l.normalAndArea.xyz);
+    vec3 N = l.normalAndArea.xyz;
     float tLen2 = dot(T, T);
     if (tLen2 > 1e-4) {
         T *= inversesqrt(tLen2);

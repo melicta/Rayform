@@ -3,6 +3,7 @@ package net.vulkanmod.vulkan.hybrid;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
+import net.vulkanmod.vulkan.memory.MemoryTypes;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.ComputePipeline;
 import net.vulkanmod.vulkan.shader.descriptor.ImageDescriptor;
@@ -11,15 +12,18 @@ import net.vulkanmod.vulkan.texture.VulkanImage;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
+import org.lwjgl.vulkan.VkBufferMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkClearColorValue;
 import org.lwjgl.vulkan.VkCommandBuffer;
+import org.lwjgl.vulkan.VkDependencyInfoKHR;
+import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
-import static org.lwjgl.vulkan.KHRSynchronization2.VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR;
-import static org.lwjgl.vulkan.KHRSynchronization2.VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR;
+import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK10.*;
 
 /**
@@ -48,6 +52,10 @@ public class SvgfDenoiserManager {
 
     // ivec4 renderAndGiSize [0..15] + ivec4 flags [16..31] + vec4 cameraDelta [32..47] + mat4 invCurrMVP [48..111] + vec4 jitterDelta [112..127]
     public static final int PARAMS_BYTES = 128;
+    // 4 KiB = 1024 uints = 32,768 16x16 tiles (supports up to 4K 240x135 with zero resize).
+    private static final long TILE_MASK_BYTES = 4096L;
+    private static final int HIST_MASK_RING_SIZE = 3;
+    public static final int POST_WIN_B_BARRIER_COUNT = 1;
 
     private int width;
     private int height;
@@ -58,6 +66,12 @@ public class SvgfDenoiserManager {
     private final VulkanImage[] directHistory = new VulkanImage[2];
     private final VulkanImage[] directMoments = new VulkanImage[2];
     private VulkanImage directAtrous;
+
+    // Wave P7C (G1): 3-slot ring of 4 KiB 16x16 direct history bitmasks (curr, prev, prev2)
+    // guaranteeing 100% zero-stale-data across ping-pong directHistory/directMoments + directAtrous.
+    private final StorageBuffer[] directHistMask = new StorageBuffer[HIST_MASK_RING_SIZE];
+    private StorageBuffer allOnesTileMask;
+    private StorageBuffer externalDirectTileMask;
 
     // Stream 2: Half-Res ReBLUR GI
     private final VulkanImage[] giHistory = new VulkanImage[2];
@@ -81,6 +95,11 @@ public class SvgfDenoiserManager {
         ImageDescriptor momPrevDesc;
         ImageDescriptor outHistCurrDesc;
         ImageDescriptor outMomCurrDesc;
+        // Stream 0 (Direct) only: 16x16 tile masks (bindings 12..15)
+        StorageBufferDescriptor directTileMaskDesc;
+        StorageBufferDescriptor directHistMaskPrevDesc;
+        StorageBufferDescriptor directHistMaskCurrDesc;
+        StorageBufferDescriptor directHistMaskPrev2Desc;
     }
 
     private static final class AtrousStage {
@@ -90,6 +109,9 @@ public class SvgfDenoiserManager {
         ImageDescriptor inAtrousDesc;
         ImageDescriptor outAtrousDesc;
         ImageDescriptor inMomentsDesc;
+        // Stream 0 (Direct) only: 16x16 tile masks (bindings 5..6)
+        StorageBufferDescriptor directHistMaskCurrDesc;
+        StorageBufferDescriptor directHistMaskPrevDesc;
     }
 
     private final TemporalStream directTemporal = new TemporalStream();
@@ -115,12 +137,20 @@ public class SvgfDenoiserManager {
     private final VulkanImage[] giStep1WriteBatch = new VulkanImage[1];
     private final VulkanImage[] giStep2ReadBatch = new VulkanImage[1];
     private final VulkanImage[] giStep2WriteBatch = new VulkanImage[1];
+    private final VulkanImage[] directClearBatch = new VulkanImage[5];
 
     private int histPing = 0;
+    private int histMaskSlot = 0;
     private int frameCounter = 0;
     private boolean hasHistory = false;
     private boolean directHistoryValid = false;
     private boolean directOutputZeroed = false;
+    private boolean allOnesMaskInitialized = false;
+    private boolean masksEverFilled = false;
+    private boolean pendingMaskClear = true;
+    private boolean postWinBBarrierRecorded = false;
+    private boolean preTemporalFillRecorded = false;
+    private int preTemporalFilledSlot = -1;
     private Boolean lightGiDenoiseOverride = null;
 
     /**
@@ -143,8 +173,115 @@ public class SvgfDenoiserManager {
     public void init(int width, int height, int framesNum) {
         updateDimensions(width, height);
         createImages();
+        allocateTileMaskBuffers();
         allocateParamsBuffers(framesNum);
         createPipelines();
+    }
+
+    private void allocateTileMaskBuffers() {
+        freeTileMaskBuffers();
+        for (int i = 0; i < HIST_MASK_RING_SIZE; i++) {
+            this.directHistMask[i] = new StorageBuffer(
+                    "Hybrid SvgfDirectHistMask_" + i,
+                    TILE_MASK_BYTES,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    MemoryTypes.GPU_MEM);
+        }
+        this.allOnesTileMask = new StorageBuffer(
+                "Hybrid SvgfAllOnesTileMask",
+                TILE_MASK_BYTES,
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                MemoryTypes.GPU_MEM);
+        this.allOnesMaskInitialized = false;
+        this.masksEverFilled = false;
+        this.pendingMaskClear = true;
+        this.histMaskSlot = 0;
+        this.postWinBBarrierRecorded = false;
+        this.preTemporalFillRecorded = false;
+        this.preTemporalFilledSlot = -1;
+    }
+
+    private void freeTileMaskBuffers() {
+        for (int i = 0; i < HIST_MASK_RING_SIZE; i++) {
+            if (this.directHistMask[i] != null) {
+                this.directHistMask[i].scheduleFree();
+                this.directHistMask[i] = null;
+            }
+        }
+        if (this.allOnesTileMask != null) {
+            this.allOnesTileMask.scheduleFree();
+            this.allOnesTileMask = null;
+        }
+        this.externalDirectTileMask = null;
+        this.allOnesMaskInitialized = false;
+        this.masksEverFilled = false;
+    }
+
+    public void setDirectTileMaskBuffer(StorageBuffer buf) {
+        this.externalDirectTileMask = buf;
+    }
+
+    /**
+     * Folds the steady-state WAR barrier ({@code COMPUTE SHADER_READ|WRITE -> TRANSFER TRANSFER_WRITE})
+     * for the upcoming frame's {@code directHistMask[curr]} slot into {@code HybridWorldRenderer}'s
+     * Post-WinB barrier (0 extra pipeline barriers!). Call {@link #recordPreTemporalFill} immediately
+     * after the Post-WinB barrier so the 4 KiB clear overlaps with {@code SIGMA_SUN} and {@code DIFFUSE_GI}.
+     */
+    public int fillPostWindowBBarriers(VkBufferMemoryBarrier2.Buffer barriers, int offset) {
+        this.postWinBBarrierRecorded = false;
+        if (barriers == null || this.pendingMaskClear || !this.masksEverFilled) {
+            return offset;
+        }
+        StorageBuffer currMask = this.directHistMask[this.histMaskSlot];
+        if (currMask == null) {
+            return offset;
+        }
+        fillBufferBarrier(
+                barriers.get(offset), currMask,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+        this.postWinBBarrierRecorded = true;
+        this.preTemporalFilledSlot = this.histMaskSlot;
+        return offset + 1;
+    }
+
+    /**
+     * Issues the 4 KiB {@code vkCmdFillBuffer(..., 0)} on the upcoming frame's {@code directHistMask[curr]}
+     * right after the Post-WinB barrier so it executes in parallel with {@code SIGMA_SUN}/{@code DIFFUSE_GI}.
+     */
+    public void recordPreTemporalFill(VkCommandBuffer cmd) {
+        if (cmd == null || !this.postWinBBarrierRecorded || this.pendingMaskClear || this.preTemporalFilledSlot < 0) {
+            this.postWinBBarrierRecorded = false;
+            return;
+        }
+        StorageBuffer currMask = this.directHistMask[this.preTemporalFilledSlot];
+        this.postWinBBarrierRecorded = false;
+        if (currMask == null) {
+            this.preTemporalFilledSlot = -1;
+            return;
+        }
+        vkCmdFillBuffer(cmd, currMask.getId(), 0L, TILE_MASK_BYTES, 0);
+        this.preTemporalFillRecorded = true;
+    }
+
+    private static void fillBufferBarrier(
+            VkBufferMemoryBarrier2 barrier,
+            StorageBuffer buf,
+            long srcStage, long srcAccess,
+            long dstStage, long dstAccess
+    ) {
+        barrier.sType(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2_KHR)
+                .srcStageMask(srcStage)
+                .srcAccessMask(srcAccess)
+                .dstStageMask(dstStage)
+                .dstAccessMask(dstAccess)
+                .srcQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .dstQueueFamilyIndex(VK_QUEUE_FAMILY_IGNORED)
+                .buffer(buf.getId())
+                .offset(0L)
+                .size(TILE_MASK_BYTES);
     }
 
     private void updateDimensions(int w, int h) {
@@ -154,33 +291,43 @@ public class SvgfDenoiserManager {
         this.giHeight = Math.max(1, this.height / 2);
     }
 
+    private static VulkanImage createClearableTarget2D(String name, int w, int h, int format, boolean linear) {
+        return VulkanImage.builder(Math.max(1, w), Math.max(1, h))
+                .setName(name)
+                .setFormat(format)
+                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+                .setLinearFiltering(linear)
+                .setClamp(true)
+                .createVulkanImage();
+    }
+
     private void createImages() {
         for (int i = 0; i < 2; i++) {
-            this.directHistory[i] = HybridResourceUtil.createComputeTarget2D(
-                    "Hybrid SvgfDirectHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
-            this.directMoments[i] = HybridResourceUtil.createComputeTarget2D(
-                    "Hybrid SvgfDirectMoments_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
+            this.directHistory[i] = createClearableTarget2D(
+                    "Hybrid SvgfDirectHistory_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false);
+            this.directMoments[i] = createClearableTarget2D(
+                    "Hybrid SvgfDirectMoments_" + i, this.width, this.height, VK_FORMAT_R16G16B16A16_SFLOAT, false);
 
             this.giHistory[i] = HybridResourceUtil.createComputeTarget2D(
                     "Hybrid SvgfGiHistory_" + i, this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
             this.giMoments[i] = HybridResourceUtil.createComputeTarget2D(
                     "Hybrid SvgfGiMoments_" + i, this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, false, true);
         }
-        // Full-res Direct final output needs RGB only -> B10G11R11 (+TRANSFER_DST for 1-shot zero clear on 0-light bypass).
-        this.directAtrous = VulkanImage.builder(this.width, this.height)
-                .setName("Hybrid SvgfDirectAtrous")
-                .setFormat(VK_FORMAT_B10G11R11_UFLOAT_PACK32)
-                .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
-                .setLinearFiltering(true)
-                .setClamp(true)
-                .createVulkanImage();
+        // Full-res Direct final output needs RGB only -> B10G11R11 (+TRANSFER_DST for 1-shot zero clear on 0-light bypass & init).
+        this.directAtrous = createClearableTarget2D(
+                "Hybrid SvgfDirectAtrous", this.width, this.height, VK_FORMAT_B10G11R11_UFLOAT_PACK32, true);
         // Half-res GI scratch + final output carries variance in .a across step=1/2/4 -> RGBA16F (2.36 MiB).
         this.giAtrous = HybridResourceUtil.createComputeTarget2D(
                 "Hybrid SvgfGiAtrous", this.giWidth, this.giHeight, VK_FORMAT_R16G16B16A16_SFLOAT, true, true);
         this.histPing = 0;
+        this.histMaskSlot = 0;
         this.hasHistory = false;
         this.directHistoryValid = false;
         this.directOutputZeroed = false;
+        this.pendingMaskClear = true;
+        this.postWinBBarrierRecorded = false;
+        this.preTemporalFillRecorded = false;
+        this.preTemporalFilledSlot = -1;
     }
 
     private void allocateParamsBuffers(int framesNum) {
@@ -215,7 +362,7 @@ public class SvgfDenoiserManager {
         st.outHistCurrDesc = new ImageDescriptor(10, "image2D", "outHistoryCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         st.outMomCurrDesc = new ImageDescriptor(11, "image2D", "outMomentsCurr", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
 
-        st.pipeline = ComputePipeline.builder(name)
+        ComputePipeline.Builder builder = ComputePipeline.builder(name)
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_temporal.comp")
                 .setShaderDefines(Map.of("SVGF_STREAM", Integer.toString(streamId)))
                 .addStorageBuffer(st.paramsDesc)
@@ -229,8 +376,18 @@ public class SvgfDenoiserManager {
                 .addImageDescriptor(st.histPrevDesc)
                 .addImageDescriptor(st.momPrevDesc)
                 .addImageDescriptor(st.outHistCurrDesc)
-                .addImageDescriptor(st.outMomCurrDesc)
-                .build();
+                .addImageDescriptor(st.outMomCurrDesc);
+        if (streamId == 0) {
+            st.directTileMaskDesc = new StorageBufferDescriptor(12, "DirectTileMaskBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            st.directHistMaskPrevDesc = new StorageBufferDescriptor(13, "DirectHistMaskPrevBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            st.directHistMaskCurrDesc = new StorageBufferDescriptor(14, "DirectHistMaskCurrBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            st.directHistMaskPrev2Desc = new StorageBufferDescriptor(15, "DirectHistMaskPrev2Buf", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addStorageBuffer(st.directTileMaskDesc)
+                    .addStorageBuffer(st.directHistMaskPrevDesc)
+                    .addStorageBuffer(st.directHistMaskCurrDesc)
+                    .addStorageBuffer(st.directHistMaskPrev2Desc);
+        }
+        st.pipeline = builder.build();
     }
 
     private static AtrousStage buildAtrousStage(String name, int step, int streamId) {
@@ -241,7 +398,7 @@ public class SvgfDenoiserManager {
         st.outAtrousDesc = new ImageDescriptor(3, "image2D", "outAtrous", VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
         st.inMomentsDesc = new ImageDescriptor(4, "sampler2D", "inMoments", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
-        st.pipeline = ComputePipeline.builder(name)
+        ComputePipeline.Builder builder = ComputePipeline.builder(name)
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/svgf_atrous.comp")
                 .setShaderDefines(Map.of(
                         "ATROUS_STEP", Integer.toString(step),
@@ -251,8 +408,14 @@ public class SvgfDenoiserManager {
                 .addImageDescriptor(st.currDistDesc)
                 .addImageDescriptor(st.inAtrousDesc)
                 .addImageDescriptor(st.outAtrousDesc)
-                .addImageDescriptor(st.inMomentsDesc)
-                .build();
+                .addImageDescriptor(st.inMomentsDesc);
+        if (streamId == 0) {
+            st.directHistMaskCurrDesc = new StorageBufferDescriptor(5, "DirectHistMaskCurrBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            st.directHistMaskPrevDesc = new StorageBufferDescriptor(6, "DirectHistMaskPrevBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+            builder.addStorageBuffer(st.directHistMaskCurrDesc)
+                    .addStorageBuffer(st.directHistMaskPrevDesc);
+        }
+        st.pipeline = builder.build();
         return st;
     }
 
@@ -280,6 +443,11 @@ public class SvgfDenoiserManager {
         this.directHistoryValid = false;
         this.directOutputZeroed = false;
         this.histPing = 0;
+        this.histMaskSlot = 0;
+        this.pendingMaskClear = true;
+        this.postWinBBarrierRecorded = false;
+        this.preTemporalFillRecorded = false;
+        this.preTemporalFilledSlot = -1;
         this.frameCounter = 0;
     }
 
@@ -295,17 +463,37 @@ public class SvgfDenoiserManager {
         return (staticCnt > 0) || (dynCnt > 0);
     }
 
-    private void clearDirectAtrousToZero(MemoryStack stack, VkCommandBuffer cmd) {
-        int oldLayout = this.directAtrous.getCurrentLayout();
-        this.directAtrous.transitionLayout2(
-                stack, cmd,
-                VulkanImage.srcStageForLayout(oldLayout),
-                VulkanImage.srcAccessForLayout(oldLayout),
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                oldLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        );
+    private void clearDirectImagesToZero(MemoryStack stack, VkCommandBuffer cmd) {
+        this.directClearBatch[0] = this.directHistory[0];
+        this.directClearBatch[1] = this.directHistory[1];
+        this.directClearBatch[2] = this.directMoments[0];
+        this.directClearBatch[3] = this.directMoments[1];
+        this.directClearBatch[4] = this.directAtrous;
+
+        VkImageMemoryBarrier2KHR.Buffer barriers = VkImageMemoryBarrier2KHR.calloc(this.directClearBatch.length, stack);
+        int count = 0;
+        for (VulkanImage img : this.directClearBatch) {
+            if (img == null) {
+                continue;
+            }
+            int oldLayout = img.getCurrentLayout();
+            VulkanImage.fillBarrier2(
+                    barriers.get(count++), img,
+                    VulkanImage.srcStageForLayout(oldLayout),
+                    VulkanImage.srcAccessForLayout(oldLayout),
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                    oldLayout,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            img.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        }
+        if (count > 0) {
+            barriers.limit(count);
+            VkDependencyInfoKHR dep = VkDependencyInfoKHR.calloc(stack)
+                    .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                    .pImageMemoryBarriers(barriers);
+            vkCmdPipelineBarrier2KHR(cmd, dep);
+        }
 
         VkClearColorValue clear = VkClearColorValue.calloc(stack);
         clear.float32(0, 0.0f);
@@ -318,7 +506,11 @@ public class SvgfDenoiserManager {
                 .levelCount(1)
                 .baseArrayLayer(0)
                 .layerCount(1);
-        vkCmdClearColorImage(cmd, this.directAtrous.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
+        for (VulkanImage img : this.directClearBatch) {
+            if (img != null) {
+                vkCmdClearColorImage(cmd, img.getId(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clear, range);
+            }
+        }
     }
 
     public void render(
@@ -368,27 +560,123 @@ public class SvgfDenoiserManager {
         Renderer.pushDebugSection("Hybrid_SplitSVGF");
 
         boolean lightGi = isLightGiDenoise(giManager);
+        this.postWinBBarrierRecorded = false;
+        int currMaskIdx = this.histMaskSlot;
+        int prevMaskIdx = (currMaskIdx + HIST_MASK_RING_SIZE - 1) % HIST_MASK_RING_SIZE;
+        int prev2MaskIdx = (currMaskIdx + HIST_MASK_RING_SIZE - 2) % HIST_MASK_RING_SIZE;
+        StorageBuffer maskCurr = this.directHistMask[currMaskIdx];
+        StorageBuffer maskPrev = this.directHistMask[prevMaskIdx];
+        StorageBuffer maskPrev2 = this.directHistMask[prev2MaskIdx];
+        StorageBuffer currDirectTileMask = (this.externalDirectTileMask != null)
+                ? this.externalDirectTileMask
+                : this.allOnesTileMask;
 
         try (MemoryStack stack = stackPush()) {
+            // Prepare 3-slot directHistMask ring + 1-time allOnesTileMask + 1-time direct image clears.
+            // Steady-state frames already had WAR folded into Post-WinB + vkCmdFillBuffer overlapped
+            // with SIGMA_SUN/DIFFUSE_GI -> 0 extra pipeline barriers here!
+            boolean needFullDirectReset = this.pendingMaskClear || (!runDirect && !this.directOutputZeroed);
+            VkBufferMemoryBarrier2KHR.Buffer temporalMaskBarriers = null;
+
+            if (needFullDirectReset && maskCurr != null && maskPrev != null && maskPrev2 != null && this.allOnesTileMask != null) {
+                boolean needAllOnesFill = !this.allOnesMaskInitialized;
+                int warCount = HIST_MASK_RING_SIZE + (needAllOnesFill ? 1 : 0);
+                VkBufferMemoryBarrier2KHR.Buffer warBarriers = VkBufferMemoryBarrier2KHR.calloc(warCount, stack);
+                long warSrcStage = this.masksEverFilled
+                        ? (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR)
+                        : VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR;
+                long warSrcAccess = this.masksEverFilled
+                        ? (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR | VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR)
+                        : 0L;
+                for (int i = 0; i < HIST_MASK_RING_SIZE; i++) {
+                    fillBufferBarrier(warBarriers.get(i), this.directHistMask[i],
+                            warSrcStage, warSrcAccess,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                }
+                if (needAllOnesFill) {
+                    fillBufferBarrier(warBarriers.get(HIST_MASK_RING_SIZE), this.allOnesTileMask,
+                            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR, 0L,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                }
+                VkDependencyInfoKHR warDep = VkDependencyInfoKHR.calloc(stack)
+                        .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                        .pBufferMemoryBarriers(warBarriers);
+                vkCmdPipelineBarrier2KHR(cmd, warDep);
+
+                for (int i = 0; i < HIST_MASK_RING_SIZE; i++) {
+                    vkCmdFillBuffer(cmd, this.directHistMask[i].getId(), 0L, TILE_MASK_BYTES, 0);
+                }
+                if (needAllOnesFill) {
+                    vkCmdFillBuffer(cmd, this.allOnesTileMask.getId(), 0L, TILE_MASK_BYTES, 0xFFFFFFFF);
+                }
+                clearDirectImagesToZero(stack, cmd);
+
+                temporalMaskBarriers = VkBufferMemoryBarrier2KHR.calloc(warCount, stack);
+                fillBufferBarrier(temporalMaskBarriers.get(0), maskCurr,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        runDirect
+                                ? (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                                : VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                fillBufferBarrier(temporalMaskBarriers.get(1), maskPrev,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                fillBufferBarrier(temporalMaskBarriers.get(2), maskPrev2,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                if (needAllOnesFill) {
+                    fillBufferBarrier(temporalMaskBarriers.get(3), this.allOnesTileMask,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                }
+                this.pendingMaskClear = false;
+                this.allOnesMaskInitialized = true;
+                this.masksEverFilled = true;
+                this.directOutputZeroed = true;
+            } else if (maskCurr != null) {
+                boolean alreadyFilled = this.preTemporalFillRecorded && this.preTemporalFilledSlot == currMaskIdx;
+                if (!alreadyFilled) {
+                    VkBufferMemoryBarrier2KHR.Buffer warBarriers = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                    fillBufferBarrier(warBarriers.get(0), maskCurr,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                            VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR,
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR);
+                    VkDependencyInfoKHR warDep = VkDependencyInfoKHR.calloc(stack)
+                            .sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR)
+                            .pBufferMemoryBarriers(warBarriers);
+                    vkCmdPipelineBarrier2KHR(cmd, warDep);
+                    vkCmdFillBuffer(cmd, maskCurr.getId(), 0L, TILE_MASK_BYTES, 0);
+                }
+                temporalMaskBarriers = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                fillBufferBarrier(temporalMaskBarriers.get(0), maskCurr,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR,
+                        runDirect
+                                ? (VK_ACCESS_2_SHADER_READ_BIT_KHR | VK_ACCESS_2_SHADER_WRITE_BIT_KHR)
+                                : VK_ACCESS_2_SHADER_READ_BIT_KHR);
+            }
+            this.preTemporalFillRecorded = false;
+            this.preTemporalFilledSlot = -1;
+
             if (!runDirect) {
                 // P4.3 Zero-light Direct bypass: skip all 3 full-res Direct dispatches & barriers;
-                // clear directAtrous once when transitioning from lit -> 0 lights so downstream
-                // readers never see stale direct block lighting.
+                // directHistory/directMoments/directAtrous & directHistMask[0..2] were cleared above.
                 this.directHistoryValid = false;
-                if (!this.directOutputZeroed) {
-                    clearDirectAtrousToZero(stack, cmd);
-                    this.directOutputZeroed = true;
-                }
+                this.directOutputZeroed = true;
 
                 this.giTemporalReadBatch[0] = giHistPrev;
                 this.giTemporalReadBatch[1] = giMomPrev;
                 this.giTemporalWriteBatch[0] = giHistCurr;
                 this.giTemporalWriteBatch[1] = giMomCurr;
-                VulkanImage.batchTransitionToCompute(stack, cmd, this.giTemporalReadBatch, this.giTemporalWriteBatch);
+                VulkanImage.batchTransitionCompute(
+                        stack, cmd, this.giTemporalReadBatch, this.giTemporalWriteBatch, null, false,
+                        null, temporalMaskBarriers);
 
                 dispatchTemporalStream(
                         this.giTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
                         giManager.getGiOutputImage(), giHistPrev, giMomPrev, giHistCurr, giMomCurr,
+                        null, null, null, null,
                         giGx, giGy);
 
                 if (lightGi) {
@@ -399,7 +687,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            giHistCurr, giHistPrev, giMomCurr,
+                            giHistCurr, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
                     this.giStep2ReadBatch[0] = giHistPrev;
@@ -408,7 +696,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            giHistPrev, this.giAtrous, giMomCurr,
+                            giHistPrev, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, 1 | (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                 } else {
                     this.giStep1ReadBatch[0] = giHistCurr;
@@ -418,7 +706,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            giHistCurr, this.giAtrous, giMomCurr,
+                            giHistCurr, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
                     this.giStep2ReadBatch[0] = this.giAtrous;
@@ -427,7 +715,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            this.giAtrous, giHistPrev, giMomCurr,
+                            this.giAtrous, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
 
                     this.step4ReadBatch[0] = giHistPrev;
@@ -436,7 +724,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
-                            giHistPrev, this.giAtrous, giMomCurr,
+                            giHistPrev, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 4, 1 | (giSubOffPacked << 1), ATROUS_WG_X[2], ATROUS_WG_Y[2]);
                 }
             } else {
@@ -452,16 +740,30 @@ public class SvgfDenoiserManager {
                 this.temporalWriteBatch[1] = dirMomCurr;
                 this.temporalWriteBatch[2] = giHistCurr;
                 this.temporalWriteBatch[3] = giMomCurr;
-                VulkanImage.batchTransitionToCompute(stack, cmd, this.temporalReadBatch, this.temporalWriteBatch);
+                VulkanImage.batchTransitionCompute(
+                        stack, cmd, this.temporalReadBatch, this.temporalWriteBatch, null, false,
+                        null, temporalMaskBarriers);
 
                 dispatchTemporalStream(
                         this.directTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
                         directLight.getBlockIrradiance(), dirHistPrev, dirMomPrev, dirHistCurr, dirMomCurr,
+                        currDirectTileMask, maskPrev, maskCurr, maskPrev2,
                         fullGx, fullGy);
                 dispatchTemporalStream(
                         this.giTemporal, cmd, frameIndex, paramsBuf, gbuffer, directLight,
                         giManager.getGiOutputImage(), giHistPrev, giMomPrev, giHistCurr, giMomCurr,
+                        null, null, null, null,
                         giGx, giGy);
+
+                // Fold directHistMask[curr] SHADER_WRITE -> SHADER_READ into existing post-temporal barrier
+                // (makes directHistMask[curr] readable by svgf_atrous Step 1/2 with 0 extra barriers!).
+                VkBufferMemoryBarrier2KHR.Buffer postTemporalMaskBarrier = null;
+                if (maskCurr != null) {
+                    postTemporalMaskBarrier = VkBufferMemoryBarrier2KHR.calloc(1, stack);
+                    fillBufferBarrier(postTemporalMaskBarrier.get(0), maskCurr,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_WRITE_BIT_KHR,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR);
+                }
 
                 if (lightGi) {
                     // P3-A Light 2-Pass Half-Res ReBLUR GI (step = 1, 2; skips step = 4 & its Sync2 barrier)
@@ -471,15 +773,17 @@ public class SvgfDenoiserManager {
                     this.step1ReadBatch[3] = giMomCurr;
                     this.step1WriteBatch[0] = dirHistPrev;
                     this.step1WriteBatch[1] = giHistPrev;
-                    VulkanImage.batchTransitionToCompute(stack, cmd, this.step1ReadBatch, this.step1WriteBatch);
+                    VulkanImage.batchTransitionCompute(
+                            stack, cmd, this.step1ReadBatch, this.step1WriteBatch, null, false,
+                            null, postTemporalMaskBarrier);
 
                     dispatchAtrousStage(
                             this.directAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            dirHistCurr, dirHistPrev, dirMomCurr,
+                            dirHistCurr, dirHistPrev, dirMomCurr, maskCurr, maskPrev,
                             this.width, this.height, 1, 0, ATROUS_WG_X[0], ATROUS_WG_Y[0]);
                     dispatchAtrousStage(
                             this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            giHistCurr, giHistPrev, giMomCurr,
+                            giHistCurr, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
                     this.step2ReadBatch[0] = dirHistPrev;
@@ -490,11 +794,11 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            dirHistPrev, this.directAtrous, dirMomCurr,
+                            dirHistPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
                             this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            giHistPrev, this.giAtrous, giMomCurr,
+                            giHistPrev, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, 1 | (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                 } else {
                     // Full 3-Pass Half-Res ReBLUR GI (step = 1, 2, 4):
@@ -507,15 +811,17 @@ public class SvgfDenoiserManager {
                     this.step1ReadBatch[3] = giMomCurr;
                     this.step1WriteBatch[0] = dirHistPrev;
                     this.step1WriteBatch[1] = this.giAtrous;
-                    VulkanImage.batchTransitionToCompute(stack, cmd, this.step1ReadBatch, this.step1WriteBatch);
+                    VulkanImage.batchTransitionCompute(
+                            stack, cmd, this.step1ReadBatch, this.step1WriteBatch, null, false,
+                            null, postTemporalMaskBarrier);
 
                     dispatchAtrousStage(
                             this.directAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            dirHistCurr, dirHistPrev, dirMomCurr,
+                            dirHistCurr, dirHistPrev, dirMomCurr, maskCurr, maskPrev,
                             this.width, this.height, 1, 0, ATROUS_WG_X[0], ATROUS_WG_Y[0]);
                     dispatchAtrousStage(
                             this.giAtrousStages[0], cmd, frameIndex, gbuffer, directLight,
-                            giHistCurr, this.giAtrous, giMomCurr,
+                            giHistCurr, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
                     // 3. Overlapped A-Trous Step 2:
@@ -529,11 +835,11 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            dirHistPrev, this.directAtrous, dirMomCurr,
+                            dirHistPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
                             this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            this.giAtrous, giHistPrev, giMomCurr,
+                            this.giAtrous, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
 
                     // 4. Half-Res GI A-Trous Step 4 (FINAL, packed 4,608 B/WG 16x8 SMEM): giHistPrev -> giAtrous
@@ -543,7 +849,7 @@ public class SvgfDenoiserManager {
 
                     dispatchAtrousStage(
                             this.giAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
-                            giHistPrev, this.giAtrous, giMomCurr,
+                            giHistPrev, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 4, 1 | (giSubOffPacked << 1), ATROUS_WG_X[2], ATROUS_WG_Y[2]);
                 }
             }
@@ -559,6 +865,7 @@ public class SvgfDenoiserManager {
         GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.SVGF_DENOISE);
 
         this.histPing = prevPing;
+        this.histMaskSlot = (currMaskIdx + 1) % HIST_MASK_RING_SIZE;
         this.hasHistory = true;
         this.frameCounter++;
     }
@@ -575,6 +882,10 @@ public class SvgfDenoiserManager {
             VulkanImage momPrev,
             VulkanImage histCurr,
             VulkanImage momCurr,
+            StorageBuffer directTileMask,
+            StorageBuffer directHistMaskPrev,
+            StorageBuffer directHistMaskCurr,
+            StorageBuffer directHistMaskPrev2,
             int gx,
             int gy
     ) {
@@ -590,6 +901,12 @@ public class SvgfDenoiserManager {
         st.momPrevDesc.setImage(momPrev);
         st.outHistCurrDesc.setImage(histCurr);
         st.outMomCurrDesc.setImage(momCurr);
+        if (st.directTileMaskDesc != null) {
+            st.directTileMaskDesc.setBuffer(directTileMask);
+            st.directHistMaskPrevDesc.setBuffer(directHistMaskPrev);
+            st.directHistMaskCurrDesc.setBuffer(directHistMaskCurr);
+            st.directHistMaskPrev2Desc.setBuffer(directHistMaskPrev2);
+        }
         st.pipeline.dispatch(cmd, frameIndex, gx, gy, 1);
     }
 
@@ -602,6 +919,8 @@ public class SvgfDenoiserManager {
             VulkanImage src,
             VulkanImage dst,
             VulkanImage momentsImg,
+            StorageBuffer directHistMaskCurr,
+            StorageBuffer directHistMaskPrev,
             int passW,
             int passH,
             int step,
@@ -615,6 +934,10 @@ public class SvgfDenoiserManager {
         st.outAtrousDesc.setImage(dst);
         if (st.inMomentsDesc != null) {
             st.inMomentsDesc.setImage(momentsImg);
+        }
+        if (st.directHistMaskCurrDesc != null) {
+            st.directHistMaskCurrDesc.setBuffer(directHistMaskCurr);
+            st.directHistMaskPrevDesc.setBuffer(directHistMaskPrev);
         }
         st.pipeline.bind(cmd, frameIndex);
         st.pipeline.pushConstantsInt4(cmd, passW, passH, step, flagsW);
@@ -678,6 +1001,7 @@ public class SvgfDenoiserManager {
             }
         }
         freeParamsBuffers();
+        freeTileMaskBuffers();
         freeImages();
     }
 

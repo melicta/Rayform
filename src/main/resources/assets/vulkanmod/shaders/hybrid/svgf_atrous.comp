@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
@@ -45,6 +46,74 @@ layout (binding = 3, r11f_g11f_b10f) uniform writeonly image2D outAtrous;
 layout (binding = 3, rgba16f) uniform writeonly image2D outAtrous;
 #endif
 layout (binding = 4) uniform sampler2D inMoments;
+#if SVGF_STREAM == 0
+layout (binding = 5, std430) readonly buffer DirectHistMaskCurrBuf {
+    uint directHistMaskCurr[];
+};
+layout (binding = 6, std430) readonly buffer DirectHistMaskPrevBuf {
+    uint directHistMaskPrev[];
+};
+
+const uint DIRECT_TILE_MASK_WORDS = 1024u;
+
+void computeTileRowWords(uint rowBase, uint x0, uint x1, out uint w0, out uint w1, out uint m0, out uint m1) {
+    uint idx0 = rowBase + x0;
+    uint idx1 = rowBase + x1;
+    w0 = idx0 >> 5u;
+    w1 = idx1 >> 5u;
+    uint lo = idx0 & 31u;
+    uint hi = idx1 & 31u;
+    if (w0 == w1) {
+        m0 = ((1u << (hi - lo + 1u)) - 1u) << lo;
+        m1 = 0u;
+    } else {
+        m0 = (~0u) << lo;
+        m1 = (1u << (hi + 1u)) - 1u;
+    }
+}
+
+bool hasTile3x3_CurrHist(uint cx, uint cy, uint tileCountX, uint tileCountY) {
+    uint x0 = (cx > 0u) ? (cx - 1u) : 0u;
+    uint x1 = min(cx + 1u, tileCountX - 1u);
+    uint y0 = (cy > 0u) ? (cy - 1u) : 0u;
+    uint y1 = min(cy + 1u, tileCountY - 1u);
+    for (uint ty = y0; ty <= y1; ++ty) {
+        uint w0, w1, m0, m1;
+        computeTileRowWords(ty * tileCountX, x0, x1, w0, w1, m0, m1);
+        if (w1 >= DIRECT_TILE_MASK_WORDS) {
+            return true;
+        }
+        if ((directHistMaskCurr[w0] & m0) != 0u) {
+            return true;
+        }
+        if (m1 != 0u && (directHistMaskCurr[w1] & m1) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasTile3x3_PrevHist(uint cx, uint cy, uint tileCountX, uint tileCountY) {
+    uint x0 = (cx > 0u) ? (cx - 1u) : 0u;
+    uint x1 = min(cx + 1u, tileCountX - 1u);
+    uint y0 = (cy > 0u) ? (cy - 1u) : 0u;
+    uint y1 = min(cy + 1u, tileCountY - 1u);
+    for (uint ty = y0; ty <= y1; ++ty) {
+        uint w0, w1, m0, m1;
+        computeTileRowWords(ty * tileCountX, x0, x1, w0, w1, m0, m1);
+        if (w1 >= DIRECT_TILE_MASK_WORDS) {
+            return true;
+        }
+        if ((directHistMaskPrev[w0] & m0) != 0u) {
+            return true;
+        }
+        if (m1 != 0u && (directHistMaskPrev[w1] & m1) != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
 
 const float16_t KERNEL[2] = float16_t[](float16_t(1.0), float16_t(2.0 / 3.0));
 const uint MAT_CLASS_FOLIAGE = 1u;
@@ -168,9 +237,33 @@ void main() {
     ivec2 size = pc.sizeAndStep.xy;
     bool isLastPass = (pc.sizeAndStep.w & 1) != 0;
     ivec2 subOff = ivec2((pc.sizeAndStep.w >> 1) & 1, (pc.sizeAndStep.w >> 2) & 1);
-    ivec2 gSize = textureSize(gNormalMat, 0);
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     bool inBounds = (px.x < size.x && px.y < size.y);
+
+#if SVGF_STREAM == 0
+    // Wave P7C (G1): 16x16 tile-mask skip BEFORE ANY texture fetch (0 fetches, 0 stores on clean empty tiles).
+    uint tileCountX = (uint(size.x) + 15u) >> 4u;
+    uint tileCountY = (uint(size.y) + 15u) >> 4u;
+#if ATROUS_STEP == 1
+    uint tileX = gl_WorkGroupID.x;
+    uint tileY = gl_WorkGroupID.y;
+#else
+    uint tileX = gl_WorkGroupID.x;
+    uint tileY = gl_WorkGroupID.y >> 1u;
+#endif
+    if (!hasTile3x3_CurrHist(tileX, tileY, tileCountX, tileCountY)) {
+        // Zero-stale-data guarantee: only zero outAtrous when prev frame had signal in 3x3;
+        // otherwise both dirHistPrev (Step 1) and directAtrous (Step 2) are ALREADY 0.0!
+        if (hasTile3x3_PrevHist(tileX, tileY, tileCountX, tileCountY)) {
+            if (inBounds) {
+                imageStore(outAtrous, px, vec4(0.0));
+            }
+        }
+        return;
+    }
+#endif
+
+    ivec2 gSize = textureSize(gNormalMat, 0);
     ivec2 myGbufPx = inBounds ? mapGbufPx(px, gSize, subOff) : ivec2(0);
 
 #if ATROUS_STEP == 1
@@ -276,16 +369,13 @@ void main() {
         }
         return;
     }
-
     float histLen = max(sanitizeFloat(texelFetch(inMoments, px, 0).w), 1.0);
     float centerDist = myDist;
     f16vec4 centerSample = sVal[cIdx];
     f16vec4 centerNm = sNormMat[cIdx];
     float16_t centerMatClass = centerNm.a;
     bool isFoliage = (centerMatClass == MAT_CLASS_FOLIAGE_H);
-    f16vec3 nRaw = centerNm.rgb;
-    float16_t nLen2 = dot(nRaw, nRaw);
-    f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+    f16vec3 centerN = centerNm.rgb;
     float16_t centerLum = luminance16(centerSample.rgb);
 
     // Silhouette-safe min-abs one-sided world-distance gradients from existing SMEM.
@@ -594,9 +684,7 @@ void main() {
     f16vec4 centerNm = sNormMat[cIdx];
     float16_t centerMatClass = centerNm.a;
     bool isFoliage = (centerMatClass == MAT_CLASS_FOLIAGE_H);
-    f16vec3 nRaw = centerNm.rgb;
-    float16_t nLen2 = dot(nRaw, nRaw);
-    f16vec3 centerN = (nLen2 > 1e-4hf) ? (nRaw * inversesqrt(nLen2)) : f16vec3(0.0hf, 1.0hf, 0.0hf);
+    f16vec3 centerN = centerNm.rgb;
 
     // Silhouette-safe min-abs one-sided world-distance gradients from existing 20x12 SMEM.
     float gradMaxStep = min(max(centerDist * 0.18, 0.12), 0.75);
@@ -797,9 +885,10 @@ void main() {
     float myHistLen = isGeo ? max(sanitizeFloat(texelFetch(inMoments, px, 0).w), 1.0) : 1.0;
     float16_t centerLum = luminance16(mySample.rgb);
     float centerLumF = float(centerLum);
-    // P4.3: Relax GI Step-4 relVar 1e-4 -> 0.0025 while preserving 2.5e-7 abs floor so dim wp10
-    // ceilings ALWAYS run Step 4 and stay silky-smooth.
-    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * 0.0025));
+    // P4.3 + P6E: Raise GI Step-4 relVar 0.0025 -> 0.015 ONLY when myHistLen >= 16 && lum >= 0.08,
+    // preserving exact 2.5e-7 / 0.0025 for dim wp10 ceilings (< 0.08) so they stay silky-smooth.
+    float step4RelVar = (myHistLen >= 16.0 && centerLumF >= 0.08) ? 0.015 : 0.0025;
+    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * step4RelVar));
 
     if (gl_LocalInvocationIndex == 0u) {
         sGeom[0] = 0u;

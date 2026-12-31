@@ -11,6 +11,7 @@ public class CompiledSection {
     public static final CompiledSection UNCOMPILED = new CompiledSection();
 
     boolean isCompletelyEmpty = false;
+    byte translucentTier = 2;
     final List<BlockEntity> blockEntities = Lists.newArrayList();
     @Nullable QuadSorter.SortState transparencyState;
 

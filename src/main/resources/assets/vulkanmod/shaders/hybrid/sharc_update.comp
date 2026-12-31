@@ -18,6 +18,7 @@ layout (binding = 8) uniform accelerationStructureEXT tlas;
 #define SHARC_KEYS_BINDING 11
 #define SHARC_ACCUM_BINDING 12
 #define SHARC_RESOLVED_BINDING 13
+#define SHARC_DIRTY_BITS_BINDING 18
 
 #include "hybrid/rt_common.glsl"
 #include "hybrid/rt_hit_fetch.glsl"

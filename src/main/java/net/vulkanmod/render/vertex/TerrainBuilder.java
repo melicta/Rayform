@@ -31,6 +31,16 @@ import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 public class TerrainBuilder {
+    /**
+     * Material attribute for clear colorless {@link Blocks#GLASS} and {@link Blocks#GLASS_PANE}
+     * on the {@code TRANSLUCENT} layer: {@link HybridConfig#MAT_STAINED_GLASS} with upper-nibble
+     * flag {@code 1} ({@code 0x16}). Keeps {@code writtenMatMask} strictly
+     * {@code 1 << MAT_STAINED_GLASS} (routing onto the fast {@code GLASS_ONLY} pipeline) while
+     * excluding clear colorless glass from {@code LAYER_COLORED_GLASS} RT BLAS and
+     * {@code shadow_colored.fsh}.
+     */
+    public static final int CLEAR_GLASS_ATTR = (1 << 4) | HybridConfig.MAT_STAINED_GLASS;
+
     private static final Logger LOGGER = Initializer.LOGGER;
     private static final MemoryUtil.MemoryAllocator ALLOCATOR = MemoryUtil.getAllocator(false);
 
@@ -353,6 +363,9 @@ public class TerrainBuilder {
             } else if (isPolishedBlock(block, descId)) {
                 materialId = HybridConfig.MAT_SPECULAR;
                 lightEmission = HybridConfig.SPEC_SUBTYPE_POLISHED;
+            } else if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) {
+                materialId = HybridConfig.MAT_STAINED_GLASS;
+                lightEmission = 1;
             } else if (blockState.canOcclude()
                     && ItemBlockRenderTypes.getChunkRenderType(blockState) == ChunkSectionLayer.CUTOUT) {
                 // Transient opaque-cutout marker (0x00) for full-cube CUTOUT blocks (e.g. grass_block).

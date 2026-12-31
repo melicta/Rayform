@@ -224,7 +224,8 @@ public final class RtAccelerationManager {
                             firstVert,
                             entry.vertexCount(),
                             entry.vertexCount(),
-                            0x4
+                            0x4,
+                            entry.packedLocalAabb()
                     );
                     this.areasWithColoredGlass.add(areaIndex);
                     uploadedGlass = true;

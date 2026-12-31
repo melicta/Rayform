@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 
 #include "hybrid/common.glsl"
 #include "hybrid/voxel_geom.glsl"
@@ -64,6 +65,11 @@ layout (binding = 14, std430) readonly buffer RegirCellsBuf {
 // Binding 16 carries the L2-resident 32^3 4x4x4 brick supermask (128 KiB) for fast empty-brick leaping.
 layout (binding = 16) uniform usampler3D voxelSupermask;
 
+// Binding 17 carries the 4 KiB 16x16 active-tile bitmask read by direct_lighting.comp to skip unlit tiles.
+layout (binding = 17, std430) buffer RestirActiveTileMaskBuf {
+    uint restirActiveTileMask[];
+};
+
 // Single 16-byte global read O(1) Vose Alias Table sampler with exact marginal PDF.
 void sampleLightAliasTable(float u, uint count, out uint outIdx, out float outInvPdf) {
     float f = clamp(u, 0.0, 0.99999994) * float(count);
@@ -112,8 +118,8 @@ vec4 evalDynamicLightContribAndPdf(vec3 surfPos, vec3 N, uint matId, DynamicLigh
     return vec4(rad, pdf);
 }
 
-// Lightweight 16 B posAndRadius + conservative NdotL pre-cull BEFORE fetching remaining 48 B of
-// EmissiveLight and running sampleEmissivePatchPoint() (unpackHalf2x16 + sin/cos/sqrt).
+// Lightweight 16 B posAndRadius + conservative NdotL pre-cull (+ optional L1-hot inLocal exclusion)
+// BEFORE fetching remaining 48 B of EmissiveLight and running sampleEmissivePatchPoint() trig.
 // Max sample offset from posAndRadius.xyz is <= sqrt(0.5^2 + 0.5^2) + 0.02 = 0.73 m (< 0.80 m pad),
 // so rejected candidates are mathematically guaranteed to have pHat == 0.0 (100% unbiased GRIS).
 bool evalStaticCandidatePdf(
@@ -123,34 +129,39 @@ bool evalStaticCandidatePdf(
     vec3 N,
     uint matId,
     vec3 gridOriginToCam,
+    bool excludeLocal,
+    uint cellBase,
     out float outPHat,
     out vec3 outColor
 ) {
+    outPHat = 0.0;
+    outColor = vec3(0.0);
+
     vec4 posRad = lights[lightIdx].posAndRadius;
     float radius = posRad.w;
     if (radius <= 0.0) {
-        outPHat = 0.0;
-        outColor = vec3(0.0);
         return false;
     }
     vec3 toCenter = (posRad.xyz - gridOriginToCam) - surfPos;
     float dist2 = dot(toCenter, toCenter);
     float padRadius = radius + 0.80;
     if (dist2 > padRadius * padRadius) {
-        outPHat = 0.0;
-        outColor = vec3(0.0);
         return false;
     }
     if (matId != GBUF_MAT_FOLIAGE && matId != GBUF_MAT_LEAVES && dot(N, toCenter) <= -0.80) {
-        outPHat = 0.0;
-        outColor = vec3(0.0);
         return false;
+    }
+
+    if (excludeLocal) {
+        for (uint j = 0u; j < 15u; ++j) {
+            if (cells[cellBase + 1u + j] == lightIdx) {
+                return false;
+            }
+        }
     }
 
     vec4 colorPow = lights[lightIdx].colorAndPower;
     if (colorPow.w <= 0.0) {
-        outPHat = 0.0;
-        outColor = vec3(0.0);
         return false;
     }
 
@@ -160,10 +171,11 @@ bool evalStaticCandidatePdf(
     l.normalAndArea = lights[lightIdx].normalAndArea;
     l.tangentExtFlags = lights[lightIdx].tangentExtFlags;
 
+    uint pFlags = getEmissiveLightFlags(l);
     vec3 lPosCamRel = sampleEmissivePatchPoint(l, patchXi) - gridOriginToCam;
     outPHat = evalRestirLightContribAndPdf(
             surfPos, N, matId, lPosCamRel,
-            l.normalAndArea.xyz, l.normalAndArea.w, getEmissiveLightFlags(l),
+            l.normalAndArea.xyz, l.normalAndArea.w, pFlags,
             l.colorAndPower.rgb, l.colorAndPower.w, radius
     ).w;
     outColor = l.colorAndPower.rgb;
@@ -196,18 +208,23 @@ float evalUnifiedLightPdf(
     }
     float pHat;
     vec3 unusedColor;
-    evalStaticCandidatePdf(lightId, patchUV, surfPos, N, matId, gridOriginToCam, pHat, unusedColor);
+    evalStaticCandidatePdf(
+            lightId, patchUV, surfPos, N, matId, gridOriginToCam, false, 0u,
+            pHat, unusedColor);
     return pHat;
 }
 
 // Unified T2 LightGrid RIS sweep helper shared by Mode A (rawCellCount <= 15) and Mode B S_local (15 slots):
-//   - If slotCount <= detCount + 2: exact deterministic sweep over [0..slotCount).
-//   - Else: deterministic top-detCount [0..detCount) + 2 unbiased STBN-stratified draws from [detCount..slotCount).
-//   - detCount = 2 (K=4) when converged (foundPrev && prevM >= 8), else detCount = 4 (K=6).
+//   - If slotCount <= detCount + stratCount: exact deterministic sweep over [0..slotCount).
+//   - Else: deterministic top-detCount [0..detCount) + stratCount unbiased STBN-stratified draws from [detCount..slotCount).
+//   - detCount = 0, stratCount = 1 (K=1) on rock-solid converged pixels (prevHasSample && prevM >= 18 && motionPx < 4 && prevW > 0);
+//     detCount = 1, stratCount = 1 (K=2) on converged pixels (prevHasSample && prevM >= 12 && motionPx < 8);
+//     detCount = 2, stratCount = 2 (K=4) when prevM >= 8; else detCount = 4, stratCount = 2 (K=6).
 void sweepLocalLightGrid(
     uint cellBase,
     uint slotCount,
     uint detCount,
+    uint stratCount,
     float stratPhaseOffset,
     int totalLights,
     vec3 camRelPos,
@@ -232,7 +249,7 @@ void sweepLocalLightGrid(
         return;
     }
 
-    bool doFullDeterministic = (slotCount <= detCount + 2u);
+    bool doFullDeterministic = (slotCount <= detCount + stratCount);
     uint fixedCount = doFullDeterministic ? slotCount : detCount;
     for (uint k = 0u; k < fixedCount; ++k) {
         uint lightIdx = cells[cellBase + 1u + k];
@@ -242,7 +259,9 @@ void sweepLocalLightGrid(
         vec2 patchXi = fract(stbn.rg + float(k) * vec2(0.75487767, 0.56984029));
         float pHat;
         vec3 col;
-        if (evalStaticCandidatePdf(lightIdx, patchXi, camRelPos, N, matId, gridOriginToCam, pHat, col)) {
+        if (evalStaticCandidatePdf(
+                lightIdx, patchXi, camRelPos, N, matId, gridOriginToCam, false, 0u,
+                pHat, col)) {
             outWSum += pHat;
             if (nextRand(rng) * outWSum < pHat) {
                 outLightId = lightIdx;
@@ -256,9 +275,10 @@ void sweepLocalLightGrid(
     if (!doFullDeterministic) {
         hadStochasticAttempt = true;
         uint remCount = slotCount - detCount;
-        float remWeight = float(remCount) * 0.5;
-        for (uint s = 0u; s < 2u; ++s) {
-            float uStrat = fract(stbn.b + stratPhaseOffset + (float(s) + nextRand(rng)) * 0.5);
+        float invStrat = (stratCount == 1u) ? 1.0 : 0.5;
+        float remWeight = float(remCount) * invStrat;
+        for (uint s = 0u; s < stratCount; ++s) {
+            float uStrat = fract(stbn.b + stratPhaseOffset + (float(s) + nextRand(rng)) * invStrat);
             uint slotIdx = detCount + min(uint(uStrat * float(remCount)), remCount - 1u);
             uint lightIdx = cells[cellBase + 1u + slotIdx];
             if (int(lightIdx) >= totalLights) {
@@ -267,7 +287,9 @@ void sweepLocalLightGrid(
             vec2 patchXi = fract(stbn.rg + float(detCount + s) * vec2(0.75487767, 0.56984029));
             float pHat;
             vec3 col;
-            if (evalStaticCandidatePdf(lightIdx, patchXi, camRelPos, N, matId, gridOriginToCam, pHat, col)) {
+            if (evalStaticCandidatePdf(
+                    lightIdx, patchXi, camRelPos, N, matId, gridOriginToCam, false, 0u,
+                    pHat, col)) {
                 float w = pHat * remWeight;
                 outWSum += w;
                 if (nextRand(rng) * outWSum < w) {
@@ -322,20 +344,10 @@ void sampleAliasStratum(
         vec2 patchXi = fract(stbn.rg + (patchPhaseBase + float(c)) * vec2(0.75487767, 0.56984029));
         float pHat;
         vec3 col;
-        if (!evalStaticCandidatePdf(candId, patchXi, camRelPos, N, matId, gridOriginToCam, pHat, col)) {
+        if (!evalStaticCandidatePdf(
+                candId, patchXi, camRelPos, N, matId, gridOriginToCam, excludeLocal, cellBase,
+                pHat, col)) {
             continue;
-        }
-        if (excludeLocal) {
-            bool inLocal = false;
-            for (uint j = 0u; j < 15u; ++j) {
-                if (cells[cellBase + 1u + j] == candId) {
-                    inLocal = true;
-                    break;
-                }
-            }
-            if (inLocal) {
-                continue;
-            }
         }
         float w = pHat * clamp(sanitizeFloat(candInvPdf), 0.0, maxInvPdf);
         if (w > 0.0) {
@@ -406,7 +418,7 @@ bool isInitialCandidateSolidOccluded(
     ivec3 lastBrick = ivec3(-9999);
     uint brickMask = 0u;
 
-    for (int iter = 0; iter < 16; ++iter) {
+    for (int iter = 0; iter < 12; ++iter) {
         if (t >= targetDist) {
             return false;
         }
@@ -455,22 +467,31 @@ bool isInitialCandidateSolidOccluded(
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = params.renderSize.xy;
-    if (px.x >= size.x || px.y >= size.y) {
-        return;
-    }
+    bool inBounds = (px.x < size.x && px.y < size.y);
 
-    float depth = texelFetch(gDepth, px, 0).r;
     int totalLights = int(params.cameraDeltaAndLightCnt.w + 0.5);
     uint dynCnt = min(dynLights.meta.x, 32u);
-    if (depth >= 0.999999 || (totalLights <= 0 && dynCnt == 0u)) {
-        storeEmpty(px);
+    bool hasGeom = false;
+    float depth = 1.0;
+    vec4 nm = vec4(0.0);
+    uint matId = GBUF_MAT_SKY;
+    if (inBounds) {
+        if (totalLights > 0 || dynCnt > 0u) {
+            depth = texelFetch(gDepth, px, 0).r;
+            if (depth < 0.999999) {
+                nm = texelFetch(gNormalMat, px, 0);
+                matId = unpackGNormalMatId(nm);
+                hasGeom = (matId != GBUF_MAT_SKY);
+            }
+        }
+        if (!hasGeom) {
+            storeEmpty(px);
+        }
+    }
+    if (subgroupAll(!hasGeom)) {
         return;
     }
-
-    vec4 nm = texelFetch(gNormalMat, px, 0);
-    uint matId = unpackGNormalMatId(nm);
-    if (matId == GBUF_MAT_SKY) {
-        storeEmpty(px);
+    if (!hasGeom) {
         return;
     }
 
@@ -506,6 +527,13 @@ void main() {
 
     bool useExactLightGrid = inLightGrid && (rawCellCount <= 15u);
 
+    // Early-out empty LightGrid cells (0 overlapping static emitters AND 0 dynamic lights)
+    // BEFORE 4-tap temporal reprojection (gMotion, prevDist, prevNormal, resStatePrev, resStatsPrev, STBN).
+    if (inLightGrid && rawCellCount == 0u && dynCnt == 0u) {
+        storeEmpty(px);
+        return;
+    }
+
     // Distant terrain outside static light gather reach (+-64m border) AND zero dynamic lights -> empty.
     if (!inLightGrid && dynCnt == 0u
             && (any(lessThan(posGridLocal, vec3(-68.0, -100.0, -68.0)))
@@ -520,12 +548,13 @@ void main() {
             && unpackLightAliasHeader(aliasHeader0, totalLights, aliasCount, aliasTotalFlux);
 
     // 0. Pre-probe temporal reprojection & unpack previous reservoir BEFORE candidate RIS so:
-    //    (a) Mode A/B can use K=4 (top-2 + 2 strat) on converged pixels (foundPrev && prevM >= 8),
+    //    (a) Mode A/B can use K=2 (top-1 + 1 strat) on converged stationary pixels (prevM >= 12, motion < 2px),
     //    (b) Mode B S_rest knows immediately if freshly disoccluded (!foundPrev -> kAlias = 4u),
     //    (c) Wave-6A initial candidate DDA skips completely when selLightId == prevLightId && prevHasSample.
     ivec2 prevPx = ivec2(0);
     uint prevMatId = GBUF_MAT_SKY;
     vec3 prevN = vec3(0.0);
+    float motionPx = 1e6;
     bool foundPrev = false;
     if (params.lightGridOriginCell.w != 0) {
         vec2 motion = texelFetch(gMotion, px, 0).xy;
@@ -533,7 +562,7 @@ void main() {
         vec2 prevUV = uv - motion + jitterDeltaUV;
         if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)))) {
             float expectedPrevDist = length(camRelPos + params.cameraDeltaAndLightCnt.xyz);
-            float motionPx = length(motion * vec2(size));
+            motionPx = length(motion * vec2(size));
             float maxRelDistErr = isEntityMat(matId)
                     ? mix(0.14, 0.30, smoothstep(0.5, 5.0, motionPx))
                     : 0.12;
@@ -541,11 +570,15 @@ void main() {
 
             vec2 prevPosF = prevUV * vec2(size);
             ivec2 primaryPx = clamp(ivec2(floor(prevPosF)), ivec2(0), size - 1);
+            bool hasSnapDist = false;
+            float snapDist = 0.0;
             if (motionPx < 0.15) {
                 // Static camera: test exact pixel first to avoid Halton-jitter texel oscillation
-                float snapDist = texelFetch(prevDistHistory, px, 0).r;
-                if (snapDist > 0.0 && snapDist < 1e6 && abs(expectedPrevDist - snapDist) / max(expectedPrevDist, 1.0) < 0.08) {
+                float d = texelFetch(prevDistHistory, px, 0).r;
+                if (d > 0.0 && d < 1e6 && abs(expectedPrevDist - d) / max(expectedPrevDist, 1.0) < 0.08) {
                     primaryPx = px;
+                    snapDist = d;
+                    hasSnapDist = true;
                 }
             }
 
@@ -566,7 +599,7 @@ void main() {
                 if (candPx.x < 0 || candPx.y < 0 || candPx.x >= size.x || candPx.y >= size.y) {
                     continue;
                 }
-                float candDist = texelFetch(prevDistHistory, candPx, 0).r;
+                float candDist = (tap == 0 && hasSnapDist) ? snapDist : texelFetch(prevDistHistory, candPx, 0).r;
                 if (candDist <= 0.0 || candDist >= 1e6) {
                     continue;
                 }
@@ -655,8 +688,19 @@ void main() {
 
     // 1a. Static light candidate RIS (3 zero-cell-correlation modes, unified into 1 local sweep + 1 alias call site
     //     so spirv-opt never duplicates loop bodies -> minimal SPIR-V size, I-cache & VGPR footprint):
-    //     Converged pixels (prevValidHistory && prevM >= 8.0) use K=4 (top-2 + 2 strat); unconverged use K=6 (top-4 + 2 strat).
-    uint detCount = (prevValidHistory && prevM >= 8.0) ? 2u : 4u;
+    //     Rock-solid converged pixels (prevValidHistory && prevHasSample && prevM >= 18 && motionPx < 4, note
+    //     prevHasSample implies prevW > 0) use K=1 unbiased stratified draw (detCount = 0, stratCount = 1,
+    //     weight = float(slotCount)); prevM >= 12 && motionPx < 8 uses K=2; prevM >= 8 uses K=4; else K=6.
+    uint detCount = 4u;
+    uint stratCount = 2u;
+    if (prevValidHistory) {
+        if (prevHasSample && (motionPx < 8.0) && (prevM >= 12.0)) {
+            detCount = (prevM >= 18.0 && motionPx < 4.0) ? 0u : 1u;
+            stratCount = 1u;
+        } else if (prevM >= 8.0) {
+            detCount = 2u;
+        }
+    }
     uint stLightId = RESTIR_LIGHT_INVALID;
     vec2 stPatchUV = vec2(0.5);
     vec3 stColor = vec3(0.0);
@@ -675,7 +719,7 @@ void main() {
         uint localSlotCount = min(rawCellCount, 15u);
         float stratPhase = useExactLightGrid ? 0.0 : 0.38196601;
         sweepLocalLightGrid(
-                cellBase, localSlotCount, detCount, stratPhase, totalLights,
+                cellBase, localSlotCount, detCount, stratCount, stratPhase, totalLights,
                 camRelPos, N, matId, gridOriginToCam, stbn, rng, hadStochasticAttempt,
                 locLightId, locPatchUV, locColor, locPHat, locWSum
         );
@@ -807,25 +851,24 @@ void main() {
 
     // 1d. Unbiased initial candidate visibility reuse (GRIS): reject solid-wall-occluded candidates
     // before temporal MIS merge while preserving currM = 1.0 (eliminates 72x-307x behind-wall spikes).
-    // Skip completely when selLightId == prevLightId && prevHasSample (already RT-verified unoccluded last frame!).
+    // Fetches selLight on demand only when selLightId != prevLightId (keeps peak VGPRs below TU104 128-reg cliff!).
     bool currInitialOccluded = false;
     if (currW > 0.0 && selLightId != RESTIR_LIGHT_INVALID
             && !(prevHasSample && selLightId == prevLightId)) {
-        if ((selLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u) {
-            // Skip player-held / entity-emitter lights (selFlags bit 1) to guarantee zero self-occlusion.
-            if ((selFlags & 2u) == 0u) {
-                uint dIdx = selLightId & 0x7FFFFFFFu;
-                if (dIdx < dynCnt) {
-                    vec3 dynPosCamRel = dynLights.lights[dIdx].posCamRelAndRadius.xyz;
-                    currInitialOccluded = isInitialCandidateSolidOccluded(
-                            camRelPos, N, dynPosCamRel, vec3(0.0), EMISSIVE_FLAG_OMNI_SMALL, true);
-                }
-            }
-        } else if (int(selLightId) < totalLights) {
-            EmissiveLight selL = lights[selLightId];
-            vec3 selPosCamRel = sampleEmissivePatchPoint(selL, selPatchUV) - gridOriginToCam;
+        bool isDynSel = (selLightId & RESTIR_LIGHT_DYNAMIC_BIT) != 0u;
+        if (!isDynSel) {
+            EmissiveLight selLight = lights[selLightId];
+            vec3 selPosCamRel = sampleEmissivePatchPoint(selLight, selPatchUV) - gridOriginToCam;
             currInitialOccluded = isInitialCandidateSolidOccluded(
-                    camRelPos, N, selPosCamRel, selL.normalAndArea.xyz, getEmissiveLightFlags(selL), false);
+                    camRelPos, N, selPosCamRel, selLight.normalAndArea.xyz, getEmissiveLightFlags(selLight), false);
+        } else if ((selFlags & 2u) == 0u) {
+            // Skip player-held / entity-emitter lights (selFlags bit 1) to guarantee zero self-occlusion.
+            uint dIdx = selLightId & 0x7FFFFFFFu;
+            if (dIdx < dynCnt) {
+                vec3 selPosCamRel = dynLights.lights[dIdx].posCamRelAndRadius.xyz;
+                currInitialOccluded = isInitialCandidateSolidOccluded(
+                        camRelPos, N, selPosCamRel, vec3(0.0), EMISSIVE_FLAG_OMNI_SMALL, true);
+            }
         }
         if (currInitialOccluded) {
             currW = 0.0;
@@ -909,4 +952,20 @@ void main() {
     }
     imageStore(outResStateTmp, px, packUnifiedResState(selPatchUV, min(M, 32.0), selFlags, selColor));
     imageStore(outResStatsTmp, px, packUnifiedResStats(selLightId, W));
+
+    // G2a: Mark 16x16 active ReSTIR tile bit (8x8 WG lies strictly inside 1 16x16 tile -> 1 atomic/warp).
+    bool hasActiveSample = (selLightId != RESTIR_LIGHT_INVALID && W > 0.0) || (M > 0.0);
+    if (subgroupAny(hasActiveSample)) {
+        if (subgroupElect()) {
+            uint tileX = uint(px.x) >> 4u;
+            uint tileY = uint(px.y) >> 4u;
+            uint tileStride = (uint(size.x) + 15u) >> 4u;
+            uint tileIdx = tileY * tileStride + tileX;
+            uint wordIdx = tileIdx >> 5u;
+            uint bitMask = 1u << (tileIdx & 31u);
+            if (wordIdx < 1024u) {
+                atomicOr(restirActiveTileMask[wordIdx], bitMask);
+            }
+        }
+    }
 }

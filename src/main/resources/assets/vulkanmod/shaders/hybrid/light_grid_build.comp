@@ -152,14 +152,28 @@ void main() {
             && all(lessThanEqual(cellWinMin, ivec3(126)));
 
     uint cellAirMask = 0xFFu;
+    bool cellBuriedSolid = false;
     vec3 airBoxMin = cellMin;
     vec3 airBoxMax = cellMax;
     vec3 firstAirWin = vec3(cellWinMin) + vec3(1.0);
     vec3 lastAirWin = firstAirWin;
     if (cellInVoxelWin) {
         // relCell*2 and gridToVoxelOffset are both even -> all 8 voxels share a single 4x4x4 supermask brick.
-        uint cellBrickMask = texelFetch(voxelSupermask, ((cellWinMin >> 2) + brickOriginMod) & 31, 0).r;
-        if ((cellBrickMask & 2u) != 0u) {
+        ivec3 cellBrick = cellWinMin >> 2;
+        uint cellBrickMask = texelFetch(voxelSupermask, (cellBrick + brickOriginMod) & 31, 0).r;
+        const uint ALL_SOLID_BRICK_MASK = (64u << 16u) | 3u;
+        if (cellBrickMask == ALL_SOLID_BRICK_MASK) {
+            // All 64 voxels in this 4x4x4 brick are strictly VOXEL_TYPE_SOLID (0 voxelOccupancy fetches!).
+            // Mark buried when any -X/-Y/-Z face on a brick boundary also touches an all-solid brick.
+            cellAirMask = 0u;
+            bool bxOk = ((cellWinMin.x & 3) != 0)
+                    || (cellBrick.x > 0 && texelFetch(voxelSupermask, (cellBrick + ivec3(-1, 0, 0) + brickOriginMod) & 31, 0).r == ALL_SOLID_BRICK_MASK);
+            bool byOk = ((cellWinMin.y & 3) != 0)
+                    || (cellBrick.y > 0 && texelFetch(voxelSupermask, (cellBrick + ivec3(0, -1, 0) + brickOriginMod) & 31, 0).r == ALL_SOLID_BRICK_MASK);
+            bool bzOk = ((cellWinMin.z & 3) != 0)
+                    || (cellBrick.z > 0 && texelFetch(voxelSupermask, (cellBrick + ivec3(0, 0, -1) + brickOriginMod) & 31, 0).r == ALL_SOLID_BRICK_MASK);
+            cellBuriedSolid = bxOk && byOk && bzOk;
+        } else if ((cellBrickMask & 2u) != 0u) {
             cellAirMask = 0u;
             ivec3 aMin = ivec3(2);
             ivec3 aMax = ivec3(-1);
@@ -307,9 +321,14 @@ void main() {
                 if (cellInVoxelWin) {
                     vec3 lightWin = pr.xyz + gridToVoxelF;
                     if (cellAirMask == 0u) {
-                        // Completely solid 2x2x2 cell: only -X/-Y/-Z outer boundary faces at cellMin can query it.
-                        vec3 pSolid = clamp(pr.xyz, cellMin - vec3(0.15), cellMax - vec3(0.15)) + gridToVoxelF;
-                        occluded = isLightCoarseOccluded(pSolid, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                        // Buried all-solid underground cells have zero exposed faces -> skip DDA probes completely.
+                        if (cellBuriedSolid) {
+                            occluded = true;
+                        } else {
+                            // Completely solid 2x2x2 cell on a brick boundary: -X/-Y/-Z outer faces at cellMin can query it.
+                            vec3 pSolid = clamp(pr.xyz, cellMin - vec3(0.15), cellMax - vec3(0.15)) + gridToVoxelF;
+                            occluded = isLightCoarseOccluded(pSolid, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
+                        }
                     } else {
                         vec3 p1 = clamp(lightWin, airWinMin + vec3(0.15), airWinMax - vec3(0.15));
                         if (cellAirMask != 0xFFu) {
@@ -322,8 +341,8 @@ void main() {
                             }
                         }
                         occluded = isLightCoarseOccluded(p1, lightWin, na.xyz, pFlags, voxelOriginMod, brickOriginMod);
-                        // Probe 2 (lateral corner): checks around doorway jambs / vertical pillars.
-                        if (occluded) {
+                        // Probe 2 (lateral corner): checks around doorway jambs / vertical pillars (skipped > 12 m).
+                        if (occluded && dist2 <= 144.0) {
                             vec3 toLight = lightWin - p1;
                             vec3 perp = (abs(toLight.x) >= abs(toLight.z))
                                     ? vec3(0.0, 0.0, (p1.z <= airCenterWin.z) ? 1.0 : -1.0)
@@ -342,10 +361,8 @@ void main() {
                                 }
                             }
                         }
-                        // Probe 3 (vertical corner for horizontal rays / opposite XZ diagonal for vertical rays):
-                        // checks over window sills, under lintels, and through stairwell openings while
-                        // strictly solid room walls/ceilings block all corners.
-                        if (occluded) {
+                        // Probe 3 (vertical corner / opposite XZ diagonal): checks over window sills & lintels (skipped > 12 m).
+                        if (occluded && dist2 <= 144.0) {
                             vec3 toLight3 = lightWin - p1;
                             float horizMax = max(abs(toLight3.x), abs(toLight3.z));
                             vec3 perp3 = (abs(toLight3.y) < horizMax)

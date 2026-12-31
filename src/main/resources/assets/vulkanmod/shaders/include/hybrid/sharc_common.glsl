@@ -7,6 +7,7 @@
 // before any non-preprocessor tokens.
 
 const uint SHARC_CAPACITY = 524288u; // 1 << 19
+const uint SHARC_DIRTY_WORDS = SHARC_CAPACITY >> 5u; // 16,384 uints (64 KiB bitmask)
 const uint SHARC_MASK = 524287u;
 const uint SHARC_BUCKET_MASK = SHARC_MASK & ~3u; // 4-way set-associative 32-byte L2 sector buckets
 const uint SHARC_PROBE_LEN = 4u;
@@ -160,6 +161,12 @@ layout (binding = SHARC_RESOLVED_BINDING, std430) readonly buffer SharcResolvedB
     SharcResolvedEntry sharcResolved[];
 };
 #endif
+#endif
+
+#ifdef SHARC_DIRTY_BITS_BINDING
+layout (binding = SHARC_DIRTY_BITS_BINDING, std430) coherent buffer SharcDirtyBitsBuf {
+    uint sharcDirtyBits[];
+};
 #endif
 
 #if defined(SHARC_KEYS_BINDING) && defined(SHARC_RESOLVED_BINDING)
@@ -318,6 +325,18 @@ bool sharcQuery(
 #endif
 
 #if defined(SHARC_KEYS_BINDING) && defined(SHARC_ACCUM_BINDING)
+void sharcAccumSlot(uint slot, uvec3 q) {
+    atomicAdd(sharcAccum[slot].x, q.x);
+    atomicAdd(sharcAccum[slot].y, q.y);
+    atomicAdd(sharcAccum[slot].z, q.z);
+    uint prevCnt = atomicAdd(sharcAccum[slot].w, 1u);
+#ifdef SHARC_DIRTY_BITS_BINDING
+    if (prevCnt == 0u) {
+        atomicOr(sharcDirtyBits[slot >> 5u], 1u << (slot & 31u));
+    }
+#endif
+}
+
 void sharcAccumulateAtLod(ivec3 tlasAnchorBlock, vec3 posTlas, vec3 normal, uint lod, uvec3 q) {
     uvec2 key2 = sharcComputeWorldKeyAtLod(tlasAnchorBlock, posTlas, normal, lod);
     uint baseSlot = key2.x & SHARC_BUCKET_MASK;
@@ -327,10 +346,7 @@ void sharcAccumulateAtLod(ivec3 tlasAnchorBlock, vec3 posTlas, vec3 normal, uint
     for (uint i = 0u; i < SHARC_PROBE_LEN; ++i) {
         uint slot = baseSlot + i;
         if (sharcKeys[slot] == key64) {
-            atomicAdd(sharcAccum[slot].x, q.x);
-            atomicAdd(sharcAccum[slot].y, q.y);
-            atomicAdd(sharcAccum[slot].z, q.z);
-            atomicAdd(sharcAccum[slot].w, 1u);
+            sharcAccumSlot(slot, q);
             return;
         }
     }
@@ -339,10 +355,7 @@ void sharcAccumulateAtLod(ivec3 tlasAnchorBlock, vec3 posTlas, vec3 normal, uint
         uint slot = baseSlot + i;
         uint64_t prev = atomicCompSwap(sharcKeys[slot], 0ul, key64);
         if (prev == 0ul || prev == key64) {
-            atomicAdd(sharcAccum[slot].x, q.x);
-            atomicAdd(sharcAccum[slot].y, q.y);
-            atomicAdd(sharcAccum[slot].z, q.z);
-            atomicAdd(sharcAccum[slot].w, 1u);
+            sharcAccumSlot(slot, q);
             return;
         }
     }
@@ -352,10 +365,7 @@ void sharcAccumulateAtLod(ivec3 tlasAnchorBlock, vec3 posTlas, vec3 normal, uint
         uint slot = baseSlot + i;
         uvec2 k = sharcKeys[slot];
         if (k.x == key2.x && k.y == key2.y) {
-            atomicAdd(sharcAccum[slot].x, q.x);
-            atomicAdd(sharcAccum[slot].y, q.y);
-            atomicAdd(sharcAccum[slot].z, q.z);
-            atomicAdd(sharcAccum[slot].w, 1u);
+            sharcAccumSlot(slot, q);
             return;
         }
     }
@@ -366,10 +376,7 @@ void sharcAccumulateAtLod(ivec3 tlasAnchorBlock, vec3 posTlas, vec3 normal, uint
         if (prevX == 0u || prevX == key2.x) {
             uint prevY = atomicCompSwap(sharcKeys[slot].y, 0u, key2.y);
             if (prevY == 0u || prevY == key2.y) {
-                atomicAdd(sharcAccum[slot].x, q.x);
-                atomicAdd(sharcAccum[slot].y, q.y);
-                atomicAdd(sharcAccum[slot].z, q.z);
-                atomicAdd(sharcAccum[slot].w, 1u);
+                sharcAccumSlot(slot, q);
                 return;
             }
         }

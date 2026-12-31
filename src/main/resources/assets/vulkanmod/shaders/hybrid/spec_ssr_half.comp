@@ -47,6 +47,7 @@ layout (binding = 13, std430) readonly buffer SpecTileListBuf {
     uint tiles[];
 } tileList;
 
+layout (binding = 14) uniform sampler2D puddleLut;
 layout (binding = 15, rgba16f) uniform writeonly image2D outSpecRaw;
 
 // Exact 24-byte std430 ray record (6 x uint32, 4-byte aligned, fits inside Turing 4 MiB L2).
@@ -293,6 +294,8 @@ bool traceHiZSsr(
     }
 
     int mip = 1;
+    float invWAtFar = params.invCurrMVP[2][3] + params.invCurrMVP[3][3];
+    float invWSlope = params.invCurrMVP[2][3];
     for (int iter = 0; iter < maxSteps; ++iter) {
         if (t >= 1.0) {
             break;
@@ -356,44 +359,49 @@ bool traceHiZSsr(
             prevSubPx = sPx;
             float sDepth = texelFetch(gDepth, sPx, 0).r;
             if (sDepth < 0.999999 && rayZMax >= sDepth) {
-                vec3 hitPos = reconstructCamRelPos(params.invCurrMVP, (vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
-                float hitT = dot(hitPos - rayOrigin, R);
-                if (hitT > 0.05 && hitT <= SSR_MAX_DIST + 2.0) {
-                    float maxThick = clamp(0.18 + hitT * 0.04, 0.18, 1.5);
-                    float tCross = (abs(hd.z) > 1e-6)
-                            ? clamp((sDepth - h0.z) / hd.z, t, tExitClamped)
-                            : subT;
-                    vec2 sUVCross = clamp((h0.xy + hd.xy * tCross) / hizScale, vec2(0.0), vec2(1.0));
-                    float zCross = clamp(h0.z + hd.z * tCross, 0.0, 0.99999);
-                    vec3 rayPos = reconstructCamRelPos(params.invCurrMVP, sUVCross, zCross);
-                    float thickness = length(rayPos - eyeCamRel) - length(hitPos - eyeCamRel);
-                    if (thickness >= -0.02 && thickness <= maxThick) {
-                        vec4 hitNm = texelFetch(gNormalMat, sPx, 0);
-                        vec3 hitN = unpackGNormalMatValid(hitNm) ? unpackGNormalMatNormal(hitNm) : -R;
-                        if (dot(hitN, R) < 0.25) {
-                            vec3 hitAlb = srgbToLinear(texelFetch(gAlbedo, sPx, 0).rgb);
-                            vec3 ambientIrr = vec3(0.005);
-                            if (dimMode == 1) {
-                                ambientIrr += vec3(0.032, 0.015, 0.011) * mix(0.75, 1.15, clamp(hitN.y * 0.5 + 0.5, 0.0, 1.0));
-                            } else if (dimMode == 2) {
-                                ambientIrr += vec3(0.024, 0.020, 0.036) * mix(0.75, 1.15, clamp(hitN.y * 0.5 + 0.5, 0.0, 1.0));
+                // Scalar linear-Z thickness pre-filter: eliminates 2x mat4 reconstructCamRelPos + 2x length()
+                // per mip-0 sub-sample; reconstructs hitPos ONCE only after scalar thickness confirms.
+                float tCross = (abs(hd.z) > 1e-6)
+                        ? clamp((sDepth - h0.z) / hd.z, t, tExitClamped)
+                        : subT;
+                float zCross = clamp(h0.z + hd.z * tCross, 0.0, 0.99999);
+                float linZHit = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - sDepth)), 1e-6);
+                float linZRay = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - zCross)), 1e-6);
+                float thicknessZ = linZRay - linZHit;
+                if (thicknessZ >= -0.02 && thicknessZ <= 1.5) {
+                    vec3 hitPos = reconstructCamRelPos(params.invCurrMVP, (vec2(sPx) + 0.5) / vec2(renderSize), sDepth);
+                    float hitT = dot(hitPos - rayOrigin, R);
+                    if (hitT > 0.05 && hitT <= SSR_MAX_DIST + 2.0) {
+                        float maxThick = clamp(0.18 + hitT * 0.04, 0.18, 1.5);
+                        if (thicknessZ <= maxThick) {
+                            vec4 hitNm = texelFetch(gNormalMat, sPx, 0);
+                            vec3 hitN = unpackGNormalMatValid(hitNm) ? unpackGNormalMatNormal(hitNm) : -R;
+                            if (dot(hitN, R) < 0.25) {
+                                vec2 sUVCross = clamp((h0.xy + hd.xy * tCross) / hizScale, vec2(0.0), vec2(1.0));
+                                vec3 hitAlb = srgbToLinear(texelFetch(gAlbedo, sPx, 0).rgb);
+                                vec3 ambientIrr = vec3(0.005);
+                                if (dimMode == 1) {
+                                    ambientIrr += vec3(0.032, 0.015, 0.011) * mix(0.75, 1.15, clamp(hitN.y * 0.5 + 0.5, 0.0, 1.0));
+                                } else if (dimMode == 2) {
+                                    ambientIrr += vec3(0.024, 0.020, 0.036) * mix(0.75, 1.15, clamp(hitN.y * 0.5 + 0.5, 0.0, 1.0));
+                                }
+                                vec3 ssrEmit = texelFetch(gEmissive, sPx, 0).rgb;
+                                ivec2 giHitPx = clamp(sPx >> 1, ivec2(0), max(textureSize(denoisedGiHalf, 0) - 1, ivec2(0)));
+                                vec3 hitIrrad = texelFetch(sunIrradiance, sPx, 0).rgb
+                                              + texelFetch(denoisedDirect, sPx, 0).rgb
+                                              + texelFetch(denoisedGiHalf, giHitPx, 0).rgb
+                                              + ambientIrr;
+                                outDiffRad = hitAlb * hitIrrad;
+                                outEmitRad = ssrEmit;
+                                outHitPos = hitPos;
+                                outHitN = hitN;
+                                outHitT = clamp(hitT, 0.05, SPEC_MAX_DIST);
+                                vec2 fov = 0.055 * vec2(float(renderSize.y) / float(renderSize.x), 1.0);
+                                vec2 edgeDist = min(sUVCross, vec2(1.0) - sUVCross);
+                                vec2 fadeXY = smoothstep(vec2(0.0), fov, edgeDist);
+                                outBorderFade = fadeXY.x * fadeXY.y;
+                                return outBorderFade > 0.0;
                             }
-                            vec3 ssrEmit = texelFetch(gEmissive, sPx, 0).rgb;
-                            ivec2 giHitPx = clamp(sPx >> 1, ivec2(0), max(textureSize(denoisedGiHalf, 0) - 1, ivec2(0)));
-                            vec3 hitIrrad = texelFetch(sunIrradiance, sPx, 0).rgb
-                                          + texelFetch(denoisedDirect, sPx, 0).rgb
-                                          + texelFetch(denoisedGiHalf, giHitPx, 0).rgb
-                                          + ambientIrr;
-                            outDiffRad = hitAlb * hitIrrad;
-                            outEmitRad = ssrEmit;
-                            outHitPos = hitPos;
-                            outHitN = hitN;
-                            outHitT = clamp(hitT, 0.05, SPEC_MAX_DIST);
-                            vec2 fov = 0.055 * vec2(float(renderSize.y) / float(renderSize.x), 1.0);
-                            vec2 edgeDist = min(sUVCross, vec2(1.0) - sUVCross);
-                            vec2 fadeXY = smoothstep(vec2(0.0), fov, edgeDist);
-                            outBorderFade = fadeXY.x * fadeXY.y;
-                            return outBorderFade > 0.0;
                         }
                     }
                 }
@@ -518,24 +526,35 @@ void main() {
                 vec2 candUV = (vec2(candPx) + 0.5) / vec2(renderSize);
                 vec3 candPos = reconstructCamRelPos(params.invCurrMVP, candUV, candDepth);
                 float candDist = length(candPos - eyeCamRel);
-                // P5.2B: Distant >26m rain puddles on dry-diffuse terrain skip voxel cues + 5-octave noise.
+                // P5.2B: Distant >26m rain puddles on dry-diffuse terrain skip voxel cues + LUT work.
                 if (!candDrySpec && candMatId == 1u && candDist >= SPEC_PUDDLE_FADE_END) {
                     continue;
                 }
-                vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                 vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
+                bool isTerrainWet = (candMatId == 1u || candMatId == SPEC_MAT_POLISHED || candMatId == SPEC_MAT_METAL)
+                        && (candSky > 0.58) && (candN.y > 0.35);
+                vec3 basinValGrad = isTerrainWet
+                        ? sampleRainPuddleMaskGradLut(puddleLut, candWorldXZ)
+                        : vec3(0.0);
+                // Basin-first gate: dry-diffuse terrain cannot form puddles when basin < 0.42.
+                if (!candDrySpec && candMatId == 1u && basinValGrad.x < 0.42) {
+                    continue;
+                }
+                vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                 float poolBias = 0.0;
                 float roofBlock = 0.0;
-                if (candMatId != SPEC_MAT_METAL && candLabG < 230u
+                if (basinValGrad.x >= 0.42
+                        && candMatId != SPEC_MAT_METAL && candLabG < 230u
                         && candMatId != SPEC_MAT_ENTITY_METAL && candMatId != SPEC_MAT_ENTITY
                         && candN.y > 0.92 && candSky > 0.72 && candDist < SPEC_PUDDLE_FADE_END) {
+                    bool needCurbCues = (basinValGrad.x <= 0.56);
                     evalVoxelPuddleCues(
                             voxelOccupancy, candPos, params.voxelCamOffset.xyz,
-                            params.voxelOriginMod.xyz, candN, poolBias, roofBlock);
+                            params.voxelOriginMod.xyz, candN, needCurbCues, poolBias, roofBlock);
                 }
-                WetSurfaceState cWs = evalWetSurfaceState(
+                WetSurfaceState cWs = evalWetSurfaceStateFromBasin(
                         candMatId, candAlbLin, candN, candSky, rainWetness,
-                        candWorldXZ, dimMode, poolBias, roofBlock, false, candPorSss);
+                        basinValGrad, dimMode, poolBias, roofBlock, false, candPorSss);
                 cWs.puddle *= evalRainPuddleSpecDistFade(candDist);
                 float cR, cM, cW;
                 vec3 cF0;
@@ -611,7 +630,7 @@ void main() {
                         float borderFade;
                         bool ssrHit = traceHiZSsr(
                             rayOrigin, R, eyeCamRel, fullPx, renderSize, halfSize, hizSize, dimMode,
-                            isPolishedRough ? 16 : (isPuddle ? 20 : 40),
+                            isPolishedRough ? 24 : (isPuddle ? 20 : 40),
                             ssrDiffRad, ssrEmitRad, ssrHitPos, ssrHitN, ssrT, borderFade);
 
                         uint rtFlags = uint(params.tlasCamOffset.w + 0.5);
