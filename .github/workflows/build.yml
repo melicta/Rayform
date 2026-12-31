@@ -1,35 +1,47 @@
-# Automatically build the project and run any configured tests for every push
-# and submitted pull request. This can help catch issues that only occur on
-# certain platforms or Java versions, and provides a first line of defence
-# against bad commits.
+# Multi-platform CI pipeline: builds native Linux & Windows FSR 3.1.4 upscalers,
+# validates all hybrid GLSL shaders, runs Windows & Linux JUnit tests, and packages
+# a verified universal mod JAR (with strict zero-DLSS and freshness gates).
 
 name: build
-on: [pull_request, push]
+
+on:
+  push:
+    branches:
+      - hybrid-path-tracer
+      - main
+      - dev
+      - '**'
+  pull_request:
+    branches:
+      - hybrid-path-tracer
+      - main
+      - dev
+      - '**'
+  workflow_dispatch:
 
 jobs:
-  build:
-    strategy:
-      matrix:
-        # Use these Java versions
-        java: [
-          21,    # Current Java LTS
-        ]
+  build-native-linux:
     runs-on: ubuntu-22.04
     steps:
       - name: checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
-      - name: validate gradle wrapper
-        uses: gradle/actions/wrapper-validation@v4
-      - name: setup jdk ${{ matrix.java }}
+          submodules: true
+      - name: setup jdk 21
         uses: actions/setup-java@v4
         with:
-          java-version: ${{ matrix.java }}
+          java-version: 21
           distribution: 'microsoft'
-      - name: validate hybrid GLSL shaders
+      - name: install Vulkan, Ninja, and glslang tools
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends glslang-tools
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev glslang-tools
+          if ! command -v cmake >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends cmake
+          fi
+          cmake --version
+      - name: validate all hybrid GLSL shaders (glslang + shaderc --optimize + OpSRem/OpSMod gate)
+        run: |
           status=0
           for f in src/main/resources/assets/vulkanmod/shaders/hybrid/*.vsh; do
             [ -e "$f" ] || continue
@@ -43,21 +55,30 @@ jobs:
             [ -e "$f" ] || continue
             glslangValidator -V --target-env vulkan1.2 -S comp -Isrc/main/resources/assets/vulkanmod/shaders/include -o /dev/null "$f" || status=1
           done
-          exit "$status"
-      - name: make gradle wrapper executable
-        run: chmod +x ./gradlew
-      - name: test and build
-        run: ./gradlew test build
-      - name: validate all hybrid shader macro variants and OpSRem/OpSMod gate
+          [ "$status" -eq 0 ] || exit "$status"
+
+          SHADERC_JAR="/tmp/lwjgl-shaderc-3.3.3-natives-linux.jar"
+          curl -fsSL "https://repo1.maven.org/maven2/org/lwjgl/lwjgl-shaderc/3.3.3/lwjgl-shaderc-3.3.3-natives-linux.jar" -o "$SHADERC_JAR"
+          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --shaderc "$SHADERC_JAR" --scan-all
+          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --shaderc "$SHADERC_JAR" --scan-all --optimize
+      - name: configure native upscaler (Linux x64)
+        run: >
+          cmake -S native/upscaler -B native/upscaler/build
+          -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DVULKANMOD_FETCH_DEPS=ON
+          -DVULKANMOD_BUILD_DLSS_PLUGIN=OFF
+      - name: build native upscaler (Linux x64)
         run: |
-          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --scan-all
-          python3 .agents/skills/hybrid-shader-verification/scripts/compile_hybrid_shaders.py --scan-all --optimize
-      - name: capture build artifacts
-        if: ${{ matrix.java == '21' }} # Only upload artifacts built from latest java
+          cmake --build native/upscaler/build --target vulkanmod_upscaler
+          ls -lh native/upscaler/build/libvulkanmod_upscaler.so
+          nm -D --defined-only native/upscaler/build/libvulkanmod_upscaler.so | grep "Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_"
+      - name: upload Linux native upscaler artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Artifacts
-          path: build/libs/
+          name: native-linux-x64
+          path: native/upscaler/build/libvulkanmod_upscaler.so
+          if-no-files-found: error
 
   build-native-windows:
     runs-on: windows-latest
@@ -65,33 +86,91 @@ jobs:
       - name: checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
       - name: setup jdk 21
         uses: actions/setup-java@v4
         with:
           java-version: 21
           distribution: 'microsoft'
-      - name: setup MSVC x64
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
+      - name: setup Gradle
+        uses: gradle/actions/setup-gradle@v4
       - name: setup Vulkan SDK
         uses: humbletim/setup-vulkan-sdk@v1.2.1
         with:
           vulkan-query-version: 1.3.296.0
           vulkan-use-cache: true
-      - name: configure native upscaler (Windows x64)
-        run: >
-          cmake -S native/upscaler -B native/upscaler/build-win64
-          -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DVULKANMOD_FETCH_DEPS=ON
-          -DVULKANMOD_BUILD_DLSS_PLUGIN=OFF
-      - name: build native upscaler (Windows x64)
-        run: cmake --build native/upscaler/build-win64 --target vulkanmod_upscaler
+      - name: build native upscaler and verify PE imports/exports (Windows x64)
+        shell: pwsh
+        run: pwsh -File scripts/build_windows.ps1 -SkipGradle
+      - name: run JUnit tests (Windows)
+        shell: pwsh
+        run: .\gradlew.bat --console=plain test
+      - name: stage Windows native upscaler for upload
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "native/upscaler/build-win64/Release/vulkanmod_upscaler.dll",
+            "native/upscaler/build-win64/vulkanmod_upscaler.dll"
+          )
+          $dll = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $dll) {
+            throw "Built vulkanmod_upscaler.dll not found under native/upscaler/build-win64/."
+          }
+          New-Item -ItemType Directory -Force -Path "ci-dist/windows-x64" | Out-Null
+          Copy-Item -Force $dll "ci-dist/windows-x64/vulkanmod_upscaler.dll"
+          Get-Item "ci-dist/windows-x64/vulkanmod_upscaler.dll" | Format-List FullName, Length, LastWriteTimeUtc
       - name: upload Windows native upscaler artifact
         uses: actions/upload-artifact@v4
         with:
           name: native-windows-x64
-          path: native/upscaler/build-win64/vulkanmod_upscaler.dll
+          path: ci-dist/windows-x64/vulkanmod_upscaler.dll
+          if-no-files-found: error
+
+  package-mod:
+    needs: [build-native-linux, build-native-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: validate gradle wrapper
+        uses: gradle/actions/wrapper-validation@v4
+      - name: setup jdk 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: 21
+          distribution: 'microsoft'
+      - name: setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: download Linux native upscaler artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x64
+          path: ci-natives/linux-x64
+      - name: download Windows native upscaler artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x64
+          path: ci-natives/windows-x64
+      - name: verify downloaded native upscalers
+        run: |
+          ls -lh ci-natives/linux-x64/libvulkanmod_upscaler.so ci-natives/windows-x64/vulkanmod_upscaler.dll
+          sha256sum ci-natives/linux-x64/libvulkanmod_upscaler.so ci-natives/windows-x64/vulkanmod_upscaler.dll
+          # Refresh mtimes after checkout so actions/checkout timestamps on native/upscaler/src/**
+          # do not trigger false staleness against binaries just built from this exact commit.
+          touch ci-natives/linux-x64/libvulkanmod_upscaler.so ci-natives/windows-x64/vulkanmod_upscaler.dll
+      - name: make gradle wrapper executable
+        run: chmod +x ./gradlew
+      - name: build, test, and verify universal mod JAR
+        run: >
+          ./gradlew --console=plain build
+          -Pvulkanmod.linuxUpscalerSo=ci-natives/linux-x64/libvulkanmod_upscaler.so
+          -Pvulkanmod.winUpscalerDll=ci-natives/windows-x64/vulkanmod_upscaler.dll
+          -Pvulkanmod.requireNativeUpscalers=true
+      - name: upload universal mod JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VulkanMod-universal-jar
+          path: build/libs/*.jar
           if-no-files-found: error

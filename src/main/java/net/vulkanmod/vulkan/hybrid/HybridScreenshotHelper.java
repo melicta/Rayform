@@ -81,7 +81,8 @@ public final class HybridScreenshotHelper {
             return basePath;
         }
         int dot = basePath.lastIndexOf('.');
-        if (dot > 0 && dot > basePath.lastIndexOf('/')) {
+        int lastSep = Math.max(basePath.lastIndexOf('/'), basePath.lastIndexOf('\\'));
+        if (dot > 0 && dot > lastSep) {
             return basePath.substring(0, dot) + "_t" + shotIdx + basePath.substring(dot);
         }
         return basePath + "_t" + shotIdx;

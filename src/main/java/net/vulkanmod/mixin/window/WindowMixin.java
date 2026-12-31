@@ -16,12 +16,15 @@ import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import org.jetbrains.annotations.Nullable;
 import org.lwjgl.glfw.GLFW;
+import org.lwjgl.system.MemoryStack;
 import org.slf4j.Logger;
 import org.spongepowered.asm.mixin.*;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.nio.IntBuffer;
 
 import static org.lwjgl.glfw.GLFW.*;
 
@@ -190,6 +193,7 @@ public abstract class WindowMixin {
         }
         else if (config.windowMode == WindowMode.WINDOWED_FULLSCREEN.mode) {
             VideoModeManager.selectBestMonitor((Window) (Object) this);
+            long monitor = VideoModeManager.selectedMonitor;
             VideoModeSet.VideoMode videoMode = VideoModeManager.getOsVideoMode();
 
             if (!this.wasOnFullscreen) {
@@ -199,12 +203,26 @@ public abstract class WindowMixin {
                 this.windowedHeight = this.height;
             }
 
+            int monitorX = 0;
+            int monitorY = 0;
+            if (monitor != 0L) {
+                try (MemoryStack stack = MemoryStack.stackPush()) {
+                    IntBuffer mx = stack.mallocInt(1);
+                    IntBuffer my = stack.mallocInt(1);
+                    GLFW.glfwGetMonitorPos(monitor, mx, my);
+                    monitorX = mx.get(0);
+                    monitorY = my.get(0);
+                }
+            }
+
             int width = videoMode.width;
             int height = videoMode.height;
 
             GLFW.glfwSetWindowAttrib(this.handle, GLFW_DECORATED, GLFW_FALSE);
-            GLFW.glfwSetWindowMonitor(this.handle, 0L, 0, 0, width, height, -1);
+            GLFW.glfwSetWindowMonitor(this.handle, 0L, monitorX, monitorY, width, height, -1);
 
+            this.x = monitorX;
+            this.y = monitorY;
             this.width = width;
             this.height = height;
             this.wasOnFullscreen = true;

@@ -65,3 +65,17 @@ CMakeFiles/
 
 hybrid_ngx_cache/
 cache/
+
+# native binaries, build artifacts, shaders, python
+
+*.dll
+*.so
+*.dylib
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.obj
+*.spv
+__pycache__/
+*.pyc

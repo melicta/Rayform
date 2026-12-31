@@ -75,10 +75,10 @@ Additional mandatory static verifications:
   javap -cp build/processIncludeJars/lwjgl-vulkan-3.3.3.jar org.lwjgl.vulkan.KHRDynamicRendering
   ```
 - **UBO/SSBO lockstep:** If any parameter struct or `PARAMS_BYTES` changed, verify all 5 sites match in the same change:
-  1. [params.glsl](file:///home/quartix/Projects/mc-vk-path-tracer/VulkanMod/src/main/resources/assets/vulkanmod/shaders/include/hybrid/params.glsl)
+  1. `src/main/resources/assets/vulkanmod/shaders/include/hybrid/params.glsl`
   2. Java Manager (`PerFrameParamBuffer` + `ParamWriter.finish(PARAMS_BYTES)`)
-  3. [ParamWriterTest.java](file:///home/quartix/Projects/mc-vk-path-tracer/VulkanMod/src/test/java/net/vulkanmod/vulkan/hybrid/ParamWriterTest.java)
-  4. [ShaderContractTest.java](file:///home/quartix/Projects/mc-vk-path-tracer/VulkanMod/src/test/java/net/vulkanmod/vulkan/hybrid/ShaderContractTest.java)
+  3. `src/test/java/net/vulkanmod/vulkan/hybrid/ParamWriterTest.java`
+  4. `src/test/java/net/vulkanmod/vulkan/hybrid/ShaderContractTest.java`
   5. `AGENTS.md` §3–§4
 
 ## 3. Offline Quantitative Python Forensics Pattern

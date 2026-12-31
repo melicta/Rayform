@@ -74,27 +74,86 @@ test {
 	useJUnitPlatform()
 }
 
+def propStr = { String key ->
+	def v = project.findProperty(key)
+	return v == null ? "" : v.toString().trim()
+}
+def propBool = { String key ->
+	return propStr(key).equalsIgnoreCase("true")
+}
+
+def nativeUpscalerSrcDir = file("native/upscaler/src")
+def findLatestNativeSrc = { ->
+	long latestMtime = 0L
+	File latestFile = null
+	if (nativeUpscalerSrcDir.isDirectory()) {
+		fileTree(nativeUpscalerSrcDir).files.each { File f ->
+			long m = f.lastModified()
+			if (m > latestMtime) {
+				latestMtime = m
+				latestFile = f
+			}
+		}
+	}
+	return [mtime: latestMtime, file: latestFile]
+}
+
+def resolveNativeUpscaler = { String propName, List<File> candidates ->
+	String explicit = propStr(propName)
+	if (!explicit.isEmpty()) {
+		File explicitFile = file(explicit)
+		if (!explicitFile.isFile()) {
+			throw new GradleException(
+				"Explicit -P${propName}='${explicit}' does not exist or is not a regular file (resolved: ${explicitFile.absolutePath})."
+			)
+		}
+		String lowerName = explicitFile.name.toLowerCase(java.util.Locale.ROOT)
+		if (lowerName.contains("dlss_plugin") || lowerName.contains("nvngx")) {
+			throw new GradleException(
+				"Refusing to bundle forbidden DLSS/NGX binary via -P${propName}: ${explicitFile.absolutePath}"
+			)
+		}
+		return explicitFile
+	}
+	List<File> existing = candidates.findAll { it.isFile() }
+	if (existing.isEmpty()) {
+		return null
+	}
+	return existing.max { it.lastModified() }
+}
+
+def linuxUpscalerLib = resolveNativeUpscaler("vulkanmod.linuxUpscalerSo", [
+	file("native/upscaler/build/libvulkanmod_upscaler.so"),
+	file("native/upscaler/build/Release/libvulkanmod_upscaler.so")
+])
+def winUpscalerLib = resolveNativeUpscaler("vulkanmod.winUpscalerDll", [
+	file("native/upscaler/build-win64/Release/vulkanmod_upscaler.dll"),
+	file("native/upscaler/build-win64/vulkanmod_upscaler.dll"),
+	file("native/upscaler/build/Release/vulkanmod_upscaler.dll"),
+	file("native/upscaler/build/vulkanmod_upscaler.dll")
+])
+def requireWinNative = propBool("vulkanmod.requireWinNative")
+def requireNativeUpscalers = propBool("vulkanmod.requireNativeUpscalers")
+def allowStaleNative = propBool("vulkanmod.allowStaleNative")
+
 processResources {
 	inputs.property "version", project.version
+	inputs.property "linuxUpscalerPath", linuxUpscalerLib != null ? linuxUpscalerLib.absolutePath : ""
+	inputs.property "winUpscalerPath", winUpscalerLib != null ? winUpscalerLib.absolutePath : ""
+	inputs.property "allowStaleNative", allowStaleNative
 
 	filesMatching("fabric.mod.json") {
 		expand "version": project.version
 	}
 
 	// Bundle only the pure-FOSS core upscaler (FSR 3.1.4 + volk); NEVER bundle libvulkanmod_dlss_plugin.so or vulkanmod_dlss_plugin.dll.
-	def upscalerLib = file("native/upscaler/build/libvulkanmod_upscaler.so")
-	if (upscalerLib.exists()) {
-		from(upscalerLib) {
+	if (linuxUpscalerLib != null) {
+		from(linuxUpscalerLib) {
 			into "natives/linux-x64"
+			rename { "libvulkanmod_upscaler.so" }
 			duplicatesStrategy = DuplicatesStrategy.INCLUDE
 		}
 	}
-	def winUpscalerLib = [
-		file("native/upscaler/build-win64/vulkanmod_upscaler.dll"),
-		file("native/upscaler/build-win64/Release/vulkanmod_upscaler.dll"),
-		file("native/upscaler/build/vulkanmod_upscaler.dll"),
-		file("native/upscaler/build/Release/vulkanmod_upscaler.dll")
-	].find { it.exists() }
 	if (winUpscalerLib != null) {
 		from(winUpscalerLib) {
 			into "natives/windows-x64"
@@ -102,6 +161,159 @@ processResources {
 			duplicatesStrategy = DuplicatesStrategy.INCLUDE
 		}
 	}
+
+	doFirst {
+		def srcInfo = findLatestNativeSrc()
+		long latestSrcMtime = srcInfo.mtime as long
+		File latestSrcFile = srcInfo.file as File
+		String latestSrcIso = latestSrcMtime > 0L ? java.time.Instant.ofEpochMilli(latestSrcMtime).toString() : "n/a"
+		String relSrc = latestSrcFile != null
+			? project.rootDir.toPath().toAbsolutePath().normalize()
+				.relativize(latestSrcFile.toPath().toAbsolutePath().normalize())
+				.toString().replace('\\', '/')
+			: "native/upscaler/src"
+
+		def reportNative = { String label, File bin ->
+			if (bin == null) {
+				logger.lifecycle("[native-upscaler] {}: not found (skipping)", label)
+				return
+			}
+			long mtime = bin.lastModified()
+			String iso = java.time.Instant.ofEpochMilli(mtime).toString()
+			logger.lifecycle("[native-upscaler] {}: {} ({} bytes, mtime={})", label, bin.absolutePath, bin.length(), iso)
+			if (latestSrcMtime > 0L && mtime < latestSrcMtime) {
+				if (allowStaleNative) {
+					logger.lifecycle(
+						"[native-upscaler] Allowing stale {} (-Pvulkanmod.allowStaleNative=true): binary mtime={} < {} mtime={}",
+						label, iso, relSrc, latestSrcIso
+					)
+				} else {
+					logger.warn(
+						"[WARN] [native-upscaler] Bundled {} ({}, mtime={}) is OLDER than {} (mtime={})! Rebuild the native upscaler to avoid JNI ABI mismatch (or pass -Pvulkanmod.allowStaleNative=true).",
+						label, bin.absolutePath, iso, relSrc, latestSrcIso
+					)
+				}
+			}
+		}
+
+		reportNative("linux-x64", linuxUpscalerLib)
+		reportNative("windows-x64", winUpscalerLib)
+	}
+}
+
+def verifyJarTargetTask = tasks.names.contains("remapJar") ? tasks.named("remapJar") : tasks.named("jar")
+
+tasks.register("verifyJar") {
+	group = "verification"
+	description = "Verifies final mod JAR contents (no DLSS/NGX binaries, LWJGL Windows natives present, required native upscalers present and fresh)."
+	dependsOn(verifyJarTargetTask)
+	outputs.upToDateWhen { false }
+
+	doLast {
+		File jarFile = verifyJarTargetTask.get().archiveFile.get().asFile
+		if (!jarFile.isFile()) {
+			throw new GradleException("verifyJar: output JAR does not exist: ${jarFile.absolutePath}")
+		}
+
+		List<String> failures = []
+		List<String> forbiddenEntries = []
+		Map<String, Long> entrySizes = new LinkedHashMap<>()
+
+		new java.util.zip.ZipFile(jarFile).withCloseable { java.util.zip.ZipFile zip ->
+			def entries = zip.entries()
+			while (entries.hasMoreElements()) {
+				def entry = entries.nextElement()
+				String name = entry.name
+				if (!entry.isDirectory()) {
+					entrySizes.put(name, entry.size)
+				}
+				String lower = name.toLowerCase(java.util.Locale.ROOT)
+				if (lower.contains("dlss_plugin") || lower.contains("nvngx")) {
+					forbiddenEntries.add(name)
+				}
+			}
+		}
+
+		// 1. Hard-fail if ANY entry matches dlss_plugin or nvngx (AGENTS.md §1 guardrail).
+		if (!forbiddenEntries.isEmpty()) {
+			failures.add("Forbidden DLSS/NGX entries found in JAR (AGENTS.md §1): ${forbiddenEntries.join(', ')}")
+		}
+
+		// 2. Hard-fail if LWJGL natives-windows jars are missing from META-INF/jars/.
+		["lwjgl-vma", "lwjgl-shaderc", "lwjgl-spvc"].each { String mod ->
+			def pattern = java.util.regex.Pattern.compile(
+				"^META-INF/jars/" + java.util.regex.Pattern.quote(mod) + "-.*-natives-windows\\.jar\$"
+			)
+			boolean found = entrySizes.any { String k, Long sz -> sz > 0L && pattern.matcher(k).matches() }
+			if (!found) {
+				failures.add("Missing required LWJGL Windows natives jar in META-INF/jars/ matching '${mod}-*-natives-windows.jar'.")
+			}
+		}
+
+		// 3 & 4. Native upscaler presence and freshness gates against native/upscaler/src/**.
+		def srcInfo = findLatestNativeSrc()
+		long latestSrcMtime = srcInfo.mtime as long
+		File latestSrcFile = srcInfo.file as File
+		String latestSrcIso = latestSrcMtime > 0L ? java.time.Instant.ofEpochMilli(latestSrcMtime).toString() : "n/a"
+		String relSrc = latestSrcFile != null
+			? project.rootDir.toPath().toAbsolutePath().normalize()
+				.relativize(latestSrcFile.toPath().toAbsolutePath().normalize())
+				.toString().replace('\\', '/')
+			: "native/upscaler/src"
+
+		String winEntryPath = "natives/windows-x64/vulkanmod_upscaler.dll"
+		String linuxEntryPath = "natives/linux-x64/libvulkanmod_upscaler.so"
+		Long winEntrySize = entrySizes.get(winEntryPath)
+		Long linuxEntrySize = entrySizes.get(linuxEntryPath)
+		boolean hasWinInJar = (winEntrySize != null && winEntrySize > 0L)
+		boolean hasLinuxInJar = (linuxEntrySize != null && linuxEntrySize > 0L)
+
+		boolean mustHaveWin = requireWinNative || requireNativeUpscalers
+		boolean mustHaveLinux = requireNativeUpscalers
+
+		if (mustHaveWin && !hasWinInJar) {
+			failures.add("Required Windows native upscaler missing from JAR: '${winEntryPath}' (-Pvulkanmod.requireWinNative=${requireWinNative}, -Pvulkanmod.requireNativeUpscalers=${requireNativeUpscalers}).")
+		}
+		if (mustHaveLinux && !hasLinuxInJar) {
+			failures.add("Required Linux native upscaler missing from JAR: '${linuxEntryPath}' (-Pvulkanmod.requireNativeUpscalers=${requireNativeUpscalers}).")
+		}
+
+		def checkFreshness = { String label, boolean inJar, File srcBin, boolean failOnStale ->
+			if (!inJar || srcBin == null || !srcBin.isFile() || latestSrcMtime <= 0L) {
+				return
+			}
+			long binMtime = srcBin.lastModified()
+			if (binMtime < latestSrcMtime && !allowStaleNative) {
+				String binIso = java.time.Instant.ofEpochMilli(binMtime).toString()
+				String msg = "Bundled ${label} native upscaler (${srcBin.absolutePath}, mtime=${binIso}) is OLDER than ${relSrc} (mtime=${latestSrcIso}). Rebuild native upscaler or pass -Pvulkanmod.allowStaleNative=true."
+				if (failOnStale) {
+					failures.add(msg)
+				} else {
+					logger.warn("[WARN] [verifyJar] {}", msg)
+				}
+			}
+		}
+
+		checkFreshness("windows-x64", hasWinInJar, winUpscalerLib, mustHaveWin)
+		checkFreshness("linux-x64", hasLinuxInJar, linuxUpscalerLib, mustHaveLinux)
+
+		if (!failures.isEmpty()) {
+			String report = failures.collect { "  - ${it}" }.join("\n")
+			throw new GradleException("verifyJar FAILED for ${jarFile.name}:\n${report}")
+		}
+
+		logger.lifecycle(
+			"[verifyJar] PASSED: {} ({} bytes) — 0 DLSS/NGX entries, 3/3 LWJGL Windows natives, linux-x64={}, windows-x64={}",
+			jarFile.name,
+			jarFile.length(),
+			hasLinuxInJar ? "${linuxEntrySize} B" : "absent",
+			hasWinInJar ? "${winEntrySize} B" : "absent"
+		)
+	}
+}
+
+tasks.named("check").configure {
+	dependsOn(tasks.named("verifyJar"))
 }
 
 tasks.withType(JavaCompile).configureEach {

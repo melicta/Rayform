@@ -10,18 +10,13 @@ import net.vulkanmod.vulkan.shader.SpirvCompiler;
 import org.apache.commons.io.IOUtils;
 
 import java.io.*;
-import java.net.URI;
-import java.net.URISyntaxException;
-import java.nio.file.FileSystems;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 
 public abstract class ShaderLoadUtil {
 
-    public static final String RESOURCES_PATH = SpirvCompiler.class.getResource("/assets/vulkanmod").toExternalForm();
+    public static final String RESOURCES_PATH = "/assets/vulkanmod";
     public static final String SHADERS_PATH = "%s/shaders/".formatted(RESOURCES_PATH);
 
     public static final Set<String> REMAPPED_SHADERS = Sets.newHashSet("core/screenquad.vsh",
@@ -53,25 +48,18 @@ public abstract class ShaderLoadUtil {
 
     public static String getConfigFilePath(String path, String rendertype) {
         String basePath = "%s/shaders/%s".formatted(RESOURCES_PATH, path);
-        String configPath = "%s/%s/%s.json".formatted(basePath, rendertype, rendertype);
+        String configPath = normalizeResourcePath("%s/%s/%s.json".formatted(basePath, rendertype, rendertype));
 
-        Path filePath;
-        try {
-            filePath = FileSystems.getDefault().getPath(configPath);
-
-            if (!Files.exists(filePath)) {
-                configPath = "%s/%s.json".formatted(basePath, rendertype);
-                filePath = FileSystems.getDefault().getPath(configPath);
-            }
-
-            if (!Files.exists(filePath)) {
-                return null;
-            }
-        } catch (Throwable e) {
-            throw new RuntimeException(e);
+        if (ShaderLoadUtil.class.getResource(configPath) != null) {
+            return configPath;
         }
 
-        return filePath.toString();
+        configPath = normalizeResourcePath("%s/%s.json".formatted(basePath, rendertype));
+        if (ShaderLoadUtil.class.getResource(configPath) != null) {
+            return configPath;
+        }
+
+        return null;
     }
 
     public static JsonObject getJsonConfig(String path, String rendertype) {
@@ -96,10 +84,10 @@ public abstract class ShaderLoadUtil {
                 return null;
             }
 
-            JsonElement jsonElement = JsonParser.parseReader(new BufferedReader(new InputStreamReader(stream)));
-            stream.close();
-
-            return (JsonObject) jsonElement;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                JsonElement jsonElement = JsonParser.parseReader(reader);
+                return (JsonObject) jsonElement;
+            }
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
@@ -130,10 +118,9 @@ public abstract class ShaderLoadUtil {
                 return null;
             }
 
-            String source = IOUtils.toString(new BufferedReader(new InputStreamReader(stream)));
-            stream.close();
-
-            return source;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                return IOUtils.toString(reader);
+            }
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
@@ -153,10 +140,13 @@ public abstract class ShaderLoadUtil {
         InputStream stream;
         try {
             stream = getInputStream(shaderFile);
-            String source = IOUtils.toString(new BufferedReader(new InputStreamReader(stream)));
-            stream.close();
+            if (stream == null) {
+                return null;
+            }
 
-            return source;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                return IOUtils.toString(reader);
+            }
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
@@ -173,10 +163,9 @@ public abstract class ShaderLoadUtil {
                 return null;
             }
 
-            String source = IOUtils.toString(new BufferedReader(new InputStreamReader(stream)));
-            stream.close();
-
-            return source;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                return IOUtils.toString(reader);
+            }
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
@@ -221,10 +210,9 @@ public abstract class ShaderLoadUtil {
                 return null;
             }
 
-            String source = IOUtils.toString(new BufferedReader(new InputStreamReader(stream)));
-            stream.close();
-
-            return source;
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                return IOUtils.toString(reader);
+            }
         } catch (Throwable e) {
             throw new RuntimeException(e);
         }
@@ -247,16 +235,21 @@ public abstract class ShaderLoadUtil {
     }
 
     public static InputStream getInputStream(String path) {
-        try {
-            var path1 = Paths.get(new URI(path));
-
-            if (!Files.exists(path1))
-                return null;
-
-            return Files.newInputStream(path1);
-        } catch (URISyntaxException | IOException e) {
-            throw new RuntimeException(e);
+        if (path == null || path.isEmpty()) {
+            return null;
         }
+        return ShaderLoadUtil.class.getResourceAsStream(normalizeResourcePath(path));
+    }
+
+    private static String normalizeResourcePath(String path) {
+        String normalized = path.replace('\\', '/');
+        while (normalized.contains("//")) {
+            normalized = normalized.replace("//", "/");
+        }
+        if (!normalized.startsWith("/")) {
+            normalized = "/" + normalized;
+        }
+        return normalized;
     }
 
     public static String injectDefines(String shaderSrc, List<String> defines) {

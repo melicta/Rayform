@@ -1,0 +1,10 @@
+LIBRARY vulkanmod_upscaler
+EXPORTS
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredInstanceExtensions
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetRequiredDeviceExtensions
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nCreateContext
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetActiveMode
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nGetActiveInfo
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDispatch
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nResizeContext
+    Java_net_vulkanmod_vulkan_hybrid_NativeUpscaler_nDestroyContext

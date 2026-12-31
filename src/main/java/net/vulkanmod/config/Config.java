@@ -6,12 +6,13 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import net.vulkanmod.config.video.VideoModeSet;
 
-import java.io.FileReader;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.IOException;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Collections;
 
 public class Config {
     private static final int CURRENT_CONFIG_VERSION = 1;
@@ -93,8 +94,9 @@ public class Config {
             }
         }
 
-        try {
-            Files.write(CONFIG_PATH, Collections.singleton(GSON.toJson(this)));
+        try (BufferedWriter writer = Files.newBufferedWriter(CONFIG_PATH, StandardCharsets.UTF_8)) {
+            writer.write(GSON.toJson(this));
+            writer.newLine();
         } catch (IOException e) {
             e.printStackTrace();
         }
@@ -113,8 +115,8 @@ public class Config {
 
         if (Files.exists(path)) {
             boolean migrated = false;
-            try (FileReader fileReader = new FileReader(path.toFile())) {
-                JsonElement root = JsonParser.parseReader(fileReader);
+            try (BufferedReader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+                JsonElement root = JsonParser.parseReader(reader);
                 if (root != null && root.isJsonObject()) {
                     boolean hasConfigVersion = root.getAsJsonObject().has("configVersion");
                     config = GSON.fromJson(root, Config.class);

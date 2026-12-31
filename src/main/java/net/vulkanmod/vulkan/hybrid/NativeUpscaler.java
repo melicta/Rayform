@@ -85,10 +85,12 @@ public final class NativeUpscaler {
         try (InputStream in = NativeUpscaler.class.getResourceAsStream(resourcePath)) {
             if (in != null) {
                 byte[] embeddedBytes = in.readAllBytes();
-                Path loadPath = prepareCachedLibrary(embeddedBytes, platformDir, libFileName, IS_WINDOWS_X64);
-                System.load(loadPath.toAbsolutePath().toString());
-                Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {} ({})", resourcePath, loadPath);
-                return true;
+                Path loadPath = prepareCachedLibrary(embeddedBytes, platformDir, IS_WINDOWS_X64);
+                if (loadPath != null && Files.isRegularFile(loadPath)) {
+                    System.load(loadPath.toAbsolutePath().toString());
+                    Initializer.LOGGER.info("[NativeUpscaler] Loaded embedded library from {} ({})", resourcePath, loadPath);
+                    return true;
+                }
             }
         } catch (IOException | UnsatisfiedLinkError e) {
             Initializer.LOGGER.warn("[NativeUpscaler] Failed loading embedded library {}: {}", resourcePath, e.getMessage());
@@ -100,50 +102,136 @@ public final class NativeUpscaler {
     private static Path prepareCachedLibrary(
             byte[] embeddedBytes,
             String platformDir,
-            String libFileName,
             boolean windows
     ) throws IOException {
         Path gameDir = getGameDirOrNull();
         Path cacheDir = gameDir != null
                 ? gameDir.resolve("cache").resolve("vulkanmod").resolve("natives").resolve(platformDir)
                 : Path.of(System.getProperty("java.io.tmpdir"), "vulkanmod_natives", platformDir);
-        Path targetPath = cacheDir.resolve(libFileName);
+        return prepareCachedLibrary(embeddedBytes, cacheDir, windows);
+    }
 
-        if (Files.isRegularFile(targetPath) && hasIdenticalContent(targetPath, embeddedBytes)) {
+    private static final long STALE_TMP_MIN_AGE_MS = 60_000L;
+
+    static Path prepareCachedLibrary(
+            byte[] embeddedBytes,
+            Path cacheDir,
+            boolean windows
+    ) throws IOException {
+        String prefix = windows ? "vulkanmod_upscaler_" : "libvulkanmod_upscaler_";
+        String suffix = windows ? ".dll" : ".so";
+        String hash12 = computeShortSha256(embeddedBytes);
+        String targetFileName = prefix + hash12 + suffix;
+        Path targetPath = cacheDir.resolve(targetFileName);
+
+        cleanupStaleCachedLibraries(cacheDir, targetFileName, windows);
+
+        if (hasMatchingSize(targetPath, embeddedBytes.length)) {
             return targetPath;
         }
 
         Files.createDirectories(cacheDir);
-        String suffix = windows ? ".dll" : ".so";
-        Path tempFile = Files.createTempFile(cacheDir, "vulkanmod_upscaler_", suffix);
-        Files.write(tempFile, embeddedBytes);
+        Path tempFile = Files.createTempFile(cacheDir, prefix, ".tmp");
+        try {
+            Files.write(tempFile, embeddedBytes);
+        } catch (IOException writeError) {
+            deleteQuietly(tempFile);
+            throw writeError;
+        }
+
         try {
             Files.move(tempFile, targetPath, StandardCopyOption.REPLACE_EXISTING);
             return targetPath;
         } catch (IOException moveError) {
-            // On Windows, a previously loaded DLL in targetPath cannot be overwritten in-place.
-            tempFile.toFile().deleteOnExit();
-            return tempFile;
+            // If another concurrent process already created and locked the identical hashed target,
+            // reuse it directly and remove our temporary staging file.
+            if (hasMatchingSize(targetPath, embeddedBytes.length)) {
+                deleteQuietly(tempFile);
+                return targetPath;
+            }
+            if (Files.isRegularFile(tempFile)) {
+                tempFile.toFile().deleteOnExit();
+                return tempFile;
+            }
+            throw moveError;
         }
     }
 
-    private static boolean hasIdenticalContent(Path file, byte[] expectedBytes) {
+    private static void cleanupStaleCachedLibraries(Path cacheDir, String keepFileName, boolean windows) {
+        if (!Files.isDirectory(cacheDir)) {
+            return;
+        }
+        long staleTmpCutoffMs = System.currentTimeMillis() - STALE_TMP_MIN_AGE_MS;
+        try (Stream<Path> entries = Files.list(cacheDir)) {
+            entries.forEach(entry -> {
+                if (!Files.isRegularFile(entry)) {
+                    return;
+                }
+                String name = entry.getFileName().toString();
+                if (windows ? name.equalsIgnoreCase(keepFileName) : name.equals(keepFileName)) {
+                    return;
+                }
+                boolean isStaleSibling;
+                boolean isStagingTmp;
+                if (windows) {
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    isStaleSibling = (lower.startsWith("vulkanmod_upscaler_") && lower.endsWith(".dll"))
+                            || lower.equals("vulkanmod_upscaler.dll");
+                    isStagingTmp = lower.startsWith("vulkanmod_upscaler_") && lower.endsWith(".tmp");
+                } else {
+                    isStaleSibling = ((name.startsWith("libvulkanmod_upscaler_") || name.startsWith("vulkanmod_upscaler_"))
+                            && name.endsWith(".so"))
+                            || name.equals("libvulkanmod_upscaler.so");
+                    isStagingTmp = (name.startsWith("libvulkanmod_upscaler_") || name.startsWith("vulkanmod_upscaler_"))
+                            && name.endsWith(".tmp");
+                }
+                if (isStaleSibling) {
+                    deleteQuietly(entry);
+                } else if (isStagingTmp && isOlderThan(entry, staleTmpCutoffMs)) {
+                    deleteQuietly(entry);
+                }
+            });
+        } catch (IOException ignored) {
+            // Best-effort cleanup only.
+        }
+    }
+
+    private static boolean isOlderThan(Path file, long cutoffEpochMs) {
         try {
-            if (Files.size(file) != expectedBytes.length) {
-                return false;
-            }
-            byte[] actualBytes = Files.readAllBytes(file);
-            try {
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                byte[] expectedHash = digest.digest(expectedBytes);
-                digest.reset();
-                byte[] actualHash = digest.digest(actualBytes);
-                return MessageDigest.isEqual(expectedHash, actualHash);
-            } catch (NoSuchAlgorithmException ignored) {
-                return Arrays.equals(actualBytes, expectedBytes);
-            }
+            return Files.getLastModifiedTime(file).toMillis() < cutoffEpochMs;
         } catch (IOException ignored) {
             return false;
+        }
+    }
+
+    private static boolean hasMatchingSize(Path file, int expectedLength) {
+        try {
+            return Files.isRegularFile(file) && Files.size(file) == expectedLength;
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException ignored) {
+            // Ignore locked files (e.g. AccessDeniedException on Windows held by another live process).
+        }
+    }
+
+    static String computeShortSha256(byte[] data) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder hex = new StringBuilder(12);
+            for (int i = 0; i < 6; i++) {
+                int b = digest[i] & 0xFF;
+                hex.append(Character.forDigit(b >>> 4, 16));
+                hex.append(Character.forDigit(b & 0x0F, 16));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException ignored) {
+            return String.format(Locale.ROOT, "%012x", Integer.toUnsignedLong(Arrays.hashCode(data)));
         }
     }
 
