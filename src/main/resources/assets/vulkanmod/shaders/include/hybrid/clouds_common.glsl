@@ -340,6 +340,70 @@ vec2 evalCloudScattering8OctPrecomp(
     return scattering * (omega0 * oneMinusT);
 }
 
+// Lightweight 2-octave energy-conserving scattering fast-path for dark overcast storm nights
+// (sunElev < -0.06 && lightLum < 0.12 && rain > 0.4): exact Octave 0 single-scattering + closed-form
+// multi-scatter octave folding the geometric pool k=1..7, preserving ambientScatter (.y) for lightning.
+vec2 evalCloudScattering2OctFast(
+    float density,
+    float tauLight,
+    float tauSky,
+    float tauGround,
+    float extCoeff,
+    float scatCoeff,
+    float stepT,
+    float cosTheta,
+    float bouncedLight,
+    float l0Shadow,
+    float stratusBlend,
+    float extDecay,
+    float octScale,
+    float basePhase
+) {
+    float omega0 = clamp(scatCoeff / max(extCoeff, 1e-4), 0.0, 1.0);
+    float oneMinusT = 1.0 - clamp(stepT, 0.0, 1.0);
+    if (omega0 <= 1e-5 || oneMinusT <= 1e-6) {
+        return vec2(0.0);
+    }
+
+    float negExtLog2 = -1.44269504 * max(extCoeff, 0.0);
+    float dEff = density + density * max(stratusBlend, 0.0);
+    float mu = clamp(cosTheta, -1.0, 1.0);
+    float powder = evalCloudPowder(dEff, mu);
+    float ambPowder = evalCloudPowder(dEff, 0.0);
+
+    const float isoPhase = 1.0 / (4.0 * ATMO_PI);
+    vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
+    float shadowMix = clamp(l0Shadow, 0.0, 1.0);
+    float directWeight = 1.0 - 0.70 * shadowMix;
+    float groundWeight = isoPhase * bouncedLight;
+    float skyShadowWeight = isoPhase * shadowMix * 0.35;
+
+    // Octave 0: exact single-scattering (converges to 1.0x as tau -> 0).
+    vec3 eLKG0 = exp2(negExtLog2 * tLKG);
+    vec2 scattering = vec2(
+        eLKG0.x * basePhase * directWeight + eLKG0.z * groundWeight + eLKG0.y * skyShadowWeight,
+        eLKG0.y
+    );
+
+    // Octave 1: closed-form multi-scattering pool with effective geometric extinction scale.
+    vec3 msGateLKG = vec3(1.0) - eLKG0;
+    float r = clamp(octScale, 0.0, 0.55) * omega0;
+    if (r > 1e-4) {
+        float msExtScale = extDecay * (1.0 - r) / max(1.0 - r * extDecay, 1e-4);
+        vec3 eMs = exp2(max((negExtLog2 * msExtScale) * tLKG, vec3(-14.0))) * msGateLKG;
+        float pDirMs = mix(powder, sqrt(max(powder, 0.0)), 0.5);
+        float pAmbMs = mix(ambPowder, sqrt(max(ambPowder, 0.0)), 0.5);
+        float msPhase = mix(isoPhase, basePhase, 0.22);
+        scattering.x += (omega0 * pDirMs) * (eMs.x * msPhase * directWeight
+                                           + eMs.z * groundWeight
+                                           + eMs.y * skyShadowWeight);
+        scattering.y += (omega0 * pAmbMs) * eMs.y;
+    }
+
+    scattering.y *= isoPhase;
+    return scattering * (omega0 * oneMinusT);
+}
+
 vec2 evalCloudScattering8Oct(
     float density,
     float tauLight,

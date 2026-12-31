@@ -99,6 +99,7 @@ public class GpuPassProfiler {
     private double wallSumMs = 0.0;
     private double lastWallMs = 0.0;
     private long lastWallNs = 0L;
+    private long lastWallCompletedFrame = -1L;
 
     private final double[] benchWallSamplesMs = new double[MAX_BENCH_SAMPLES];
     private int benchWallCount = 0;
@@ -213,6 +214,8 @@ public class GpuPassProfiler {
         Arrays.fill(this.writtenEndMask, 0);
         Arrays.fill(this.frameReset, false);
         this.lastWallNs = 0L;
+        this.lastWallMs = 0.0;
+        this.lastWallCompletedFrame = -1L;
     }
 
     public void onFrameFenceCompleted(int frameIndex) {
@@ -304,8 +307,12 @@ public class GpuPassProfiler {
             if (this.lastWallNs != 0L) {
                 double wallMs = (nowNs - this.lastWallNs) * 1e-6;
                 if (wallMs > 0.05 && wallMs < 5000.0) {
-                    recordWallSample(wallMs);
+                    recordWallSample(wallMs, nextFrameNumber);
+                } else {
+                    this.lastWallMs = 0.0;
                 }
+            } else {
+                this.lastWallMs = 0.0;
             }
             this.lastWallNs = nowNs;
 
@@ -408,6 +415,10 @@ public class GpuPassProfiler {
         return this.lastWallMs;
     }
 
+    public long getLastWallCompletedFrame() {
+        return this.lastWallCompletedFrame;
+    }
+
     public void resetRollingStats() {
         for (int i = 0; i < PASS_COUNT; i++) {
             Arrays.fill(this.samples[i], 0.0);
@@ -424,6 +435,7 @@ public class GpuPassProfiler {
         this.wallSumMs = 0.0;
         this.lastWallMs = 0.0;
         this.lastWallNs = 0L;
+        this.lastWallCompletedFrame = -1L;
         this.cachedSummary = "";
         this.cachedF3Summary = null;
     }
@@ -546,7 +558,7 @@ public class GpuPassProfiler {
         FrameMetricsRing.getInstance().recordGpuFrame(gpuTotal, g);
     }
 
-    private void recordWallSample(double wallMs) {
+    private void recordWallSample(double wallMs, long frameNumber) {
         if (this.wallCount == WALL_WINDOW) {
             this.wallSumMs -= this.wallSamplesMs[this.wallCursor];
         } else {
@@ -556,6 +568,7 @@ public class GpuPassProfiler {
         this.wallSumMs += wallMs;
         this.wallCursor = (this.wallCursor + 1) % WALL_WINDOW;
         this.lastWallMs = wallMs;
+        this.lastWallCompletedFrame = frameNumber;
 
         if (this.benchWallCount < MAX_BENCH_SAMPLES) {
             this.benchWallSamplesMs[this.benchWallCount++] = wallMs;
@@ -564,13 +577,17 @@ public class GpuPassProfiler {
 
     public void resetWallAnchor() {
         this.lastWallNs = 0L;
+        this.lastWallMs = 0.0;
+        this.lastWallCompletedFrame = -1L;
     }
 
     public void resetBenchStats() {
         this.benchWallCount = 0;
         Arrays.fill(this.benchPassSumMs, 0.0);
         Arrays.fill(this.benchPassCount, 0);
-        this.lastWallNs = System.nanoTime();
+        // Preserve existing post-fence lastWallNs (set exclusively in onFrameFenceCompleted):
+        // resetBenchStats() runs at GameRenderer.renderLevel() HEAD (mid-frame), so overwriting
+        // lastWallNs here would truncate the first measured fence-to-fence wall delta by 2-5 ms.
     }
 
     public Map<String, Double> snapshotBenchPassAverages() {

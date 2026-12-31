@@ -6,10 +6,10 @@
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
 
-// Split SVGF A-Trous edge-stopping filter (Wave 1C):
-//   ATROUS_STEP = 1, 2, or 4 (compile-time specialization for optimal Turing SMEM tiling)
-//   SVGF_STREAM = 0 (Full-Res ReLAX Direct: step=1,2 with tight histLen-driven radius & early-out)
-//               = 1 (Half-Res ReBLUR GI:   step=1,2,4 with histLen-adaptive blur & packed step=4 SMEM)
+// Split SVGF A-Trous edge-stopping filter (Wave 1C + Wave P4.3):
+//   ATROUS_STEP = 1 (16x16 WG), 2 (16x8 WG, unpacked 4,800 B/WG SMEM), or 4 (16x8 WG, packed 4,608 B/WG SMEM)
+//   SVGF_STREAM = 0 (Full-Res ReLAX Direct: step=1,2, RGBA16F input + inMoments, 5-tap cross >=10)
+//               = 1 (Half-Res ReBLUR GI:   step=1,2,4, RGBA16F input + inMoments, 2.5e-7 abs floor on Step 4)
 #ifndef ATROUS_STEP
 #define ATROUS_STEP 1
 #endif
@@ -24,11 +24,11 @@ const int TILE_SIZE = 324;
 #elif ATROUS_STEP == 2
 layout (local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 const int TILE_W = 20; // 16 + 4
-const int TILE_SIZE = 240;
+const int TILE_SIZE = 240; // 20x12 unpacked SMEM = 4,800 B/WG (100% Turing occupancy, 0 inversesqrt/px)
 #else
 layout (local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 const int TILE_W = 24; // 16 + 8
-const int TILE_SIZE = 384;
+const int TILE_SIZE = 384; // 24x16 packed SMEM = 4,608 B/WG (75-87.5% Turing occupancy)
 #endif
 
 layout (push_constant) uniform AtrousPC {
@@ -218,7 +218,7 @@ void main() {
         return;
     }
 #if SVGF_STREAM == 0
-    // G4: Zero-signal Direct SVGF WG early-out — empty outdoor/rain tiles immediately write vec4(0.0)
+    // G4: Zero-signal Direct SVGF WG early-out — empty outdoor/rain tiles immediately write zero
     // and skip the 18x18 SMEM tile load (68 halo fetches) + 9-tap bilateral filter.
     if ((sWorkFlag & 2u) == 0u) {
         if (inBounds) {
@@ -348,7 +348,7 @@ void main() {
 
     int nbIdxArr[8];
     float nbDistDiffArr[8];
-    float16_t nbKernNormW[8];
+    f16vec2 nbKwLum[8]; // .x = kwNorm, .y = sLum (avoids redundant luminance16 in Loop 2)
     int nCount = 0;
 
     float varSum = float(centerSample.a);
@@ -373,19 +373,19 @@ void main() {
             float nbDist = sDist[nbIdx];
             float distDiff = abs(nbDist - (predY + float(dx) * gradX));
             if (nbDist > 1e8 || distDiff > maxVarDistDiff) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             f16vec4 nbNm = sNormMat[nbIdx];
             if (nbNm.a != centerMatClass) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             float16_t nd = clamp(dot(centerN, nbNm.rgb), 0.0hf, 1.0hf);
             if (!isFoliage && nd < 0.75hf) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
@@ -398,8 +398,9 @@ void main() {
             }
 #endif
             f16vec4 nbV = sVal[nbIdx];
+            float16_t nbLum = luminance16(nbV.rgb);
             varSum += float(nbV.a) * float(kw);
-            lumSum += float(luminance16(nbV.rgb)) * float(kw);
+            lumSum += float(nbLum) * float(kw);
             varWsum += float(kw);
 
             float16_t nd2 = nd * nd;
@@ -407,7 +408,7 @@ void main() {
             float16_t nd8 = nd4 * nd4;
             float16_t nd16 = nd8 * nd8;
             float16_t wNorm = isFoliage ? mix(0.25hf, 1.0hf, nd2) : (nd16 * nd16);
-            nbKernNormW[k] = kw * wNorm;
+            nbKwLum[k] = f16vec2(kw * wNorm, nbLum);
             nbDistDiffArr[k] = distDiff;
         }
     }
@@ -441,15 +442,14 @@ void main() {
     float sumW = 1.0;
 
     for (int k = 0; k < 8; ++k) {
-        float16_t kwNorm = nbKernNormW[k];
+        float16_t kwNorm = nbKwLum[k].x;
         if (kwNorm <= 1e-5hf) {
             continue;
         }
         f16vec4 sv = sVal[nbIdxArr[k]];
-        float16_t sLum = luminance16(sv.rgb);
         float16_t wDistLum = float16_t(exp2(
             nbDistDiffArr[k] * invPhiDist
-            + float(abs(centerLum - sLum)) * invPhiLum
+            + float(abs(centerLum - nbKwLum[k].y)) * invPhiLum
         ));
         float wf = float(kwNorm * wDistLum);
         sumColor += vec3(sv.rgb) * wf;
@@ -479,7 +479,7 @@ void main() {
     imageStore(outAtrous, px, vec4(outRgb, outVar));
 
 #elif ATROUS_STEP == 2
-    // Workgroup-uniform sky / converged-direct early-out BEFORE 20x12 SMEM load.
+    // Pass 2 (ATROUS_STEP == 2): 16x8 WG with unpacked 20x12 SMEM (4,800 B/WG, 100% Turing occupancy, 0 inversesqrt/px).
     float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
@@ -495,12 +495,12 @@ void main() {
     float centerLumF = float(centerLum);
 
 #if SVGF_STREAM == 0
-    // ReLAX Direct Pass 1 (final): skip completely on dark/daytime outdoor tiles (lum==0 && var==0 && converged)
-    // and only skip converged bright tiles (histLen >= 18 && centerLum > 0.15) — never skip dim lantern falloffs!
-    bool hasDirectSignal = (centerLumF > 1e-4) || (float(mySample.a) > 1e-5) || (myHistLen < 4.0);
-    bool canSkipConverged = (myHistLen >= 18.0)
-            && (float(mySample.a) < max(2.0e-5, centerLumF * centerLumF * 0.0025))
-            && (centerLumF > 0.15);
+    // P4.3: Fix zero-signal outdoor disocclusion bug (removed `|| (myHistLen < 4.0)`) and relax
+    // converged bright skip (histLen >= 12, relVar < 0.012, lum > 0.08); dim wp03 floors (< 0.08) ALWAYS filter!
+    bool hasDirectSignal = (centerLumF > 1e-4) || (float(mySample.a) > 1e-5);
+    bool canSkipConverged = (myHistLen >= 12.0)
+            && (float(mySample.a) < max(2.0e-5, centerLumF * centerLumF * 0.012))
+            && (centerLumF > 0.08);
     bool needsFilter = isGeo && hasDirectSignal && !canSkipConverged;
 #else
     bool needsFilter = isGeo;
@@ -651,14 +651,18 @@ void main() {
     float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
 #if SVGF_STREAM == 0
     float phiDist = min(max(0.016 * centerDist, 0.020) * 1.5, 1.25) * min(slopePad, 2.0);
+    // P4.3: 5-tap cross on converged bright Direct surfaces (histLen >= 10 && lum >= 0.08);
+    // dim wp03 lantern floors (< 0.08) ALWAYS run the full 9-tap filter!
+    bool useCross5Tap = (myHistLen >= 10.0) && (centerLumF >= 0.08);
 #else
     float phiDist = min(max(0.022 * centerDist, 0.028) * 1.5, 1.65) * min(slopePad, 2.0);
+    const bool useCross5Tap = false;
 #endif
     float maxDistDiff = phiDist * 5.0;
 
     int nbIdxArr[8];
     float nbDistDiffArr[8];
-    float16_t nbKernNormW[8];
+    f16vec2 nbKwLum[8];
     int nCount = 0;
 
     float varSum = float(centerSample.a);
@@ -673,32 +677,38 @@ void main() {
                 continue;
             }
             int k = nCount++;
+            if (useCross5Tap && dx != 0 && dy != 0) {
+                nbKwLum[k] = f16vec2(0.0hf);
+                nbDistDiffArr[k] = 0.0;
+                continue;
+            }
             int nbIdx = row + dx * 2;
             nbIdxArr[k] = nbIdx;
             float nbDist = sDist[nbIdx];
             float predDist = predY + float(dx * 2) * gradX;
             float distDiff = abs(nbDist - predDist);
             if (nbDist > 1e8 || distDiff > maxDistDiff) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             f16vec4 nbNm = sNormMat[nbIdx];
             if (nbNm.a != centerMatClass) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             float16_t nd = clamp(dot(centerN, nbNm.rgb), 0.0hf, 1.0hf);
             if (!isFoliage && nd < 0.75hf) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             float16_t kw = KERNEL[abs(dx)] * wy;
             f16vec4 nbV = sVal[nbIdx];
+            float16_t nbLum = luminance16(nbV.rgb);
             varSum += float(nbV.a) * float(kw);
-            lumSum += float(luminance16(nbV.rgb)) * float(kw);
+            lumSum += float(nbLum) * float(kw);
             varWsum += float(kw);
 
             float16_t nd2 = nd * nd;
@@ -707,7 +717,7 @@ void main() {
             float16_t nd16 = nd8 * nd8;
             float16_t nd32 = nd16 * nd16;
             float16_t wNorm = isFoliage ? mix(0.25hf, 1.0hf, nd2) : (nd32 * nd32);
-            nbKernNormW[k] = kw * wNorm;
+            nbKwLum[k] = f16vec2(kw * wNorm, nbLum);
             nbDistDiffArr[k] = distDiff;
         }
     }
@@ -739,15 +749,14 @@ void main() {
     float sumW = 1.0;
 
     for (int k = 0; k < 8; ++k) {
-        float16_t kwNorm = nbKernNormW[k];
+        float16_t kwNorm = nbKwLum[k].x;
         if (kwNorm <= 1e-5hf) {
             continue;
         }
         f16vec4 sv = sVal[nbIdxArr[k]];
-        float16_t sLum = luminance16(sv.rgb);
         float16_t wDistLum = float16_t(exp2(
             nbDistDiffArr[k] * invPhiDist
-            + float(abs(centerLum - sLum)) * invPhiLum
+            + float(abs(centerLum - nbKwLum[k].y)) * invPhiLum
         ));
         float wf = float(kwNorm * wDistLum);
         sumColor += vec3(sv.rgb) * wf;
@@ -774,7 +783,7 @@ void main() {
     imageStore(outAtrous, px, vec4(outRgb, outVar));
 
 #else
-    // Pass 3 (ATROUS_STEP == 4): Half-Res ReBLUR GI packed 24x16 SMEM tile (EXACTLY 4,608 B/WG).
+    // Pass 3 (ATROUS_STEP == 4): Half-Res ReBLUR GI 16x8 WG with packed 24x16 SMEM (EXACTLY 4,608 B/WG).
     float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
@@ -788,10 +797,9 @@ void main() {
     float myHistLen = isGeo ? max(sanitizeFloat(texelFetch(inMoments, px, 0).w), 1.0) : 1.0;
     float16_t centerLum = luminance16(mySample.rgb);
     float centerLumF = float(centerLum);
-    // histLen-adaptive early-skip: unconverged disoccluded GI (histLen < 8) always filters,
-    // while converged low-variance tiles skip SMEM load + barrier completely (low 2.5e-7 floor
-    // ensures very dim underground white-box ceilings never skip Step 4 prematurely).
-    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * 1e-4));
+    // P4.3: Relax GI Step-4 relVar 1e-4 -> 0.0025 while preserving 2.5e-7 abs floor so dim wp10
+    // ceilings ALWAYS run Step 4 and stay silky-smooth.
+    bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * 0.0025));
 
     if (gl_LocalInvocationIndex == 0u) {
         sGeom[0] = 0u;
@@ -927,7 +935,7 @@ void main() {
     // Fused packed-SMEM validation + 3x3 blurred variance at step=4.
     int nbIdxArr[8];
     float nbDistDiffArr[8];
-    float16_t nbKernNormW[8];
+    f16vec2 nbKwLum[8];
     int nCount = 0;
 
     float varSum = float(mySample.a);
@@ -948,26 +956,27 @@ void main() {
             float nbDist = unpackStep4Dist(nbG);
             float distDiff = abs(nbDist - (predY + float(dx) * gradXStep));
             if (nbDist >= 60000.0 || distDiff > maxDistDiff) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             if (unpackStep4MatClass(nbG) != centerMatClass) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             f16vec3 nbN = unpackStep4Normal(nbG);
             float16_t nd = clamp(dot(centerN, nbN), 0.0hf, 1.0hf);
             if (!isFoliage && nd < 0.75hf) {
-                nbKernNormW[k] = 0.0hf;
+                nbKwLum[k] = f16vec2(0.0hf);
                 nbDistDiffArr[k] = 0.0;
                 continue;
             }
             float16_t kw = KERNEL[abs(dx)] * wy;
             f16vec4 nbV = sVal[nbIdx];
+            float16_t nbLum = luminance16(nbV.rgb);
             varSum += float(nbV.a) * float(kw);
-            lumSum += float(luminance16(nbV.rgb)) * float(kw);
+            lumSum += float(nbLum) * float(kw);
             varWsum += float(kw);
 
             float16_t nd2 = nd * nd;
@@ -976,7 +985,7 @@ void main() {
             float16_t nd16 = nd8 * nd8;
             float16_t nd32 = nd16 * nd16;
             float16_t wNorm = isFoliage ? mix(0.25hf, 1.0hf, nd2) : (nd32 * nd32);
-            nbKernNormW[k] = kw * wNorm;
+            nbKwLum[k] = f16vec2(kw * wNorm, nbLum);
             nbDistDiffArr[k] = distDiff;
         }
     }
@@ -997,15 +1006,14 @@ void main() {
     float sumW = 1.0;
 
     for (int k = 0; k < 8; ++k) {
-        float16_t kwNorm = nbKernNormW[k];
+        float16_t kwNorm = nbKwLum[k].x;
         if (kwNorm <= 1e-5hf) {
             continue;
         }
         f16vec4 sv = sVal[nbIdxArr[k]];
-        float16_t sLum = luminance16(sv.rgb);
         float16_t wDistLum = float16_t(exp2(
             nbDistDiffArr[k] * invPhiDist
-            + float(abs(centerLum - sLum)) * invPhiLum
+            + float(abs(centerLum - nbKwLum[k].y)) * invPhiLum
         ));
         float wf = float(kwNorm * wDistLum);
         sumColor += vec3(sv.rgb) * wf;

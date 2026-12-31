@@ -75,7 +75,12 @@ public class Renderer {
     private static final float PACING_MAX_GPU_FRACTION = 0.65f;
     private static final float PACING_HIGH_GPU_FRACTION = 0.45f;
     private static final float PACING_HIGH_GPU_THRESHOLD_MS = 11.0f;
+    private static final float PACING_RAMP_START_GPU_MS = 11.5f;
     private static final float PACING_DISABLE_GPU_MS = 13.5f;
+    private static final float PACING_RAMP_SPAN_MS = PACING_DISABLE_GPU_MS - PACING_RAMP_START_GPU_MS;
+    private static final float PACING_PEAK_CPU_ATTACK_ALPHA = 0.50f;
+    private static final float PACING_PEAK_CPU_DECAY = 0.985f;
+    private static final float PACING_PEAK_CPU_MARGIN_MS = 1.75f;
     private static final float PACING_EXCESS_DRAIN_GAIN = 0.20f;
     private static final float PACING_MAX_DRAIN_PER_FRAME_MS = 1.0f;
     private static final float PACING_NEAR_ZERO_FENCE_MS = 0.75f;
@@ -172,12 +177,15 @@ public class Renderer {
     private float emaCpuActiveMs = 0.0f;
     private float emaCpuFrameMs = 0.0f;
     private float emaPacingSleepMs = 0.0f;
+    private float peakCpuActiveMs = 0.0f;
     private boolean hasGpuEma = false;
     private boolean hasCpuActiveEma = false;
     private boolean hasCpuFrameEma = false;
     private boolean hasPacingSleepEma = false;
+    private boolean hasPeakCpuEnvelope = false;
     private float lastPacingSleepMs = 0.0f;
     private float lastCpuActiveMs = 0.0f;
+    private float lastCpuFrameMs = 0.0f;
     private long lastPacingGpuCompletedFrames = -1L;
     private long frameActiveWorkStartNs = 0L;
     private long prevPacingFrameStartNs = 0L;
@@ -1244,12 +1252,15 @@ public class Renderer {
         this.emaCpuActiveMs = 0.0f;
         this.emaCpuFrameMs = 0.0f;
         this.emaPacingSleepMs = 0.0f;
+        this.peakCpuActiveMs = 0.0f;
         this.hasGpuEma = false;
         this.hasCpuActiveEma = false;
         this.hasCpuFrameEma = false;
         this.hasPacingSleepEma = false;
+        this.hasPeakCpuEnvelope = false;
         this.lastPacingSleepMs = 0.0f;
         this.lastCpuActiveMs = 0.0f;
+        this.lastCpuFrameMs = 0.0f;
         this.lastPacingGpuCompletedFrames = -1L;
         this.frameActiveWorkStartNs = 0L;
         this.prevPacingFrameStartNs = 0L;
@@ -1266,6 +1277,7 @@ public class Renderer {
         if (wallNs > 50_000L && wallNs < 200_000_000L) {
             float wallMs = (float) (wallNs * 1e-6);
             float cpuFrameMs = Math.max(0.0f, wallMs - this.prevPacingTotalWaitMs);
+            this.lastCpuFrameMs = cpuFrameMs;
             if (cpuFrameMs <= PACING_CPU_SPIKE_IGNORE_MS) {
                 if (!this.hasCpuFrameEma) {
                     this.emaCpuFrameMs = cpuFrameMs;
@@ -1334,7 +1346,7 @@ public class Renderer {
                 ? Math.min(this.emaGpuMs, (float) avgGpuMs)
                 : this.emaGpuMs;
 
-        if (effectiveGpuMs <= 4.0f || effectiveGpuMs >= PACING_DISABLE_GPU_MS) {
+        if (effectiveGpuMs <= 4.0f) {
             this.emaPacingSleepMs = 0.0f;
             this.hasPacingSleepEma = false;
             this.lastPacingSleepMs = 0.0f;
@@ -1346,6 +1358,36 @@ public class Renderer {
                 ? Math.max(this.emaCpuActiveMs, this.emaCpuFrameMs)
                 : this.emaCpuActiveMs;
 
+        // Maintain a fast-attack / slow-decay CPU-active burst envelope so streaming chunk-border
+        // bursts proactively expand the GPU cushion BEFORE starving the GPU rather than 1 frame after.
+        float cpuBurstSampleMs = (this.lastCpuActiveMs <= PACING_CPU_SPIKE_IGNORE_MS) ? this.lastCpuActiveMs : 0.0f;
+        if (this.hasCpuFrameEma && this.lastCpuFrameMs <= PACING_CPU_SPIKE_IGNORE_MS) {
+            cpuBurstSampleMs = Math.max(cpuBurstSampleMs, this.lastCpuFrameMs);
+        }
+        if (cpuBurstSampleMs > 0.0f) {
+            if (!this.hasPeakCpuEnvelope) {
+                this.peakCpuActiveMs = Math.max(cpuEstMs, cpuBurstSampleMs);
+                this.hasPeakCpuEnvelope = true;
+            } else if (cpuBurstSampleMs > this.peakCpuActiveMs) {
+                this.peakCpuActiveMs += PACING_PEAK_CPU_ATTACK_ALPHA * (cpuBurstSampleMs - this.peakCpuActiveMs);
+            } else {
+                float excess = Math.max(0.0f, this.peakCpuActiveMs - cpuEstMs);
+                this.peakCpuActiveMs = cpuEstMs + excess * PACING_PEAK_CPU_DECAY;
+            }
+        }
+        float dynamicCushionMs = Math.max(
+                PACING_GPU_CUSHION_MS,
+                (this.peakCpuActiveMs - cpuEstMs) + PACING_PEAK_CPU_MARGIN_MS
+        );
+
+        // Smooth linear ramp-out across 11.5..13.5 ms GPU time replaces the discontinuous hard-reset
+        // cliff at 13.5 ms while keeping emaPacingSleepMs continuous across threshold crossings.
+        float disableRamp = Math.clamp(
+                (PACING_DISABLE_GPU_MS - effectiveGpuMs) / PACING_RAMP_SPAN_MS,
+                0.0f,
+                1.0f
+        );
+
         // Total observed GPU-sync slack = vkWaitForFences wait + previous frame pacing sleep.
         // Smooth EMA tracking with proportional excess-wait subtraction prevents period-2
         // sawtooth limit cycles without discontinuous drop-to-zero resets.
@@ -1356,11 +1398,11 @@ public class Renderer {
                 : PACING_MAX_GPU_FRACTION;
         float maxSleepCapMs = Math.min(
                 effectiveGpuMs * maxGpuFraction,
-                Math.max(0.0f, maxSlackCapMs - PACING_GPU_CUSHION_MS * 0.5f)
-        );
+                Math.max(0.0f, maxSlackCapMs - dynamicCushionMs * 0.5f)
+        ) * disableRamp;
         float idealSteadySleepMs = Math.max(
                 0.0f,
-                Math.min(observedSlackMs - PACING_GPU_CUSHION_MS, maxSleepCapMs)
+                Math.min(observedSlackMs - dynamicCushionMs, maxSleepCapMs)
         );
 
         if (!this.hasPacingSleepEma) {
@@ -1377,7 +1419,7 @@ public class Renderer {
         // Draining only PACING_EXCESS_DRAIN_GAIN (0.20) of excess per frame gives eigenvalue +0.80:
         // monotonic convergence with zero overshoot, zero latch-off, and zero period-2 oscillation.
         float expectedSteadySlackMs = Math.min(observedSlackMs, maxSlackCapMs);
-        float targetFenceMs = Math.max(PACING_GPU_CUSHION_MS, expectedSteadySlackMs - maxSleepCapMs);
+        float targetFenceMs = Math.max(dynamicCushionMs, expectedSteadySlackMs - maxSleepCapMs);
         float excessFenceMs = lastFenceWaitMs - targetFenceMs;
         float targetSleepMs;
         if (excessFenceMs > 0.0f) {

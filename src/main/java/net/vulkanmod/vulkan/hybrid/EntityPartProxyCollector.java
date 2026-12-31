@@ -79,6 +79,7 @@ public final class EntityPartProxyCollector {
     private static final int BE_HASH_SIZE = 1024;
     private static final int BE_HASH_MASK = BE_HASH_SIZE - 1;
     private static final double CAM_TELEPORT_SQ = 64.0 * 64.0;
+    private static final double BE_REBUILD_TELEPORT_SQ = 32.0 * 32.0;
     private static final AABB EMPTY_AABB_SENTINEL = new AABB(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     private static final AABB UNIT_CUBE_AABB = new AABB(0.0, 0.0, 0.0, 1.0, 1.0, 1.0);
 
@@ -197,6 +198,7 @@ public final class EntityPartProxyCollector {
     private int cachedBeLevelHash = 0;
     private long cachedBeVoxelGen = Long.MIN_VALUE;
     private SectionGrid cachedBeGrid = null;
+    private boolean deferredBeRebuild = false;
 
     // Frame state
     private boolean frameActive = false;
@@ -252,6 +254,7 @@ public final class EntityPartProxyCollector {
         this.cachedBeLevelHash = 0;
         this.cachedBeVoxelGen = Long.MIN_VALUE;
         this.cachedBeGrid = null;
+        this.deferredBeRebuild = false;
     }
 
     /**
@@ -1209,15 +1212,51 @@ public final class EntityPartProxyCollector {
         int camSecZ = Mth.floor(this.currCamZ) >> 4;
         long voxelGen = VoxelSectionData.getVoxelChangeGeneration();
 
-        boolean gridOrCamChanged = sectionGrid != this.cachedBeGrid
+        boolean hardInvalidate = sectionGrid != this.cachedBeGrid
                 || levelHash != this.cachedBeLevelHash
-                || camSecX != this.cachedBeCamSecX
-                || camSecY != this.cachedBeCamSecY
-                || camSecZ != this.cachedBeCamSecZ
-                || levelMinY != this.cachedBeLevelMinY;
+                || levelMinY != this.cachedBeLevelMinY
+                || this.cachedBeCamSecX == Integer.MIN_VALUE;
 
-        boolean needRebuild = gridOrCamChanged;
-        if (!needRebuild && voxelGen != this.cachedBeVoxelGen) {
+        boolean camSecChanged = !hardInvalidate && (camSecX != this.cachedBeCamSecX
+                || camSecY != this.cachedBeCamSecY
+                || camSecZ != this.cachedBeCamSecZ);
+
+        boolean teleported = false;
+        if (camSecChanged) {
+            if (!this.hasPrevSnapshot) {
+                teleported = true;
+            } else {
+                double stepX = this.currCamX - this.prevCamX;
+                double stepY = this.currCamY - this.prevCamY;
+                double stepZ = this.currCamZ - this.prevCamZ;
+                if (stepX * stepX + stepY * stepY + stepZ * stepZ > BE_REBUILD_TELEPORT_SQ) {
+                    teleported = true;
+                }
+            }
+            if (!teleported) {
+                int dsx = Math.abs(camSecX - this.cachedBeCamSecX);
+                int dsy = Math.abs(camSecY - this.cachedBeCamSecY);
+                int dsz = Math.abs(camSecZ - this.cachedBeCamSecZ);
+                if (dsx > 2 || dsy > 2 || dsz > 2) {
+                    teleported = true;
+                }
+            }
+        }
+
+        boolean needRebuild = hardInvalidate || teleported;
+        if (!needRebuild && camSecChanged) {
+            if (!this.deferredBeRebuild) {
+                // Defer the 9x9x9=729-section BlockEntity scan off the chunk-border frame by 1 frame;
+                // cached fallback OBBs remain accurately re-anchored via (cachedBeAnchor - currCam).
+                this.deferredBeRebuild = true;
+            } else {
+                needRebuild = true;
+            }
+        } else if (!camSecChanged) {
+            this.deferredBeRebuild = false;
+        }
+
+        if (!needRebuild && !this.deferredBeRebuild && voxelGen != this.cachedBeVoxelGen) {
             // Global voxelGen increments for ANY chunk upload anywhere in RD=32 (up to 512 m away).
             // Verify whether any local 9x9x9 BlockEntity section actually changed before rebuilding
             // BlockState/MapColor/VoxelShape caches.
@@ -1367,6 +1406,7 @@ public final class EntityPartProxyCollector {
             this.cachedBeLevelHash = levelHash;
             this.cachedBeVoxelGen = voxelGen;
             this.cachedBeGrid = sectionGrid;
+            this.deferredBeRebuild = false;
         }
 
         // Fast re-anchor of cached static BlockEntities (zero getBlockState/getShape/getMapColor calls).

@@ -102,20 +102,35 @@ vec3 wetNoise2DGrad(vec2 p, float period) {
     return vec3(val, grad);
 }
 
-float evalRainPuddleMask(vec2 worldXZ) {
+// Evaluates both the domain-warped 3-octave puddle basin value (.x in [0, 1]) and its exact
+// analytical world-space gradient (.yz = d(basin)/d(worldXZ)) in a single 5-octave pass (20 hashes)
+// via chain-ruled wetNoise2DGrad (replaces 3x finite-difference evalRainPuddleMask = 60 hashes/px).
+vec3 evalRainPuddleMaskGrad(vec2 worldXZ) {
     if (any(isnan(worldXZ)) || any(isinf(worldXZ))) {
-        return 0.0;
+        return vec3(0.0);
     }
     vec2 wrapped = mod(worldXZ, 1024.0);
-    vec2 warp = vec2(
-        specularPeriodicNoise(wrapped * (64.0 / 1024.0) + vec2(11.0, 3.0), 64.0),
-        specularPeriodicNoise(wrapped * (64.0 / 1024.0) + vec2(37.0, 29.0), 64.0)
-    ) - 0.5;
+    const float sWarp = 64.0 / 1024.0;
+    vec3 wx = wetNoise2DGrad(wrapped * sWarp + vec2(11.0, 3.0), 64.0);
+    vec3 wz = wetNoise2DGrad(wrapped * sWarp + vec2(37.0, 29.0), 64.0);
+    vec2 warp = vec2(wx.x, wz.x) - 0.5;
     vec2 p = wrapped + warp * 3.5;
-    float n = specularPeriodicNoise(p * (96.0 / 1024.0), 96.0) * 0.55
-            + specularPeriodicNoise(p * (224.0 / 1024.0) + vec2(17.0, 41.0), 224.0) * 0.30
-            + specularPeriodicNoise(p * (480.0 / 1024.0) + vec2(61.0, 13.0), 480.0) * 0.15;
-    return clamp(n, 0.0, 1.0);
+
+    const float s1 = 96.0 / 1024.0;
+    const float s2 = 224.0 / 1024.0;
+    const float s3 = 480.0 / 1024.0;
+    vec3 n1 = wetNoise2DGrad(p * s1, 96.0);
+    vec3 n2 = wetNoise2DGrad(p * s2 + vec2(17.0, 41.0), 224.0);
+    vec3 n3 = wetNoise2DGrad(p * s3 + vec2(61.0, 13.0), 480.0);
+
+    float val = clamp(n1.x * 0.55 + n2.x * 0.30 + n3.x * 0.15, 0.0, 1.0);
+    vec2 gradP = n1.yz * (0.55 * s1) + n2.yz * (0.30 * s2) + n3.yz * (0.15 * s3);
+    vec2 gradW = gradP + (gradP.x * wx.yz + gradP.y * wz.yz) * (3.5 * sWarp);
+    return vec3(val, gradW);
+}
+
+float evalRainPuddleMask(vec2 worldXZ) {
+    return evalRainPuddleMaskGrad(worldXZ).x;
 }
 
 struct WetSurfaceState {
@@ -127,13 +142,13 @@ struct WetSurfaceState {
     float porosity;
 };
 
-WetSurfaceState evalWetSurfaceState(
+WetSurfaceState evalWetSurfaceStateFromBasin(
     uint matId,
     vec3 albedoLin,
     vec3 N,
     float skyLight,
     float rainWetness,
-    vec2 worldXZ,
+    vec3 basinValGrad,
     int dimMode,
     float voxelPoolBias,
     float voxelRoofBlock,
@@ -181,7 +196,7 @@ WetSurfaceState evalWetSurfaceState(
         ws.porosity = 0.85;
     }
 
-    float basin = evalRainPuddleMask(worldXZ);
+    float basin = basinValGrad.x;
     float localWater = basin - microCrevice + clamp(voxelPoolBias, 0.0, 0.09);
 
     ws.dampFilm = rainWetness
@@ -199,18 +214,65 @@ WetSurfaceState evalWetSurfaceState(
         float dShore = (localWater - (thresh - 0.010)) / 0.026;
         ws.meniscus = exp(-dShore * dShore) * puddleEnv;
         if (computeEdgeGrad && ws.meniscus > 0.06) {
-            float bx = evalRainPuddleMask(worldXZ + vec2(0.14, 0.0)) - basin;
-            float bz = evalRainPuddleMask(worldXZ + vec2(0.0, 0.14)) - basin;
-            vec2 g = vec2(bx, bz);
+            vec2 g = basinValGrad.yz * 0.14;
             float gl = length(g);
             ws.edgeGrad = (gl > 1e-4) ? (g / max(gl, 0.02)) : vec2(0.0);
-            if (length(ws.edgeGrad) > 1.0) {
-                ws.edgeGrad = normalize(ws.edgeGrad);
-            }
         }
     }
 
     return ws;
+}
+
+WetSurfaceState evalWetSurfaceStateFromBasin(
+    uint matId,
+    vec3 albedoLin,
+    vec3 N,
+    float skyLight,
+    float rainWetness,
+    vec3 basinValGrad,
+    int dimMode,
+    float voxelPoolBias,
+    float voxelRoofBlock,
+    bool computeEdgeGrad,
+    float gbufPorSss
+) {
+    WetSurfaceState ws = evalWetSurfaceStateFromBasin(
+        matId, albedoLin, N, skyLight, rainWetness, basinValGrad, dimMode,
+        voxelPoolBias, voxelRoofBlock, computeEdgeGrad);
+    if (gbufPorSss > 1e-4) {
+        if (gbufPorSss <= (64.5 / 255.0)) {
+            ws.porosity = clamp(gbufPorSss * (255.0 / 64.0), 0.0, 1.0);
+        } else {
+            ws.porosity = 0.0;
+        }
+    }
+    return ws;
+}
+
+WetSurfaceState evalWetSurfaceState(
+    uint matId,
+    vec3 albedoLin,
+    vec3 N,
+    float skyLight,
+    float rainWetness,
+    vec2 worldXZ,
+    int dimMode,
+    float voxelPoolBias,
+    float voxelRoofBlock,
+    bool computeEdgeGrad
+) {
+    vec3 basinValGrad = vec3(0.0);
+    if (dimMode == 0 && (rainWetness > 0.02) && !(voxelRoofBlock > 0.5)
+            && !any(isnan(albedoLin)) && !any(isinf(albedoLin))
+            && (matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL)
+            && (skyLight > 0.58) && (N.y > 0.35)) {
+        basinValGrad = computeEdgeGrad
+                ? evalRainPuddleMaskGrad(worldXZ)
+                : vec3(evalRainPuddleMask(worldXZ), 0.0, 0.0);
+    }
+    return evalWetSurfaceStateFromBasin(
+        matId, albedoLin, N, skyLight, rainWetness, basinValGrad, dimMode,
+        voxelPoolBias, voxelRoofBlock, computeEdgeGrad);
 }
 
 WetSurfaceState evalWetSurfaceState(
@@ -261,6 +323,7 @@ void evalVoxelPuddleCues(
     vec3 voxelCamOffset,
     ivec3 voxelOriginMod,
     vec3 N,
+    bool evalCurbNeighbors,
     out float outPoolBias,
     out float outRoofBlock
 ) {
@@ -279,6 +342,9 @@ void evalVoxelPuddleCues(
     uint vtypeC = occCenter >> 28u;
     if (vtypeC == 1u || vtypeC == 2u) {
         outRoofBlock = 1.0;
+        return;
+    }
+    if (!evalCurbNeighbors) {
         return;
     }
 
@@ -304,6 +370,18 @@ void evalVoxelPuddleCues(
         }
     }
     outPoolBias = min(curbWeight * 0.035, 0.065);
+}
+
+void evalVoxelPuddleCues(
+    usampler3D voxelOcc,
+    vec3 camRelPos,
+    vec3 voxelCamOffset,
+    ivec3 voxelOriginMod,
+    vec3 N,
+    out float outPoolBias,
+    out float outRoofBlock
+) {
+    evalVoxelPuddleCues(voxelOcc, camRelPos, voxelCamOffset, voxelOriginMod, N, true, outPoolBias, outRoofBlock);
 }
 
 vec3 evalWetMicroBumpNormal(
@@ -358,6 +436,32 @@ vec2 evalRainRippleLayerGrad(vec2 wrappedXZ, float scale, float period, float ti
     return dir * (dWave * lifeEnv * cellWindow * smoothstep(0.0, 0.012, dist));
 }
 
+vec2 evalRainDropGrad(vec2 wrappedXZ, float timeSec, float rainWetness, float puddle, float worldDist) {
+    float dropFade = 1.0 - smoothstep(14.0, 36.0, worldDist);
+    if (rainWetness <= 0.001 || dropFade <= 0.001) {
+        return vec2(0.0);
+    }
+    vec2 rawDrop = evalRainRippleLayerGrad(wrappedXZ, 1.0, 1024.0, timeSec, 0.78, vec2(0.0))
+                 + evalRainRippleLayerGrad(wrappedXZ, 1.75, 1792.0, timeSec, 0.92, vec2(37.5, 19.5));
+    float dLen = length(rawDrop);
+    if (isnan(dLen) || isinf(dLen)) {
+        return vec2(0.0);
+    }
+    if (dLen > 2.0) {
+        rawDrop *= (2.0 / dLen);
+    }
+    return rawDrop * (0.16 * rainWetness * smoothstep(0.02, 0.30, puddle) * dropFade);
+}
+
+vec2 evalRainWindGrad(vec2 wrappedXZ, float timeSec, float puddle) {
+    vec2 wind = vec2(0.8, 0.6) * (timeSec * 0.55);
+    vec2 wp1 = wrappedXZ * 0.5 + wind * 0.5;
+    vec2 g1 = wetNoise2DGrad(wp1, 512.0).yz;
+    vec2 wp2 = wrappedXZ * 1.0 + wind * 1.15 + vec2(23.0, 47.0);
+    vec2 g2 = wetNoise2DGrad(wp2, 1024.0).yz;
+    return (g1 * (0.18 * 0.6) + g2 * (0.16 * 0.4)) * (0.065 * smoothstep(0.04, 0.38, puddle));
+}
+
 vec2 evalRainRippleGrad(
     vec2 worldXZ,
     float timeSec,
@@ -373,29 +477,8 @@ vec2 evalRainRippleGrad(
     }
 
     vec2 wrapped = mod(worldXZ, 1024.0);
-
-    // Part 1: Quasi 2 offset layers of gridless hash rings (strictly skipped when rainWetness == 0.0)
-    vec2 dropGrad = vec2(0.0);
-    float dropFade = 1.0 - smoothstep(14.0, 36.0, worldDist);
-    if (rainWetness > 0.001 && dropFade > 0.001) {
-        vec2 rawDrop = evalRainRippleLayerGrad(wrapped, 1.0, 1024.0, timeSec, 0.78, vec2(0.0))
-                     + evalRainRippleLayerGrad(wrapped, 1.75, 1792.0, timeSec, 0.92, vec2(37.5, 19.5));
-        float dLen = length(rawDrop);
-        if (!isnan(dLen) && !isinf(dLen)) {
-            if (dLen > 2.0) {
-                rawDrop *= (2.0 / dLen);
-            }
-            dropGrad = rawDrop * (0.16 * rainWetness * smoothstep(0.02, 0.30, puddle) * dropFade);
-        }
-    }
-
-    // Part 2: continuous anisotropic wind capillary waves via exact analytical periodic gradients
-    vec2 wind = vec2(0.8, 0.6) * (timeSec * 0.55);
-    vec2 wp1 = wrapped * 0.5 + wind * 0.5;
-    vec2 g1 = wetNoise2DGrad(wp1, 512.0).yz;
-    vec2 wp2 = wrapped * 1.0 + wind * 1.15 + vec2(23.0, 47.0);
-    vec2 g2 = wetNoise2DGrad(wp2, 1024.0).yz;
-    vec2 windGrad = (g1 * (0.18 * 0.6) + g2 * (0.16 * 0.4)) * (0.065 * smoothstep(0.04, 0.38, puddle));
+    vec2 dropGrad = evalRainDropGrad(wrapped, timeSec, rainWetness, puddle, worldDist);
+    vec2 windGrad = evalRainWindGrad(wrapped, timeSec, puddle);
 
     vec2 totalGrad = dropGrad + windGrad;
     float gLen = length(totalGrad);
@@ -424,10 +507,10 @@ vec3 evalRainRippleNormal(vec2 worldXZ, float timeSec, float rainWetness, float 
     return evalRainRippleNormal(worldXZ, timeSec, rainWetness, puddle, puddle, worldDist);
 }
 
-// T5: Smoothly fade rain-puddle mirror RT/SSR specular activation out over 28..36m
-// so distant rain puddles do not activate full-screen RT specular tiles.
-const float SPEC_PUDDLE_FADE_START = 28.0;
-const float SPEC_PUDDLE_FADE_END   = 36.0;
+// P5.2B: Smoothly fade rain-puddle mirror RT/SSR specular activation out over 18..26m
+// (matching composite ripple fade) so distant rain puddles do not activate RT specular tiles.
+const float SPEC_PUDDLE_FADE_START = 18.0;
+const float SPEC_PUDDLE_FADE_END   = 26.0;
 
 float evalRainPuddleSpecDistFade(float camDist) {
     return 1.0 - smoothstep(SPEC_PUDDLE_FADE_START, SPEC_PUDDLE_FADE_END, camDist);

@@ -47,15 +47,13 @@ layout (location = 6) flat out vec4 vGlintConst; // rgb = constant glint radianc
 layout (location = 7) flat out vec4 vGlintNode;  // rgb = glintNode-scaled radiance before soft knee
 layout (location = 8) flat out vec4 vFogAdd;     // rgb = fogRgb + frontBf
 
-// Two triangles forming a quad (u in [-1,1], v in [0,1]).
-// Provoking vertices (Vulkan FIRST_VERTEX_CONVENTION) are indices 0 and 3.
-const vec2 QUAD_CORNERS[6] = vec2[6](
-    vec2(-1.0, 0.0),
-    vec2( 1.0, 0.0),
-    vec2( 1.0, 1.0),
-    vec2(-1.0, 0.0),
-    vec2( 1.0, 1.0),
-    vec2(-1.0, 1.0)
+// Single oversized enclosing triangle covering [-1, 1] x [0, 1] (same CCW winding as original quad).
+// Only vertex 0 is a provoking vertex; vertices 3..5 emit a degenerate culled triangle so the
+// indirect draw's vertexCount == 6 stays unchanged while halving all per-drop VS lighting/voxel work.
+const vec2 TRI_CORNERS[3] = vec2[3](
+    vec2(-2.0, 0.0),
+    vec2( 2.0, 0.0),
+    vec2( 0.0, 2.0)
 );
 
 void unpackRainDropLight(float packedBitsF, out vec3 outIndirectRgb, out float outSunVis) {
@@ -298,6 +296,21 @@ void evalRainDynamicLights(
 }
 
 void main() {
+    // Discard second triangle immediately (preserves RainParticleManager vertexCount == 6 with 0 ALU/fetches).
+    if (gl_VertexIndex >= 3) {
+        gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+        vUv = vec2(0.0);
+        vDropShape = vec4(0.0);
+        vDropOptics = vec4(0.0, 0.0, 0.0, -1.0);
+        vRefrParams = vec4(1.0, 0.0, 0.0, 0.0);
+        vBaseSkyBody = vec4(0.0, 0.0, 0.0, 1.0);
+        vLocalBody = vec4(0.0);
+        vGlintConst = vec4(0.0);
+        vGlintNode = vec4(0.0);
+        vFogAdd = vec4(0.0);
+        return;
+    }
+
     uint particleIdx = visibleRainIndices[gl_InstanceIndex];
     RainParticle p = rainParticles[particleIdx];
 
@@ -359,13 +372,13 @@ void main() {
     float minHalfWidth = pixelWorldSize * ((lod == 0u) ? 1.05 : ((lod == 1u) ? 0.95 : 1.00));
     float halfWidth = max(physHalfWidth, minHalfWidth);
 
-    vec2 corner = QUAD_CORNERS[gl_VertexIndex];
+    vec2 corner = TRI_CORNERS[gl_VertexIndex];
     vec3 worldOffset = side * (corner.x * halfWidth) + streakDir * ((corner.y - 0.5) * streakLen);
     vec3 vertCamRel = centerPos + worldOffset;
     gl_Position = params.currUnjitteredVP * vec4(vertCamRel, 1.0);
     vUv = corner;
 
-    // Initialize flat outputs (only provoking vertices 0 and 3 are read by the rasterizer).
+    // Initialize flat outputs (only provoking vertex 0 is read by the rasterizer).
     vDropShape = vec4(0.0);
     vDropOptics = vec4(0.0, 0.0, 0.0, -1.0);
     vRefrParams = vec4(1.0, 0.0, 0.0, 0.0);
@@ -375,8 +388,8 @@ void main() {
     vGlintNode = vec4(0.0);
     vFogAdd = vec4(0.0);
 
-    // Evaluate all low-frequency per-drop lighting & screen-space basis ONLY on the 2 provoking vertices (0 and 3).
-    if (gl_VertexIndex == 0 || gl_VertexIndex == 3) {
+    // Evaluate all low-frequency per-drop lighting & screen-space basis ONCE per drop on vertex 0.
+    if (gl_VertexIndex == 0) {
         bool isFar = (lod == 2u);
         bool isMid = (lod == 1u);
         float diamNorm = clamp((diamMm - 0.45) / 3.8, 0.0, 1.0);

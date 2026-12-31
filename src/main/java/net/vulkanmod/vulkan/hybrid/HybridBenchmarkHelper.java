@@ -38,11 +38,17 @@ import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.vulkanmod.Initializer;
+import net.vulkanmod.render.chunk.ChunkArea;
+import net.vulkanmod.render.chunk.ChunkAreaManager;
+import net.vulkanmod.render.chunk.ChunkStatusMap;
+import net.vulkanmod.render.chunk.RenderSection;
 import net.vulkanmod.render.chunk.WorldRenderer;
+import net.vulkanmod.render.profiling.hud.CpuFrameTimings;
 import net.vulkanmod.vulkan.GpuPassProfiler;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.Vulkan;
 import net.vulkanmod.vulkan.memory.MemoryManager;
+import org.joml.Vector3d;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -102,10 +108,12 @@ public final class HybridBenchmarkHelper {
     private static final AtomicBoolean dynamicLampOffIssued = new AtomicBoolean(false);
     private static volatile boolean sceneBuilt = false;
     private static volatile boolean crossDimActive = false;
+    private static volatile boolean farTeleportPending = false;
     private static int deathRespawnTick = 0;
     private static boolean terrainReady = false;
     private static long terrainWaitStartNs = 0L;
     private static int lastVisibleSections = -1;
+    private static int lastNonEmptyVisibleSections = -1;
     private static int stableVisibleFrames = 0;
     private static int sceneReadyWorldFrame = -1;
     private static boolean statsReset = false;
@@ -118,6 +126,7 @@ public final class HybridBenchmarkHelper {
     private static final double[] steadyTlasMs = new double[MAX_STEADY_SAMPLES];
     private static int steadySampleCount = 0;
     private static long lastSteadyFrameNs = 0L;
+    private static long lastSteadyWallCompletedFrame = -1L;
     private static long lastStressMoveNs = 0L;
     private static double stressDistTraveled = 0.0;
     private static float stressPanYawAccum = 0.0f;
@@ -200,6 +209,66 @@ public final class HybridBenchmarkHelper {
         }
     }
 
+    static int getNonEmptyVisibleSectionsSafe() {
+        WorldRenderer wr = WorldRenderer.getInstance();
+        if (wr == null) {
+            return 0;
+        }
+        ChunkAreaManager cam = wr.getChunkAreaManager();
+        if (cam == null) {
+            return 0;
+        }
+        int count = 0;
+        for (int i = 0; i < cam.size; i++) {
+            ChunkArea area = cam.getChunkArea(i);
+            if (area != null) {
+                count += area.sectionQueue.size();
+            }
+        }
+        return count;
+    }
+
+    private static boolean isTargetAreaReadySafe(Minecraft mc) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return false;
+        }
+        WorldRenderer wr = WorldRenderer.getInstance();
+        if (wr == null || wr.getSectionGrid() == null) {
+            return false;
+        }
+        double refX = mc.player.getX();
+        double refY = mc.player.getY();
+        double refZ = mc.player.getZ();
+
+        // Ensure WorldRenderer.setupRenderer has actually rendered at the teleported player position
+        // (prevents stale pre-teleport camera/section counts from satisfying Terrain ready).
+        Vector3d camPos = WorldRenderer.getCameraPos();
+        if (camPos == null || Math.hypot(camPos.x - refX, camPos.z - refZ) >= 2.0) {
+            return false;
+        }
+
+        int bx = (int) Math.floor(refX);
+        int bz = (int) Math.floor(refZ);
+        int cx = bx >> 4;
+        int cz = bz >> 4;
+        ChunkStatusMap statusMap = ChunkStatusMap.INSTANCE;
+        if (statusMap == null || !statusMap.chunkRenderReady(cx, cz)) {
+            return false;
+        }
+
+        int minY = mc.level.getMinY();
+        int maxY = mc.level.getMaxY() - 1;
+        int by = Math.clamp((int) Math.floor(refY), minY, maxY);
+        RenderSection targetSec = wr.getSectionGrid().getSectionAtBlockPos(bx, by, bz);
+        if (targetSec == null) {
+            return false;
+        }
+        return (targetSec.xOffset() >> 4) == cx
+                && (targetSec.zOffset() >> 4) == cz
+                && targetSec.isCompiled()
+                && !targetSec.isDirty();
+    }
+
     public static boolean isBenchSceneActive() {
         return !HybridConfig.BENCH_SCENE.isBlank() && !"death_respawn".equals(HybridConfig.BENCH_SCENE);
     }
@@ -249,6 +318,7 @@ public final class HybridBenchmarkHelper {
     public static void notifyMidFlightScreenshotTaken() {
         // Reset wall-time delta anchor so synchronous PNG disk I/O never creates a synthetic hitch sample.
         lastSteadyFrameNs = 0L;
+        lastSteadyWallCompletedFrame = -1L;
         lastStressMoveNs = 0L;
         GpuPassProfiler profiler = GpuPassProfiler.getInstance();
         if (profiler != null) {
@@ -259,6 +329,7 @@ public final class HybridBenchmarkHelper {
 
     public static void notifyMidFlightScreenshotFinalized() {
         lastSteadyFrameNs = 0L;
+        lastSteadyWallCompletedFrame = -1L;
         lastStressMoveNs = 0L;
         GpuPassProfiler profiler = GpuPassProfiler.getInstance();
         if (profiler != null) {
@@ -343,9 +414,11 @@ public final class HybridBenchmarkHelper {
         dynamicLampOffIssued.set(false);
         deathRespawnTick = 0;
         sceneBuilt = false;
+        farTeleportPending = false;
         terrainReady = false;
         terrainWaitStartNs = 0L;
         lastVisibleSections = -1;
+        lastNonEmptyVisibleSections = -1;
         stableVisibleFrames = 0;
         sceneReadyWorldFrame = -1;
         statsReset = false;
@@ -353,6 +426,7 @@ public final class HybridBenchmarkHelper {
         autoQuitIssued = false;
         steadySampleCount = 0;
         lastSteadyFrameNs = 0L;
+        lastSteadyWallCompletedFrame = -1L;
         lastStressMoveNs = 0L;
         stressDistTraveled = 0.0;
         stressPanYawAccum = 0.0f;
@@ -436,31 +510,47 @@ public final class HybridBenchmarkHelper {
             }
             double waitSec = (nowNs - terrainWaitStartNs) * 1e-9;
             int visibleSections = getVisibleSectionsSafe();
+            int nonEmptyVisibleSections = getNonEmptyVisibleSectionsSafe();
+            boolean targetAreaReady = isTargetAreaReadySafe(mc);
             if (isStressStreamScene(scene)) {
                 // stress_stream_flythrough intentionally does NOT wait for stableVisibleFrames;
                 // it starts recording after a short 30-frame boot settle while chunks actively stream.
-                if (visibleSections <= 0 && waitSec < 2.0) {
+                if ((!targetAreaReady || nonEmptyVisibleSections <= 0) && waitSec < 2.0) {
                     return;
                 }
                 terrainReady = true;
                 sceneReadyWorldFrame = worldFrame;
                 int warmup = effectiveWarmupFrames();
                 Initializer.LOGGER.info(
-                        "[HybridBench] Stream stress boot ready (visibleSections={}, waitSec={}); starting {} settle frames",
+                        "[HybridBench] Stream stress boot ready (visibleSections={}, nonEmpty={}, targetReady={}, waitSec={}); starting {} settle frames",
                         visibleSections,
+                        nonEmptyVisibleSections,
+                        targetAreaReady,
                         String.format(Locale.ROOT, "%.2f", waitSec),
                         warmup
                 );
                 return;
             }
-            if (visibleSections > 0 && visibleSections == lastVisibleSections) {
+            // Scenes pitched steeply upward into pure sky (e.g. night_full_moon -66 deg) may have 0
+            // terrain sections in the frustum; all normal scenes must wait for non-empty terrain sections
+            // at the target chunk so stale/uncompiled BFS nodes never trigger an empty-sky capture.
+            float effPitch = (mc.player != null) ? mc.player.getXRot() : targetPitch;
+            boolean hasRenderedGeometry = (effPitch < -35.0f) || (nonEmptyVisibleSections > 0);
+            if (targetAreaReady
+                    && hasRenderedGeometry
+                    && visibleSections > 0
+                    && visibleSections == lastVisibleSections
+                    && nonEmptyVisibleSections == lastNonEmptyVisibleSections) {
                 stableVisibleFrames++;
             } else {
                 lastVisibleSections = visibleSections;
+                lastNonEmptyVisibleSections = nonEmptyVisibleSections;
                 stableVisibleFrames = 0;
             }
 
-            boolean stabilized = visibleSections > 0
+            boolean stabilized = targetAreaReady
+                    && hasRenderedGeometry
+                    && visibleSections > 0
                     && waitSec >= BENCH_MIN_WAIT_SEC
                     && stableVisibleFrames >= CHUNK_STABLE_FRAMES_REQUIRED;
             boolean maxWaitReached = waitSec >= BENCH_MAX_WAIT_SEC;
@@ -472,8 +562,11 @@ public final class HybridBenchmarkHelper {
             sceneReadyWorldFrame = worldFrame;
             int warmup = effectiveWarmupFrames();
             Initializer.LOGGER.info(
-                    "[HybridBench] Terrain ready (visibleSections={}, waitSec={}); starting {} warmup frames",
+                    "[HybridBench] Terrain ready (visibleSections={}, nonEmpty={}, targetReady={}, farTp={}, waitSec={}); starting {} warmup frames",
                     visibleSections,
+                    nonEmptyVisibleSections,
+                    targetAreaReady,
+                    farTeleportPending,
                     String.format(Locale.ROOT, "%.2f", waitSec),
                     warmup
             );
@@ -502,6 +595,9 @@ public final class HybridBenchmarkHelper {
             GpuPassProfiler profiler = GpuPassProfiler.getInstance();
             if (profiler != null) {
                 profiler.resetBenchStats();
+                lastSteadyWallCompletedFrame = profiler.getLastWallCompletedFrame();
+            } else {
+                lastSteadyWallCompletedFrame = -1L;
             }
             Initializer.LOGGER.info(
                     "[HybridBench] Warmup complete at worldFrame={} (sceneFrames={}); recording steady-state metrics for '{}'",
@@ -517,25 +613,42 @@ public final class HybridBenchmarkHelper {
             // pollute Avg FPS or P99 ms in BENCH_SUMMARY / summary.md.
             if (steadySampleCount < sampleTarget && steadySampleCount < MAX_STEADY_SAMPLES) {
                 long nowNs = System.nanoTime();
-                if (lastSteadyFrameNs != 0L) {
-                    double dtMs = (nowNs - lastSteadyFrameNs) * 1e-6;
-                    if (dtMs > 0.05 && dtMs < 5000.0) {
-                        int idx = steadySampleCount++;
-                        steadyWallMs[idx] = dtMs;
-                        steadyWorldFrame[idx] = worldFrame;
-                        GpuPassProfiler profiler = GpuPassProfiler.getInstance();
-                        if (profiler != null) {
-                            steadyGpuMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.FRAME_TOTAL);
-                            steadyRtAsMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.RT_AS_BUILD);
-                            steadyTlasMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.TLAS_BUILD);
-                        } else {
-                            steadyGpuMs[idx] = 0.0;
-                            steadyRtAsMs[idx] = 0.0;
-                            steadyTlasMs[idx] = 0.0;
-                        }
+                double renderWallMs = (lastSteadyFrameNs != 0L) ? ((nowNs - lastSteadyFrameNs) * 1e-6) : 0.0;
+                lastSteadyFrameNs = nowNs;
+
+                // Record post-vkWaitForFences cadence (true GPU-present cadence + real CPU/pacing/GC
+                // GPU bubbles without differentiating 20 Hz Minecraft.tick() internal phase shifts).
+                GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+                double dtMs = 0.0;
+                if (profiler != null && profiler.isSupported()) {
+                    long wallFrame = profiler.getLastWallCompletedFrame();
+                    double postFenceMs = profiler.getLastWallMs();
+                    if (wallFrame > 0L
+                            && wallFrame != lastSteadyWallCompletedFrame
+                            && postFenceMs > 0.05
+                            && postFenceMs < 5000.0) {
+                        dtMs = postFenceMs;
+                        lastSteadyWallCompletedFrame = wallFrame;
+                    }
+                } else {
+                    double cpuWallMs = CpuFrameTimings.getInstance().getLastWallFrameMs();
+                    dtMs = (cpuWallMs > 0.05 && cpuWallMs < 5000.0) ? cpuWallMs : renderWallMs;
+                }
+
+                if (dtMs > 0.05 && dtMs < 5000.0) {
+                    int idx = steadySampleCount++;
+                    steadyWallMs[idx] = dtMs;
+                    steadyWorldFrame[idx] = Math.max(0, worldFrame - 1);
+                    if (profiler != null) {
+                        steadyGpuMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.FRAME_TOTAL);
+                        steadyRtAsMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.RT_AS_BUILD);
+                        steadyTlasMs[idx] = profiler.getLastSampleMs(GpuPassProfiler.Pass.TLAS_BUILD);
+                    } else {
+                        steadyGpuMs[idx] = 0.0;
+                        steadyRtAsMs[idx] = 0.0;
+                        steadyTlasMs[idx] = 0.0;
                     }
                 }
-                lastSteadyFrameNs = nowNs;
 
                 // Mid-flight / mid-pan screenshots for stress benchmarks (t1 & t2)
                 if (!HybridConfig.AUTO_SCREENSHOT.isBlank()) {
@@ -1311,14 +1424,20 @@ public final class HybridBenchmarkHelper {
         level.setDayTime(lockedDayTime);
         float yaw = Float.isNaN(HybridConfig.TEST_YAW) ? targetYaw : HybridConfig.TEST_YAW;
         float pitch = Float.isNaN(HybridConfig.TEST_PITCH) ? targetPitch : HybridConfig.TEST_PITCH;
+        double prevX = player.getX();
+        double prevY = player.getY();
+        double prevZ = player.getZ();
+        double teleportDist = Math.hypot(Math.hypot(targetX - prevX, targetY - prevY), targetZ - prevZ);
         if (player.level().dimension() != Level.OVERWORLD) {
             player.teleportTo(level, targetX, targetY, targetZ, Set.of(), yaw, pitch, false);
         } else {
             player.connection.teleport(targetX, targetY, targetZ, yaw, pitch);
         }
+        level.getChunkSource().move(player);
+        farTeleportPending = (teleportDist > 48.0);
         sceneBuilt = true;
-        Initializer.LOGGER.info("[HybridBench] Scene '{}' prepared at ({}, {}, {}), yaw={}, pitch={}, dayTime={}",
-                scene, targetX, targetY, targetZ, yaw, pitch, lockedDayTime);
+        Initializer.LOGGER.info("[HybridBench] Scene '{}' prepared at ({}, {}, {}), yaw={}, pitch={}, dayTime={}, farTp={}",
+                scene, targetX, targetY, targetZ, yaw, pitch, lockedDayTime, farTeleportPending);
     }
 
     private static void setupHallScene(ServerLevel level, ServerPlayer player) {
@@ -2161,13 +2280,12 @@ public final class HybridBenchmarkHelper {
                                                 boolean shelterCamera, long dayTime) {
         final int minX = -18, maxX = 18;
         final int minZ = -18, maxZ = 18;
+        final int clearMinX = Math.min(minX, -26), clearMaxX = Math.max(maxX, 26);
+        final int clearMinZ = Math.min(minZ, -26), clearMaxZ = Math.max(maxZ, 26);
         final int floorY = 120;
+        final int clearTopY = Math.max(floorY + 68, 192);
 
-        for (int cz = -2; cz <= 2; cz++) {
-            for (int cx = -2; cx <= 2; cx++) {
-                level.getChunk(cx, cz);
-            }
-        }
+        ensureChunksLoaded(level, clearMinX, clearMaxX, clearMinZ, clearMaxZ);
 
         float effRain = HybridConfig.TEST_RAIN >= 0.0f ? HybridConfig.TEST_RAIN : rainLevel;
         float effThunder = HybridConfig.TEST_THUNDER >= 0.0f ? HybridConfig.TEST_THUNDER : thunderLevel;
@@ -2189,15 +2307,25 @@ public final class HybridBenchmarkHelper {
         BlockState lantern = Blocks.LANTERN.defaultBlockState();
         BlockState glow = Blocks.GLOWSTONE.defaultBlockState();
 
-        // Clear sky column above courtyard and build base floor + shallow water pool.
+        // Clear any leftover elevated structures from earlier scenes (e.g. gp_mountain_peak at
+        // y=144..185, radius=26) so skylight & precipitation reach the courtyard unobstructed.
+        for (int z = clearMinZ; z <= clearMaxZ; z++) {
+            for (int x = clearMinX; x <= clearMaxX; x++) {
+                for (int y = floorY; y <= clearTopY; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Build base floor + shallow water pool across courtyard.
         for (int z = minZ; z <= maxZ; z++) {
             for (int x = minX; x <= maxX; x++) {
                 boolean inner = Math.abs(x) <= 13 && Math.abs(z) <= 13;
                 boolean isPool = (x >= -4 && x <= 4 && z >= 2 && z <= 9);
                 boolean border = (Math.abs(x) == 13 || Math.abs(z) == 13) && inner;
-                for (int y = floorY; y <= floorY + 18; y++) {
-                    level.setBlock(pos.set(x, y, z), air, 2);
-                }
                 if (isPool) {
                     level.setBlock(pos.set(x, floorY - 2, z), darkStone, 2);
                     level.setBlock(pos.set(x, floorY - 1, z), water, 2);
@@ -2401,16 +2529,20 @@ public final class HybridBenchmarkHelper {
 
         if ("gp_nether_wastes".equals(scene)) {
             setupGpNetherWastesScene(dest);
+            farTeleportPending = true;
             crossDimActive = true;
             player.teleportTo(dest, targetX, targetY, targetZ, Set.of(), targetYaw, targetPitch, false);
+            dest.getChunkSource().move(player);
             Initializer.LOGGER.info("[HybridBench] Teleported player to {} for scene '{}' at ({}, {}, {})",
                     dest.dimension(), scene, targetX, targetY, targetZ);
             return;
         }
         if ("gp_end_island".equals(scene)) {
             setupGpEndIslandScene(dest);
+            farTeleportPending = true;
             crossDimActive = true;
             player.teleportTo(dest, targetX, targetY, targetZ, Set.of(), targetYaw, targetPitch, false);
+            dest.getChunkSource().move(player);
             Initializer.LOGGER.info("[HybridBench] Teleported player to {} for scene '{}' at ({}, {}, {})",
                     dest.dimension(), scene, targetX, targetY, targetZ);
             return;
@@ -2491,8 +2623,10 @@ public final class HybridBenchmarkHelper {
             targetPitch = -4.0f;
         }
 
+        farTeleportPending = true;
         crossDimActive = true;
         player.teleportTo(dest, targetX, targetY, targetZ, Set.of(), targetYaw, targetPitch, false);
+        dest.getChunkSource().move(player);
         Initializer.LOGGER.info("[HybridBench] Teleported player to {} for scene '{}' at ({}, {}, {})",
                 dest.dimension(), scene, targetX, targetY, targetZ);
     }

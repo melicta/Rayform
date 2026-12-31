@@ -1,5 +1,6 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -59,7 +60,9 @@ public class LightGridManager {
     private static final float MAX_EMISSIVE_RADIUS = 32.0f;
     private static final int LIGHT_GATHER_BORDER_BLOCKS = 32;
     private static final int BUILD_PARAMS_BYTES = 12 * Integer.BYTES;
-    private static final int VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES = 4;
+    private static final int VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES = 12;
+    private static final long NEAR_VOXEL_MISSING_KEY = Long.MIN_VALUE;
+    private static final long NEAR_VOXEL_UNCOMPILED_REV = Long.MIN_VALUE + 1L;
     private static final int CELL_INTS = HybridConfig.LIGHT_GRID_CELL_INTS;
     private static final int MAX_LIGHTS = HybridConfig.MAX_EMISSIVE_LIGHTS;
 
@@ -226,7 +229,16 @@ public class LightGridManager {
     private int lastVoxelOriginBlockY = Integer.MIN_VALUE;
     private int lastVoxelOriginBlockZ = Integer.MIN_VALUE;
     private boolean pendingVoxelVisRebuild = false;
+    private boolean pendingNearVoxelVisRebuild = false;
     private int lastVoxelGridRebuildFrame = -VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES;
+    private final Long2LongOpenHashMap nearVoxelRevs = new Long2LongOpenHashMap(256);
+    {
+        this.nearVoxelRevs.defaultReturnValue(NEAR_VOXEL_MISSING_KEY);
+    }
+    private boolean nearVoxelSeeded = false;
+    private int nearVoxelSeedCamSecX = Integer.MIN_VALUE;
+    private int nearVoxelSeedCamSecY = Integer.MIN_VALUE;
+    private int nearVoxelSeedCamSecZ = Integer.MIN_VALUE;
     private long lastEmissiveChangeGen = -1L;
     private long lastSignature = Long.MIN_VALUE;
     // Epoch incremented ONLY on full pool reset / dimension change (keeps RESTIR_FLAG_STATIC_IDS_VALID = 1 during normal play).
@@ -322,6 +334,7 @@ public class LightGridManager {
         this.lastUploadedLightCount = -1;
         this.lastRebuildFrame = this.updateFrameCounter - DISTANT_STREAM_DEBOUNCE_FRAMES;
         this.pendingVoxelVisRebuild = false;
+        this.pendingNearVoxelVisRebuild = false;
         this.lastVoxelGridRebuildFrame = this.updateFrameCounter - VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES;
     }
 
@@ -339,7 +352,13 @@ public class LightGridManager {
         this.lastVoxelOriginBlockY = Integer.MIN_VALUE;
         this.lastVoxelOriginBlockZ = Integer.MIN_VALUE;
         this.pendingVoxelVisRebuild = false;
+        this.pendingNearVoxelVisRebuild = false;
         this.lastVoxelGridRebuildFrame = this.updateFrameCounter - VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES;
+        this.nearVoxelRevs.clear();
+        this.nearVoxelSeeded = false;
+        this.nearVoxelSeedCamSecX = Integer.MIN_VALUE;
+        this.nearVoxelSeedCamSecY = Integer.MIN_VALUE;
+        this.nearVoxelSeedCamSecZ = Integer.MIN_VALUE;
         this.lastEmissiveChangeGen = -1L;
         this.lastSignature = Long.MIN_VALUE;
         this.lightLayoutGen++;
@@ -420,13 +439,22 @@ public class LightGridManager {
             originCellZ = Math.floorDiv(camBlockZ - 64 + (ORIGIN_SNAP_BLOCKS >> 1), ORIGIN_SNAP_BLOCKS) * ORIGIN_SNAP_CELLS;
         }
 
+        int camSecX = camBlockX >> 4;
+        int camSecY = camBlockY >> 4;
+        int camSecZ = camBlockZ >> 4;
+
         HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
         VoxelWorldManager voxelMgr = (hwr != null) ? hwr.getVoxelWorldManager() : null;
         boolean voxelUploadedThisFrame = (voxelMgr != null) && (voxelMgr.getLastBatchCount() > 0);
         boolean voxelOriginMoved = (voxelMgr != null) && (this.lastVoxelOriginBlockX != voxelMgr.getOriginBlockX()
                 || this.lastVoxelOriginBlockY != voxelMgr.getOriginBlockY()
                 || this.lastVoxelOriginBlockZ != voxelMgr.getOriginBlockZ());
-        if (voxelUploadedThisFrame || voxelOriginMoved) {
+        boolean nearVoxelEdited = updateNearVoxelTracking(
+                sectionGrid, level, camSecX, camSecY, camSecZ, camX, camY, camZ, voxelUploadedThisFrame);
+        if (nearVoxelEdited) {
+            this.pendingVoxelVisRebuild = true;
+            this.pendingNearVoxelVisRebuild = true;
+        } else if (voxelUploadedThisFrame || voxelOriginMoved) {
             this.pendingVoxelVisRebuild = true;
         }
 
@@ -436,7 +464,7 @@ public class LightGridManager {
                 || this.lastOriginCellZ != originCellZ;
         if (this.clearedOnce && this.builtOnce && !originMoved && this.lastEmissiveChangeGen == curEmissiveChangeGen) {
             syncPerFrameLightsBuffer(cmd, frameIndex);
-            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr, voxelUploadedThisFrame);
+            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr);
             return;
         }
 
@@ -452,8 +480,6 @@ public class LightGridManager {
         int minSecZ = Math.floorDiv(originBlockZ - LIGHT_GATHER_BORDER_BLOCKS, 16);
         int maxSecZ = Math.floorDiv(originBlockZ + 128 + LIGHT_GATHER_BORDER_BLOCKS - 1, 16);
 
-        int camSecX = camBlockX >> 4;
-        int camSecZ = camBlockZ >> 4;
         int levelMinSecY = level.getMinSectionY();
         int gridHalfWidth = (sectionGrid.getGridWidth() - 1) >> 1;
         int clampedMinSecX = Math.max(minSecX, camSecX - gridHalfWidth);
@@ -512,7 +538,7 @@ public class LightGridManager {
             this.lastEmissiveChangeGen = curEmissiveChangeGen;
             this.activeEmissiveSections.clear();
             syncPerFrameLightsBuffer(cmd, frameIndex);
-            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr, voxelUploadedThisFrame);
+            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr);
             return;
         }
 
@@ -523,7 +549,7 @@ public class LightGridManager {
                 && (this.updateFrameCounter - this.lastRebuildFrame) < DISTANT_STREAM_DEBOUNCE_FRAMES) {
             this.activeEmissiveSections.clear();
             syncPerFrameLightsBuffer(cmd, frameIndex);
-            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr, voxelUploadedThisFrame);
+            maybeRebuildLightGridForVoxelChanges(cmd, frameIndex, voxelMgr);
             return;
         }
 
@@ -565,6 +591,7 @@ public class LightGridManager {
         // barriers, and light_grid_build.comp dispatch while keeping CPU gridOriginCellX/Y/Z current.
         if (count == 0 && this.lastUploadedLightCount == 0 && this.clearedOnce) {
             this.pendingVoxelVisRebuild = false;
+            this.pendingNearVoxelVisRebuild = false;
             return;
         }
 
@@ -574,16 +601,111 @@ public class LightGridManager {
         this.lastUploadedLightCount = count;
     }
 
+    /**
+     * Tracks {@code VoxelSectionData.revision} for sections within 32 m of the camera (zero-alloc)
+     * so nearby block edits trigger immediate {@code light_grid_build.comp} visibility updates while
+     * distant ({@code > 32 m}) streaming voxel uploads debounce for {@value #VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES} frames.
+     */
+    private boolean updateNearVoxelTracking(
+            SectionGrid sectionGrid,
+            ClientLevel level,
+            int camSecX, int camSecY, int camSecZ,
+            double camX, double camY, double camZ,
+            boolean checkEdits
+    ) {
+        boolean camSecChanged = !this.nearVoxelSeeded
+                || this.nearVoxelSeedCamSecX != camSecX
+                || this.nearVoxelSeedCamSecY != camSecY
+                || this.nearVoxelSeedCamSecZ != camSecZ;
+        if (!checkEdits && !camSecChanged) {
+            return false;
+        }
+        int levelMinSecY = level.getMinSectionY();
+        int gridHeight = sectionGrid.getGridHeight();
+        int gridHalfWidth = (sectionGrid.getGridWidth() - 1) >> 1;
+        int minSy = Math.max(camSecY - 2, levelMinSecY);
+        int maxSy = Math.min(camSecY + 2, levelMinSecY + gridHeight - 1);
+        int radiusXZ = Math.min(2, gridHalfWidth);
+        int minSx = camSecX - radiusXZ;
+        int maxSx = camSecX + radiusXZ;
+        int minSz = camSecZ - radiusXZ;
+        int maxSz = camSecZ + radiusXZ;
+
+        boolean nearEdited = false;
+        for (int sy = minSy; sy <= maxSy; sy++) {
+            int localSy = sy - levelMinSecY;
+            int expectedY = sy << 4;
+            for (int sz = minSz; sz <= maxSz; sz++) {
+                int expectedZ = sz << 4;
+                for (int sx = minSx; sx <= maxSx; sx++) {
+                    int expectedX = sx << 4;
+                    if (!isBlockBoxWithin32m(expectedX, expectedY, expectedZ, camX, camY, camZ)) {
+                        continue;
+                    }
+                    RenderSection section = sectionGrid.getSectionAtSectionPos(sx, localSy, sz);
+                    long rev = NEAR_VOXEL_UNCOMPILED_REV;
+                    if (section != null
+                            && section.xOffset == expectedX
+                            && section.yOffset == expectedY
+                            && section.zOffset == expectedZ) {
+                        VoxelSectionData vox = section.getVoxelSectionData();
+                        if (vox != null) {
+                            rev = vox.revision;
+                        }
+                    }
+                    long secKey = packSectionCoordKey(sx, sy, sz);
+                    long prevRev = this.nearVoxelRevs.put(secKey, rev);
+                    if (checkEdits && this.nearVoxelSeeded && prevRev != NEAR_VOXEL_MISSING_KEY && prevRev != rev) {
+                        nearEdited = true;
+                    }
+                }
+            }
+        }
+        if (this.nearVoxelRevs.size() > 2048) {
+            this.nearVoxelRevs.clear();
+            for (int sy = minSy; sy <= maxSy; sy++) {
+                int localSy = sy - levelMinSecY;
+                int expectedY = sy << 4;
+                for (int sz = minSz; sz <= maxSz; sz++) {
+                    int expectedZ = sz << 4;
+                    for (int sx = minSx; sx <= maxSx; sx++) {
+                        int expectedX = sx << 4;
+                        if (!isBlockBoxWithin32m(expectedX, expectedY, expectedZ, camX, camY, camZ)) {
+                            continue;
+                        }
+                        RenderSection section = sectionGrid.getSectionAtSectionPos(sx, localSy, sz);
+                        long rev = NEAR_VOXEL_UNCOMPILED_REV;
+                        if (section != null
+                                && section.xOffset == expectedX
+                                && section.yOffset == expectedY
+                                && section.zOffset == expectedZ) {
+                            VoxelSectionData vox = section.getVoxelSectionData();
+                            if (vox != null) {
+                                rev = vox.revision;
+                            }
+                        }
+                        this.nearVoxelRevs.put(packSectionCoordKey(sx, sy, sz), rev);
+                    }
+                }
+            }
+        }
+        this.nearVoxelSeeded = true;
+        this.nearVoxelSeedCamSecX = camSecX;
+        this.nearVoxelSeedCamSecY = camSecY;
+        this.nearVoxelSeedCamSecZ = camSecZ;
+        return nearEdited;
+    }
+
     private void maybeRebuildLightGridForVoxelChanges(
             VkCommandBuffer cmd,
             int frameIndex,
-            VoxelWorldManager voxelMgr,
-            boolean voxelUploadedThisFrame
+            VoxelWorldManager voxelMgr
     ) {
         if (!this.pendingVoxelVisRebuild || this.activeLightCount <= 0 || voxelMgr == null) {
             return;
         }
-        if (voxelUploadedThisFrame
+        // Nearby (<= 32 m) block edits rebuild immediately; distant (> 32 m) voxel uploads debounce 12 frames.
+        if (!this.pendingNearVoxelVisRebuild
                 && (this.updateFrameCounter - this.lastVoxelGridRebuildFrame) < VOXEL_VIS_REBUILD_DEBOUNCE_FRAMES) {
             return;
         }
@@ -670,6 +792,7 @@ public class LightGridManager {
         this.lastVoxelOriginBlockY = voxelOriginBlockY;
         this.lastVoxelOriginBlockZ = voxelOriginBlockZ;
         this.pendingVoxelVisRebuild = false;
+        this.pendingNearVoxelVisRebuild = false;
         this.lastVoxelGridRebuildFrame = this.updateFrameCounter;
     }
 
@@ -1796,6 +1919,12 @@ public class LightGridManager {
         this.regirNeedsFullRebuild = true;
         this.regirDispatchedThisFrame = false;
         this.pendingVoxelVisRebuild = false;
+        this.pendingNearVoxelVisRebuild = false;
+        this.nearVoxelRevs.clear();
+        this.nearVoxelSeeded = false;
+        this.nearVoxelSeedCamSecX = Integer.MIN_VALUE;
+        this.nearVoxelSeedCamSecY = Integer.MIN_VALUE;
+        this.nearVoxelSeedCamSecZ = Integer.MIN_VALUE;
         this.lastVoxelOriginBlockX = Integer.MIN_VALUE;
         this.lastVoxelOriginBlockY = Integer.MIN_VALUE;
         this.lastVoxelOriginBlockZ = Integer.MIN_VALUE;

@@ -47,6 +47,7 @@ public class RenderSection {
     private boolean playerChanged;
     private boolean completelyEmpty = true;
     private boolean containsBlockEntities = false;
+    private byte rtUploadedMask = 0;
 
     public long visibility;
 
@@ -303,6 +304,12 @@ public class RenderSection {
         return zOffset;
     }
 
+    public void markRtLayerUploaded(TerrainRenderType renderType) {
+        if (renderType != null && renderType != TerrainRenderType.TRIPWIRE) {
+            this.rtUploadedMask |= (byte) (1 << renderType.ordinal());
+        }
+    }
+
     public void resetDrawParameters(TerrainRenderType renderType) {
         DrawBuffers drawBuffers = this.chunkArea.getDrawBuffers();
         AreaBuffer areaBuffer = drawBuffers.getAreaBuffer(renderType);
@@ -320,10 +327,14 @@ public class RenderSection {
             DrawParametersBuffer.resetParameters(ptr);
         }
 
-        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
-        RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
-        if (rt != null && rt.isActive()) {
-            rt.onSectionReset(this.chunkArea.index, this.inAreaIndex, renderType);
+        int layerBit = 1 << renderType.ordinal();
+        if ((this.rtUploadedMask & layerBit) != 0) {
+            this.rtUploadedMask &= (byte) ~layerBit;
+            HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+            RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
+            if (rt != null && rt.isActive()) {
+                rt.onSectionReset(this.chunkArea.index, this.inAreaIndex, renderType);
+            }
         }
     }
 
@@ -423,19 +434,25 @@ public class RenderSection {
     }
 
     private void resetDrawParameters() {
-        if (this.chunkArea == null)
+        if (this.chunkArea == null) {
+            this.rtUploadedMask = 0;
             return;
+        }
 
         long basePtr = this.chunkArea.getDrawBuffers().getDrawParamsPtr();
-        HybridWorldRenderer hwr = HybridWorldRenderer.getInstance();
+        byte uploadedMask = this.rtUploadedMask;
+        this.rtUploadedMask = 0;
+
+        HybridWorldRenderer hwr = uploadedMask != 0 ? HybridWorldRenderer.getInstance() : null;
         RtAccelerationManager rt = hwr != null ? hwr.getRtAccelerationManager() : null;
         boolean rtActive = rt != null && rt.isActive();
         for (TerrainRenderType renderType : TerrainRenderType.VALUES) {
+            int ord = renderType.ordinal();
             for (QuadFacing facing : QuadFacing.VALUES) {
-                long ptr = DrawParametersBuffer.getParamsPtr(basePtr, this.inAreaIndex, renderType.ordinal(), facing.ordinal());
+                long ptr = DrawParametersBuffer.getParamsPtr(basePtr, this.inAreaIndex, ord, facing.ordinal());
                 DrawParametersBuffer.resetParameters(ptr);
             }
-            if (rtActive) {
+            if (rtActive && (uploadedMask & (1 << ord)) != 0) {
                 rt.onSectionReset(this.chunkArea.index, this.inAreaIndex, renderType);
             }
         }

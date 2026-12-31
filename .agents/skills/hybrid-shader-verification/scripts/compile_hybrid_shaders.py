@@ -323,6 +323,7 @@ def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
         return [
             ("HYBRID_COMPOSITE_WET=0", [("HYBRID_COMPOSITE_WET", "0")]),
             ("HYBRID_COMPOSITE_WET=1", [("HYBRID_COMPOSITE_WET", "1")]),
+            ("HYBRID_COMPOSITE_WET=2", [("HYBRID_COMPOSITE_WET", "2")]),
         ]
     if "HYBRID_USE_RT" in src:
         variants: list[tuple[str, list[tuple[str, str]]]] = [
@@ -353,6 +354,38 @@ def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
                     [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "1"), ("HYBRID_RT_FULL_SUN", "1")],
                 )
             )
+        if "HYBRID_TRANSLUCENT_NO_WATER" in src:
+            variants.append(
+                (
+                    "HYBRID_USE_RT=0,HYBRID_TRANSLUCENT_NO_WATER=1",
+                    [("HYBRID_USE_RT", "0"), ("HYBRID_TRANSLUCENT_NO_WATER", "1")],
+                )
+            )
+            variants.append(
+                (
+                    "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=0,HYBRID_TRANSLUCENT_NO_WATER=1",
+                    [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "0"), ("HYBRID_TRANSLUCENT_NO_WATER", "1")],
+                )
+            )
+            if "HYBRID_RT_POSITION_FETCH" in src:
+                variants.append(
+                    (
+                        "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_TRANSLUCENT_NO_WATER=1",
+                        [("HYBRID_USE_RT", "1"), ("HYBRID_RT_POSITION_FETCH", "1"), ("HYBRID_TRANSLUCENT_NO_WATER", "1")],
+                    )
+                )
+            if "HYBRID_SHARC_INT64_ATOMICS" in src:
+                variants.append(
+                    (
+                        "HYBRID_USE_RT=1,HYBRID_RT_POSITION_FETCH=1,HYBRID_SHARC_INT64_ATOMICS=1,HYBRID_TRANSLUCENT_NO_WATER=1",
+                        [
+                            ("HYBRID_USE_RT", "1"),
+                            ("HYBRID_RT_POSITION_FETCH", "1"),
+                            ("HYBRID_SHARC_INT64_ATOMICS", "1"),
+                            ("HYBRID_TRANSLUCENT_NO_WATER", "1"),
+                        ],
+                    )
+                )
         return variants
     if "HYBRID_SHARC_INT64_ATOMICS" in src:
         return [

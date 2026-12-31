@@ -86,6 +86,7 @@ public class DirectLightManager {
     private ImageDescriptor tResStateTmpDesc;
     private ImageDescriptor tResStatsTmpDesc;
     private ImageDescriptor tVoxelOccDesc;
+    private ImageDescriptor tVoxelMaskDesc;
     private ImageDescriptor tStbnDesc;
     private StorageBufferDescriptor tRegirCellsDesc;
     private StorageBufferDescriptor tDynLightsDesc;
@@ -248,6 +249,7 @@ public class DirectLightManager {
         this.tStbnDesc = new ImageDescriptor(13, "sampler3D", "stbnTex", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         this.tRegirCellsDesc = new StorageBufferDescriptor(14, "RegirCellsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
         this.tDynLightsDesc = new StorageBufferDescriptor(15, "DynamicLightsBuf", VK_SHADER_STAGE_COMPUTE_BIT);
+        this.tVoxelMaskDesc = new ImageDescriptor(16, "usampler3D", "voxelSupermask", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
 
         this.temporalPipeline = ComputePipeline.builder("restir_di_temporal")
                 .setShaderResource("/assets/vulkanmod/shaders/hybrid/restir_di_temporal.comp")
@@ -267,6 +269,7 @@ public class DirectLightManager {
                 .addImageDescriptor(this.tStbnDesc)
                 .addStorageBuffer(this.tRegirCellsDesc)
                 .addStorageBuffer(this.tDynLightsDesc)
+                .addImageDescriptor(this.tVoxelMaskDesc)
                 .build();
 
         this.dParamsDesc = new StorageBufferDescriptor(0, "DirectLightParams", VK_SHADER_STAGE_COMPUTE_BIT);
@@ -666,6 +669,7 @@ public class DirectLightManager {
         this.tResStateTmpDesc.setImage(this.resState[1]);
         this.tResStatsTmpDesc.setImage(this.resStats[1]);
         this.tVoxelOccDesc.setImage(voxelWorld.getVoxelOccupancy());
+        this.tVoxelMaskDesc.setImage(voxelWorld.getVoxelSupermask());
         this.tStbnDesc.setImage(stbn3D != null ? stbn3D : SharedDummyResources.getZero3D());
         this.tRegirCellsDesc.setBuffer(regirBuf != null ? regirBuf : SharedDummyResources.getZeroBuffer());
         this.tDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
@@ -897,10 +901,11 @@ public class DirectLightManager {
         boolean staticIdsValid = this.hasPrevHistory && (lightGrid.getLightLayoutGeneration() == this.prevLightLayoutGen);
         boolean regirActive = lightGrid.isRegirActive();
         boolean sigmaHistValid = this.sigmaHistoryValid && this.hasPrevHistory;
+        int clampedDynLights = Math.clamp(activeDynLightCount, 0, 32);
         int restirFlags = (staticIdsValid ? RESTIR_FLAG_STATIC_IDS_VALID : 0)
                 | (regirActive ? RESTIR_FLAG_REGIR_ACTIVE : 0)
                 | (sigmaHistValid ? RESTIR_FLAG_SIGMA_HISTORY_VALID : 0)
-                | ((Math.clamp(activeDynLightCount, 0, 32) & 0xFF) << 8);
+                | ((clampedDynLights & 0xFF) << 8);
 
         CelestialState celestial = shadowMap.getCelestialState();
         float celestialAngRad = DEFAULT_SUN_ANGULAR_RADIUS_RAD;

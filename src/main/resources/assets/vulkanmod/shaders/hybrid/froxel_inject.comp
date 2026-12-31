@@ -637,10 +637,10 @@ void main() {
             return;
         }
 
-        // F-09: Distant Z-slice temporal stagger (z >= 24 -> >~47m; zero near-field lag, 0% cave_leak).
+        // F-09: Distant Z-slice temporal stagger (z >= 16 -> >~21.7m; zero near-field lag, 0% cave_leak).
         // Alternate (x + y + z + frame) & 1 updates when temporal history is valid (!cameraCut)
         // and the reprojected sample lies in-bounds with low screen-space pan velocity.
-        if (fCoord.z >= 24 && params.lightGridOriginCell.w != 0
+        if (fCoord.z >= 16 && params.lightGridOriginCell.w != 0
                 && ((uint(fCoord.x + fCoord.y + fCoord.z + frameCounter) & 1u) != 0u)) {
             float tStagger = (float(fCoord.z) + 0.5) / float(fSize.z);
             float distStagger = nearD + (farD - nearD) * (tStagger * tStagger);

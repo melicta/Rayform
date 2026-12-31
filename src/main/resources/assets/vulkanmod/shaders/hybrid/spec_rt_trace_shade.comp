@@ -1092,6 +1092,32 @@ void main() {
         N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(0.02, 0.25, puddle)));
     }
 
+    float originBias = max(0.04, camDist * 0.002);
+    vec3 rayOrigin = camRelPos + N * originBias;
+    vec3 originTlas = rayOrigin + params.tlasCamOffset.xyz;
+
+    // P5.2B: Hoist complete SSR hit early-out (only colored-glass tinting needed) ABOVE
+    // LightGrid/DynamicLight direct specular RT shadow rays so hijacked clean SSR hits
+    // never trace redundant visibility rays (matches G3a clean SSR path).
+    vec3 ssrRad = vec3(0.0);
+    if (hasSsrBorder) {
+        ssrRad = imageLoad(outSpecRaw, hPx).rgb;
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+        uint rtFlagsGlass = uint(params.tlasCamOffset.w + 0.5);
+        if ((rtFlagsGlass & (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS)) == (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS)
+                && rayIntersectsGlassSphere(originTlas, R, 0.005, ssrT, pc.glassSphere)) {
+            ssrRad *= rtEvalColoredGlassTransmittance(
+                voxelAlbedoEmit, originTlas, R, 0.005, ssrT,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, 0.82);
+        }
+#endif
+        if (borderFade >= 0.99) {
+            float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
+            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad * vndfWeight, 60000.0), packedA));
+            return;
+        }
+    }
+
     int envFlags = params.lightGridOriginCell.w;
     int dimMode = envFlags & 0xFF;
     bool hasHistory = ((envFlags >> 8) & 1) != 0;
@@ -1119,32 +1145,9 @@ void main() {
         return;
     }
 
-    float originBias = max(0.04, camDist * 0.002);
-    vec3 rayOrigin = camRelPos + N * originBias;
-    vec3 originTlas = rayOrigin + params.tlasCamOffset.xyz;
-
-    vec3 ssrRad = vec3(0.0);
-    if (hasSsrBorder) {
-        ssrRad = imageLoad(outSpecRaw, hPx).rgb;
-#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
-        uint rtFlagsGlass = uint(params.tlasCamOffset.w + 0.5);
-        if ((rtFlagsGlass & (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS)) == (RT_FLAG_ACTIVE | RT_FLAG_HAS_COLORED_GLASS)
-                && rayIntersectsGlassSphere(originTlas, R, 0.005, ssrT, pc.glassSphere)) {
-            ssrRad *= rtEvalColoredGlassTransmittance(
-                voxelAlbedoEmit, originTlas, R, 0.005, ssrT,
-                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, 0.82);
-        }
-#endif
-        // SSR hit was complete (borderFade >= 0.99); only glass tinting / dynDirectSpec was needed.
-        if (borderFade >= 0.99) {
-            float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
-            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad * vndfWeight + dynDirectSpec, 60000.0), packedA));
-            return;
-        }
-    }
-
     bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
-    bool skipDistPuddleTrace = (puddle > 0.02 && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
+    bool isPuddle = (puddle > 0.02);
+    bool skipDistPuddleTrace = (isPuddle && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
     vec3 fbRad = vec3(0.0);
     float fbT = SPEC_MAX_DIST;
     bool fbResolved = false;
@@ -1154,18 +1157,20 @@ void main() {
     if ((rtFlags & RT_FLAG_ACTIVE) != 0u && !skipDistPuddleTrace) {
         vec3 rayTint = vec3(1.0);
         RtHitInfo hit;
-        float rtMaxDist = isPolishedRough
-                ? 48.0
-                : mix(128.0, 64.0, smoothstep(32.0, 80.0, camDist));
-        // T5: Disable software cutout alpha-testing on rain puddles beyond 10m (fast opaque RT traversal).
-        bool useAlphaTestedRt = (winMatId == SPEC_MAT_METAL && camDist < 18.0)
-            || (puddle > 0.02 && camDist <= 10.0)
-            || (puddle <= 0.02 && roughness < 0.12 && camDist < 18.0);
+        float rtMaxDist = isPuddle
+                ? 36.0
+                : (isPolishedRough
+                        ? 48.0
+                        : mix(128.0, 64.0, smoothstep(32.0, 80.0, camDist)));
+        // P5.2B: Disable software cutout alpha-testing on rain puddles (fast opaque RT traversal).
+        bool useAlphaTestedRt = !isPuddle && (
+                (winMatId == SPEC_MAT_METAL && camDist < 18.0)
+                || (roughness < 0.12 && camDist < 18.0));
         uint traceMask = RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY | RT_MASK_WATER;
         bool didHitRt = useAlphaTestedRt
             ? rtTraceDetailedAlphaTestedNear(
                 voxelOccupancy, originTlas, R, 0.005, rtMaxDist,
-                traceMask, blockAtlas, (puddle > 0.02) ? 10.0 : 16.0,
+                traceMask, blockAtlas, 16.0,
                 params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, hit)
             : rtTraceDetailedOpaque(
                 originTlas, R, 0.005, rtMaxDist,
@@ -1289,7 +1294,7 @@ void main() {
                 ivec3 hitTexCoord = (ivec3(floor(sampleBlockWin)) + originMod) & 127;
                 uint hitOcc = texelFetch(voxelOccupancy, hitTexCoord, 0).r;
                 vec4 ae = vec4(0.0);
-                if (isPolishedRough) {
+                if (isPolishedRough || isPuddle) {
                     ae = texelFetch(voxelAlbedoEmit, hitTexCoord, 0);
                     ae.rgb = srgbToLinear(ae.rgb);
                 } else {

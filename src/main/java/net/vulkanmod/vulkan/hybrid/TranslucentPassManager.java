@@ -20,6 +20,7 @@ import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.hybrid.atmosphere.AtmosphereManager;
 import net.vulkanmod.vulkan.hybrid.rt.RtAccelerationManager;
+import net.vulkanmod.vulkan.hybrid.rt.RtBufferUtil;
 import net.vulkanmod.vulkan.hybrid.rt.SharcRadianceCache;
 import net.vulkanmod.vulkan.memory.buffer.StorageBuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
@@ -37,6 +38,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.lwjgl.opengl.GL11;
 import org.lwjgl.system.MemoryStack;
+import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.KHRDynamicRendering;
 import org.lwjgl.vulkan.VkBufferMemoryBarrier2;
 import org.lwjgl.vulkan.VkCommandBuffer;
@@ -77,6 +79,7 @@ public class TranslucentPassManager {
 
     private VulkanImage hdrOpaqueBg;
     private GraphicsPipeline translucentPipeline;
+    private GraphicsPipeline translucentNoWaterPipeline;
     private StorageBufferDescriptor lightsDesc;
     private StorageBufferDescriptor lightGridDesc;
     private StorageBufferDescriptor sectionMetaDesc;
@@ -200,6 +203,7 @@ public class TranslucentPassManager {
         String dualSrcDefine = useDualSrc ? "1" : "0";
         List<AccelerationStructureDescriptor> asList = null;
         Map<String, String> defines;
+        Map<String, String> noWaterDefines;
         StorageBufferDescriptor[] ssbos;
         if (useRt) {
             this.tlasDesc = new AccelerationStructureDescriptor(17, "tlas", VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -211,7 +215,15 @@ public class TranslucentPassManager {
                     "HYBRID_USE_RT", "1",
                     "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
-                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0"
+                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
+                    "HYBRID_TRANSLUCENT_NO_WATER", "0"
+            );
+            noWaterDefines = Map.of(
+                    "HYBRID_USE_RT", "1",
+                    "HYBRID_RT_POSITION_FETCH", usePosFetch ? "1" : "0",
+                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
+                    "HYBRID_SHARC_INT64_ATOMICS", useInt64Atomics ? "1" : "0",
+                    "HYBRID_TRANSLUCENT_NO_WATER", "1"
             );
             ssbos = new StorageBufferDescriptor[]{
                     this.lightsDesc, this.lightGridDesc, this.sectionMetaDesc,
@@ -227,7 +239,15 @@ public class TranslucentPassManager {
                     "HYBRID_USE_RT", "0",
                     "HYBRID_RT_POSITION_FETCH", "0",
                     "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
-                    "HYBRID_SHARC_INT64_ATOMICS", "0"
+                    "HYBRID_SHARC_INT64_ATOMICS", "0",
+                    "HYBRID_TRANSLUCENT_NO_WATER", "0"
+            );
+            noWaterDefines = Map.of(
+                    "HYBRID_USE_RT", "0",
+                    "HYBRID_RT_POSITION_FETCH", "0",
+                    "HYBRID_DUAL_SRC_BLEND", dualSrcDefine,
+                    "HYBRID_SHARC_INT64_ATOMICS", "0",
+                    "HYBRID_TRANSLUCENT_NO_WATER", "1"
             );
             ssbos = new StorageBufferDescriptor[]{
                     this.lightsDesc, this.lightGridDesc, this.rippleGridDesc,
@@ -251,6 +271,23 @@ public class TranslucentPassManager {
                 desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
             }
         }
+
+        this.translucentNoWaterPipeline = PipelineManager.createHybridPipeline(
+                "terrain_translucent_no_water",
+                "hybrid",
+                config,
+                PipelineManager.getTerrainVertexFormat(),
+                new int[]{VK_FORMAT_R16G16B16A16_SFLOAT},
+                MrtGbuffer.DEPTH_FORMAT,
+                asList,
+                noWaterDefines,
+                ssbos
+        );
+        for (var desc : this.translucentNoWaterPipeline.getImageDescriptors()) {
+            if (desc.getBinding() == 5) {
+                desc.setLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            }
+        }
     }
 
     public void rebuildPipelineForRt() {
@@ -263,6 +300,7 @@ public class TranslucentPassManager {
                 || this.pipelineDualSrcEnabled != wantDualSrc
                 || this.pipelineInt64AtomicsEnabled != wantInt64Atomics) {
             this.translucentPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentPipeline);
+            this.translucentNoWaterPipeline = HybridResourceUtil.cleanUpPipeline(this.translucentNoWaterPipeline);
             createPipeline();
         }
     }
@@ -380,10 +418,26 @@ public class TranslucentPassManager {
         if (!worldRenderer.hasTranslucentSections()) {
             return;
         }
+        // Wave P2.4: When RT=ON (glassRtActive in terrain_translucent.fsh:2354), ONLY MAT_WATER reads
+        // HdrOpaqueBg (stained glass uses RT reflections instead of SSR). Skip the 16.74 MB copy and
+        // its transfer barriers whenever no visible translucent section contains water.
+        boolean isUnderwater = (this.frameContext != null)
+                ? this.frameContext.isUnderwater
+                : EnvironmentState.isCameraInWater(Minecraft.getInstance());
+        boolean hasVisibleWater = worldRenderer.hasVisibleWaterSections();
+        boolean glassRtActive = this.pipelineRtEnabled
+                && rtManager != null
+                && ((rtManager.getRtFlags() & RtBufferUtil.RT_FLAG_ACTIVE) != 0);
+        boolean needOpaqueBgCopy = !glassRtActive || isUnderwater || hasVisibleWater;
+        GraphicsPipeline activePipeline = (!hasVisibleWater && !isUnderwater && this.translucentNoWaterPipeline != null)
+                ? this.translucentNoWaterPipeline
+                : this.translucentPipeline;
 
         boolean hasColoredShadow = shadowMap != null && shadowMap.hasColoredShadow();
         boolean effectiveRippleActive = rippleGridActive && (rippleGridBuf != null);
         boolean effectiveCloudsEnabled = cloudsEnabled && (cloudResolved != null) && (cloudMeta != null);
+        boolean hasDynLights = (dynLightsBuf != null)
+                && (dynLightsBuf.getDataPtr() == 0L || MemoryUtil.memGetInt(dynLightsBuf.getDataPtr()) > 0);
         // Reuse binding 6 (ShadowMap) + ShadowVP for Far CSM TLAS-exit handoff when RT skips Near CSM (0 new descriptors).
         boolean useFarCsmInSlot6 = HybridConfig.skipNearShadowMap()
                 && shadowMap != null
@@ -392,7 +446,7 @@ public class TranslucentPassManager {
                 && shadowMap.getFarDepthImage().getCurrentLayout() != VK_IMAGE_LAYOUT_UNDEFINED;
         StorageBuffer skyColBuf = (voxelWorld != null) ? voxelWorld.getSkyColumnBuffer() : null;
         boolean hasSkyColumnBuf = (skyColBuf != null);
-        updateUniformBuffers(voxelWorld, shadowMap, hasColoredShadow, useFarCsmInSlot6, hasSkyColumnBuf,
+        updateUniformBuffers(voxelWorld, shadowMap, hasColoredShadow, useFarCsmInSlot6, hasSkyColumnBuf, hasDynLights,
                 rtManager, sharcCache, camX, camY, camZ, timeSec, eyeSkyLight,
                 blockFogAnchorX, blockFogAnchorY, blockFogAnchorZ, blockFogVolumeActive,
                 effectiveRippleActive, rainLevel, effectiveCloudsEnabled, jitterUvX, jitterUvY);
@@ -415,21 +469,28 @@ public class TranslucentPassManager {
             SharedDummyResources.ensureCleared(cmd);
 
             // Single-pass dual-source blend (HDR rgb + reactive alpha in outHdrAdd.a).
-            // Batch 1 (pre-copy): transition sampled images (if needed) + skyColumnBuf visibility + hdrColor -> TRANSFER_SRC + hdrOpaqueBg -> TRANSFER_DST.
-            batchPreCopyBarriers(stack, cmd, atlasImg, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, froxelAccum, blockFogHalf,
-                    voxelWorld, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, hdrColor, this.hdrOpaqueBg);
+            if (needOpaqueBgCopy) {
+                // Batch 1 (pre-copy): transition sampled images (if needed) + skyColumnBuf visibility + hdrColor -> TRANSFER_SRC + hdrOpaqueBg -> TRANSFER_DST.
+                batchPreCopyBarriers(stack, cmd, atlasImg, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, froxelAccum, blockFogHalf,
+                        voxelWorld, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, hdrColor, this.hdrOpaqueBg);
 
-            // Snapshot opaque HDR once before rendering for water screen-space refraction.
-            copyImageCmd(stack, cmd, hdrColor, this.hdrOpaqueBg);
+                // Snapshot opaque HDR once before rendering for water/RT-OFF glass screen-space refraction & SSR.
+                copyImageCmd(stack, cmd, hdrColor, this.hdrOpaqueBg);
 
-            // Batch 2 (post-copy / pre-render): hdrOpaqueBg -> SHADER_READ_ONLY, gDepth -> DEPTH_STENCIL_READ_ONLY, hdrColor -> COLOR_ATTACHMENT.
-            batchPostCopyPreRenderBarriers(stack, cmd, this.hdrOpaqueBg, gbuffer.getDepth(), hdrColor);
+                // Batch 2 (post-copy / pre-render): hdrOpaqueBg -> SHADER_READ_ONLY, gDepth -> DEPTH_STENCIL_READ_ONLY, hdrColor -> COLOR_ATTACHMENT.
+                batchPostCopyPreRenderBarriers(stack, cmd, this.hdrOpaqueBg, gbuffer.getDepth(), hdrColor);
+            } else {
+                // Zero-copy fast path (RT=ON & no visible water): merge sampled reads + one-time hdrOpaqueBg UNDEFINED->SRO
+                // + gDepth -> DEPTH_STENCIL_READ_ONLY + hdrColor -> COLOR_ATTACHMENT into ONE single Sync2 barrier.
+                batchNoCopyPreRenderBarriers(stack, cmd, atlasImg, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, froxelAccum, blockFogHalf,
+                        voxelWorld, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, hdrColor, this.hdrOpaqueBg, gbuffer.getDepth());
+            }
 
             boolean prevDyn = renderer.isDynamicRenderingActive();
             beginHdrTranslucentRendering(stack, cmd, hdrColor, gbuffer.getDepth());
             try {
-                bindTranslucentTexturesAndSsbos(frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, lightGrid, rtManager, sharcCache, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
-                drawTranslucentGeometry(worldRenderer, camX, camY, camZ, modelView, projection);
+                bindTranslucentTexturesAndSsbos(activePipeline, frameIndex, gbuffer, froxelAccum, blockFogHalf, voxelWorld, shadowMap, useFarCsmInSlot6, skyColBuf, giManager, lightGrid, rtManager, sharcCache, rippleGridBuf, dynLightsBuf, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta, atlasTexView, atlasImg);
+                drawTranslucentGeometry(activePipeline, worldRenderer, camX, camY, camZ, modelView, projection);
             } finally {
                 try {
                     vkCmdEndRenderingKHR(cmd);
@@ -459,6 +520,7 @@ public class TranslucentPassManager {
     }
 
     private void bindTranslucentTexturesAndSsbos(
+            GraphicsPipeline activePipeline,
             int frameIndex,
             MrtGbuffer gbuffer,
             VulkanImage froxelAccum,
@@ -525,7 +587,7 @@ public class TranslucentPassManager {
         }
         atlasImg.setSampler(this.translucentAtlasSampler);
         VRenderSystem.setShaderTexture(0, atlasTexView);
-        VTextureSelector.bindShaderTextures(this.translucentPipeline);
+        VTextureSelector.bindShaderTextures(activePipeline);
 
         VTextureSelector.bindTexture(1, this.hdrOpaqueBg);
         VTextureSelector.bindTexture(2, gbuffer.getDepth());
@@ -570,6 +632,7 @@ public class TranslucentPassManager {
     }
 
     private void drawTranslucentGeometry(
+            GraphicsPipeline activePipeline,
             WorldRenderer worldRenderer,
             double camX, double camY, double camZ,
             Matrix4f modelView, Matrix4f projection
@@ -599,7 +662,7 @@ public class TranslucentPassManager {
         VRenderSystem.setPrimitiveTopologyGL(GL11.GL_TRIANGLES);
         VRenderSystem.setPolygonModeGL(GL11.GL_FILL);
 
-        worldRenderer.renderHybridTranslucentPass(this.translucentPipeline, camX, camY, camZ, modelView, projection);
+        worldRenderer.renderHybridTranslucentPass(activePipeline, camX, camY, camZ, modelView, projection);
     }
 
     private void beginHdrTranslucentRendering(
@@ -666,14 +729,13 @@ public class TranslucentPassManager {
         }
     }
 
-    private void batchPreCopyBarriers(
-            MemoryStack stack, VkCommandBuffer cmd,
-            VulkanImage atlasImg, ShadowMap shadowMap, boolean useFarCsmInSlot6, StorageBuffer skyColBuf, GiManager giManager,
+    private int populateSampledReadBarriers(
+            VkImageMemoryBarrier2.Buffer barriers,
+            VulkanImage atlasImg, ShadowMap shadowMap, boolean useFarCsmInSlot6, GiManager giManager,
             VulkanImage froxelAccum, VulkanImage blockFogHalf,
             VoxelWorldManager voxelWorld,
             AtmosphereManager atmosphereManager, VulkanImage beerShadowMap,
-            VulkanImage cloudResolved, VulkanImage cloudMeta,
-            VulkanImage hdrColor, VulkanImage hdrOpaqueBg
+            VulkanImage cloudResolved, VulkanImage cloudMeta
     ) {
         VulkanImage[] batch = this.sampledBarrierBatch;
         batch[0] = atlasImg;
@@ -698,15 +760,12 @@ public class TranslucentPassManager {
                 ? this.hizDepth
                 : null;
 
-        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(batch.length + 2, stack);
         int count = 0;
-
         for (VulkanImage img : batch) {
             if (img == null) {
                 continue;
             }
-            int oldLayout = img.getCurrentLayout();
-            if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            if (img.getCurrentLayout() == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
                 continue;
             }
             count = VulkanImage.appendTransition(
@@ -716,29 +775,13 @@ public class TranslucentPassManager {
                     VK_ACCESS_2_SHADER_READ_BIT_KHR
             );
         }
+        return count;
+    }
 
-        if (hdrColor.getCurrentLayout() != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
-            count = VulkanImage.appendTransition(
-                    barriers, count, hdrColor,
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR
-            );
-        }
-
-        // T5-T2: hdrOpaqueBg is completely overwritten by vkCmdCopyImage; discard stale contents via UNDEFINED.
-        int bgCur = hdrOpaqueBg.getCurrentLayout();
-        long bgSrcStage = (bgCur == VK_IMAGE_LAYOUT_UNDEFINED)
-                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
-                : VulkanImage.srcStageForLayout(bgCur);
-        long bgSrcAccess = VulkanImage.srcAccessForLayout(bgCur);
-        VulkanImage.fillBarrier2(
-                barriers.get(count++), hdrOpaqueBg,
-                bgSrcStage, bgSrcAccess,
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
-                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
-        );
-        hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
+    private static void flushPrePassBarriersWithSkyCol(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VkImageMemoryBarrier2.Buffer barriers, int count, StorageBuffer skyColBuf
+    ) {
         VkDependencyInfoKHR depInfo = VkDependencyInfoKHR.calloc(stack);
         depInfo.sType(VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR);
         if (count > 0) {
@@ -764,6 +807,99 @@ public class TranslucentPassManager {
         if (count > 0 || skyColBuf != null) {
             vkCmdPipelineBarrier2KHR(cmd, depInfo);
         }
+    }
+
+    private void batchPreCopyBarriers(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage atlasImg, ShadowMap shadowMap, boolean useFarCsmInSlot6, StorageBuffer skyColBuf, GiManager giManager,
+            VulkanImage froxelAccum, VulkanImage blockFogHalf,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager, VulkanImage beerShadowMap,
+            VulkanImage cloudResolved, VulkanImage cloudMeta,
+            VulkanImage hdrColor, VulkanImage hdrOpaqueBg
+    ) {
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(this.sampledBarrierBatch.length + 2, stack);
+        int count = populateSampledReadBarriers(
+                barriers, atlasImg, shadowMap, useFarCsmInSlot6, giManager, froxelAccum, blockFogHalf,
+                voxelWorld, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta);
+
+        if (hdrColor.getCurrentLayout() != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+            count = VulkanImage.appendTransition(
+                    barriers, count, hdrColor,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_READ_BIT_KHR
+            );
+        }
+
+        // T5-T2: hdrOpaqueBg is completely overwritten by vkCmdCopyImage; discard stale contents via UNDEFINED.
+        int bgCur = hdrOpaqueBg.getCurrentLayout();
+        long bgSrcStage = (bgCur == VK_IMAGE_LAYOUT_UNDEFINED)
+                ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                : VulkanImage.srcStageForLayout(bgCur);
+        long bgSrcAccess = VulkanImage.srcAccessForLayout(bgCur);
+        VulkanImage.fillBarrier2(
+                barriers.get(count++), hdrOpaqueBg,
+                bgSrcStage, bgSrcAccess,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT_KHR,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        );
+        hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+        flushPrePassBarriersWithSkyCol(stack, cmd, barriers, count, skyColBuf);
+    }
+
+    private void batchNoCopyPreRenderBarriers(
+            MemoryStack stack, VkCommandBuffer cmd,
+            VulkanImage atlasImg, ShadowMap shadowMap, boolean useFarCsmInSlot6, StorageBuffer skyColBuf, GiManager giManager,
+            VulkanImage froxelAccum, VulkanImage blockFogHalf,
+            VoxelWorldManager voxelWorld,
+            AtmosphereManager atmosphereManager, VulkanImage beerShadowMap,
+            VulkanImage cloudResolved, VulkanImage cloudMeta,
+            VulkanImage hdrColor, VulkanImage hdrOpaqueBg, VulkanImage depth
+    ) {
+        VkImageMemoryBarrier2.Buffer barriers = VkImageMemoryBarrier2.calloc(this.sampledBarrierBatch.length + 3, stack);
+        int count = populateSampledReadBarriers(
+                barriers, atlasImg, shadowMap, useFarCsmInSlot6, giManager, froxelAccum, blockFogHalf,
+                voxelWorld, atmosphereManager, beerShadowMap, cloudResolved, cloudMeta);
+
+        // Keep hdrOpaqueBg in its steady-state SHADER_READ_ONLY_OPTIMAL layout (1-time UNDEFINED->SRO after init/resize)
+        // so binding 4 (HdrOpaqueBg) never triggers a VVL layout mismatch when the copy is skipped.
+        if (hdrOpaqueBg.getCurrentLayout() != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            int bgCur = hdrOpaqueBg.getCurrentLayout();
+            long bgSrcStage = (bgCur == VK_IMAGE_LAYOUT_UNDEFINED)
+                    ? VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT_KHR
+                    : VulkanImage.srcStageForLayout(bgCur);
+            long bgSrcAccess = VulkanImage.srcAccessForLayout(bgCur);
+            VulkanImage.fillBarrier2(
+                    barriers.get(count++), hdrOpaqueBg,
+                    bgSrcStage, bgSrcAccess,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR, VK_ACCESS_2_SHADER_READ_BIT_KHR,
+                    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            );
+            hdrOpaqueBg.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
+
+        if (depth.getCurrentLayout() != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+            count = VulkanImage.appendTransition(
+                    barriers, count, depth,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT_KHR
+                            | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT_KHR,
+                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT_KHR
+            );
+        }
+
+        if (hdrColor.getCurrentLayout() != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+            count = VulkanImage.appendTransition(
+                    barriers, count, hdrColor,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT_KHR,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT_KHR | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT_KHR
+            );
+        }
+
+        flushPrePassBarriersWithSkyCol(stack, cmd, barriers, count, skyColBuf);
     }
 
     private void copyImageCmd(MemoryStack stack, VkCommandBuffer cmd, VulkanImage src, VulkanImage dst) {
@@ -869,7 +1005,7 @@ public class TranslucentPassManager {
 
     private void updateUniformBuffers(
             VoxelWorldManager voxelWorld,
-            ShadowMap shadowMap, boolean hasColoredGlass, boolean useFarCsmInSlot6, boolean hasSkyColumnBuf,
+            ShadowMap shadowMap, boolean hasColoredGlass, boolean useFarCsmInSlot6, boolean hasSkyColumnBuf, boolean hasDynLights,
             RtAccelerationManager rtManager,
             SharcRadianceCache sharcCache,
             double camX, double camY, double camZ, float timeSec, float eyeSkyLight,
@@ -951,7 +1087,8 @@ public class TranslucentPassManager {
                 | (camAirSkyOpen ? 16 : 0)
                 | (camOverburdenGe6 ? 32 : 0)
                 | (useFarCsmInSlot6 ? 64 : 0)
-                | (hasSkyColumnBuf ? 128 : 0);
+                | (hasSkyColumnBuf ? 128 : 0)
+                | (hasDynLights ? 256 : 0);
 
         HybridUniformBank.putVec4(HybridUniformBank.getTranslucentEnvMeta4(),
                 (float) packedEnvMeta0,
@@ -1025,6 +1162,10 @@ public class TranslucentPassManager {
         if (this.translucentPipeline != null) {
             this.translucentPipeline.cleanUp();
             this.translucentPipeline = null;
+        }
+        if (this.translucentNoWaterPipeline != null) {
+            this.translucentNoWaterPipeline.cleanUp();
+            this.translucentNoWaterPipeline = null;
         }
         freeTargets();
     }

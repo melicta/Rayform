@@ -816,34 +816,38 @@ bool rtTraceVisibilityCombined(
     vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
     float tCur = tMin;
     int glassHits = 0;
+    bool hitOuterSlime = false;
     ivec3 lastGlassVoxel = ivec3(-999999);
     bool cleared = false;
 
 #ifdef RT_CUTOUT_ALPHA_TEST
-    // Keep pixel-exact cutout/leaf alpha-testing nearby (12m local lights, 24m sun/long rays),
-    // while skipping BDA+atlas fetches on vtype 1 (grass_block) and 4 (emissive),
-    // and splitting [tCur, alphaEnd] non-opaque -> [alphaEnd, tMax] pure opaque for Turing RT cores.
-    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 24.0 : 12.0;
+    // Keep pixel-exact cutout/leaf alpha-testing nearby (8m local lights, 16m sun/long rays)
+    // in a SINGLE TLAS traversal over [tCur, tMax] (eliminates 2-pass rqFar split & cuts
+    // OpRayQueryInitializeKHR to 1 per visibility query for higher TU104 SM occupancy).
+    const float cutoutAlphaMaxDist = (tMax > 32.0) ? 16.0 : 8.0;
 #endif
 
-    for (int iter = 0; iter < 8; ++iter) {
+    for (int iter = 0; iter < 4; ++iter) {
         bool hasHit = false;
         float hitT = tMax;
         uint sbtOffset = 0u;
         uint hitCustomIndex = 0u;
 
+        {
+            rayQueryEXT rq;
 #ifdef RT_CUTOUT_ALPHA_TEST
-        if (allowCutoutAlpha && tCur < cutoutAlphaMaxDist) {
-            float alphaEnd = min(tMax, cutoutAlphaMaxDist);
-            {
-                rayQueryEXT rq;
-                rayQueryInitializeEXT(
-                    rq, tlas,
-                    gl_RayFlagsCullBackFacingTrianglesEXT,
-                    mask, originTlas, tCur, dir, alphaEnd
-                );
+            bool useAlpha = allowCutoutAlpha && (tCur < cutoutAlphaMaxDist);
+            uint rFlags = gl_RayFlagsCullBackFacingTrianglesEXT
+                    | (useAlpha ? 0u : gl_RayFlagsOpaqueEXT);
+            rayQueryInitializeEXT(rq, tlas, rFlags, mask, originTlas, tCur, dir, tMax);
+            if (useAlpha) {
                 while (rayQueryProceedEXT(rq)) {
                     if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                        float candT = rayQueryGetIntersectionTEXT(rq, false);
+                        if (candT >= cutoutAlphaMaxDist) {
+                            rayQueryConfirmIntersectionEXT(rq);
+                            continue;
+                        }
                         uint cIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
                         if (!rtIsValidTerrainCustomIndex(cIdx)
                                 || ((cIdx >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) != 1u) {
@@ -852,7 +856,6 @@ bool rtTraceVisibilityCombined(
                         }
                         // Check L1-resident voxelOccupancy BEFORE BDA/atlas fetches:
                         // vtype 1 (solid grass_block) and 4 (emissive) never need per-texel alpha.
-                        float candT = rayQueryGetIntersectionTEXT(rq, false);
                         vec3 candWin = originWin + dir * (candT + 0.001);
                         if (all(greaterThanEqual(candWin, vec3(0.0))) && all(lessThan(candWin, vec3(128.0)))) {
                             uint candVType = texelFetch(voxelOccupancy, (ivec3(floor(candWin)) + voxelOriginMod) & 127, 0).r >> 28u;
@@ -878,8 +881,6 @@ bool rtTraceVisibilityCombined(
                         }
                         uint gIdx = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
                         if (gIdx == 0u && uint(meta.secOrigin.w) != meta.addrAndMeta.z) {
-                            // 2-geometry LAYER_CUTOUT split: geom 0 is opaque cutout geometry (grass_block);
-                            // skip BDA/blockAtlas fetch while preserving all-alpha single-geom sections (secOrigin.w == firstVert).
                             rayQueryConfirmIntersectionEXT(rq);
                             continue;
                         }
@@ -891,52 +892,17 @@ bool rtTraceVisibilityCombined(
                         }
                     }
                 }
-                if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                    hasHit = true;
-                    hitT = rayQueryGetIntersectionTEXT(rq, true);
-                    sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
-                    hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
-                }
+            } else {
+                while (rayQueryProceedEXT(rq)) {}
             }
-            if (!hasHit && alphaEnd < tMax) {
-                rayQueryEXT rqFar;
-                rayQueryInitializeEXT(
-                    rqFar, tlas,
-                    gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                    mask, originTlas, alphaEnd, dir, tMax
-                );
-                while (rayQueryProceedEXT(rqFar)) {}
-                if (rayQueryGetIntersectionTypeEXT(rqFar, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                    hasHit = true;
-                    hitT = rayQueryGetIntersectionTEXT(rqFar, true);
-                    sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rqFar, true);
-                    hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rqFar, true);
-                }
-            }
-        } else {
-            rayQueryEXT rq;
-            rayQueryInitializeEXT(
-                rq, tlas,
-                gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                mask, originTlas, tCur, dir, tMax
-            );
-            while (rayQueryProceedEXT(rq)) {}
-            if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                hasHit = true;
-                hitT = rayQueryGetIntersectionTEXT(rq, true);
-                sbtOffset = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(rq, true);
-                hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
-            }
-        }
 #else
-        {
-            rayQueryEXT rq;
             rayQueryInitializeEXT(
                 rq, tlas,
                 gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
                 mask, originTlas, tCur, dir, tMax
             );
             while (rayQueryProceedEXT(rq)) {}
+#endif
             if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
                 hasHit = true;
                 hitT = rayQueryGetIntersectionTEXT(rq, true);
@@ -944,7 +910,6 @@ bool rtTraceVisibilityCombined(
                 hitCustomIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
             }
         }
-#endif
         if (!hasHit) {
             cleared = true;
             break;
@@ -957,8 +922,8 @@ bool rtTraceVisibilityCombined(
         }
 
         // sbtOffset == 2u: Colored glass terrain or translucent entity (e.g. Slime).
-        // Allow up to 3 stacked stained-glass hits (multiplicative Beer-Lambert tinting),
-        // skipping same-voxel exit faces and non-glass air exits to avoid double-tinting.
+        // Uses voxel exit-plane tExit stepping (matching direct_sun_rt) so stained-glass blocks/panes
+        // exit cleanly in 1 iteration instead of re-hitting back/internal faces repeatedly.
         if (sbtOffset == 2u) {
             uint customIndex = hitCustomIndex;
             if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
@@ -969,41 +934,24 @@ bool rtTraceVisibilityCombined(
                 ) * (1.0 / 63.0);
                 vec3 entColLin = srgbToLinear(srgb);
                 bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
-                vec3 entTrans = denseCore
-                    ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
-                    : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
-                float tInnerMin = hitT + 0.02;
-                float tInnerMax = min(tMax, hitT + 2.2);
-                if (!denseCore && tInnerMax > tInnerMin) {
-                    rayQueryEXT rqInner;
-                    rayQueryInitializeEXT(
-                        rqInner, tlas,
-                        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                        RT_MASK_GLASS, originTlas, tInnerMin, dir, tInnerMax
-                    );
-                    while (rayQueryProceedEXT(rqInner)) {}
-                    if (rayQueryGetIntersectionTypeEXT(rqInner, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-                        uint innerIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqInner, true);
-                        if ((innerIdx & RT_ENTITY_INDEX_BIT) != 0u && ((innerIdx >> 22u) & 1u) != 0u) {
-                            vec3 coreSrgb = vec3(
-                                float(innerIdx & 0x3Fu),
-                                float((innerIdx >> 6u) & 0x3Fu),
-                                float((innerIdx >> 12u) & 0x3Fu)
-                            ) * (1.0 / 63.0);
-                            entTrans *= mix(vec3(1.0), srgbToLinear(coreSrgb), 0.45) * 0.68;
-                        }
-                    }
+                if (denseCore) {
+                    outGlassTint *= hitOuterSlime
+                            ? (mix(vec3(1.0), entColLin, 0.45) * 0.68)
+                            : (mix(vec3(1.0), entColLin, 0.68) * 0.44);
+                    glassHits = 3;
+                } else {
+                    outGlassTint *= mix(vec3(1.0), entColLin, 0.55) * 0.62;
+                    hitOuterSlime = true;
+                    glassHits++;
                 }
-                outGlassTint *= entTrans;
-                // Closed translucent entity OBBs (Slimes) handle outer+inner shell in one shot; clear mask to avoid exit-face double-tint.
-                glassHits = 3;
+                tCur = hitT + 0.02;
             } else {
                 vec3 hitWinGlass = originWin + dir * (hitT + 0.001);
                 if (all(greaterThanEqual(hitWinGlass, vec3(0.0))) && all(lessThan(hitWinGlass, vec3(128.0)))) {
                     ivec3 glassVoxel = ivec3(floor(hitWinGlass));
+                    ivec3 glassTc = (glassVoxel + voxelOriginMod) & 127;
+                    uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
                     if (glassVoxel != lastGlassVoxel) {
-                        ivec3 glassTc = (glassVoxel + voxelOriginMod) & 127;
-                        uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
                         if (glassVtype == 1u || glassVtype == 4u) {
                             outCutoutTrans = vec3(0.0);
                             outGlassTint = vec3(0.0);
@@ -1021,8 +969,37 @@ bool rtTraceVisibilityCombined(
                             glassHits++;
                         }
                     }
+                    if (glassVtype == 0u) {
+                        tCur = hitT + 0.004;
+                    } else {
+                        vec3 nextPlane = vec3(glassVoxel) + vec3(greaterThanEqual(dir, vec3(0.0)));
+                        float tx = (abs(dir.x) > 1e-6) ? ((nextPlane.x - hitWinGlass.x) / dir.x) : 1e6;
+                        float ty = (abs(dir.y) > 1e-6) ? ((nextPlane.y - hitWinGlass.y) / dir.y) : 1e6;
+                        float tz = (abs(dir.z) > 1e-6) ? ((nextPlane.z - hitWinGlass.z) / dir.z) : 1e6;
+                        float tExit = max(min(tx, min(ty, tz)), 0.0);
+                        float tStepPast = hitT + 0.001 + tExit + 0.001;
+                        if (tStepPast >= tMax) {
+                            cleared = true;
+                            break;
+                        }
+                        vec3 nextWin = originWin + dir * tStepPast;
+                        if (all(greaterThanEqual(nextWin, vec3(0.0))) && all(lessThan(nextWin, vec3(128.0)))) {
+                            uint nextType = texelFetch(voxelOccupancy, (ivec3(floor(nextWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                            if (nextType == 1u || nextType == 4u) {
+                                outCutoutTrans = vec3(0.0);
+                                return false;
+                            } else if (nextType == 0u || tExit <= 0.003) {
+                                tCur = tStepPast;
+                            } else {
+                                tCur = hitT + 0.001 + max(tExit - 0.002, 0.001);
+                            }
+                        } else {
+                            tCur = tStepPast;
+                        }
+                    }
                 } else {
                     glassHits++;
+                    tCur = hitT + 0.015;
                 }
             }
             if (max(outGlassTint.r, max(outGlassTint.g, outGlassTint.b)) < 0.04) {
@@ -1032,7 +1009,6 @@ bool rtTraceVisibilityCombined(
             if (glassHits >= 3) {
                 mask &= ~RT_MASK_GLASS;
             }
-            tCur = hitT + 0.01;
             if (tCur >= tMax) {
                 cleared = true;
                 break;

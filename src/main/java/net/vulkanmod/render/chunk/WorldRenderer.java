@@ -24,11 +24,16 @@ import net.minecraft.client.renderer.texture.TextureManager;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.BlockDestructionProgress;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.util.profiling.ProfilerFiller;
 import net.minecraft.util.profiling.Zone;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.phys.Vec3;
 import net.vulkanmod.Initializer;
 import net.vulkanmod.render.shader.PipelineManager;
@@ -63,6 +68,7 @@ import org.lwjgl.opengl.GL11;
 
 import java.util.*;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 public class WorldRenderer {
     private static WorldRenderer INSTANCE;
@@ -108,6 +114,7 @@ public class WorldRenderer {
 
     private SectionGraph sectionGraph;
     private boolean graphNeedsUpdate;
+    private boolean deferredRebuildPrevFrame;
 
     private final ReferenceOpenHashSet<BlockEntity> globalBlockEntities = new ReferenceOpenHashSet<>();
     private final ReferenceOpenHashSet<BlockEntity> extractedGlobalBlockEntities = new ReferenceOpenHashSet<>();
@@ -124,6 +131,8 @@ public class WorldRenderer {
     // Coarse section-level cull for non-global BlockEntities (vanilla max view distance is 64-68m;
     // global BEs like Beacons/EndGateways/StructureBlocks are rendered separately with no distance limit).
     private static final double SECTION_BE_MAX_DIST_SQ = 144.0D * 144.0D;
+    private static final Predicate<BlockState> IS_WATER_BLOCK =
+            state -> !state.getFluidState().isEmpty() && state.getFluidState().is(FluidTags.WATER);
 
     private double xTransparentOld;
     private double yTransparentOld;
@@ -199,6 +208,7 @@ public class WorldRenderer {
         int sectionZ = SectionPos.posToSectionCoord(cameraZ);
 
         profiler.push("reposition");
+        boolean hadPrevSection = this.lastCameraSectionX != Integer.MIN_VALUE;
         boolean xzSectionChanged = this.lastCameraSectionX != sectionX || this.lastCameraSectionZ != sectionZ;
         boolean sectionChanged = xzSectionChanged || this.lastCameraSectionY != sectionY;
         if (sectionChanged) {
@@ -245,10 +255,20 @@ public class WorldRenderer {
                 this.lastCamRotX = camera.xRot();
                 this.lastCamRotY = camera.yRot();
 
-                this.sectionGraph.update(camera, frustum, spectator);
+                // Decouple SectionGrid.repositionCamera() from SectionGraph.scheduleRebuilds() on
+                // chunk-border frames so reposition + full RD=32 BFS + 27-container copies never
+                // stack with a 20 Hz tick into a >8 ms CPU burst; rebuildQueue drains next frame.
+                boolean deferRebuilds = hadPrevSection && xzSectionChanged && !this.deferredRebuildPrevFrame;
+                this.deferredRebuildPrevFrame = deferRebuilds;
+                this.sectionGraph.update(camera, frustum, spectator, !deferRebuilds);
             } else if (this.sectionGraph.hasPendingRebuilds()) {
+                this.deferredRebuildPrevFrame = false;
                 this.sectionGraph.drainPendingRebuilds(camera);
+            } else {
+                this.deferredRebuildPrevFrame = false;
             }
+        } else {
+            this.deferredRebuildPrevFrame = false;
         }
 
         this.indirectBuffers[Renderer.getCurrentFrame()].reset();
@@ -295,6 +315,7 @@ public class WorldRenderer {
             this.taskDispatcher.createThreads(Initializer.CONFIG.builderThreads);
 
             this.graphNeedsUpdate = true;
+            this.deferredRebuildPrevFrame = false;
 
             this.renderDistance = this.minecraft.options.getEffectiveRenderDistance();
             this.taskDispatcher.clearBatchQueue();
@@ -334,6 +355,7 @@ public class WorldRenderer {
         this.lastCameraSectionX = Integer.MIN_VALUE;
         this.lastCameraSectionY = Integer.MIN_VALUE;
         this.lastCameraSectionZ = Integer.MIN_VALUE;
+        this.deferredRebuildPrevFrame = false;
 
 //        this.entityRenderDispatcher.setLevel(level);
         this.level = level;
@@ -726,6 +748,72 @@ public class WorldRenderer {
         for (int i = areaQueue.size() - 1; i >= 0; i--) {
             if (chunkAreaHasTranslucentDraws(areaQueue.get(i))) {
                 return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Zero-allocation check for whether any frustum-visible section with translucent draws
+     * contains water (including waterlogged blocks). Conservatively returns {@code true} if
+     * level/chunk data is unavailable.
+     */
+    public boolean hasVisibleWaterSections() {
+        if (this.sectionGraph == null) {
+            return false;
+        }
+        if (this.level == null) {
+            return true;
+        }
+        var areaQueue = this.sectionGraph.getChunkAreaQueue().queue();
+        final int rtOrd = TerrainRenderType.TRANSLUCENT.ordinal();
+        final int facing = DrawBuffers.UNDEFINED_FACING_IDX;
+        int lastCx = Integer.MIN_VALUE;
+        int lastCz = Integer.MIN_VALUE;
+        LevelChunk lastChunk = null;
+
+        for (int a = areaQueue.size() - 1; a >= 0; a--) {
+            ChunkArea chunkArea = areaQueue.get(a);
+            var queue = chunkArea.sectionQueue;
+            int size = queue.size();
+            if (size <= 0) {
+                continue;
+            }
+            DrawBuffers drawBuffers = chunkArea.drawBuffers;
+            if (drawBuffers.getAreaBuffer(TerrainRenderType.TRANSLUCENT) == null) {
+                continue;
+            }
+            long basePtr = drawBuffers.getDrawParamsPtr();
+            for (int i = size - 1; i >= 0; i--) {
+                RenderSection section = queue.get(i);
+                long ptr = DrawParametersBuffer.getParamsPtr(basePtr, section.inAreaIndex, rtOrd, facing);
+                if (DrawParametersBuffer.getIndexCount(ptr) <= 0) {
+                    continue;
+                }
+                int sx = section.xOffset >> 4;
+                int sy = section.yOffset >> 4;
+                int sz = section.zOffset >> 4;
+                LevelChunk chunk;
+                if (sx == lastCx && sz == lastCz) {
+                    chunk = lastChunk;
+                } else {
+                    if (!(this.level.getChunk(sx, sz, ChunkStatus.FULL, false) instanceof LevelChunk loaded)) {
+                        return true;
+                    }
+                    chunk = loaded;
+                    lastCx = sx;
+                    lastCz = sz;
+                    lastChunk = loaded;
+                }
+                int secIdx = this.level.getSectionIndexFromSectionY(sy);
+                LevelChunkSection[] sections = chunk.getSections();
+                if (secIdx < 0 || secIdx >= sections.length) {
+                    return true;
+                }
+                LevelChunkSection cs = sections[secIdx];
+                if (cs != null && !cs.hasOnlyAir() && cs.maybeHas(IS_WATER_BLOCK)) {
+                    return true;
+                }
             }
         }
         return false;

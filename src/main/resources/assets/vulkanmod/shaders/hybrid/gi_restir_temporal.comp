@@ -235,14 +235,12 @@ void main() {
     bool foundPrev = false;
     bool foundPrevCave = false;
 
-    ivec2 candOffsets[5] = ivec2[5](
+    ivec2 candOffsets[3] = ivec2[3](
         ivec2(0, 0),
         xCloserGi ? ivec2(stepGi.x, 0) : ivec2(0, stepGi.y),
-        xCloserGi ? ivec2(0, stepGi.y) : ivec2(stepGi.x, 0),
-        ivec2(stepGi.x, stepGi.y),
-        xCloserGi ? ivec2(-stepGi.x, 0) : ivec2(0, -stepGi.y)
+        xCloserGi ? ivec2(0, stepGi.y) : ivec2(stepGi.x, 0)
     );
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         ivec2 candGi = basePrevGi + candOffsets[attempt];
         if (candGi.x < 0 || candGi.y < 0 || candGi.x >= giSize.x || candGi.y >= giSize.y) {
             continue;
@@ -258,6 +256,12 @@ void main() {
             continue;
         }
         float prevSkyLight = unpackGNormalMatSky(prevNm);
+        // P4.2: Check cave/skyLight boundary BEFORE reading prevRes (32 B SSBO) to avoid wasted DRAM fetches.
+        bool prevSkyCave = (dimMode == 0 && prevSkyLight <= 0.02);
+        if ((currCave && prevSkyLight > 0.12) || (prevSkyCave && skyLight > 0.12)
+                || abs(skyLight - prevSkyLight) > 0.15) {
+            continue;
+        }
         uint prevIdx = uint(candGi.y) * uint(giSize.x) + uint(candGi.x);
         GiReservoir candRes = prevRes[prevIdx];
         uint candMInt = candRes.octNorm16_M16 >> 16u;
@@ -267,10 +271,8 @@ void main() {
         // Strict cave / skyLight boundary isolation (matches volumetric_composite.comp:252):
         // allow smooth 0 <-> 1/15 overhang gradients while blocking outdoor skyLight > 0.12
         // and blocking unvalidated sky samples into skyLight==0 caves.
-        bool prevCave = ((candRes.flags_age & GI_FLAG_CAVE_LOCKED) != 0u)
-                || (dimMode == 0 && prevSkyLight <= 0.02);
-        if ((currCave && prevSkyLight > 0.12) || (prevCave && skyLight > 0.12)
-                || abs(skyLight - prevSkyLight) > 0.15) {
+        bool prevCave = ((candRes.flags_age & GI_FLAG_CAVE_LOCKED) != 0u) || prevSkyCave;
+        if (prevCave && skyLight > 0.12) {
             continue;
         }
         bool prevCandIsSky = (candRes.flags_age & GI_FLAG_IS_SKY) != 0u;
@@ -345,7 +347,7 @@ void main() {
         outR.octNorm16_M16 = pRes.octNorm16_M16;
         outR.rad_R9G9B9E5 = prevValid ? pRes.rad_R9G9B9E5 : 0u;
         outR.W = prevValid ? clamp(sanitizeFloat(pRes.W), 0.0, 12.0) : 0.0;
-        uint newAge = min(prevAge + 1u, 255u);
+        uint newAge = (prevAge >= 251u) ? (248u + ((prevAge + 1u) & 3u)) : (prevAge + 1u);
         uint outFlags = (prevValid ? GI_FLAG_VALID : 0u)
                 | (prevIsSky ? GI_FLAG_IS_SKY : 0u)
                 | (currCave ? GI_FLAG_CAVE_LOCKED : 0u)
@@ -405,7 +407,7 @@ void main() {
         outR.octNorm16_M16 = (pRes.octNorm16_M16 & 0xFFFFu) | (mergedM << 16u);
         outR.rad_R9G9B9E5 = pRes.rad_R9G9B9E5;
         outR.W = clamp(sanitizeFloat(wTotal / max(pHatP_atC, 1e-7)), 0.0, 12.0);
-        uint newAge = min(prevAge + 1u, 255u);
+        uint newAge = (prevAge >= 251u) ? (248u + ((prevAge + 1u) & 3u)) : (prevAge + 1u);
         uint outFlags = GI_FLAG_VALID
                 | (prevIsSky ? GI_FLAG_IS_SKY : 0u)
                 | (currCave ? GI_FLAG_CAVE_LOCKED : 0u)

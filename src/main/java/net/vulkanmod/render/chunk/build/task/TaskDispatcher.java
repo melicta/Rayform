@@ -46,9 +46,13 @@ public class TaskDispatcher {
         this.stopThreads = true;
     }
 
+    private static int autoThreadCount() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        return Math.min(6, Math.max((cores - 1) / 2, 1));
+    }
+
     public void createThreads() {
-        int n = Math.max((Runtime.getRuntime().availableProcessors() - 1) / 2, 1);
-        createThreads(n);
+        createThreads(autoThreadCount());
     }
 
     public void createThreads(int n) {
@@ -64,9 +68,9 @@ public class TaskDispatcher {
             }
         }
 
-        // Auto select thread count
+        // Auto select thread count (capped at 6 to prevent oversubscription alongside MC Worker-Main + ZGC)
         if (n == 0) {
-            n = Math.max((Runtime.getRuntime().availableProcessors() - 1) / 2, 1);
+            n = autoThreadCount();
         }
 
         this.threads = new Thread[n];
@@ -222,6 +226,7 @@ public class TaskDispatcher {
 
                 if (uploadBuffer != null) {
                     drawBuffers.upload(section, uploadBuffer, renderType, hasColoredGlass);
+                    section.markRtLayerUploaded(renderType);
                 }
                 else {
                     section.resetDrawParameters(renderType);
@@ -246,7 +251,11 @@ public class TaskDispatcher {
         else {
             UploadBuffer uploadBuffer = compileResult.renderedLayers.get(TerrainRenderType.TRANSLUCENT);
             if (uploadBuffer != null) {
+                boolean indexOnly = uploadBuffer.indexOnly;
                 drawBuffers.upload(section, uploadBuffer, TerrainRenderType.TRANSLUCENT);
+                if (!indexOnly) {
+                    section.markRtLayerUploaded(TerrainRenderType.TRANSLUCENT);
+                }
             }
         }
     }

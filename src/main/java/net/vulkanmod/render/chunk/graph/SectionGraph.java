@@ -120,6 +120,10 @@ public class SectionGraph {
     }
 
     public void update(Camera camera, Frustum frustum, boolean spectator) {
+        update(camera, frustum, spectator, true);
+    }
+
+    public void update(Camera camera, Frustum frustum, boolean spectator, boolean scheduleRebuildsNow) {
         Profiler profiler = Profiler.getMainProfiler();
         ProfilerFiller mcProfiler = net.minecraft.util.profiling.Profiler.get();
 
@@ -148,7 +152,13 @@ public class SectionGraph {
         else
             this.updateRenderChunksSpectator();
 
-        this.scheduleRebuilds();
+        if (scheduleRebuildsNow) {
+            this.scheduleRebuilds();
+        } else if (this.taskDispatcher != null) {
+            boolean initialLoad = this.nonEmptyChunks < INITIAL_LOAD_NON_EMPTY_THRESHOLD;
+            boolean throttle = !initialLoad && (this.rapidRotationThisFrame || this.cameraMovingThisFrame);
+            this.taskDispatcher.noteRebuildScheduleCostNs(0L, throttle);
+        }
 
         mcProfiler.pop();
     }

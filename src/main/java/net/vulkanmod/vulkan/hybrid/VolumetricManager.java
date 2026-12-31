@@ -230,10 +230,15 @@ public class VolumetricManager {
         final ImageDescriptor denoisedGiHalfDesc = new ImageDescriptor(26, "sampler2D", "denoisedGiHalf", VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
 
-    // volumetric_composite.comp (2 cached variants: HYBRID_COMPOSITE_WET=1 full vs =0 clear dry Overworld)
+    // volumetric_composite.comp (3 cached variants:
+    //   HYBRID_COMPOSITE_WET=0 clear dry Overworld,
+    //   HYBRID_COMPOSITE_WET=1 rain/lightning Overworld (strips underwater/Nether/End/fogMode>=2),
+    //   HYBRID_COMPOSITE_WET=2 full special (underwater/lava/powder-snow/blindness/darkness/Nether/End))
     private ComputePipeline compositePipeline;
+    private ComputePipeline compositeRainPipeline;
     private ComputePipeline compositeDryPipeline;
-    private CompositeDescriptors compositeWetDesc;
+    private CompositeDescriptors compositeFullDesc;
+    private CompositeDescriptors compositeRainDesc;
     private CompositeDescriptors compositeDryDesc;
 
     // Pre-allocated zero-alloc barrier batches
@@ -475,8 +480,10 @@ public class VolumetricManager {
                 .addImageDescriptor(this.rOutFroxelAccumDesc)
                 .build();
 
-        this.compositeWetDesc = new CompositeDescriptors();
-        this.compositePipeline = buildCompositePipeline("volumetric_composite", "1", this.compositeWetDesc);
+        this.compositeFullDesc = new CompositeDescriptors();
+        this.compositePipeline = buildCompositePipeline("volumetric_composite", "2", this.compositeFullDesc);
+        this.compositeRainDesc = new CompositeDescriptors();
+        this.compositeRainPipeline = buildCompositePipeline("volumetric_composite_rain", "1", this.compositeRainDesc);
         this.compositeDryDesc = new CompositeDescriptors();
         this.compositeDryPipeline = buildCompositePipeline("volumetric_composite_dry", "0", this.compositeDryDesc);
     }
@@ -1391,14 +1398,21 @@ public class VolumetricManager {
             }
         }
         float curRainWetness = (this.frameContext != null) ? this.frameContext.rainWetness : 0.0f;
-        boolean useDryComposite = (this.compositeDryPipeline != null)
-                && (this.pendingDimensionMode == EnvironmentState.DIM_OVERWORLD)
+        boolean isOverworldClear = (this.pendingDimensionMode == EnvironmentState.DIM_OVERWORLD)
                 && (this.pendingFogMode == EnvironmentState.FOG_NONE)
-                && !this.pendingUnderwater
-                && (curRainWetness <= 0.02f)
-                && !hasActiveLightning;
-        ComputePipeline activeCompositePipeline = useDryComposite ? this.compositeDryPipeline : this.compositePipeline;
-        CompositeDescriptors cd = useDryComposite ? this.compositeDryDesc : this.compositeWetDesc;
+                && !this.pendingUnderwater;
+        ComputePipeline activeCompositePipeline;
+        CompositeDescriptors cd;
+        if (isOverworldClear && (curRainWetness <= 0.02f) && !hasActiveLightning && this.compositeDryPipeline != null) {
+            activeCompositePipeline = this.compositeDryPipeline;
+            cd = this.compositeDryDesc;
+        } else if (isOverworldClear && this.compositeRainPipeline != null) {
+            activeCompositePipeline = this.compositeRainPipeline;
+            cd = this.compositeRainDesc;
+        } else {
+            activeCompositePipeline = this.compositePipeline;
+            cd = this.compositeFullDesc;
+        }
         StorageBuffer skyColBuf = (voxelWorld.getSkyColumnBuffer() != null)
                 ? voxelWorld.getSkyColumnBuffer()
                 : SharedDummyResources.getZeroBuffer();
@@ -1653,6 +1667,7 @@ public class VolumetricManager {
         this.froxelInjectPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelInjectPipeline);
         this.froxelRaymarchPipeline = HybridResourceUtil.cleanUpPipeline(this.froxelRaymarchPipeline);
         this.compositePipeline = HybridResourceUtil.cleanUpPipeline(this.compositePipeline);
+        this.compositeRainPipeline = HybridResourceUtil.cleanUpPipeline(this.compositeRainPipeline);
         this.compositeDryPipeline = HybridResourceUtil.cleanUpPipeline(this.compositeDryPipeline);
         if (this.blockFog != null) {
             this.blockFog.cleanUp();

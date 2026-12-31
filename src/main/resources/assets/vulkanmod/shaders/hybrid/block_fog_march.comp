@@ -52,7 +52,7 @@ layout (binding = 10) uniform sampler2D gMotion;
 layout (binding = 11) uniform sampler2D halfFogPrev;
 layout (binding = 12) uniform sampler2D cloudNoise2D;
 
-const int MARCH_STEPS = 12;
+const int MARCH_STEPS = 9;
 const float MARCH_RANGE = 32.0;
 const float INV_4PI = 0.0795774715;
 const float UNDERWATER_DENSITY = 0.022;
@@ -93,20 +93,17 @@ bool isSolidFogBlocker(ivec3 vCoord) {
     return (vtype == 1u);
 }
 
-// Precomputed near-dense world-distance step edges: MARCH_RANGE * (k / MARCH_STEPS)^1.75 for k = 1..12
-// (eliminates 24 sqrt/px inside the march loop while matching u * sqrt(u * sqrt(u)) bit-for-bit).
+// Precomputed near-dense world-distance step edges: MARCH_RANGE * (k / MARCH_STEPS)^1.75 for k = 1..9
+// (eliminates sqrt/px inside the march loop while matching u * sqrt(u * sqrt(u)) bit-for-bit).
 const float MARCH_STEP_EDGES[MARCH_STEPS] = float[MARCH_STEPS](
-    0.41360216,
-    1.39118629,
-    2.82842712,
+    0.68426699,
+    2.30159062,
     4.67937427,
-    6.91481086,
-    9.51365692,
-    12.45960768,
+    7.74159721,
+    11.43992282,
     15.73947619,
-    19.34225877,
-    23.25855865,
-    27.48020681,
+    20.61328258,
+    26.03952537,
     32.00000000
 );
 
@@ -120,12 +117,12 @@ vec3 sampleBlockFogField(vec3 camRelBlocks) {
 // Clamps the trilinear footprint strictly along face-adjacent full-solid walls (vtype == 1u ONLY)
 // so hardware VK_FILTER_LINEAR never leaks across 1-block cave walls while staying C0 continuous
 // along walls/corners (zero diagonal corner jumps and zero partial-block box seams).
-vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bool inVoxWin) {
+vec3 sampleBlockFogFieldClamped(vec3 camRelBlocks, vec3 posWin, ivec3 vCoord, bool checkWalls) {
     vec3 rawField = sampleBlockFogField(camRelBlocks);
     if (max(rawField.r, max(rawField.g, rawField.b)) <= 1e-4) {
         return vec3(0.0);
     }
-    if (inVoxWin) {
+    if (checkWalls) {
         vec3 frac = posWin - vec3(vCoord);
         int sx = (frac.x < 0.25) ? -1 : ((frac.x > 0.75) ? 1 : 0);
         int sy = (frac.y < 0.25) ? -1 : ((frac.y > 0.75) ? 1 : 0);
@@ -456,9 +453,12 @@ void main() {
                 vec3 posWin = pos + params.voxelCamOffset.xyz;
                 ivec3 vCoord = ivec3(floor(posWin));
                 bool inVoxWin = all(greaterThanEqual(posWin, vec3(0.0))) && all(lessThan(posWin, vec3(128.0)));
+                // gDepth guarantees every sample strictly in front of tEnd - 0.75 is air when !underwater,
+                // eliminating redundant per-step 3D voxelOccupancy fetches while preserving wall/cave checks near tEnd.
+                bool nearEndWall = (!isSky) && (stepDist >= tEnd - 0.75);
                 uint centerVType = 0u;
                 bool posInWater = underwater;
-                if (inVoxWin) {
+                if (inVoxWin && (underwater || nearEndWall)) {
                     ivec3 tc = (vCoord + params.voxelOriginMod.xyz) & 127;
                     uint occ = texelFetch(voxelOccupancy, tc, 0).r;
                     centerVType = occ >> 28u;
@@ -496,7 +496,9 @@ void main() {
                     float transmittance = 1.0;
                     bool hasTrans = false;
                     if (edgeFade > 0.0 && totalLights > 0) {
-                        vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, inVoxWin) * edgeFade;
+                        // Gate 3-tap solid-wall clamp to <12m (or near gDepth wall) so distant mid-air steps skip extra fetches with 0% cave leaks.
+                        bool checkWalls = inVoxWin && (stepDist < 12.0 || nearEndWall);
+                        vec3 field = sampleBlockFogFieldClamped(pos, posWin, vCoord, checkWalls) * edgeFade;
                         if (max(field.r, max(field.g, field.b)) > 0.0) {
                             transmittance = exp(-tau);
                             hasTrans = true;

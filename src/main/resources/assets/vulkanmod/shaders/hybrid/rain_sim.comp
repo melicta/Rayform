@@ -1177,9 +1177,22 @@ void main() {
     }
 
     // Evaluate per-drop sun visibility & indirect light ONCE here in compute (replaces 2x VS RT query).
+    // Far LOD2 drops use ShadowMapFar instead of a 384m RT ray; mid-air drops skip ~95%-miss SHaRC queries.
     vec3 sunDir = normalize(params.sunDirAndElev.xyz);
-    float dropSunVis = evalRainDropSunVis(nextPos, sunDir);
-    vec3 dropIndirect = sampleIrcAir(nextPos);
+    float dropSunVis = (params.sunColorAndIntensity.w <= 0.001)
+            ? 0.0
+            : ((lod == 2u && params.farShadowCamOffset.w > 0.5)
+                ? evalRainDropFarShadow(nextPos, sunDir)
+                : evalRainDropSunVis(nextPos, sunDir));
+    vec3 dropIndirect = vec3(0.0);
+#if defined(HYBRID_USE_RT) && HYBRID_USE_RT
+    if ((uint(params.tlasCamOffset.w + 0.5) & (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE))
+            != (RT_FLAG_ACTIVE | RT_FLAG_SHARC_ACTIVE)) {
+        dropIndirect = sampleIrcAir(nextPos);
+    }
+#else
+    dropIndirect = sampleIrcAir(nextPos);
+#endif
     rainParticles[id].auxAndState.x = packRainDropLight(dropIndirect, dropSunVis);
 
     uint outIdx = atomicAdd(indirectArgs.rainCmd.instanceCount, 1u);

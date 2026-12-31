@@ -190,7 +190,8 @@ void mergeSpatialPairwiseMis(
     out uint selAge,
     out bool selIsSky,
     out bool selValid,
-    out bool selReused,
+    out bool selSpatiallyReused,
+    out bool selTemporallyReused,
     out float selFinalW
 ) {
     float cM = float(cRes.octNorm16_M16 >> 16u);
@@ -208,7 +209,8 @@ void mergeSpatialPairwiseMis(
         selAge = cAge;
         selIsSky = cIsSky;
         selValid = cValid && (pHatC_atC > 1e-7);
-        selReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
+        selSpatiallyReused = false;
+        selTemporallyReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
         selFinalW = selValid ? clamp(sanitizeFloat(cRes.W), 0.0, maxAllowedW) : 0.0;
         return;
     }
@@ -224,7 +226,8 @@ void mergeSpatialPairwiseMis(
         selAge = 0u;
         selIsSky = false;
         selValid = false;
-        selReused = false;
+        selSpatiallyReused = false;
+        selTemporallyReused = false;
         selFinalW = 0.0;
         return;
     }
@@ -240,7 +243,8 @@ void mergeSpatialPairwiseMis(
     selAge = 0u;
     selIsSky = false;
     selValid = false;
-    selReused = false;
+    selSpatiallyReused = false;
+    selTemporallyReused = false;
     float selTargetPdf = 0.0;
 
     for (int i = 0; i < nbCount; ++i) {
@@ -287,7 +291,8 @@ void mergeSpatialPairwiseMis(
                 selAge = (nr.flags_age >> 8u) & 0xFFu;
                 selIsSky = nIsSky;
                 selValid = true;
-                selReused = true;
+                selSpatiallyReused = true;
+                selTemporallyReused = false;
                 selTargetPdf = pHatI_atC;
             }
         }
@@ -304,7 +309,8 @@ void mergeSpatialPairwiseMis(
             selAge = cAge;
             selIsSky = cIsSky;
             selValid = true;
-            selReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
+            selSpatiallyReused = false;
+            selTemporallyReused = (cRes.flags_age & GI_FLAG_REUSED) != 0u;
             selTargetPdf = pHatC_atC;
         }
     }
@@ -450,10 +456,13 @@ void main() {
     GiReservoir nbRes[3];
     int nbCount = 0;
 
-    // T4d: Tighten spatial neighbor loop K = 4 -> 3 while keeping mandatory rtValidateGiVisibility.
-    for (int k = 0; k < 3; ++k) {
-        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) * (1.0 / 3.0));
-        float ang = baseAngle + float(k) * 2.0943951;
+    // P4.2: Adaptive spatial neighbor loop (K = 2 when cMInt >= 12u, K = 3 otherwise).
+    int numSpatialTaps = (cMInt >= 12u) ? 2 : 3;
+    float invNumTaps = (cMInt >= 12u) ? 0.5 : (1.0 / 3.0);
+    float angStep = (cMInt >= 12u) ? 3.14159265 : 2.0943951;
+    for (int k = 0; k < numSpatialTaps; ++k) {
+        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) * invNumTaps);
+        float ang = baseAngle + float(k) * angStep;
         float radPx = max(baseRadius * rFrac, 1.5);
         ivec2 off = ivec2(round(vec2(cos(ang), sin(ang)) * radPx));
         ivec2 nbGiPx = giPx + off;
@@ -475,24 +484,10 @@ void main() {
             continue;
         }
         float nbSkyLight = unpackGNormalMatSky(nbNm);
-        GiReservoir candRes = inRes[uint(nbGiPx.y) * uint(giSize.x) + uint(nbGiPx.x)];
-        if ((candRes.octNorm16_M16 >> 16u) == 0u) {
-            continue;
-        }
-        // Strict skyLight / cave-class isolation (matches volumetric_composite.comp:252):
-        // allow smooth 0 <-> 1/15 overhang gradients while blocking outdoor skyLight > 0.12
-        // and requiring RT validation for any sky sample entering skyLight==0 pixels.
-        bool nbCave = ((candRes.flags_age & GI_FLAG_CAVE_LOCKED) != 0u)
-                || (dimMode == 0 && nbSkyLight <= 0.02);
-        if ((currCave && nbSkyLight > 0.12) || (nbCave && skyLight > 0.12)
+        // P5.2B: Reject skyLight/cave-boundary and depth/plane mismatches BEFORE reading 32 B inRes[nb] SSBO.
+        bool nbSkyCave = (dimMode == 0 && nbSkyLight <= 0.02);
+        if ((currCave && nbSkyLight > 0.12) || (nbSkyCave && skyLight > 0.12)
                 || abs(skyLight - nbSkyLight) > 0.15) {
-            continue;
-        }
-        bool nbIsSky = (candRes.flags_age & GI_FLAG_IS_SKY) != 0u;
-        if (currCave && nbIsSky && !rtActive) {
-            continue;
-        }
-        if (((candRes.flags_age & GI_FLAG_BACKLIT) != 0u) != currBacklit) {
             continue;
         }
         vec2 nbFullUV = (vec2(nbFullPx) + 0.5) / vec2(renderSize);
@@ -503,6 +498,23 @@ void main() {
         }
         vec3 candDelta = candPos - camRelPos;
         if (abs(dot(candDelta, N)) > maxPlaneErr || abs(dot(candDelta, candN)) > maxPlaneErr) {
+            continue;
+        }
+        GiReservoir candRes = inRes[uint(nbGiPx.y) * uint(giSize.x) + uint(nbGiPx.x)];
+        if ((candRes.octNorm16_M16 >> 16u) == 0u) {
+            continue;
+        }
+        // Strict skyLight / cave-class isolation (matches volumetric_composite.comp:252):
+        // also enforce GI_FLAG_CAVE_LOCKED carried from reservoir history.
+        bool nbCave = ((candRes.flags_age & GI_FLAG_CAVE_LOCKED) != 0u) || nbSkyCave;
+        if (nbCave && skyLight > 0.12) {
+            continue;
+        }
+        bool nbIsSky = (candRes.flags_age & GI_FLAG_IS_SKY) != 0u;
+        if (currCave && nbIsSky && !rtActive) {
+            continue;
+        }
+        if (((candRes.flags_age & GI_FLAG_BACKLIT) != 0u) != currBacklit) {
             continue;
         }
         nbPos[nbCount] = candPos;
@@ -517,32 +529,48 @@ void main() {
     uint selAge;
     bool selIsSky;
     bool selValid;
-    bool selReused;
+    bool selSpatiallyReused;
+    bool selTemporallyReused;
     float selFinalW;
     mergeSpatialPairwiseMis(
         camRelPos, N, currBacklit, cRes,
         nbCount, nbPos, nbN, nbRes, maxAllowedW, rng,
-        selHitPos, selOctNorm16, selRad, selAge, selIsSky, selValid, selReused, selFinalW
+        selHitPos, selOctNorm16, selRad, selAge, selIsSky, selValid,
+        selSpatiallyReused, selTemporallyReused, selFinalW
     );
+    bool selReused = selSpatiallyReused || selTemporallyReused;
 
     vec3 outGi = vec3(0.0);
     bool occluded = false;
     if (selValid && selFinalW > 0.0) {
         vec3 omega;
+        float selHitDist2 = 1e8;
         if (selIsSky) {
             float l2 = dot(selHitPos, selHitPos);
             omega = (l2 > 1e-8) ? (selHitPos * inversesqrt(l2)) : vec3(0.0, 1.0, 0.0);
         } else {
             vec3 toH = selHitPos - camRelPos;
-            float d2 = dot(toH, toH);
-            omega = (d2 > 1e-6) ? (toH * inversesqrt(d2)) : vec3(0.0);
+            selHitDist2 = dot(toH, toH);
+            omega = (selHitDist2 > 1e-6) ? (toH * inversesqrt(selHitDist2)) : vec3(0.0);
         }
         float cosTheta = max(dot(currBacklit ? -N : N, omega), 0.0);
 
+        // P4.2 + P5.2B: Split spatial vs canonical temporal validation.
+        // Spatial reuse traces mandatory rtValidateGiVisibility (0% cave_leak).
+        // Canonical temporal reuse re-validates every 4th frame ((selAge & 3u) == 0u), or ALWAYS
+        // when currCave && selIsSky, hitDist < 1.5 m, or fastMoving.
+        // P5.2B: Skip rtValidateGiVisibility on pitch-dark non-cave sky samples (NEVER skip for currCave).
+        bool skipDarkOpenSkyRt = !currCave && selIsSky && (giRadianceLuma(selRad) * selFinalW < 0.008);
+        bool needValidateRt = !skipDarkOpenSkyRt && (selSpatiallyReused
+                || (selTemporallyReused && (
+                        ((selAge & 3u) == 0u)
+                        || (currCave && selIsSky)
+                        || (!selIsSky && selHitDist2 < 2.25)
+                        || fastMoving)));
+
         if (cosTheta <= 1e-4) {
             occluded = true;
-        } else if (selReused) {
-            // MANDATORY VALIDATION VISIBILITY RAY for every temporally/spatially reused sample.
+        } else if (needValidateRt) {
             if (selIsSky && currCave && !rtActive) {
                 occluded = true;
             }
@@ -557,7 +585,7 @@ void main() {
                         : (camRelPos + N * rtNBias + toCam * camPull);
                 vec3 originTlas = originCamRel + restir.tlasCamOffset.xyz;
                 if (selIsSky) {
-                    float skyTMax = currCave ? 128.0 : 96.0;
+                    float skyTMax = currCave ? 128.0 : ((skyLight >= 0.85 && omega.y > 0.15) ? 48.0 : 96.0);
                     occluded = rtValidateGiVisibility(originTlas, omega, 0.005, skyTMax);
                     if (!occluded && currCave) {
                         occluded = rtValidateGiVisibility(

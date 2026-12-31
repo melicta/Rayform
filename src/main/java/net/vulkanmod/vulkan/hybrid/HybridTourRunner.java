@@ -183,19 +183,24 @@ public final class HybridTourRunner {
         final long gcDeltaCount;
         final int heapUsedMb;
         final double fenceWaitMs;
+        final double pacingMs;
         final double acquireMs;
         final double uploadsMs;
         final double tickCullMs;
+        final double hybridPrepMs;
         final double tlasParamsMs;
         final double gbufferRecMs;
         final double computeRecMs;
+        final double postHandHudMs;
+        final double submitPresentMs;
         final String cause;
 
         SpikeRecord(
                 String waypointId, int worldFrame, double wallMs, double gpuMs,
                 double rtAsMs, double tlasMs, long gcDeltaMs, long gcDeltaCount, int heapUsedMb,
-                double fenceWaitMs, double acquireMs, double uploadsMs, double tickCullMs,
-                double tlasParamsMs, double gbufferRecMs, double computeRecMs, String cause) {
+                double fenceWaitMs, double pacingMs, double acquireMs, double uploadsMs, double tickCullMs,
+                double hybridPrepMs, double tlasParamsMs, double gbufferRecMs, double computeRecMs,
+                double postHandHudMs, double submitPresentMs, String cause) {
             this.waypointId = waypointId;
             this.worldFrame = worldFrame;
             this.wallMs = wallMs;
@@ -206,12 +211,16 @@ public final class HybridTourRunner {
             this.gcDeltaCount = gcDeltaCount;
             this.heapUsedMb = heapUsedMb;
             this.fenceWaitMs = fenceWaitMs;
+            this.pacingMs = pacingMs;
             this.acquireMs = acquireMs;
             this.uploadsMs = uploadsMs;
             this.tickCullMs = tickCullMs;
+            this.hybridPrepMs = hybridPrepMs;
             this.tlasParamsMs = tlasParamsMs;
             this.gbufferRecMs = gbufferRecMs;
             this.computeRecMs = computeRecMs;
+            this.postHandHudMs = postHandHudMs;
+            this.submitPresentMs = submitPresentMs;
             this.cause = cause;
         }
     }
@@ -229,6 +238,7 @@ public final class HybridTourRunner {
         final double wallP99Ms;
         final double wallP999Ms;
         final double wallMaxMs;
+        final double renderWallP99Ms;
         final double gpuAvgMs;
         final double gpuP50Ms;
         final double gpuP99Ms;
@@ -247,24 +257,31 @@ public final class HybridTourRunner {
         final double adaptedExp;
         final double avgLum;
         final double cpuFenceWaitMs;
+        final double cpuPacingMs;
         final double cpuAcquireMs;
         final double cpuUploadsMs;
         final double cpuTickCullMs;
+        final double cpuHybridPrepMs;
         final double cpuTlasParamsMs;
         final double cpuGbufferRecMs;
         final double cpuComputeRecMs;
+        final double cpuPostHandHudMs;
+        final double cpuSubmitPresentMs;
         final Map<String, Double> passesMs;
 
         WaypointResult(
                 String id, String mode, int frames,
                 double fpsAvg, double fps1Pct, double fps01Pct,
                 double wallAvgMs, double wallP50Ms, double wallP95Ms, double wallP99Ms, double wallP999Ms, double wallMaxMs,
+                double renderWallP99Ms,
                 double gpuAvgMs, double gpuP50Ms, double gpuP99Ms, double gpuP999Ms, double gpuMaxMs,
                 int hitches14_3ms, int hitches20ms, int hitches33ms,
                 long gcCount, long gcTimeMs, long gcMaxPauseMs, int gcFrames, int heapPeakMb,
                 int vramUsedMb, int vramPeakMb, double adaptedExp, double avgLum,
-                double cpuFenceWaitMs, double cpuAcquireMs, double cpuUploadsMs, double cpuTickCullMs,
-                double cpuTlasParamsMs, double cpuGbufferRecMs, double cpuComputeRecMs,
+                double cpuFenceWaitMs, double cpuPacingMs, double cpuAcquireMs, double cpuUploadsMs,
+                double cpuTickCullMs, double cpuHybridPrepMs, double cpuTlasParamsMs,
+                double cpuGbufferRecMs, double cpuComputeRecMs,
+                double cpuPostHandHudMs, double cpuSubmitPresentMs,
                 Map<String, Double> passesMs) {
             this.id = id;
             this.mode = mode;
@@ -278,6 +295,7 @@ public final class HybridTourRunner {
             this.wallP99Ms = wallP99Ms;
             this.wallP999Ms = wallP999Ms;
             this.wallMaxMs = wallMaxMs;
+            this.renderWallP99Ms = renderWallP99Ms;
             this.gpuAvgMs = gpuAvgMs;
             this.gpuP50Ms = gpuP50Ms;
             this.gpuP99Ms = gpuP99Ms;
@@ -296,12 +314,16 @@ public final class HybridTourRunner {
             this.adaptedExp = adaptedExp;
             this.avgLum = avgLum;
             this.cpuFenceWaitMs = cpuFenceWaitMs;
+            this.cpuPacingMs = cpuPacingMs;
             this.cpuAcquireMs = cpuAcquireMs;
             this.cpuUploadsMs = cpuUploadsMs;
             this.cpuTickCullMs = cpuTickCullMs;
+            this.cpuHybridPrepMs = cpuHybridPrepMs;
             this.cpuTlasParamsMs = cpuTlasParamsMs;
             this.cpuGbufferRecMs = cpuGbufferRecMs;
             this.cpuComputeRecMs = cpuComputeRecMs;
+            this.cpuPostHandHudMs = cpuPostHandHudMs;
+            this.cpuSubmitPresentMs = cpuSubmitPresentMs;
             this.passesMs = passesMs;
         }
     }
@@ -374,11 +396,14 @@ public final class HybridTourRunner {
 
     // Per-waypoint measurement arrays (zeroed before each MEASURE phase)
     private static final double[] wpWallMs = new double[MAX_WP_SAMPLES];
+    private static final double[] wpRenderWallMs = new double[MAX_WP_SAMPLES];
     private static final double[] wpGpuMs = new double[MAX_WP_SAMPLES];
     private static final double[] wpRtAsMs = new double[MAX_WP_SAMPLES];
     private static final double[] wpTlasMs = new double[MAX_WP_SAMPLES];
     private static int wpSampleCount = 0;
+    private static int wpRenderWallCount = 0;
     private static long lastMeasureWallNs = 0L;
+    private static long lastMeasureWallFrame = -1L;
 
     // Per-waypoint GC & CPU accumulators
     private static long wpGcStartCount = 0L;
@@ -392,16 +417,21 @@ public final class HybridTourRunner {
     private static int wpLastVramPollSample = -VRAM_POLL_INTERVAL;
 
     private static double wpCpuFenceSum = 0.0;
+    private static double wpCpuPacingSum = 0.0;
     private static double wpCpuAcquireSum = 0.0;
     private static double wpCpuUploadsSum = 0.0;
     private static double wpCpuTickCullSum = 0.0;
+    private static double wpCpuHybridPrepSum = 0.0;
     private static double wpCpuTlasParamsSum = 0.0;
     private static double wpCpuGbufferRecSum = 0.0;
     private static double wpCpuComputeRecSum = 0.0;
+    private static double wpCpuPostHandHudSum = 0.0;
+    private static double wpCpuSubmitPresentSum = 0.0;
 
     // Tour-wide accumulators (populated strictly during MEASURE phases)
     private static final List<WaypointResult> waypointResults = new ArrayList<>();
     private static final List<Double> tourWallSamples = new ArrayList<>(2048);
+    private static final List<Double> tourRenderWallSamples = new ArrayList<>(2048);
     private static final List<Double> tourGpuSamples = new ArrayList<>(2048);
     private static final List<SpikeRecord> topSpikes = new ArrayList<>(TOP_SPIKE_LIMIT + 1);
     private static long tourGcTotalCount = 0L;
@@ -461,7 +491,9 @@ public final class HybridTourRunner {
         serverSyncCounter = 0;
         dayTimeLockCounter = 0;
         wpSampleCount = 0;
+        wpRenderWallCount = 0;
         lastMeasureWallNs = 0L;
+        lastMeasureWallFrame = -1L;
         wpGcStartCount = 0L;
         wpGcStartTimeMs = 0L;
         prevFrameGcCount = 0L;
@@ -473,6 +505,7 @@ public final class HybridTourRunner {
         wpLastVramPollSample = -VRAM_POLL_INTERVAL;
         waypointResults.clear();
         tourWallSamples.clear();
+        tourRenderWallSamples.clear();
         tourGpuSamples.clear();
         topSpikes.clear();
         tourGcTotalCount = 0L;
@@ -495,12 +528,14 @@ public final class HybridTourRunner {
 
     public static void onScreenshotTriggered() {
         lastMeasureWallNs = 0L;
+        lastMeasureWallFrame = -1L;
         lastMoveNs = 0L;
         postScreenshotCooldown = Math.max(postScreenshotCooldown, POST_SCREENSHOT_COOLDOWN_FRAMES);
     }
 
     public static void onScreenshotFinalized() {
         lastMeasureWallNs = 0L;
+        lastMeasureWallFrame = -1L;
         lastMoveNs = 0L;
         postScreenshotCooldown = Math.max(postScreenshotCooldown, POST_SCREENSHOT_COOLDOWN_FRAMES);
         awaitingScreenshotFinalize = false;
@@ -830,12 +865,15 @@ public final class HybridTourRunner {
 
         // Start 100% screenshot-free & disk-I/O-free MEASURE window
         Arrays.fill(wpWallMs, 0.0);
+        Arrays.fill(wpRenderWallMs, 0.0);
         Arrays.fill(wpGpuMs, 0.0);
         Arrays.fill(wpRtAsMs, 0.0);
         Arrays.fill(wpTlasMs, 0.0);
         wpSampleCount = 0;
-        lastMeasureWallNs = 0L;
-        lastMoveNs = System.nanoTime();
+        wpRenderWallCount = 0;
+        long nowNs = System.nanoTime();
+        lastMeasureWallNs = nowNs;
+        lastMoveNs = nowNs;
         flyDistTraveled = 0.0;
         serverSyncCounter = 0;
 
@@ -852,16 +890,23 @@ public final class HybridTourRunner {
         wpLastVramPollSample = -VRAM_POLL_INTERVAL;
 
         wpCpuFenceSum = 0.0;
+        wpCpuPacingSum = 0.0;
         wpCpuAcquireSum = 0.0;
         wpCpuUploadsSum = 0.0;
         wpCpuTickCullSum = 0.0;
+        wpCpuHybridPrepSum = 0.0;
         wpCpuTlasParamsSum = 0.0;
         wpCpuGbufferRecSum = 0.0;
         wpCpuComputeRecSum = 0.0;
+        wpCpuPostHandHudSum = 0.0;
+        wpCpuSubmitPresentSum = 0.0;
 
         GpuPassProfiler profiler = GpuPassProfiler.getInstance();
         if (profiler != null) {
             profiler.resetBenchStats();
+            lastMeasureWallFrame = profiler.getLastWallCompletedFrame();
+        } else {
+            lastMeasureWallFrame = -1L;
         }
         phase = Phase.MEASURE;
     }
@@ -890,15 +935,41 @@ public final class HybridTourRunner {
         }
         applyClientCamera(clientPlayer, curX, curY, curZ, curYaw, curPitch);
 
-        // Record pure measurement sample (zero screenshots or disk writes in this phase)
+        // Record pure measurement sample (zero screenshots or disk writes in this phase).
+        // Primary wall cadence uses post-vkWaitForFences delta (GpuPassProfiler.getLastWallMs()),
+        // eliminating phantom 20 Hz Minecraft.tick() phase differentiation while aligning 1:1
+        // with CpuFrameTimings.getLastMs(...) from the exact same completed frame window.
         long nowNs = System.nanoTime();
-        if (lastMeasureWallNs != 0L && wpSampleCount < wp.sampleFrames && wpSampleCount < MAX_WP_SAMPLES) {
-            double dtMs = (nowNs - lastMeasureWallNs) * 1e-6;
+        double renderWallMs = (lastMeasureWallNs != 0L) ? ((nowNs - lastMeasureWallNs) * 1e-6) : 0.0;
+        lastMeasureWallNs = nowNs;
+
+        if (wpSampleCount < wp.sampleFrames && wpSampleCount < MAX_WP_SAMPLES) {
+            GpuPassProfiler profiler = GpuPassProfiler.getInstance();
+            CpuFrameTimings cpu = CpuFrameTimings.getInstance();
+            double dtMs = 0.0;
+            if (profiler != null && profiler.isSupported()) {
+                long wallFrame = profiler.getLastWallCompletedFrame();
+                double postFenceMs = profiler.getLastWallMs();
+                if (wallFrame > 0L
+                        && wallFrame != lastMeasureWallFrame
+                        && postFenceMs > 0.05
+                        && postFenceMs < 5000.0) {
+                    dtMs = postFenceMs;
+                    lastMeasureWallFrame = wallFrame;
+                }
+            } else {
+                double cpuWallMs = cpu.getLastWallFrameMs();
+                dtMs = (cpuWallMs > 0.05 && cpuWallMs < 5000.0) ? cpuWallMs : renderWallMs;
+            }
+
             if (dtMs > 0.05 && dtMs < 5000.0) {
                 int idx = wpSampleCount++;
                 wpWallMs[idx] = dtMs;
+                if (renderWallMs > 0.05 && renderWallMs < 5000.0 && wpRenderWallCount < MAX_WP_SAMPLES) {
+                    wpRenderWallMs[wpRenderWallCount++] = renderWallMs;
+                    tourRenderWallSamples.add(renderWallMs);
+                }
 
-                GpuPassProfiler profiler = GpuPassProfiler.getInstance();
                 double gpuMs = profiler != null ? profiler.getLastSampleMs(GpuPassProfiler.Pass.FRAME_TOTAL) : 0.0;
                 double rtAsMs = profiler != null ? profiler.getLastSampleMs(GpuPassProfiler.Pass.RT_AS_BUILD) : 0.0;
                 double tlasMs = profiler != null ? profiler.getLastSampleMs(GpuPassProfiler.Pass.TLAS_BUILD) : 0.0;
@@ -936,30 +1007,38 @@ public final class HybridTourRunner {
                     tourHeapPeakMb = heapMb;
                 }
 
-                // CPU phase timings from CpuFrameTimings
-                CpuFrameTimings cpu = CpuFrameTimings.getInstance();
+                // CPU phase timings from CpuFrameTimings (exact same completed frame window as dtMs)
                 double fenceWaitMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.FENCE_WAIT);
+                double pacingMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.PACING);
                 double acquireMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.ACQUIRE);
                 double uploadsMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.UPLOADS);
                 double tickCullMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.TICK_AND_CULL);
+                double hybridPrepMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.HYBRID_PREP);
                 double tlasParamsMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.TLAS_AND_PARAMS);
                 double gbufferRecMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.GBUFFER_RECORD);
                 double computeRecMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.COMPUTE_RECORD);
+                double postHandHudMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.POST_HAND_HUD);
+                double submitPresentMs = cpu.getLastMs(CpuFrameTimings.CpuSpan.SUBMIT_PRESENT);
 
                 wpCpuFenceSum += fenceWaitMs;
+                wpCpuPacingSum += pacingMs;
                 wpCpuAcquireSum += acquireMs;
                 wpCpuUploadsSum += uploadsMs;
                 wpCpuTickCullSum += tickCullMs;
+                wpCpuHybridPrepSum += hybridPrepMs;
                 wpCpuTlasParamsSum += tlasParamsMs;
                 wpCpuGbufferRecSum += gbufferRecMs;
                 wpCpuComputeRecSum += computeRecMs;
+                wpCpuPostHandHudSum += postHandHudMs;
+                wpCpuSubmitPresentSum += submitPresentMs;
 
                 // Track Tour-wide Top-10 worst wall-time spikes
                 considerTopSpike(
-                        wp.id, worldFrame, dtMs, gpuMs, rtAsMs, tlasMs,
+                        wp.id, Math.max(0, worldFrame - 1), dtMs, gpuMs, rtAsMs, tlasMs,
                         gcDeltaMs, gcDeltaCount, heapMb,
-                        fenceWaitMs, acquireMs, uploadsMs, tickCullMs,
-                        tlasParamsMs, gbufferRecMs, computeRecMs
+                        fenceWaitMs, pacingMs, acquireMs, uploadsMs, tickCullMs,
+                        hybridPrepMs, tlasParamsMs, gbufferRecMs, computeRecMs,
+                        postHandHudMs, submitPresentMs
                 );
 
                 // Periodic VRAM poll
@@ -969,7 +1048,6 @@ public final class HybridTourRunner {
                 }
             }
         }
-        lastMeasureWallNs = nowNs;
 
         if (wpSampleCount >= wp.sampleFrames) {
             // Finalize waypoint metrics BEFORE any screenshot disk I/O!
@@ -1123,8 +1201,9 @@ public final class HybridTourRunner {
     private static void considerTopSpike(
             String waypointId, int worldFrame, double wallMs, double gpuMs,
             double rtAsMs, double tlasMs, long gcDeltaMs, long gcDeltaCount, int heapUsedMb,
-            double fenceWaitMs, double acquireMs, double uploadsMs, double tickCullMs,
-            double tlasParamsMs, double gbufferRecMs, double computeRecMs) {
+            double fenceWaitMs, double pacingMs, double acquireMs, double uploadsMs, double tickCullMs,
+            double hybridPrepMs, double tlasParamsMs, double gbufferRecMs, double computeRecMs,
+            double postHandHudMs, double submitPresentMs) {
         if (topSpikes.size() >= TOP_SPIKE_LIMIT
                 && wallMs <= topSpikes.get(topSpikes.size() - 1).wallMs) {
             return;
@@ -1136,8 +1215,9 @@ public final class HybridTourRunner {
         SpikeRecord rec = new SpikeRecord(
                 waypointId, worldFrame, wallMs, gpuMs, rtAsMs, tlasMs,
                 gcDeltaMs, gcDeltaCount, heapUsedMb,
-                fenceWaitMs, acquireMs, uploadsMs, tickCullMs,
-                tlasParamsMs, gbufferRecMs, computeRecMs, cause
+                fenceWaitMs, pacingMs, acquireMs, uploadsMs, tickCullMs,
+                hybridPrepMs, tlasParamsMs, gbufferRecMs, computeRecMs,
+                postHandHudMs, submitPresentMs, cause
         );
         int pos = topSpikes.size();
         while (pos > 0 && wallMs > topSpikes.get(pos - 1).wallMs) {
@@ -1176,6 +1256,13 @@ public final class HybridTourRunner {
         double wallP99 = HybridBenchmarkHelper.percentile(wallSorted, 0.99);
         double wallP999 = HybridBenchmarkHelper.percentile(wallSorted, 0.999);
         double wallMax = n > 0 ? wallSorted[n - 1] : 0.0;
+
+        double renderWallP99 = 0.0;
+        if (wpRenderWallCount > 0) {
+            double[] renderSorted = Arrays.copyOf(wpRenderWallMs, wpRenderWallCount);
+            Arrays.sort(renderSorted);
+            renderWallP99 = HybridBenchmarkHelper.percentile(renderSorted, 0.99);
+        }
 
         double[] gpuValid = new double[n];
         int gpuCount = 0;
@@ -1223,13 +1310,15 @@ public final class HybridTourRunner {
                 wallP99 > 0.0 ? 1000.0 / wallP99 : 0.0,
                 wallP999 > 0.0 ? 1000.0 / wallP999 : 0.0,
                 wallAvg, wallP50, wallP95, wallP99, wallP999, wallMax,
+                renderWallP99,
                 gpuAvg, gpuP50, gpuP99, gpuP999, gpuMax,
                 h14, h20, h33,
                 wpGcCount, wpGcTime, wpGcMaxPauseMs, wpGcFrames, wpHeapPeakMb,
                 vramUsed, wpPeakVramMb, adaptedExp, avgLum,
-                wpCpuFenceSum * invN, wpCpuAcquireSum * invN, wpCpuUploadsSum * invN,
-                wpCpuTickCullSum * invN, wpCpuTlasParamsSum * invN,
-                wpCpuGbufferRecSum * invN, wpCpuComputeRecSum * invN,
+                wpCpuFenceSum * invN, wpCpuPacingSum * invN, wpCpuAcquireSum * invN,
+                wpCpuUploadsSum * invN, wpCpuTickCullSum * invN, wpCpuHybridPrepSum * invN,
+                wpCpuTlasParamsSum * invN, wpCpuGbufferRecSum * invN, wpCpuComputeRecSum * invN,
+                wpCpuPostHandHudSum * invN, wpCpuSubmitPresentSum * invN,
                 passMs
         );
     }
@@ -1286,6 +1375,17 @@ public final class HybridTourRunner {
         double fpsAvg = wallAvg > 0.0 ? 1000.0 / wallAvg : 0.0;
         double fps1Pct = wallP99 > 0.0 ? 1000.0 / wallP99 : 0.0;
         double fps01Pct = wallP999 > 0.0 ? 1000.0 / wallP999 : 0.0;
+
+        double renderWallP99 = 0.0;
+        int rwN = tourRenderWallSamples.size();
+        if (rwN > 0) {
+            double[] rwSorted = new double[rwN];
+            for (int i = 0; i < rwN; i++) {
+                rwSorted[i] = tourRenderWallSamples.get(i);
+            }
+            Arrays.sort(rwSorted);
+            renderWallP99 = HybridBenchmarkHelper.percentile(rwSorted, 0.99);
+        }
 
         int gpuN = tourGpuSamples.size();
         double[] gpuSorted = new double[gpuN];
@@ -1373,7 +1473,7 @@ public final class HybridTourRunner {
             Path jsonPath = Path.of(summaryJsonStr);
             writeTourJson(
                     jsonPath, totalFrames, fpsAvg, fps1Pct, fps01Pct,
-                    wallAvg, wallP50, wallP95, wallP99, wallP999, wallMax,
+                    wallAvg, wallP50, wallP95, wallP99, wallP999, wallMax, renderWallP99,
                     gpuAvg, gpuP50, gpuP99, gpuP999, gpuMax,
                     totalH14, totalH20, totalH33,
                     vramUsedMb, tourPeakVramMb, vramBudgetMb, vramHeapMb, vramVmaMb, exactBudget,
@@ -1397,6 +1497,7 @@ public final class HybridTourRunner {
             Path outPath,
             int totalFrames, double fpsAvg, double fps1Pct, double fps01Pct,
             double wallAvg, double wallP50, double wallP95, double wallP99, double wallP999, double wallMax,
+            double renderWallP99,
             double gpuAvg, double gpuP50, double gpuP99, double gpuP999, double gpuMax,
             int totalH14, int totalH20, int totalH33,
             int vramUsedMb, int vramPeakMb, int vramBudgetMb, int vramHeapMb, int vramVmaMb, boolean exactBudget,
@@ -1433,6 +1534,7 @@ public final class HybridTourRunner {
             json.append("  \"frame_ms_p99\": ").append(fmt(wallP99, "%.4f")).append(",\n");
             json.append("  \"frame_ms_p999\": ").append(fmt(wallP999, "%.4f")).append(",\n");
             json.append("  \"frame_ms_max\": ").append(fmt(wallMax, "%.4f")).append(",\n");
+            json.append("  \"render_wall_p99\": ").append(fmt(renderWallP99, "%.4f")).append(",\n");
             json.append("  \"gpu_ms_avg\": ").append(fmt(gpuAvg, "%.4f")).append(",\n");
             json.append("  \"gpu_ms_p50\": ").append(fmt(gpuP50, "%.4f")).append(",\n");
             json.append("  \"gpu_ms_p99\": ").append(fmt(gpuP99, "%.4f")).append(",\n");
@@ -1482,12 +1584,16 @@ public final class HybridTourRunner {
                 json.append("      \"gc_count\": ").append(sp.gcDeltaCount).append(",\n");
                 json.append("      \"heap_mib\": ").append(sp.heapUsedMb).append(",\n");
                 json.append("      \"fence_wait_ms\": ").append(fmt(sp.fenceWaitMs, "%.3f")).append(",\n");
+                json.append("      \"pacing_ms\": ").append(fmt(sp.pacingMs, "%.3f")).append(",\n");
                 json.append("      \"acquire_ms\": ").append(fmt(sp.acquireMs, "%.3f")).append(",\n");
                 json.append("      \"uploads_ms\": ").append(fmt(sp.uploadsMs, "%.3f")).append(",\n");
                 json.append("      \"tick_cull_ms\": ").append(fmt(sp.tickCullMs, "%.3f")).append(",\n");
+                json.append("      \"hybrid_prep_ms\": ").append(fmt(sp.hybridPrepMs, "%.3f")).append(",\n");
                 json.append("      \"tlas_params_ms\": ").append(fmt(sp.tlasParamsMs, "%.3f")).append(",\n");
                 json.append("      \"gbuffer_rec_ms\": ").append(fmt(sp.gbufferRecMs, "%.3f")).append(",\n");
                 json.append("      \"compute_rec_ms\": ").append(fmt(sp.computeRecMs, "%.3f")).append(",\n");
+                json.append("      \"post_hand_hud_ms\": ").append(fmt(sp.postHandHudMs, "%.3f")).append(",\n");
+                json.append("      \"submit_present_ms\": ").append(fmt(sp.submitPresentMs, "%.3f")).append(",\n");
                 json.append("      \"cause\": \"").append(HybridBenchmarkHelper.escapeJson(sp.cause)).append("\"\n");
                 json.append(i + 1 < topSpikes.size() ? "    },\n" : "    }\n");
             }
@@ -1522,6 +1628,7 @@ public final class HybridTourRunner {
                 json.append("      \"frame_ms_p99\": ").append(fmt(wr.wallP99Ms, "%.4f")).append(",\n");
                 json.append("      \"frame_ms_p999\": ").append(fmt(wr.wallP999Ms, "%.4f")).append(",\n");
                 json.append("      \"frame_ms_max\": ").append(fmt(wr.wallMaxMs, "%.4f")).append(",\n");
+                json.append("      \"render_wall_p99\": ").append(fmt(wr.renderWallP99Ms, "%.4f")).append(",\n");
                 json.append("      \"gpu_ms_avg\": ").append(fmt(wr.gpuAvgMs, "%.4f")).append(",\n");
                 json.append("      \"gpu_ms_p50\": ").append(fmt(wr.gpuP50Ms, "%.4f")).append(",\n");
                 json.append("      \"gpu_ms_p99\": ").append(fmt(wr.gpuP99Ms, "%.4f")).append(",\n");
@@ -1541,12 +1648,16 @@ public final class HybridTourRunner {
                 json.append("      \"avg_lum\": ").append(fmt(wr.avgLum, "%.5f")).append(",\n");
                 json.append("      \"cpu_ms\": {\n");
                 json.append("        \"FENCE_WAIT\": ").append(fmt(wr.cpuFenceWaitMs, "%.4f")).append(",\n");
+                json.append("        \"PACING\": ").append(fmt(wr.cpuPacingMs, "%.4f")).append(",\n");
                 json.append("        \"ACQUIRE\": ").append(fmt(wr.cpuAcquireMs, "%.4f")).append(",\n");
                 json.append("        \"UPLOADS\": ").append(fmt(wr.cpuUploadsMs, "%.4f")).append(",\n");
                 json.append("        \"TICK_AND_CULL\": ").append(fmt(wr.cpuTickCullMs, "%.4f")).append(",\n");
+                json.append("        \"HYBRID_PREP\": ").append(fmt(wr.cpuHybridPrepMs, "%.4f")).append(",\n");
                 json.append("        \"TLAS_AND_PARAMS\": ").append(fmt(wr.cpuTlasParamsMs, "%.4f")).append(",\n");
                 json.append("        \"GBUFFER_RECORD\": ").append(fmt(wr.cpuGbufferRecMs, "%.4f")).append(",\n");
-                json.append("        \"COMPUTE_RECORD\": ").append(fmt(wr.cpuComputeRecMs, "%.4f")).append("\n");
+                json.append("        \"COMPUTE_RECORD\": ").append(fmt(wr.cpuComputeRecMs, "%.4f")).append(",\n");
+                json.append("        \"POST_HAND_HUD\": ").append(fmt(wr.cpuPostHandHudMs, "%.4f")).append(",\n");
+                json.append("        \"SUBMIT_PRESENT\": ").append(fmt(wr.cpuSubmitPresentMs, "%.4f")).append("\n");
                 json.append("      },\n");
                 json.append("      \"passes_ms\": {\n");
                 int wpPIdx = 0;

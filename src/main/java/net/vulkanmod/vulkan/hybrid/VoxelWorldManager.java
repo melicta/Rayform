@@ -55,6 +55,7 @@ public class VoxelWorldManager {
     private static final int MAX_DATA_UPLOADS_ORIGIN_MOVED = 8;
     private static final int ORIGIN_MOVE_COOLDOWN_FRAMES = 2; // 8 uploads/frame x 3 frames = 24 spread cleanly
     private static final int MAX_LAZY_EXTRACTS_PER_FRAME = 4;
+    private static final long MAX_LAZY_EXTRACT_CPU_BUDGET_NS = 500_000L; // 0.5 ms CPU deadline
     private static final int EVICT_SCAN_BUDGET_PER_FRAME = 1024;
     private static final int MAX_PAYLOAD_UPLOADS = Math.max(
             MAX_DATA_UPLOADS_ORIGIN_MOVED,
@@ -449,6 +450,7 @@ public class VoxelWorldManager {
         int batchCount = 0;
         int dataUploads = 0;
         int lazyExtracts = 0;
+        long lazyExtractDeadlineNs = 0L;
         int payloadIntOffset = 0;
         boolean deferredWork = false;
 
@@ -509,7 +511,13 @@ public class VoxelWorldManager {
                     if (voxelData == null) {
                         // Distant or previously evicted non-empty section entered the 8x8x8 GPU window:
                         // lazily extract its dense voxel arrays directly from ClientLevel (no mesh/BLAS rebuild).
-                        if (lazyExtracts < MAX_LAZY_EXTRACTS_PER_FRAME || this.sortedSlotDistSq[i] <= 4) {
+                        boolean withinLazyBudget = lazyExtracts == 0
+                                || (lazyExtracts < MAX_LAZY_EXTRACTS_PER_FRAME
+                                    && System.nanoTime() < lazyExtractDeadlineNs);
+                        if (withinLazyBudget) {
+                            if (lazyExtracts == 0) {
+                                lazyExtractDeadlineNs = System.nanoTime() + MAX_LAZY_EXTRACT_CPU_BUDGET_NS;
+                            }
                             if (populateDenseVoxelsFromLevel(level, sx, sy, sz, vox)) {
                                 lazyExtracts++;
                                 voxelData = vox.getVoxelData();

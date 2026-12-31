@@ -43,8 +43,8 @@ import static org.lwjgl.vulkan.VK10.*;
  *
  * <p>Maintains a fixed-capacity GPU hash table anchored to the TLAS 64-block anchor:
  * <ul>
- *     <li>{@code sharc_update.comp}: traces 64x96 probe rays/frame (8x12x1 groups: 4,096 primary screen-space
- *         + 1,024 G-Buffer 2nd-hit + 1,024 air-volume/distant probes) into the TLAS</li>
+ *     <li>{@code sharc_update.comp}: traces adaptive {@code 64x64} (4,096 probes, steady state) or
+ *         {@code 64x96} (6,144 probes, fast camera turn/cut burst) rays/frame into the TLAS</li>
  *     <li>{@code sharc_resolve.comp}: resolves accumulated samples into {@code resolvedBuffer}</li>
  * </ul>
  * When inactive, exposes valid 16-byte zeroed dummy buffers so downstream readers
@@ -54,10 +54,18 @@ public final class SharcRadianceCache {
 
     public static final int CAPACITY = 524288; // 1 << 19 (mask 0x7FFFF)
     public static final int PROBE_GRID = 64;   // Legacy X-grid constant (64)
-    public static final int PROBE_GRID_X = 64; // 64x96 = 6,144 probes/frame (4,096 screen-space + 2,048 secondary/volume; 8x12x1 WGs)
-    public static final int PROBE_GRID_Y = 96;
+    public static final int PROBE_GRID_X = 64;
+    public static final int PROBE_GRID_Y_STEADY = 64; // 64x64 = 4,096 probes/frame steady state (8x8x1 WGs)
+    public static final int PROBE_GRID_Y_BURST = 96;  // 64x96 = 6,144 probes/frame on fast turns/cuts (8x12x1 WGs)
+    public static final int PROBE_GRID_Y = PROBE_GRID_Y_BURST;
     public static final int RESOLVE_LOCAL_SIZE = 256;
     public static final int BARRIER_BUFFER_COUNT = 3;
+
+    // Camera-motion thresholds triggering 64x96 burst warm-up (keeps wp01_subfloor_dark_turn 2x warm-up).
+    private static final float TURN_BURST_COS_THRESHOLD = 0.9993908f; // cos(2.0 deg) per frame
+    private static final double CUT_BURST_DIST_SQ = 16.0;             // > 4 m/frame camera cut/teleport
+    private static final int TURN_BURST_COOLDOWN_FRAMES = 6;
+    private static final int CUT_BURST_COOLDOWN_FRAMES = 12;
 
     // 2 mat4 (128) + 5 vec4 (80) + 4 ivec4 (64) = 272 bytes (exact lockstep with HYBRID_SHARC_PARAMS_FIELDS)
     public static final int PARAMS_BYTES = 272;
@@ -111,6 +119,15 @@ public final class SharcRadianceCache {
     private boolean hasHistory = false;
     private int prevDimMode = EnvironmentState.DIM_OVERWORLD;
     private int frameCounter = 0;
+    private boolean hasPrevCamPose = false;
+    private double prevCamX = 0.0;
+    private double prevCamY = 0.0;
+    private double prevCamZ = 0.0;
+    private float prevFwdX = 0.0f;
+    private float prevFwdY = 0.0f;
+    private float prevFwdZ = -1.0f;
+    private int burstFramesRemaining = 0;
+    private int currentProbeGridY = PROBE_GRID_Y_BURST;
 
     public void init(int framesNum) {
         cleanUp();
@@ -167,6 +184,9 @@ public final class SharcRadianceCache {
         this.hasHistory = false;
         this.hasAnchor = false;
         this.frameCounter = 0;
+        this.hasPrevCamPose = false;
+        this.burstFramesRemaining = CUT_BURST_COOLDOWN_FRAMES;
+        this.currentProbeGridY = PROBE_GRID_Y_BURST;
     }
 
     private void buildPipelines() {
@@ -237,6 +257,9 @@ public final class SharcRadianceCache {
         this.hasHistory = false;
         this.pendingClear = true;
         this.frameCounter = 0;
+        this.hasPrevCamPose = false;
+        this.burstFramesRemaining = 0;
+        this.currentProbeGridY = PROBE_GRID_Y_STEADY;
     }
 
     public void recreateForFrames(int framesNum) {
@@ -275,6 +298,9 @@ public final class SharcRadianceCache {
         this.hasHistory = false;
         this.pendingClear = true;
         this.frameCounter = 0;
+        this.hasPrevCamPose = false;
+        this.burstFramesRemaining = CUT_BURST_COOLDOWN_FRAMES;
+        this.currentProbeGridY = PROBE_GRID_Y_BURST;
     }
 
     public void updateAnchor(double anchorX, double anchorY, double anchorZ) {
@@ -352,10 +378,70 @@ public final class SharcRadianceCache {
         }
 
         int dimMode = ctx != null ? ctx.dimMode : EnvironmentState.DIM_OVERWORLD;
-        if (dimMode != this.prevDimMode) {
+        boolean dimChanged = dimMode != this.prevDimMode;
+        if (dimChanged) {
             this.prevDimMode = dimMode;
             this.pendingClear = true;
             this.hasHistory = false;
+        }
+
+        // Zero-alloc camera forward extraction from invCurrMVP center ray (z=0.0 -> z=0.5, safe for infinite far).
+        float fwdX = this.prevFwdX;
+        float fwdY = this.prevFwdY;
+        float fwdZ = this.prevFwdZ;
+        boolean validFwd = false;
+        if (invCurrMVP != null) {
+            float nearW = invCurrMVP.m33();
+            float invNearW = Math.abs(nearW) > 1e-6f ? (1.0f / nearW) : 1.0f;
+            float nearX = invCurrMVP.m30() * invNearW;
+            float nearY = invCurrMVP.m31() * invNearW;
+            float nearZ = invCurrMVP.m32() * invNearW;
+
+            float midW = nearW + invCurrMVP.m23() * 0.5f;
+            float invMidW = Math.abs(midW) > 1e-6f ? (1.0f / midW) : 1.0f;
+            float dx = (invCurrMVP.m30() + invCurrMVP.m20() * 0.5f) * invMidW - nearX;
+            float dy = (invCurrMVP.m31() + invCurrMVP.m21() * 0.5f) * invMidW - nearY;
+            float dz = (invCurrMVP.m32() + invCurrMVP.m22() * 0.5f) * invMidW - nearZ;
+            float lenSq = dx * dx + dy * dy + dz * dz;
+            if (lenSq > 1e-10f && Float.isFinite(lenSq)) {
+                float invLen = (float) (1.0 / Math.sqrt(lenSq));
+                fwdX = dx * invLen;
+                fwdY = dy * invLen;
+                fwdZ = dz * invLen;
+                validFwd = true;
+            }
+        }
+
+        if (!this.hasPrevCamPose || this.pendingClear || !this.hasHistory || dimChanged) {
+            this.burstFramesRemaining = Math.max(this.burstFramesRemaining, CUT_BURST_COOLDOWN_FRAMES);
+        } else {
+            double cdx = camX - this.prevCamX;
+            double cdy = camY - this.prevCamY;
+            double cdz = camZ - this.prevCamZ;
+            if (cdx * cdx + cdy * cdy + cdz * cdz > CUT_BURST_DIST_SQ) {
+                this.burstFramesRemaining = Math.max(this.burstFramesRemaining, CUT_BURST_COOLDOWN_FRAMES);
+            } else if (validFwd) {
+                float fwdDot = fwdX * this.prevFwdX + fwdY * this.prevFwdY + fwdZ * this.prevFwdZ;
+                if (fwdDot < TURN_BURST_COS_THRESHOLD) {
+                    this.burstFramesRemaining = Math.max(this.burstFramesRemaining, TURN_BURST_COOLDOWN_FRAMES);
+                }
+            }
+        }
+        this.prevCamX = camX;
+        this.prevCamY = camY;
+        this.prevCamZ = camZ;
+        if (validFwd) {
+            this.prevFwdX = fwdX;
+            this.prevFwdY = fwdY;
+            this.prevFwdZ = fwdZ;
+        }
+        this.hasPrevCamPose = true;
+
+        if (this.burstFramesRemaining > 0) {
+            this.currentProbeGridY = PROBE_GRID_Y_BURST;
+            this.burstFramesRemaining--;
+        } else {
+            this.currentProbeGridY = PROBE_GRID_Y_STEADY;
         }
 
         Vector3f sunDir = shadowMap.getSunDirection();
@@ -416,8 +502,8 @@ public final class SharcRadianceCache {
                         lightGrid.getGridOriginCellY(),
                         lightGrid.getGridOriginCellZ(),
                         packedMeta)
-                // offset 240: renderSize (.xy = renderSize, .zw = ivec2(64, 96))
-                .putIVec4(Math.max(1, renderW), Math.max(1, renderH), PROBE_GRID_X, PROBE_GRID_Y)
+                // offset 240: renderSize (.xy = renderSize, .zw = ivec2(64, 64|96))
+                .putIVec4(Math.max(1, renderW), Math.max(1, renderH), PROBE_GRID_X, this.currentProbeGridY)
                 // offset 256: tlasAnchorBlock (.xyz = world block coords of TLAS anchor, .w = sharcFrameId)
                 .putIVec4(anchorBlockX, anchorBlockY, anchorBlockZ, this.frameCounter)
                 .finish(PARAMS_BYTES);
@@ -506,7 +592,7 @@ public final class SharcRadianceCache {
         this.uAtmoParamsDesc.setBuffer(atmoBuf);
         this.uDynLightsDesc.setBuffer(dynLightsBuf != null ? dynLightsBuf : SharedDummyResources.getZeroBuffer());
 
-        this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID_X / 8, PROBE_GRID_Y / 8, 1);
+        this.updatePipeline.dispatch(cmd, frameIndex, PROBE_GRID_X / 8, this.currentProbeGridY / 8, 1);
     }
 
     public void recordUpdateToResolveBarrier(MemoryStack stack, VkCommandBuffer cmd) {

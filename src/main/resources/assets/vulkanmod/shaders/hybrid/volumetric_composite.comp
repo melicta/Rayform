@@ -4,7 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
 #ifndef HYBRID_COMPOSITE_WET
-#define HYBRID_COMPOSITE_WET 1
+#define HYBRID_COMPOSITE_WET 2
 #endif
 
 #include "hybrid/common.glsl"
@@ -56,10 +56,10 @@ layout (binding = 26) uniform sampler2D denoisedGiHalf;
 
 layout (binding = 10, rgba16f) uniform writeonly image2D outHdrColor;
 
-// Cooperative half-res block-fog tile (up to 7x7 = 49 texels; 6x6 = 36 on even render sizes),
+// Cooperative half-res block-fog tile (up to 6x6 = 36 texels for exact 2x2 bilateral taps),
 // cooperative 6x6 half-res denoised GI tile + G-Buffer geometry for joint-bilateral upsample,
 // per-subgroup fog-present flag, frame-uniform hoists, and 8x8 tile AABB capsule culling mask.
-shared vec4 sBf[49];
+shared vec4 sBf[36];
 shared f16vec3 sGiVal[36];
 shared float sGiDepth[36];
 shared uvec2 sGiNm[36];
@@ -68,7 +68,10 @@ shared uint sOpaqueSg[16];
 shared vec3 sFroxelExtRatios;
 shared vec3 sEyeCamRel;
 shared vec3 sSunDirNorm;
-#if HYBRID_COMPOSITE_WET != 0
+shared vec2 sJitterUv;
+shared float sCamMovePx;
+shared uint sCamIsStatic;
+#if HYBRID_COMPOSITE_WET >= 2
 shared vec3 sEnvFogLin;
 shared vec3 sDimBackdrop;
 #endif
@@ -120,7 +123,7 @@ uvec4 buildSkyColMask128(uint startBit, uint count) {
     return m;
 }
 
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
 bool isVoxelWaterComposite(vec3 camRelPos, bool fallbackUnderwater) {
     vec3 p = camRelPos + params.voxelCamOffset.xyz;
     if (any(lessThan(p, vec3(0.0))) || any(greaterThanEqual(p, vec3(128.0)))) {
@@ -352,8 +355,8 @@ const vec3 WATER_SIGMA_T = vec3(0.34, 0.14, 0.11);
 // min(sceneDepth, MARCH_RANGE), so geometry comparisons must clamp worldDist the same way.
 const float BLOCK_FOG_MARCH_RANGE = 32.0;
 
-// Depth-aware 3x3 tent bilateral upsample ([1,2,1;2,4,2;1,2,1] sub-texel shifted tent)
-// reading directly from the workgroup-cooperative sBf[] SMEM tile (zero global texture fetches;
+// Depth-aware 2x2 bilateral upsample reading directly from the workgroup-cooperative sBf[36]
+// SMEM tile (zero global texture fetches; flat-depth fast-path executes 0 exp2 when maxD-minD < 0.35m;
 // skipped completely on fog-free tiles via sBfSgFog reduction).
 vec3 sampleBlockFogUpsampled(
     vec2 uv,
@@ -364,61 +367,87 @@ vec3 sampleBlockFogUpsampled(
 ) {
     ivec2 halfSizeI = max(params.renderAndGiSize.zw, ivec2(1));
     ivec2 halfMax = halfSizeI - ivec2(1);
-    vec2 hpPlusHalf = uv * vec2(halfSizeI);
-    ivec2 center = clamp(ivec2(floor(hpPlusHalf)), ivec2(0), halfMax);
-    vec2 f = clamp((hpPlusHalf - 0.5) - vec2(center), vec2(-0.5), vec2(0.5));
-    float refDist = min(worldDist, BLOCK_FOG_MARCH_RANGE);
-    float invDepthSigmaLog2 = 1.44269504 / max(refDist * 0.18, 0.45);
-
-    float16_t wx0 = float16_t(0.5 - 0.5 * f.x);
-    float16_t wx1 = float16_t(1.0 - 0.5 * abs(f.x));
-    float16_t wx2 = float16_t(0.5 + 0.5 * f.x);
-    float16_t wy0 = float16_t(0.5 - 0.5 * f.y);
-    float16_t wy1 = float16_t(1.0 - 0.5 * abs(f.y));
-    float16_t wy2 = float16_t(0.5 + 0.5 * f.y);
+    vec2 hp = uv * vec2(halfSizeI) - 0.5;
+    ivec2 base = ivec2(floor(hp));
+    f16vec2 f = f16vec2(clamp(hp - vec2(base), vec2(0.0), vec2(1.0)));
     ivec2 localMax = bfTileSize - ivec2(1);
 
-    f16vec3 weightedSum = f16vec3(0.0hf);
-    float16_t wSum = 0.0hf;
-    f16vec3 scaledSum = f16vec3(0.0hf);
-    float16_t scaledWeight = 0.0hf;
-    for (int dy = -1; dy <= 1; ++dy) {
-        float16_t ky = (dy < 0) ? wy0 : ((dy == 0) ? wy1 : wy2);
-        int ly = clamp(center.y + dy - bfTileBase.y, 0, localMax.y);
-        int rowOff = ly * bfTileSize.x;
-        for (int dx = -1; dx <= 1; ++dx) {
-            int lx = clamp(center.x + dx - bfTileBase.x, 0, localMax.x);
-            vec4 s = sBf[rowOff + lx];
-            f16vec3 sRgb = f16vec3(s.rgb);
-            float16_t kx = (dx < 0) ? wx0 : ((dx == 0) ? wx1 : wx2);
-            float16_t tentW = kx * ky;
-            if (isSky) {
-                float16_t depthWeight = float16_t(smoothstep(4.0, 16.0, s.a));
-                float16_t w = tentW * depthWeight;
-                weightedSum += sRgb * w;
-                wSum += w;
-                scaledSum += sRgb * tentW;
-                scaledWeight += tentW;
-            } else {
-                float depthDiff = abs(s.a - refDist);
-                float16_t depthWeight = float16_t(exp2(-depthDiff * invDepthSigmaLog2));
-                float16_t w = tentW * depthWeight;
-                weightedSum += sRgb * w;
-                wSum += w;
-                float16_t ratio = float16_t(clamp(refDist / max(s.a, 0.20), 0.0, 1.0));
-                float16_t proxW = tentW * float16_t(1.0 / (1.0 + depthDiff * 0.35));
-                scaledSum += (sRgb * ratio) * proxW;
-                scaledWeight += proxW;
-            }
-        }
-    }
-    f16vec3 scaled = (scaledWeight > 1e-4hf) ? (scaledSum / scaledWeight) : f16vec3(0.0hf);
+    int lx0 = clamp(clamp(base.x, 0, halfMax.x) - bfTileBase.x, 0, localMax.x);
+    int lx1 = clamp(clamp(base.x + 1, 0, halfMax.x) - bfTileBase.x, 0, localMax.x);
+    int ly0 = clamp(clamp(base.y, 0, halfMax.y) - bfTileBase.y, 0, localMax.y);
+    int ly1 = clamp(clamp(base.y + 1, 0, halfMax.y) - bfTileBase.y, 0, localMax.y);
+
+    int row0 = ly0 * bfTileSize.x;
+    int row1 = ly1 * bfTileSize.x;
+    vec4 s00 = sBf[row0 + lx0];
+    vec4 s10 = sBf[row0 + lx1];
+    vec4 s01 = sBf[row1 + lx0];
+    vec4 s11 = sBf[row1 + lx1];
+
+    float16_t fx0 = 1.0hf - f.x;
+    float16_t fy0 = 1.0hf - f.y;
+    float16_t b00 = fx0 * fy0;
+    float16_t b10 = f.x * fy0;
+    float16_t b01 = fx0 * f.y;
+    float16_t b11 = f.x * f.y;
+
     if (isSky) {
-        return vec3((wSum > 1e-3hf) ? (weightedSum / wSum) : scaled);
+        float minD = min(min(s00.a, s10.a), min(s01.a, s11.a));
+        if (minD >= 16.0) {
+            return vec3(f16vec3(s00.rgb) * b00 + f16vec3(s10.rgb) * b10
+                      + f16vec3(s01.rgb) * b01 + f16vec3(s11.rgb) * b11);
+        }
+        float16_t w00 = b00 * float16_t(smoothstep(4.0, 16.0, s00.a));
+        float16_t w10 = b10 * float16_t(smoothstep(4.0, 16.0, s10.a));
+        float16_t w01 = b01 * float16_t(smoothstep(4.0, 16.0, s01.a));
+        float16_t w11 = b11 * float16_t(smoothstep(4.0, 16.0, s11.a));
+        float16_t wSum = w00 + w10 + w01 + w11;
+        if (wSum > 1e-3hf) {
+            return vec3((f16vec3(s00.rgb) * w00 + f16vec3(s10.rgb) * w10
+                       + f16vec3(s01.rgb) * w01 + f16vec3(s11.rgb) * w11) / wSum);
+        }
+        return vec3(f16vec3(s00.rgb) * b00 + f16vec3(s10.rgb) * b10
+                  + f16vec3(s01.rgb) * b01 + f16vec3(s11.rgb) * b11);
     }
+
+    float refDist = min(worldDist, BLOCK_FOG_MARCH_RANGE);
+    float minD = min(min(min(s00.a, s10.a), min(s01.a, s11.a)), refDist);
+    float maxD = max(max(max(s00.a, s10.a), max(s01.a, s11.a)), refDist);
+    if (maxD - minD < 0.35) {
+        return vec3(f16vec3(s00.rgb) * b00 + f16vec3(s10.rgb) * b10
+                  + f16vec3(s01.rgb) * b01 + f16vec3(s11.rgb) * b11);
+    }
+
+    float d00 = abs(s00.a - refDist);
+    float d10 = abs(s10.a - refDist);
+    float d01 = abs(s01.a - refDist);
+    float d11 = abs(s11.a - refDist);
+    float invDepthSigmaLog2 = 1.44269504 / max(refDist * 0.18, 0.45);
+    float16_t w00 = b00 * float16_t(exp2(-d00 * invDepthSigmaLog2));
+    float16_t w10 = b10 * float16_t(exp2(-d10 * invDepthSigmaLog2));
+    float16_t w01 = b01 * float16_t(exp2(-d01 * invDepthSigmaLog2));
+    float16_t w11 = b11 * float16_t(exp2(-d11 * invDepthSigmaLog2));
+    float16_t wSum = w00 + w10 + w01 + w11;
+    f16vec3 matched = (wSum > 1e-4hf)
+            ? ((f16vec3(s00.rgb) * w00 + f16vec3(s10.rgb) * w10
+              + f16vec3(s01.rgb) * w01 + f16vec3(s11.rgb) * w11) / wSum)
+            : f16vec3(0.0hf);
+    if (wSum >= 0.05hf) {
+        return vec3(matched);
+    }
+
     // Blend cleanly to distance-scaled foreground estimate across thin cutout edges (e.g. grass blades).
-    float16_t matchConf = float16_t(smoothstep(0.02, 0.20, float(wSum)));
-    f16vec3 matched = (wSum > 1e-4hf) ? (weightedSum / wSum) : f16vec3(0.0hf);
+    float16_t p00 = b00 * float16_t(1.0 / (1.0 + d00 * 0.35));
+    float16_t p10 = b10 * float16_t(1.0 / (1.0 + d10 * 0.35));
+    float16_t p01 = b01 * float16_t(1.0 / (1.0 + d01 * 0.35));
+    float16_t p11 = b11 * float16_t(1.0 / (1.0 + d11 * 0.35));
+    float16_t scaledWeight = p00 + p10 + p01 + p11;
+    f16vec3 scaledSum = f16vec3(s00.rgb) * (p00 * float16_t(clamp(refDist / max(s00.a, 0.20), 0.0, 1.0)))
+                      + f16vec3(s10.rgb) * (p10 * float16_t(clamp(refDist / max(s10.a, 0.20), 0.0, 1.0)))
+                      + f16vec3(s01.rgb) * (p01 * float16_t(clamp(refDist / max(s01.a, 0.20), 0.0, 1.0)))
+                      + f16vec3(s11.rgb) * (p11 * float16_t(clamp(refDist / max(s11.a, 0.20), 0.0, 1.0)));
+    f16vec3 scaled = (scaledWeight > 1e-4hf) ? (scaledSum / scaledWeight) : f16vec3(0.0hf);
+    float16_t matchConf = float16_t(smoothstep(0.005, 0.05, float(wSum)));
     return vec3(mix(scaled, matched, matchConf));
 }
 
@@ -916,64 +945,66 @@ vec3 evalAtmosphericSky(vec3 rayDir, out vec3 outCelestialDisc, out vec3 outStar
         float camR = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.05);
         float sLen = length(atmo.visualSunDirAndElev.xyz);
         vec3 sunDir = (sLen > 1e-5) ? (atmo.visualSunDirAndElev.xyz / sLen) : vec3(0.0, 1.0, 0.0);
-        float mLen = length(atmo.visualMoonDirAndPhase.xyz);
-        vec3 moonDir = (mLen > 1e-5) ? (atmo.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
-
         // skyViewLUT includes pre-baked cold-biome Aurora Borealis (192x108 in atmo_skyview.comp)
         // so clouds automatically occlude it via * cA and reflections inherit it at zero composite cost.
         vec3 procSky = sanitizeRgb(textureLod(skyViewLUT, atmoSkyViewUvFromDir(rayDir, sunDir, camR), 0.0).rgb, 64.0);
-        float skyLum = dot(procSky, vec3(0.2126, 0.7152, 0.0722));
-
-        vec3 sunDisc = evalPhysicalSunDisc(
-            rayDir, sunDir, atmo.moonUpAndSunRadius.w,
-            atmo.sunRadianceAndTurb.rgb, transmittanceLUT, camR
-        );
-
-        float moonMask = 0.0;
-        vec3 moonDisc = vec3(0.0);
-        float moonSunsetGate = 1.0 - smoothstep(-0.10, -0.02, atmo.visualSunDirAndElev.w);
-        if (moonSunsetGate > 1e-4) {
-            moonDisc = evalPhysicalMoonDisc(
-                rayDir, moonDir,
-                atmo.moonRightAndScale.xyz,
-                atmo.moonUpAndSunRadius.xyz,
-                atmo.moonSunLightDirAndInt.xyz,
-                atmo.moonRightAndScale.w,
-                atmo.visualMoonDirAndPhase.w,
-                atmo.moonRadianceAndEarth.rgb,
-                atmo.moonRadianceAndEarth.w,
-                lunarMap2D, transmittanceLUT, camR,
-                moonMask
-            );
-            moonDisc *= moonSunsetGate;
-            moonMask *= moonSunsetGate;
-        }
 
         float sunElev = atmo.visualSunDirAndElev.w;
         float belowOvercastDeck = 1.0 - smoothstep(210.0, 340.0, params.camWorldPosAndTime.y);
         float effRainAtCam = clamp(atmo.weatherGlobal.x, 0.0, 1.0) * belowOvercastDeck;
-
-        // Physical twilight-stage + local sky-luminance contrast procedural stars; mask by (1.0 - moonMask)
-        // so stars NEVER shine through the dark side of the Moon. Never sample vanilla sky gAlbedo in Overworld.
-        vec3 stars = vec3(0.0);
-        if (sunElev < -0.07) {
-            float heroNight = 1.0 - smoothstep(-0.16, -0.07, sunElev);
-            float faintNight = 1.0 - smoothstep(-0.24, -0.14, sunElev);
-            float heroContrast = 1.0 - smoothstep(0.006, 0.028, skyLum);
-            float faintContrast = 1.0 - smoothstep(0.003, 0.018, skyLum);
-            float heroW = heroNight * heroContrast;
-            float faintW = faintNight * faintContrast;
-            if (heroW > 1e-4 || faintW > 1e-4) {
-                float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0) * belowOvercastDeck);
-                float lunarGlare = 1.0 - 0.75 * exp(-max(1.0 - dot(rayDir, moonDir), 0.0) * 60.0);
-                vec3 procStars = evalProceduralStars(rayDir, sunDir, camR, params.camWorldPosAndTime.w, heroW, faintW) * 1.25;
-                stars = procStars * (stormAtten * lunarGlare);
-            }
-        }
-
         float celestialVis = 1.0 - smoothstep(0.20, 0.90, effRainAtCam);
-        outCelestialDisc = (sunDisc + moonDisc) * celestialVis;
-        outStars = (stars * (1.0 - clamp(moonMask, 0.0, 1.0))) * celestialVis;
+
+        if (celestialVis > 1e-4) {
+            float mLen = length(atmo.visualMoonDirAndPhase.xyz);
+            vec3 moonDir = (mLen > 1e-5) ? (atmo.visualMoonDirAndPhase.xyz / mLen) : -sunDir;
+
+            vec3 sunDisc = evalPhysicalSunDisc(
+                rayDir, sunDir, atmo.moonUpAndSunRadius.w,
+                atmo.sunRadianceAndTurb.rgb, transmittanceLUT, camR
+            );
+
+            float moonMask = 0.0;
+            vec3 moonDisc = vec3(0.0);
+            float moonSunsetGate = 1.0 - smoothstep(-0.10, -0.02, sunElev);
+            if (moonSunsetGate > 1e-4) {
+                moonDisc = evalPhysicalMoonDisc(
+                    rayDir, moonDir,
+                    atmo.moonRightAndScale.xyz,
+                    atmo.moonUpAndSunRadius.xyz,
+                    atmo.moonSunLightDirAndInt.xyz,
+                    atmo.moonRightAndScale.w,
+                    atmo.visualMoonDirAndPhase.w,
+                    atmo.moonRadianceAndEarth.rgb,
+                    atmo.moonRadianceAndEarth.w,
+                    lunarMap2D, transmittanceLUT, camR,
+                    moonMask
+                );
+                moonDisc *= moonSunsetGate;
+                moonMask *= moonSunsetGate;
+            }
+
+            // Physical twilight-stage + local sky-luminance contrast procedural stars; mask by (1.0 - moonMask)
+            // so stars NEVER shine through the dark side of the Moon. Never sample vanilla sky gAlbedo in Overworld.
+            vec3 stars = vec3(0.0);
+            if (sunElev < -0.07) {
+                float skyLum = dot(procSky, vec3(0.2126, 0.7152, 0.0722));
+                float heroNight = 1.0 - smoothstep(-0.16, -0.07, sunElev);
+                float faintNight = 1.0 - smoothstep(-0.24, -0.14, sunElev);
+                float heroContrast = 1.0 - smoothstep(0.006, 0.028, skyLum);
+                float faintContrast = 1.0 - smoothstep(0.003, 0.018, skyLum);
+                float heroW = heroNight * heroContrast;
+                float faintW = faintNight * faintContrast;
+                if (heroW > 1e-4 || faintW > 1e-4) {
+                    float stormAtten = mix(1.0, 0.15, clamp(atmo.weatherGlobal.w, 0.0, 1.0) * belowOvercastDeck);
+                    float lunarGlare = 1.0 - 0.75 * exp(-max(1.0 - dot(rayDir, moonDir), 0.0) * 60.0);
+                    vec3 procStars = evalProceduralStars(rayDir, sunDir, camR, params.camWorldPosAndTime.w, heroW, faintW) * 1.25;
+                    stars = procStars * (stormAtten * lunarGlare);
+                }
+            }
+
+            outCelestialDisc = (sunDisc + moonDisc) * celestialVis;
+            outStars = (stars * (1.0 - clamp(moonMask, 0.0, 1.0))) * celestialVis;
+        }
         return procSky;
     }
 
@@ -994,7 +1025,7 @@ void main() {
     float camAirSkyOpen = ((envFlags & 0x200) != 0) ? 1.0 : 0.0;
     bool camOverburdenGe6 = (envFlags & 0x400) != 0;
     ivec2 giSubOff = ivec2((envFlags >> 11) & 1, (envFlags >> 12) & 1);
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
     int dimMode = envFlags & 0xF;
     int fogMode = (envFlags >> 4) & 0xF;
     bool isUnderwater = (fogMode == 1) || (params.fogParams.w > 0.5 && fogMode == 0);
@@ -1028,7 +1059,47 @@ void main() {
         sFroxelExtRatios = evalFroxelSpectralExtRatios(clamp(params.blockFogAnchor.w, 0.0, 1.0));
         sEyeCamRel = extractEyeCamRel(params.invCurrMVP);
         sSunDirNorm = normalize(params.sunDirAndElev.xyz);
-#if HYBRID_COMPOSITE_WET != 0
+        vec2 jitterUv = vec2(0.0);
+        if (atmo.atmoFlagsAndFrame.w > 0) {
+            vec4 cw = params.invCurrMVP * vec4(0.0, 0.0, 0.5, 1.0);
+            if (abs(cw.w) > 1e-6) {
+                vec4 uc = atmo.currUnjitteredVP * (cw / cw.w);
+                if (uc.w > 1e-5 && !isnan(uc.w) && !isinf(uc.w)) {
+                    vec2 uNdc = uc.xy / uc.w;
+                    vec2 uUv = vec2(uNdc.x * 0.5 + 0.5, 0.5 - uNdc.y * 0.5);
+                    vec2 d = vec2(0.5) - uUv;
+                    if (!any(isnan(d)) && !any(isinf(d)) && all(lessThan(abs(d), vec2(0.05)))) {
+                        jitterUv = d;
+                    }
+                }
+            }
+        }
+        sJitterUv = jitterUv;
+        float cm = length(params.cameraDeltaAndNear.xyz) * 24.0;
+        sCamMovePx = (isnan(cm) || isinf(cm)) ? 0.0 : cm;
+        uint camStatic = 0u;
+        if (sCamMovePx < 0.05 && atmo.atmoFlagsAndFrame.w > 0) {
+            vec3 r0 = reconstructSkyRay(params.invCurrMVP, vec2(0.5, 0.5));
+            vec3 r1 = reconstructSkyRay(params.invCurrMVP, vec2(0.9, 0.9));
+            vec4 c0 = atmo.currUnjitteredVP * vec4(r0 * 100.0, 1.0);
+            vec4 p0 = params.prevUnjitteredVP * vec4(r0 * 100.0 + params.cameraDeltaAndNear.xyz, 1.0);
+            vec4 c1 = atmo.currUnjitteredVP * vec4(r1 * 100.0, 1.0);
+            vec4 p1 = params.prevUnjitteredVP * vec4(r1 * 100.0 + params.cameraDeltaAndNear.xyz, 1.0);
+            if (c0.w > 1e-4 && p0.w > 1e-4 && c1.w > 1e-4 && p1.w > 1e-4
+                    && !isnan(c0.w) && !isinf(c0.w) && !isnan(p0.w) && !isinf(p0.w)
+                    && !isnan(c1.w) && !isinf(c1.w) && !isnan(p1.w) && !isinf(p1.w)) {
+                vec2 uvC0 = vec2((c0.x / c0.w) * 0.5 + 0.5, 0.5 - (c0.y / c0.w) * 0.5);
+                vec2 uvP0 = vec2((p0.x / p0.w) * 0.5 + 0.5, 0.5 - (p0.y / p0.w) * 0.5);
+                vec2 uvC1 = vec2((c1.x / c1.w) * 0.5 + 0.5, 0.5 - (c1.y / c1.w) * 0.5);
+                vec2 uvP1 = vec2((p1.x / p1.w) * 0.5 + 0.5, 0.5 - (p1.y / p1.w) * 0.5);
+                if (length((uvC0 - uvP0) * renderSizeF) < 0.05
+                        && length((uvC1 - uvP1) * renderSizeF) < 0.05) {
+                    camStatic = 1u;
+                }
+            }
+        }
+        sCamIsStatic = camStatic;
+#if HYBRID_COMPOSITE_WET >= 2
         vec3 envLin = srgbToLinear(clamp(params.envFogColorAndStrength.rgb, vec3(0.0), vec3(1.0)));
         sEnvFogLin = envLin;
         sDimBackdrop = getDimBackdrop(dimMode, envLin);
@@ -1060,14 +1131,14 @@ void main() {
     uint capCnt = min(entityCapsules.meta.x, 32u);
 
     if (wgHasOpaque) {
-        // Cooperative half-res block-fog tile load (6x6 = 36 on even sizes, up to 7x7 = 49 on odd sizes)
+        // Cooperative half-res block-fog tile load (up to 6x6 = 36 texels for exact 2x2 bilateral taps)
         if (blockFogActive) {
             ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
             vec2 halfSizeF = vec2(halfSizeI);
-            ivec2 bfCenterMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-            ivec2 bfCenterMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-            bfTileBase = bfCenterMin - ivec2(1);
-            bfTileSize = clamp((bfCenterMax + ivec2(1)) - bfTileBase + ivec2(1), ivec2(1), ivec2(7));
+            ivec2 bfMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF - 0.5)), ivec2(0), halfMax);
+            ivec2 bfMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF - 0.5)) + ivec2(1), ivec2(0), halfMax);
+            bfTileBase = bfMin;
+            bfTileSize = clamp(bfMax - bfMin + ivec2(1), ivec2(1), ivec2(6));
             uint bfTileCount = uint(bfTileSize.x * bfTileSize.y);
 
             bool myHasFog = false;
@@ -1139,10 +1210,10 @@ void main() {
         // while skipping 100% of GI SMEM loads, world-pos reconstruction, and entity-capsule culling.
         ivec2 wgPxLast = min(wgPx0 + ivec2(7), renderMaxSafe);
         vec2 halfSizeF = vec2(halfSizeI);
-        ivec2 bfCenterMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-        ivec2 bfCenterMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF)), ivec2(0), halfMax);
-        bfTileBase = bfCenterMin - ivec2(1);
-        bfTileSize = clamp((bfCenterMax + ivec2(1)) - bfTileBase + ivec2(1), ivec2(1), ivec2(7));
+        ivec2 bfMin = clamp(ivec2(floor(((vec2(wgPx0) + 0.5) / renderSizeF) * halfSizeF - 0.5)), ivec2(0), halfMax);
+        ivec2 bfMax = clamp(ivec2(floor(((vec2(wgPxLast) + 0.5) / renderSizeF) * halfSizeF - 0.5)) + ivec2(1), ivec2(0), halfMax);
+        bfTileBase = bfMin;
+        bfTileSize = clamp(bfMax - bfMin + ivec2(1), ivec2(1), ivec2(6));
         uint bfTileCount = uint(bfTileSize.x * bfTileSize.y);
 
         bool myHasFog = false;
@@ -1203,14 +1274,16 @@ void main() {
     float skyCloudTrans = 1.0;
     float skyUndergroundVoidMask = 0.0;
     vec3 flashAdded = vec3(0.0);
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 1
     bool hasLightning = (dimMode == 0 && (atmo.lightning0.w > 0.001 || atmo.lightning1.w > 0.001
             || atmo.lightning2.w > 0.001 || atmo.lightning3.w > 0.001));
+#else
+    const bool hasLightning = false;
+#endif
+#if HYBRID_COMPOSITE_WET >= 2
     vec3 envFogLin = sEnvFogLin;
     vec3 dimBackdrop = sDimBackdrop;
     bool surfaceInWater = isUnderwater;
-#else
-    const bool hasLightning = false;
 #endif
     float nightVision = clamp(params.envFogColorAndStrength.w, 0.0, 1.0);
     float eyeSkyLight = clamp(params.blockFogParams.w, 0.0, 1.0);
@@ -1224,7 +1297,7 @@ void main() {
         bool cloudsComposited = false;
         float undergroundVoidMask = 0.0;
 
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
         if (fogMode == 2) {
             hdr = max(envFogLin * 1.4, vec3(0.45, 0.09, 0.015));
         } else if (fogMode == 3) {
@@ -1243,13 +1316,9 @@ void main() {
                     vec3 skyBase = evalAtmosphericSky(rayDir, celestialDisc, stars);
                     vec2 cloudUv = uv;
                     if (atmo.atmoFlagsAndFrame.w > 0) {
-                        vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
-                        if (unjitClip.w > 0.001) {
-                            vec2 ndc = unjitClip.xy / unjitClip.w;
-                            vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                            if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
-                                cloudUv = projUv;
-                            }
+                        vec2 projUv = uv - sJitterUv;
+                        if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
+                            cloudUv = projUv;
                         }
                     }
                     vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
@@ -1306,13 +1375,9 @@ void main() {
                 vec3 skyBase = evalAtmosphericSky(rayDir, celestialDisc, stars);
                 vec2 cloudUv = uv;
                 if (atmo.atmoFlagsAndFrame.w > 0) {
-                    vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
-                    if (unjitClip.w > 0.001) {
-                        vec2 ndc = unjitClip.xy / unjitClip.w;
-                        vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                        if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
-                            cloudUv = projUv;
-                        }
+                    vec2 projUv = uv - sJitterUv;
+                    if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
+                        cloudUv = projUv;
                     }
                 }
                 vec4 cloud = sampleCloudResolvedSafe(cloudUv, true, cloudHitKm, cloudHistConf, cloudAmbientScatter);
@@ -1449,7 +1514,7 @@ void main() {
         fogSliceW = sqrt(clamp((worldDist - nearD) / (farD - nearD), 0.0, 1.0));
 
         if (matId == GBUF_MAT_SKY || matId == GBUF_MAT_PARTICLE) {
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
             if (isUnderwater && dimMode == 0 && fogMode < 2) {
                 // Suspended opaque underwater particles (ParticleTypes.UNDERWATER) arrive with dark
                 // vanilla vertex lightmap baked into gAlbedo; apply physical underwater ambient/sky
@@ -1479,7 +1544,7 @@ void main() {
             vec3 denoisedGiRgb = jointBilateralUpsampleGi(px, depth, N, matId, surfSkyLight, giTileBase, giSubOff);
             emissive = texelFetch(gEmissive, px, 0).rgb;
             vec3 ambientIrr = vec3(0.005);
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
             if (dimMode == 1) {
                 ambientIrr += vec3(0.032, 0.015, 0.011) * mix(0.75, 1.15, clamp(N.y * 0.5 + 0.5, 0.0, 1.0));
             } else if (dimMode == 2) {
@@ -1523,24 +1588,35 @@ void main() {
                 if (wetEligible) {
                     float effRainWetness = rainWetness * (1.0 - smoothstep(32.0, 40.0, worldDist));
                     if (effRainWetness > 0.02) {
-                        float voxelPoolBias = 0.0;
-                        float voxelRoofBlock = 0.0;
-                        if (!isEntityMat(matId) && N.y > 0.92) {
-                            evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, voxelPoolBias, voxelRoofBlock);
+                        if (isEntityMat(matId)) {
+                            ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, effRainWetness, wPosXZ, dimMode, 0.0, 0.0, false, gPorSss);
+                        } else if (matId == 1u || matId == SPEC_MAT_POLISHED || matId == SPEC_MAT_METAL) {
+                            vec3 basinValGrad = evalRainPuddleMaskGrad(wPosXZ);
+                            float voxelPoolBias = 0.0;
+                            float voxelRoofBlock = 0.0;
+                            if (N.y > 0.92) {
+                                bool needCurbCues = (basinValGrad.x >= 0.42 && basinValGrad.x <= 0.56 && worldDist < 26.0);
+                                evalVoxelPuddleCues(voxelOccupancy, camRelPos, params.voxelCamOffset.xyz, params.voxelOriginMod.xyz, N, needCurbCues, voxelPoolBias, voxelRoofBlock);
+                            }
+                            ws = evalWetSurfaceStateFromBasin(matId, albedoLinear, N, skyLight, effRainWetness, basinValGrad, dimMode, voxelPoolBias, voxelRoofBlock, true, gPorSss);
                         }
-                        ws = evalWetSurfaceState(matId, albedoLinear, N, skyLight, effRainWetness, wPosXZ, dimMode, voxelPoolBias, voxelRoofBlock, true, gPorSss);
                     }
                 }
 
                 vec2 rippleGrad = vec2(0.0);
-                if (ws.puddle > 0.02 && worldDist <= 28.0) {
-                    vec2 farProcGrad = evalRainRippleGrad(wPosXZ, timeSec, rainLevel, ws.puddle, worldDist);
+                if (ws.puddle > 0.02 && worldDist <= 20.0) {
                     if (rippleGridActive && worldDist < 16.0) {
-                        vec2 windOnlyGrad = evalRainRippleGrad(wPosXZ, timeSec, 0.0, ws.puddle, worldDist);
-                        vec2 realGrad = evalRainImpactRippleGrad(mod(wPosXZ, 1024.0), params.camWorldPosAndTime.y + camRelPos.y, timeSec, false)
+                        vec2 wrappedXZ = mod(wPosXZ, 1024.0);
+                        vec2 windGrad = evalRainWindGrad(wrappedXZ, timeSec, ws.puddle);
+                        vec2 realGrad = evalRainImpactRippleGrad(wrappedXZ, params.camWorldPosAndTime.y + camRelPos.y, timeSec, false)
                                 * smoothstep(0.02, 0.30, ws.puddle);
                         float nearBlend = 1.0 - smoothstep(11.0, 16.0, worldDist);
-                        rippleGrad = mix(farProcGrad, realGrad + windOnlyGrad, nearBlend);
+                        if (nearBlend < 0.999) {
+                            vec2 procDropGrad = evalRainDropGrad(wrappedXZ, timeSec, rainLevel, ws.puddle, worldDist);
+                            rippleGrad = windGrad + mix(procDropGrad, realGrad, nearBlend);
+                        } else {
+                            rippleGrad = windGrad + realGrad;
+                        }
                         float rgLen = length(rippleGrad);
                         if (isnan(rgLen) || isinf(rgLen)) {
                             rippleGrad = vec2(0.0);
@@ -1548,22 +1624,28 @@ void main() {
                             rippleGrad *= (0.5 / rgLen);
                         }
                     } else {
-                        rippleGrad = farProcGrad * (1.0 - smoothstep(20.0, 28.0, worldDist));
+                        rippleGrad = evalRainRippleGrad(wPosXZ, timeSec, rainLevel, ws.puddle, worldDist)
+                                * (1.0 - smoothstep(14.0, 20.0, worldDist));
                     }
                 }
 
-                // Zone 4 shallow-water fake refraction parallax
-                if (matId == 1u && ws.puddle > 0.08 && worldDist < 28.0) {
-                    vec2 refrOffPx = -rippleGrad * (ws.puddleDepth * 10.0 + 3.0) * (1.0 - smoothstep(14.0, 28.0, worldDist));
-                    ivec2 refrPx = clamp(px + ivec2(round(refrOffPx)), ivec2(0), renderSize - 1);
-                    float refrDepth = texelFetch(gDepth, refrPx, 0).r;
-                    if (refrDepth < 0.999999 && abs(refrDepth - depth) < max(1.0 - depth, 1e-4) * 0.05) {
-                        vec4 refrNm = texelFetch(gNormalMat, refrPx, 0);
-                        vec3 refrN = unpackGNormalMatValid(refrNm) ? unpackGNormalMatNormal(refrNm) : vec3(0.0);
-                        if (refrN.y > 0.90) {
-                            vec3 refrAlbLin = srgbToLinear(texelFetch(gAlbedo, refrPx, 0).rgb);
-                            albedoLinear = mix(albedoLinear, refrAlbLin, 0.70 * ws.puddle);
-                            diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
+                // Zone 4 shallow-water fake refraction parallax (skip calm puddles with < 0.5 px offset)
+                if (matId == 1u && ws.puddle > 0.08 && worldDist < 20.0) {
+                    vec2 refrOffPx = -rippleGrad * (ws.puddleDepth * 10.0 + 3.0) * (1.0 - smoothstep(12.0, 20.0, worldDist));
+                    if (dot(refrOffPx, refrOffPx) >= 0.25) {
+                        ivec2 refrOffI = ivec2(round(refrOffPx));
+                        if (refrOffI != ivec2(0)) {
+                            ivec2 refrPx = clamp(px + refrOffI, ivec2(0), renderSize - 1);
+                            float refrDepth = texelFetch(gDepth, refrPx, 0).r;
+                            if (refrDepth < 0.999999 && abs(refrDepth - depth) < max(1.0 - depth, 1e-4) * 0.05) {
+                                vec4 refrNm = texelFetch(gNormalMat, refrPx, 0);
+                                vec3 refrN = unpackGNormalMatValid(refrNm) ? unpackGNormalMatNormal(refrNm) : vec3(0.0);
+                                if (refrN.y > 0.90) {
+                                    vec3 refrAlbLin = srgbToLinear(texelFetch(gAlbedo, refrPx, 0).rgb);
+                                    albedoLinear = mix(albedoLinear, refrAlbLin, 0.70 * ws.puddle);
+                                    diffuseHdr = albedoLinear * (sun + denoised + ambientIrr);
+                                }
+                            }
                         }
                     }
                 }
@@ -1586,8 +1668,10 @@ void main() {
                 bool needWetN = (matId == 1u || matId == SPEC_MAT_POLISHED) && (ws.puddle > 0.02 || ws.meniscus > 0.04);
                 vec3 wetN = N;
                 if (ws.dampFilm > 0.02 || ws.meniscus > 0.02 || needWetN) {
-                    if (worldDist <= 28.0) {
-                        wetN = evalWetMicroBumpNormal(wPosXZ, vec3(0.5), N, ws.dampFilm, ws.puddle, worldDist);
+                    if (worldDist <= 16.0) {
+                        // Remap [10..16] -> [10..22] so evalWetMicroBumpNormal fades C1-smoothly to 0 at 16m.
+                        float bumpDist = (worldDist <= 10.0) ? worldDist : (10.0 + (worldDist - 10.0) * 2.0);
+                        wetN = evalWetMicroBumpNormal(wPosXZ, vec3(0.5), N, ws.dampFilm, ws.puddle, bumpDist);
                     }
                     if (ws.meniscus > 0.04 && nearPuddleDetail) {
                         vec3 m = wetN + vec3(-ws.edgeGrad.x, 0.0, -ws.edgeGrad.y) * (0.075 * ws.meniscus);
@@ -1595,7 +1679,7 @@ void main() {
                         wetN = (mLen > 1e-5 && !isnan(mLen) && !isinf(mLen)) ? (m / mLen) : wetN;
                     }
                     if (ws.puddle > 0.02) {
-                        vec3 rippleN = (worldDist <= 28.0)
+                        vec3 rippleN = (worldDist <= 20.0)
                                 ? normalize(vec3(-rippleGrad.x, 1.0, -rippleGrad.y))
                                 : vec3(0.0, 1.0, 0.0);
                         vec3 blended = mix(wetN, rippleN, smoothstep(0.02, 0.25, ws.puddle));
@@ -1662,20 +1746,22 @@ void main() {
                     // Indirect specular reflection from half-res RT/SSR denoised buffer
                     if (specPassEnabled) {
                         vec2 specUvOffPx = vec2(0.0);
-                        if (ws.puddle > 0.02 && worldDist < 36.0) {
-                            vec2 rawOff = rippleGrad * (ws.puddle * 8.0 * (1.0 - smoothstep(16.0, 36.0, worldDist)));
-                            float offLen = length(rawOff);
-                            if (offLen > 6.0) {
-                                rawOff *= (6.0 / offLen);
-                            }
-                            ivec2 candPx = clamp(px + ivec2(round(rawOff)), ivec2(0), renderSize - 1);
-                            float candDepth = texelFetch(gDepth, candPx, 0).r;
-                            vec4 candNm = texelFetch(gNormalMat, candPx, 0);
-                            vec3 candN = unpackGNormalMatValid(candNm) ? unpackGNormalMatNormal(candNm) : vec3(0.0);
-                            if (candDepth < 0.999999
-                                    && abs(candDepth - depth) < max(1.0 - depth, 1e-4) * 0.04
-                                    && candN.y > 0.90 && unpackGNormalMatId(candNm) == matId) {
-                                specUvOffPx = rawOff;
+                        if (ws.puddle > 0.02 && worldDist < 20.0) {
+                            vec2 rawOff = rippleGrad * (ws.puddle * 8.0 * (1.0 - smoothstep(14.0, 20.0, worldDist)));
+                            float offLen2 = dot(rawOff, rawOff);
+                            if (offLen2 >= 0.25) {
+                                if (offLen2 > 36.0) {
+                                    rawOff *= (6.0 * inversesqrt(offLen2));
+                                }
+                                ivec2 candPx = clamp(px + ivec2(round(rawOff)), ivec2(0), renderSize - 1);
+                                float candDepth = texelFetch(gDepth, candPx, 0).r;
+                                vec4 candNm = texelFetch(gNormalMat, candPx, 0);
+                                vec3 candN = unpackGNormalMatValid(candNm) ? unpackGNormalMatNormal(candNm) : vec3(0.0);
+                                if (candDepth < 0.999999
+                                        && abs(candDepth - depth) < max(1.0 - depth, 1e-4) * 0.04
+                                        && candN.y > 0.90 && unpackGNormalMatId(candNm) == matId) {
+                                    specUvOffPx = rawOff;
+                                }
                             }
                         }
                         vec4 specSample = sampleSpecularUpsampled(px, specUvOffPx, depth, N, matId, ws.puddle > 0.02);
@@ -1861,7 +1947,7 @@ void main() {
             }
         }
 
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 2
         if (isUnderwater && dimMode == 0) {
             float waterSurfaceY = params.voxelCamOffset.w;
             vec3 probePos = camRelPos - rayDir * min(0.30, worldDist * 0.5);
@@ -1959,13 +2045,9 @@ void main() {
             bool cloudUvComputed = false;
             if (cloudsEnabledFlag && cloudCaveGate > 0.001 && worldDist > 4.0 && max(camWorldY, surfWorldY) > 175.0) {
                 if (atmo.atmoFlagsAndFrame.w > 0) {
-                    vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
-                    if (unjitClip.w > 0.001) {
-                        vec2 ndc = unjitClip.xy / unjitClip.w;
-                        vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                        if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
-                            cloudUv = projUv;
-                        }
+                    vec2 projUv = uv - sJitterUv;
+                    if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
+                        cloudUv = projUv;
                     }
                 }
                 cloudUvComputed = true;
@@ -2004,13 +2086,9 @@ void main() {
                 bool usedResolvedBgCloud = false;
                 if (cloudsEnabledFlag && !hasFgCloud && rayDir.y > 0.0) {
                     if (!cloudUvComputed && atmo.atmoFlagsAndFrame.w > 0) {
-                        vec4 unjitClip = atmo.currUnjitteredVP * vec4(rayDir * 1000.0, 1.0);
-                        if (unjitClip.w > 0.001) {
-                            vec2 ndc = unjitClip.xy / unjitClip.w;
-                            vec2 projUv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                            if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
-                                cloudUv = projUv;
-                            }
+                        vec2 projUv = uv - sJitterUv;
+                        if (all(greaterThanEqual(projUv, vec2(0.0))) && all(lessThanEqual(projUv, vec2(1.0)))) {
+                            cloudUv = projUv;
                         }
                         cloudUvComputed = true;
                     }
@@ -2108,7 +2186,7 @@ void main() {
             ? f16vec3(exp2(log2(clamp(fog.a, 1e-5, 1.0)) * sFroxelExtRatios))
             : f16vec3(float16_t(clamp(fog.a, 0.0, 1.0)));
     hdr = hdr * vec3(fogTransRgb) + fog.rgb;
-#if HYBRID_COMPOSITE_WET != 0
+#if HYBRID_COMPOSITE_WET >= 1
     if (hasLightning && fogMode == 0 && !isUnderwater) {
         float fogFlashGate = isSky
                 ? (smoothstep(0.20, 0.70, eyeSkyLight) * (1.0 - skyUndergroundVoidMask) * smoothstep(-0.08, 0.02, rayDir.y))
@@ -2121,7 +2199,9 @@ void main() {
             flashAdded += fogFlash;
         }
     }
+#endif
 
+#if HYBRID_COMPOSITE_WET >= 2
     if (!isSky && !isOverworldClear && fogMode < 2) {
         if (isUnderwater) {
             float absDist = (dimMode == 0) ? waterDist : worldDist;
@@ -2183,38 +2263,34 @@ void main() {
     float bfReactive = 0.0;
     float emissiveReactive = 0.0;
     if (bfLum > 1e-4 || emLum > 0.25) {
-        vec3 projPos = isSky ? (rayDir * BLOCK_FOG_MARCH_RANGE) : surfCamRel;
-        vec2 currUnjitUV = uv;
-        if (atmo.atmoFlagsAndFrame.w > 0) {
-            vec4 currClip = atmo.currUnjitteredVP * vec4(projPos, 1.0);
-            if (currClip.w > 1e-4 && !isnan(currClip.w) && !isinf(currClip.w)) {
-                vec2 cNdc = currClip.xy / currClip.w;
-                currUnjitUV = vec2(cNdc.x * 0.5 + 0.5, 0.5 - cNdc.y * 0.5);
-            }
-        }
-        vec4 prevClip = params.prevUnjitteredVP * vec4(projPos + params.cameraDeltaAndNear.xyz, 1.0);
-        float pixMotionPx = 0.0;
-        if (prevClip.w > 1e-4 && !isnan(prevClip.w) && !isinf(prevClip.w)) {
-            vec2 pNdc = prevClip.xy / prevClip.w;
-            vec2 prevUV = vec2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
-            vec2 deltaPx = (currUnjitUV - prevUV) * renderSizeF;
-            if (!any(isnan(deltaPx)) && !any(isinf(deltaPx))) {
-                pixMotionPx = length(deltaPx);
+        if (sCamIsStatic != 0u) {
+            if (bfLum > 1e-4) {
+                bfReactive = clamp((bfLum / max(totalLum, 0.015)) * 0.10, 0.0, 0.75);
             }
         } else {
-            pixMotionPx = 4.0;
-        }
-        float camMovePx = length(params.cameraDeltaAndNear.xyz) * 24.0;
-        if (isnan(camMovePx) || isinf(camMovePx)) {
-            camMovePx = 0.0;
-        }
-        if (bfLum > 1e-4) {
-            float bfMotionPx = max(pixMotionPx, camMovePx);
-            bfReactive = clamp((bfLum / max(totalLum, 0.015)) * mix(0.10, 0.78, smoothstep(0.15, 2.0, bfMotionPx)), 0.0, 0.75);
-        }
-        if (emLum > 0.25) {
-            float emMotionPx = max(pixMotionPx, camMovePx);
-            emissiveReactive = clamp((emLum / max(totalLum, 0.05)) * smoothstep(0.20, 2.2, emMotionPx) * 0.65, 0.0, 0.65);
+            vec3 projPos = isSky ? (rayDir * BLOCK_FOG_MARCH_RANGE) : surfCamRel;
+            vec2 currUnjitUV = uv - sJitterUv;
+            vec4 prevClip = params.prevUnjitteredVP * vec4(projPos + params.cameraDeltaAndNear.xyz, 1.0);
+            float pixMotionPx = 0.0;
+            if (prevClip.w > 1e-4 && !isnan(prevClip.w) && !isinf(prevClip.w)) {
+                vec2 pNdc = prevClip.xy / prevClip.w;
+                vec2 prevUV = vec2(pNdc.x * 0.5 + 0.5, 0.5 - pNdc.y * 0.5);
+                vec2 deltaPx = (currUnjitUV - prevUV) * renderSizeF;
+                if (!any(isnan(deltaPx)) && !any(isinf(deltaPx))) {
+                    pixMotionPx = length(deltaPx);
+                }
+            } else {
+                pixMotionPx = 4.0;
+            }
+            float camMovePx = sCamMovePx;
+            if (bfLum > 1e-4) {
+                float bfMotionPx = max(pixMotionPx, camMovePx);
+                bfReactive = clamp((bfLum / max(totalLum, 0.015)) * mix(0.10, 0.78, smoothstep(0.15, 2.0, bfMotionPx)), 0.0, 0.75);
+            }
+            if (emLum > 0.25) {
+                float emMotionPx = max(pixMotionPx, camMovePx);
+                emissiveReactive = clamp((emLum / max(totalLum, 0.05)) * smoothstep(0.20, 2.2, emMotionPx) * 0.65, 0.0, 0.65);
+            }
         }
     }
     float reactive = 0.0;

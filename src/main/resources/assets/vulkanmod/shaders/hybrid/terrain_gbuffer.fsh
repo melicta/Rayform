@@ -73,11 +73,9 @@ float evalEmissionMask(uint matId, vec3 texRgb) {
     return 1.0;
 }
 
-vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFinalUV, out vec2 outDu, out vec2 outDv) {
+vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFinalUV) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
-    outDu = du;
-    outDv = dv;
     // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip log2 and
     // pixel-art snap ALU entirely while keeping unconditional quad derivatives before discard.
     if (farFromCam) {
@@ -116,11 +114,9 @@ vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFi
 void main() {
     float texLod = 0.0;
     vec2 finalUV;
-    vec2 texDu;
-    vec2 texDv;
     // gl_FragCoord.w == 1.0 / clip.w == 1.0 / eyeDepth -> eyeDepth > 24.0 iff gl_FragCoord.w < 1/24.
     bool farFromCam = (gl_FragCoord.w < (1.0 / 24.0));
-    vec4 texSample = sampleTerrainRaw(texCoord0, farFromCam, texLod, finalUV, texDu, texDv);
+    vec4 texSample = sampleTerrainRaw(texCoord0, farFromCam, texLod, finalUV);
     float albedoAlpha = texSample.a * vertexColor.a;
     float effCutout = (AlphaCutout > 0.01)
             ? (farFromCam
@@ -130,8 +126,11 @@ void main() {
     if (albedoAlpha < effCutout) {
         discard;
     }
-    vec3 texLin = srgbToLinear(texSample.rgb);
-    vec3 albedoSrgb = linearToSrgb(texLin * srgbToLinear(vertexColor.rgb));
+    // Keep vertexColor in raw sRGB across VS->FS interpolation so AO corners match exact sRGB
+    // shading, while untinted non-emissive fragments (~70-85% of terrain) bypass all pow() ops.
+    bool isUntinted = (min(vertexColor.r, min(vertexColor.g, vertexColor.b)) >= 0.996);
+    vec3 texLin = isUntinted ? vec3(0.0) : srgbToLinear(texSample.rgb);
+    vec3 albedoSrgb = isUntinted ? texSample.rgb : linearToSrgb(texLin * srgbToLinear(vertexColor.rgb));
 
     // terrain_gbuffer.vsh already outputs unit normals; flat block faces stay unit-length across interpolation.
     float nLenSq = dot(worldNormal, worldNormal);
@@ -167,7 +166,7 @@ void main() {
     // while distant non-emissive chunks fall back to clean vanilla default roughness/F0/porSss.
     bool nearMatAtlas = (gl_FragCoord.w >= (1.0 / 64.0)) || (emissionStrength > 0.0);
     bool hasMaterialAtlas = nearMatAtlas && (textureSize(uMaterialAtlas, 0).x > 1);
-    vec4 matSample = hasMaterialAtlas ? textureGrad(uMaterialAtlas, finalUV, texDu, texDv) : vec4(0.0);
+    vec4 matSample = hasMaterialAtlas ? textureLod(uMaterialAtlas, finalUV, 0.0) : vec4(0.0);
     float effEmission = 0.0;
     vec3 emissiveColor = vec3(0.0);
     if (emissionStrength > 0.0) {
@@ -176,12 +175,14 @@ void main() {
                 : evalEmissionMask(materialId, texSample.rgb);
         effEmission = emissionStrength * mask;
         if (effEmission > 0.001) {
-            emissiveColor = texLin * (effEmission * HYBRID_EMISSIVE_RADIANCE_SCALE);
+            vec3 emitTexLin = isUntinted ? srgbToLinear(texSample.rgb) : texLin;
+            emissiveColor = emitTexLin * (effEmission * HYBRID_EMISSIVE_RADIANCE_SCALE);
         }
     } else if (hasMaterialAtlas && matSample.a > 0.002) {
         // Explicit LabPBR 1.3 _s.a per-texel emission on blocks with MC lightLevel == 0
         effEmission = matSample.a;
-        emissiveColor = texLin * (effEmission * HYBRID_EMISSIVE_RADIANCE_SCALE);
+        vec3 emitTexLin = isUntinted ? srgbToLinear(texSample.rgb) : texLin;
+        emissiveColor = emitTexLin * (effEmission * HYBRID_EMISSIVE_RADIANCE_SCALE);
     }
 
     uint outMatId = materialId;

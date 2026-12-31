@@ -100,7 +100,7 @@ public final class SectionBlasPool {
     // P2-C: Batched compaction swaps & dirty-slot mutation log
     private static final int COMPACT_SWAP_BATCH_THRESHOLD = 64;
     private static final long COMPACT_SWAP_INTERVAL_FRAMES = 45L;
-    public static final int MUTATION_LOG_CAPACITY = 2048;
+    public static final int MUTATION_LOG_CAPACITY = 8192;
     private static final int MAX_PENDING_FIRST_BUILD_ENTRIES = 256;
 
     // P2-C: VK_EXT_memory_budget dynamic RT radius guard
