@@ -206,13 +206,14 @@ bool evalCutoutAlphaOpaque(uint cIdx, uint gIdx, uint pIdx, vec2 bary) {
 // and colored stained-glass transmittance (RT_MASK_GLASS).
 // Merges lowSunFastPath & skyLight<=0.01 TerminateOnFirstHit into this single rayQueryEXT (2 total RQ sites
 // in direct_sun_rt.comp -> higher TU104 SM occupancy).
-// cutoutCamFade smoothly cross-fades [cutoutCamDist - 4.0, cutoutCamDist] into translucent foliage.
+// cutoutCamFade smoothly cross-fades [36..48 m] from alpha-tested cutouts into translucent foliage.
 float traceConeSunRt(
     vec3 origTlas,
     vec3 dir,
     float tMin,
     float tMax,
     uint rtFlags,
+    float camDist,
     float cutoutCamFade,
     int maxIters,
     bool terminateOnFirstHit,
@@ -236,13 +237,11 @@ float traceConeSunRt(
     float vis = 1.0;
     ivec3 lastGlassVoxel = ivec3(-999999);
     ivec3 lastLeafVoxel = ivec3(-999999);
-    const float cutoutAlphaMaxDist = 14.0;
-    const float cutoutAlphaSolidDist = cutoutAlphaMaxDist - 4.0;
+    ivec3 lastGrassVoxel = ivec3(-999999);
+    const float cutoutAlphaSolidDist = 28.0;
+    float grassFarFade = 1.0 - smoothstep(36.0, 56.0, camDist);
 
     for (int iter = 0; iter < maxIters; ++iter) {
-        if (iter == maxIters - 1 && maxIters > 1) {
-            mask &= ~RT_MASK_LEAVES;
-        }
         bool hasHit = false;
         float hitT = tMax;
         uint sbtOffset = 0u;
@@ -252,7 +251,7 @@ float traceConeSunRt(
         vec2 hitBary = vec2(0.0);
 
         // Pure fixed-function hardware gl_RayFlagsOpaqueEXT traversal (zero SM candidate callback
-        // divergence!). Cutout alpha testing runs once on committed sbtOffset==1u hits < 10m only.
+        // divergence!). Cutout alpha testing runs once on committed sbtOffset==1u hits < 28 m.
         {
             rayQueryEXT rq;
             rayQueryInitializeEXT(
@@ -322,11 +321,13 @@ float traceConeSunRt(
                     }
                     continue;
                 }
-                if (vtype == 0u) {
+                if (vtype == 0u || vtype == 3u) {
                     if (opaqueTexel) {
-                        vis *= (1.0 - cutoutCamFade);
+                        float farAtten = (vtype == 3u) ? mix(1.0, 0.78, grassFarFade) : 1.0;
+                        float cutoutAtten = mix(farAtten, 0.0, cutoutCamFade);
+                        outHitDist = min(outHitDist, hitT);
+                        vis *= cutoutAtten;
                         if (vis < 0.05) {
-                            outHitDist = min(outHitDist, hitT);
                             return 0.0;
                         }
                     }
@@ -338,7 +339,7 @@ float traceConeSunRt(
                 }
                 if (vtype == 2u) {
                     if (vCoord != lastLeafVoxel) {
-                        float leafAtten = opaqueTexel ? mix(0.35, 0.0, cutoutCamFade) : mix(0.35, 1.0, cutoutCamFade);
+                        float leafAtten = opaqueTexel ? mix(0.22, 0.0, cutoutCamFade) : mix(0.22, 1.0, cutoutCamFade);
                         if (leafAtten < 0.95) {
                             outHitDist = min(outHitDist, hitT);
                         }
@@ -371,10 +372,27 @@ float traceConeSunRt(
                     }
                     continue;
                 }
+                if (vtype == 3u) {
+                    if (grassFarFade > 0.001 && vCoord != lastGrassVoxel) {
+                        outHitDist = min(outHitDist, hitT);
+                        vis *= mix(1.0, 0.78, grassFarFade);
+                        lastGrassVoxel = vCoord;
+                        if (vis < 0.05) {
+                            return 0.0;
+                        }
+                    }
+                    // Step just past the grass quad instead of leaping past the entire 1m voxel so
+                    // overlapping entity OBBs inside the same voxel are never skipped.
+                    tCur = hitT + 0.004;
+                    if (tCur >= tMax) {
+                        return vis;
+                    }
+                    continue;
+                }
                 if (vtype == 2u) {
                     if (vCoord != lastLeafVoxel) {
                         outHitDist = min(outHitDist, hitT);
-                        vis *= 0.35;
+                        vis *= 0.22;
                         lastLeafVoxel = vCoord;
                         if (vis < 0.05) {
                             return 0.0;
@@ -417,8 +435,10 @@ float traceConeSunRt(
         } else {
             if (hitT < 96.0) {
                 outHitDist = min(outHitDist, hitT);
-                vis *= 0.65;
-                if (vis < 0.05) {
+                // 1st distant leaf layer lets 25% dappled sun through; 2nd consecutive leaf hit
+                // (0.25 * 0.25 = 0.0625 < 0.08) blocks direct sun so dense canopies cast real shadows.
+                vis *= 0.25;
+                if (vis < 0.08) {
                     return 0.0;
                 }
                 tCur = hitT + 0.55;
@@ -611,7 +631,8 @@ void main() {
                         if (matId == 2u || matId == 5u) {
                             float backDot = max(dot(V, -sunDir), 0.0);
                             float backDot2 = backDot * backDot;
-                            float backlit = (backDot2 * backDot2) * 0.28;
+                            float canopySkyGate = 0.35 + 0.65 * skyLight;
+                            float backlit = (backDot2 * backDot2) * 0.28 * canopySkyGate;
                             sunTerm = max(sunNdotL, backlit * (1.0 - sunNdotL));
                         } else if (matId == 8u) {
                             vec3 hRaw = V + sunDir;
@@ -705,13 +726,13 @@ void main() {
 
         vec3 origTlas = camRelPos + (backlitFoliage ? rayDir : N) * rtNormalBias + toCam * camPull + params.tlasCamOffset.xyz;
         float rayTMax = lowSunFastPath ? 96.0 : rtSunTMax;
-        // Smooth 4 m cross-fade [20..24 m] from crisp dappled leaf/cutout alpha-test into
+        // Smooth 12 m cross-fade [36..48 m] from crisp dappled leaf/cutout alpha-test into
         // translucent foliage approximation (exclude RT_MASK_GLASS from the jittered cone ray).
-        const float cutoutCamDist = 24.0;
-        float cutoutCamFade = termFirstHit ? 0.0 : (1.0 - smoothstep(cutoutCamDist - 4.0, cutoutCamDist, camDist));
-        int maxIters = termFirstHit ? 1 : ((camDist >= 32.0) ? 2 : 5);
+        const float cutoutCamDist = 48.0;
+        float cutoutCamFade = termFirstHit ? 0.0 : (1.0 - smoothstep(36.0, cutoutCamDist, camDist));
+        int maxIters = termFirstHit ? 1 : ((camDist >= 32.0) ? 4 : 6);
         uint coneFlags = rtFlags & ~RT_FLAG_HAS_COLORED_GLASS;
-        sunVis = traceConeSunRt(origTlas, rayDir, tMin, rayTMax, coneFlags, cutoutCamFade, maxIters, termFirstHit, hitDist, glassTint);
+        sunVis = traceConeSunRt(origTlas, rayDir, tMin, rayTMax, coneFlags, camDist, cutoutCamFade, maxIters, termFirstHit, hitDist, glassTint);
 
         if (!lowSunFastPath && sunVis > 0.001) {
             if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {

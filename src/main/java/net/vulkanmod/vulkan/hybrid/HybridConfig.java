@@ -525,12 +525,13 @@ public final class HybridConfig {
 	);
 
 	// 4-bit material IDs (slots 1..15; slot 0 is reserved for particles).
-	// Slots 9, 11, and 15 are intentionally reused across disjoint passes:
+	// Slots 9, 10, 11, and 15 are intentionally reused across disjoint passes:
 	//   - Vertex-encoded translucent IDs (terrain_translucent.fsh / shadow_colored.fsh / ColoredGlassBlasBuffer;
 	//     never written to opaque gNormalMat):
 	//       MAT_WATER (3), MAT_STAINED_GLASS (6), MAT_TRANSLUCENT_GEL (7), MAT_SLIME (9), MAT_HONEY (10).
 	//   - Vertex-encoded opaque-terrain pre-remap IDs (consumed and remapped by terrain_gbuffer*.fsh
 	//     before packing gNormalMat.a):
+	//       MAT_EMISSIVE_LAVA (10, reuses translucent-only MAT_HONEY slot) -> remapped to MAT_EMISSIVE (4).
 	//       MAT_EMISSIVE_WARM (11), MAT_EMISSIVE_WARM_FOLIAGE (12), MAT_EMISSIVE_CYAN (13),
 	//       MAT_EMISSIVE_PURPLE (14) -> remapped to MAT_FOLIAGE (5), MAT_EMISSIVE (4), or MAT_SOLID (1).
 	//       MAT_SPECULAR (15) + high-nibble subtype (SPEC_SUBTYPE_POLISHED=1 / SPEC_SUBTYPE_METAL=2)
@@ -551,6 +552,7 @@ public final class HybridConfig {
 	public static final int MAT_ENTITY_METAL = 9; // Opaque G-Buffer only (reuses translucent-only MAT_SLIME = 9)
 	public static final int MAT_SLIME = 9; // Translucent vertex/pass only
 	public static final int MAT_HONEY = 10; // Translucent vertex/pass only
+	public static final int MAT_EMISSIVE_LAVA = 10; // Opaque vertex input only (reuses translucent-only MAT_HONEY = 10; remapped to MAT_EMISSIVE)
 	public static final int MAT_EMISSIVE_WARM = 11; // Opaque vertex input only (remapped before gNormalMat)
 	public static final int MAT_EMISSIVE_WARM_FOLIAGE = 12; // Opaque vertex input only (remapped to MAT_FOLIAGE)
 	public static final int MAT_EMISSIVE_CYAN = 13; // Opaque vertex input only (remapped before gNormalMat)

@@ -2119,6 +2119,8 @@ public class HybridWorldRenderer {
                     camMotionSpeed = sum;
                 }
             }
+            // Pass FSR 3 geometry-shift jitter (-currJitterX, -currJitterY); UpscalerManager negates to
+            // DLSS sample-offset sign (+currJitterX, +currJitterY) when DLSS is active (dlssInvertJitter).
             this.upscalerManager.upscale(
                     cmd,
                     currentFrame,
@@ -2247,6 +2249,11 @@ public class HybridWorldRenderer {
         GpuPassProfiler.beginCurrentPass(GpuPassProfiler.Pass.TONEMAP_HUD);
         this.tonemapHudActive = true;
         if (pipelineReady && this.postProcessManager != null && this.upscalerManager != null) {
+            // Honor HybridConfig.SHARPNESS via zero-cost 5-tap CAS in tonemap_present.fsh when DLSS
+            // upscaled this frame (FSR 3 already runs built-in RCAS; upscale_fallback runs its own RCAS).
+            float casSharpness = this.upscalerManager.wasLastUpscaleDlss()
+                    ? Math.clamp(Float.isFinite(HybridConfig.SHARPNESS) ? HybridConfig.SHARPNESS : 0.0f, 0.0f, 1.0f)
+                    : 0.0f;
             this.postProcessManager.runExposureAndBloom(
                     cmd,
                     currentFrame,
@@ -2260,7 +2267,8 @@ public class HybridWorldRenderer {
                     this.frameContext.dimMode,
                     this.frameContext.hasSkyLight,
                     this.weatherSimulationManager != null ? this.weatherSimulationManager.getLocalStormStrength() : 0.0f,
-                    this.smoothEyeSkyLight
+                    this.smoothEyeSkyLight,
+                    casSharpness
             );
         }
 

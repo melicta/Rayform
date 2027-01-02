@@ -328,10 +328,22 @@ void main() {
 
     ivec2 renderSize = restir.renderAndGiSize.xy;
     int packedFlags = restir.flagsAndFrame.z;
-    ivec2 currSubOff = ivec2((packedFlags >> 12) & 1, (packedFlags >> 13) & 1);
+    ivec2 rotCurrSubOff = ivec2((packedFlags >> 12) & 1, (packedFlags >> 13) & 1);
+    // Fix #1: Freeze half-res subOff = (0,0) when base pixel giPx*2 is distant geometry (> 48 m)
+    // (synced identically with gi_initial_sample, gi_restir_temporal, and svgf_temporal).
+    ivec2 baseFullPx = inBounds ? clamp(giPx * 2, ivec2(0), renderSize - 1) : ivec2(0);
+    float baseDepth = inBounds ? texelFetch(gDepth, baseFullPx, 0).r : 1.0;
+    bool freezeSubOff = false;
+    if (inBounds && baseDepth < 0.999999) {
+        vec2 baseUV = (vec2(baseFullPx) + 0.5) / vec2(renderSize);
+        freezeSubOff = (length(reconstructCamRelPos(restir.invCurrMVP, baseUV, baseDepth)) > 48.0);
+    }
+    ivec2 currSubOff = freezeSubOff ? ivec2(0, 0) : rotCurrSubOff;
     ivec2 fullPx = inBounds ? clamp(giPx * 2 + currSubOff, ivec2(0), renderSize - 1) : ivec2(0);
 
-    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    float depth = (currSubOff.x == 0 && currSubOff.y == 0)
+            ? baseDepth
+            : (inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0);
     vec4 nm = vec4(0.0);
     uint matId = GBUF_MAT_SKY;
     bool isValidGeo = inBounds && (depth < 0.999999);
@@ -380,8 +392,8 @@ void main() {
     bool currBacklit = (cRes.flags_age & GI_FLAG_BACKLIT) != 0u;
     uint motionLevel = (cRes.flags_age & GI_MOTION_MASK) >> GI_MOTION_SHIFT;
     bool fastMoving = (motionLevel > 0u); // motionPx > 2.5 px
-    // Smoothly ramp maxOutM from 16u -> 10u (16, 14, 12, 10) only above motionPx > 2.5 px.
-    uint motionMaxM = 16u - motionLevel * 2u;
+    // Smoothly ramp maxOutM from 14u -> 8u (14, 12, 10, 8) matching temporal M_max = 14.
+    uint motionMaxM = 14u - motionLevel * 2u;
 
     // G1: Zero-RT fast-path for whole-warp skipped converged tiles.
     // The carried-forward reservoir was already RT-visibility-validated last frame on this exact
@@ -441,46 +453,67 @@ void main() {
     uint rng = hashUint(uint(giPx.x) * 4099u ^ uint(giPx.y) * 7919u
             ^ uint(restir.flagsAndFrame.x) * 19421u ^ uint(round(stbn.a * 65535.0)) ^ 0x85ebca6bu);
 
-    // Tighten spatial search radius to 3.5..4.5 half-res px (7..9 full-res px) so sparse lantern hits
-    // never clone into 30px mottled clouds during movement, while keeping firefly-safe W cap (6.0..12.0).
-    float distRadius = mix(4.5, 3.5, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
-    float freshRadius = mix(4.0, 3.5, clamp((camDist - 4.0) / 36.0, 0.0, 1.0));
+    // Fix #19: Wider per-frame rotated & jittered spatial tap radius (5.5..8.5 half-res px)
+    // decorrelates adjacent pixels cleanly so warm/cool GI islands never lock together,
+    // while keeping firefly-safe W cap (6.0..12.0) and tighter fresh radius during fast motion.
+    float distRadius = mix(8.5, 5.5, clamp((camDist - 4.0) / 44.0, 0.0, 1.0));
+    float freshRadius = mix(6.5, 4.5, clamp((camDist - 4.0) / 44.0, 0.0, 1.0));
     float confScale = smoothstep(1.0, 6.0, cMFloat);
     float baseRadius = mix(freshRadius, distRadius, confScale);
     float maxAllowedW = mix(6.0, 12.0, confScale);
-    float baseAngle = stbn.r * 6.2831853;
-    float maxPlaneErr = isEntityMat(matId) ? max(0.18, camDist * 0.05) : max(0.08, camDist * 0.018);
+    float frameRot = fract(float(restir.flagsAndFrame.x & 255) * 0.61803399) * 6.2831853;
+    float baseAngle = stbn.r * 6.2831853 + frameRot;
+    float distRelax = smoothstep(64.0, 160.0, camDist);
+    float minNormalDot = mix(0.80, 0.55, distRelax);
+    float maxPlaneErr = isEntityMat(matId)
+            ? max(0.18, camDist * 0.05)
+            : max(0.08, camDist * mix(0.018, 0.065, distRelax));
 
     vec3 nbPos[3];
     vec3 nbN[3];
     GiReservoir nbRes[3];
     int nbCount = 0;
 
-    // P6E + P8C: Adaptive spatial neighbor loop:
-    //   - K = 1 for well-converged stationary/slow-walk reservoirs (cMInt >= 14u && motionLevel <= 1u)
-    //   - K = 2 for moderately converged reservoirs (cMInt >= 8u)
-    //   - K = 3 for fresh / disoccluded / fast-moving reservoirs
-    // + cheap 1.0 - nbDepth linear-Z reject (> 20%) BEFORE gNormalMat & reconstructCamRelPos.
+    // Fix #19: Restore minimum spatial taps to K = 2 (removed P8's K = 1 at cMInt >= 14u which
+    // grew warm/cool correlated islands), using K = 3 for fresh/moving pixels and K = 0 for
+    // noise-free analytical distant GI (camDist >= 180 m, !currCave).
     // Preserves 100% mandatory RT validation on selSpatiallyReused, currCave && selIsSky, and hitDist < 1.5 m.
-    int numSpatialTaps = (cMInt >= 14u && motionLevel <= 1u) ? 1 : ((cMInt >= 8u) ? 2 : 3);
-    float invNumTaps = (numSpatialTaps == 1) ? 1.0 : ((numSpatialTaps == 2) ? 0.5 : (1.0 / 3.0));
+    bool isDistantAnalytical = (!currCave && camDist >= 180.0);
+    int numSpatialTaps = isDistantAnalytical ? 0 : ((cMInt >= 8u && motionLevel <= 1u) ? 2 : 3);
+    float invNumTaps = (numSpatialTaps == 2) ? 0.5 : (1.0 / 3.0);
     float angStep = (numSpatialTaps == 2) ? 3.14159265 : 2.0943951;
     float currInvZ = 1.0 - depth;
     for (int k = 0; k < numSpatialTaps; ++k) {
-        float rFrac = sqrt((float(k) + 0.35 + 0.55 * fract(stbn.g + float(k) * 0.381966)) * invNumTaps);
-        float ang = baseAngle + float(k) * angStep;
-        float radPx = max(baseRadius * rFrac, 1.5);
+        float rFrac = sqrt((float(k) + 0.25 + 0.65 * fract(stbn.g + float(k) * 0.381966)) * invNumTaps);
+        float angJitter = (nextRand(rng) - 0.5) * (angStep * 0.45);
+        float ang = baseAngle + float(k) * angStep + angJitter;
+        float radJitter = mix(0.75, 1.25, nextRand(rng));
+        float radPx = max(baseRadius * rFrac * radJitter, 2.0);
         ivec2 off = ivec2(round(vec2(cos(ang), sin(ang)) * radPx));
         ivec2 nbGiPx = giPx + off;
         if (nbGiPx.x < 0 || nbGiPx.y < 0 || nbGiPx.x >= giSize.x || nbGiPx.y >= giSize.y || nbGiPx == giPx) {
             continue;
         }
-        ivec2 nbFullPx = clamp(nbGiPx * 2 + currSubOff, ivec2(0), renderSize - 1);
-        float nbDepth = texelFetch(gDepth, nbFullPx, 0).r;
+        // Resolve neighbor subOff per nbGiPx using its own baseCamDist > 48 m freeze rule
+        // (100% lockstep with gi_initial_sample, gi_restir_temporal, svgf_temporal, and svgf_atrous).
+        ivec2 nbBasePx = clamp(nbGiPx * 2, ivec2(0), renderSize - 1);
+        float nbDepth = texelFetch(gDepth, nbBasePx, 0).r;
+        ivec2 nbFullPx = nbBasePx;
+        if (rotCurrSubOff.x != 0 || rotCurrSubOff.y != 0) {
+            bool nbFreezeSubOff = false;
+            if (nbDepth < 0.999999) {
+                vec2 nbBaseUV = (vec2(nbBasePx) + 0.5) / vec2(renderSize);
+                nbFreezeSubOff = (length(reconstructCamRelPos(restir.invCurrMVP, nbBaseUV, nbDepth)) > 48.0);
+            }
+            if (!nbFreezeSubOff) {
+                nbFullPx = clamp(nbGiPx * 2 + rotCurrSubOff, ivec2(0), renderSize - 1);
+                nbDepth = texelFetch(gDepth, nbFullPx, 0).r;
+            }
+        }
         if (nbDepth >= 0.999999) {
             continue;
         }
-        if (camDist >= 1.0 && abs((1.0 - nbDepth) - currInvZ) > currInvZ * 0.20) {
+        if (camDist >= 1.0 && abs((1.0 - nbDepth) - currInvZ) > currInvZ * mix(0.20, 0.30, distRelax)) {
             continue;
         }
         vec4 nbNm = texelFetch(gNormalMat, nbFullPx, 0);
@@ -489,7 +522,7 @@ void main() {
             continue;
         }
         vec3 candN = unpackGNormalMatNormal(nbNm);
-        if (!isFoliage && dot(N, candN) < 0.80) {
+        if (!isFoliage && dot(N, candN) < minNormalDot) {
             continue;
         }
         float nbSkyLight = unpackGNormalMatSky(nbNm);
@@ -502,7 +535,7 @@ void main() {
         vec2 nbFullUV = (vec2(nbFullPx) + 0.5) / vec2(renderSize);
         vec3 candPos = reconstructCamRelPos(restir.invCurrMVP, nbFullUV, nbDepth);
         float candDist = length(candPos);
-        if (abs(candDist - camDist) / max(camDist, 1.0) > 0.15) {
+        if (candDist >= 180.0 || abs(candDist - camDist) / max(camDist, 1.0) > mix(0.15, 0.22, distRelax)) {
             continue;
         }
         vec3 candDelta = candPos - camRelPos;
@@ -569,8 +602,8 @@ void main() {
         // Canonical temporal reuse re-validates every 4th frame ((selAge & 3u) == 0u), every 2nd frame
         // at high strafe speed (motionLevel >= 3u && (selAge & 1u) == 0u), or ALWAYS when
         // currCave && selIsSky or hitDist < 1.5 m.
-        // P5.2B: Skip rtValidateGiVisibility on pitch-dark non-cave sky samples (NEVER skip for currCave).
-        bool skipDarkOpenSkyRt = !currCave && selIsSky && (giRadianceLuma(selRad) * selFinalW < 0.008);
+        // P5.2B: Skip rtValidateGiVisibility on pitch-dark non-cave sky samples or analytical distant GI (>=180m) (NEVER skip for currCave).
+        bool skipDarkOpenSkyRt = isDistantAnalytical || (!currCave && selIsSky && (giRadianceLuma(selRad) * selFinalW < 0.008));
         bool needValidateRt = !skipDarkOpenSkyRt && (selSpatiallyReused
                 || (selTemporallyReused && (
                         ((selAge & 3u) == 0u)
@@ -635,9 +668,9 @@ void main() {
                 | currSurfDistBits;
         fbRes.hitDist = 0.0;
     } else if (selValid && selFinalW > 0.0) {
-        // Smoothly ramp spatial->temporal M feedback from 16u -> 10u only above motionPx > 2.5 px
-        // (preserving smooth village walking cadence instead of slamming 16u -> 8u at 0.15 px).
-        uint maxOutM = selReused ? min(motionMaxM, 12u) : motionMaxM;
+        // Smoothly ramp spatial->temporal M feedback from 14u -> 8u (capped <= 10u on spatial reuse
+        // to suppress correlated island growth while keeping smooth walking cadence).
+        uint maxOutM = selReused ? min(motionMaxM, 10u) : motionMaxM;
         uint addM = (selReused || fastMoving) ? 1u : uint(min(nbCount, 2));
         uint outM = min(cMInt + addM, maxOutM);
         fbRes.hitPos = selHitPos;

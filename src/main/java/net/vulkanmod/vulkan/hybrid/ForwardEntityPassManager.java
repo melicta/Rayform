@@ -22,6 +22,7 @@ import net.vulkanmod.render.engine.VkTextureView;
 import net.vulkanmod.vulkan.RenderTargetKind;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.framebuffer.MrtGbuffer;
 import net.vulkanmod.vulkan.shader.GraphicsPipeline;
 import net.vulkanmod.vulkan.shader.Pipeline;
@@ -705,8 +706,16 @@ public final class ForwardEntityPassManager {
             }
         }
 
-        // Bind textures & entity pixel-art AA linear filter when applicable
+        // Bind textures & entity pixel-art AA linear filter + upscale mip bias / anisotropy when applicable
         boolean useEntityLinearFilter = VkGpuDevice.isHybridEntityPixelArtPipeline(d.renderPipeline);
+        float mipLodBias = SamplerManager.getHybridUpscaleMipBias();
+        boolean deviceSupportsAniso = DeviceManager.device != null
+                && DeviceManager.device.availableFeatures.features().samplerAnisotropy()
+                && DeviceManager.deviceProperties() != null
+                && DeviceManager.deviceProperties().limits().maxSamplerAnisotropy() >= 1.0f;
+        int deviceMaxAniso = deviceSupportsAniso
+                ? Math.max(1, (int) Math.floor(DeviceManager.deviceProperties().limits().maxSamplerAnisotropy()))
+                : 1;
         for (ImageDescriptor imageDescriptor : pipeline.getImageDescriptors()) {
             int tIdx = findCapturedTexture(d, imageDescriptor.name);
             if (tIdx < 0) {
@@ -720,22 +729,42 @@ public final class ForwardEntityPassManager {
             GlStateManager._bindTexture(gpuTexture.glId());
 
             long samplerId = origSampler.getId();
-            if (useEntityLinearFilter
-                    && "Sampler0".equals(imageDescriptor.name)
-                    && origSampler.getMinFilter() == FilterMode.NEAREST
-                    && origSampler.getMagFilter() == FilterMode.NEAREST) {
+            if ("Sampler0".equals(imageDescriptor.name)) {
                 float maxLod = Math.max(0.0f, (float) (vkImg.mipLevels - 1));
-                samplerId = SamplerManager.getSampler(
-                        VkConst.of(origSampler.getAddressModeU()),
-                        VkConst.of(origSampler.getAddressModeV()),
-                        VK_FILTER_LINEAR,
-                        VK_FILTER_LINEAR,
-                        VK_SAMPLER_MIPMAP_MODE_LINEAR,
-                        maxLod,
-                        false,
-                        1.0f,
-                        -1
-                );
+                float effBias = (maxLod > 0.0f) ? mipLodBias : 0.0f;
+                if (useEntityLinearFilter
+                        && origSampler.getMinFilter() == FilterMode.NEAREST
+                        && origSampler.getMagFilter() == FilterMode.NEAREST) {
+                    boolean useAniso = deviceSupportsAniso && deviceMaxAniso >= 2 && maxLod > 0.0f;
+                    float effAniso = useAniso ? (float) Math.min(Math.max(4, origSampler.getMaxAnisotropy()), deviceMaxAniso) : 1.0f;
+                    samplerId = SamplerManager.getSampler(
+                            VkConst.of(origSampler.getAddressModeU()),
+                            VkConst.of(origSampler.getAddressModeV()),
+                            VK_FILTER_LINEAR,
+                            VK_FILTER_LINEAR,
+                            VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                            maxLod,
+                            useAniso,
+                            effAniso,
+                            -1,
+                            effBias
+                    );
+                } else if (effBias != 0.0f) {
+                    boolean useAniso = deviceSupportsAniso && deviceMaxAniso >= 2;
+                    float effAniso = useAniso ? (float) Math.min(Math.max(4, origSampler.getMaxAnisotropy()), deviceMaxAniso) : 1.0f;
+                    samplerId = SamplerManager.getSampler(
+                            VkConst.of(origSampler.getAddressModeU()),
+                            VkConst.of(origSampler.getAddressModeV()),
+                            VkConst.of(origSampler.getMinFilter()),
+                            VkConst.of(origSampler.getMagFilter()),
+                            VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                            maxLod,
+                            useAniso,
+                            effAniso,
+                            -1,
+                            effBias
+                    );
+                }
             }
             vkImg.setSampler(samplerId);
         }

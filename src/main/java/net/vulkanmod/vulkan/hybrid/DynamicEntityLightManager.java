@@ -63,7 +63,7 @@ import java.util.List;
  *         score-sorted dynamic lights from held emissive items, burning entities, self-lit mobs,
  *         projectiles, and dropped emissive items. Calibrated to match {@link LightGridManager} placed torches.</li>
  *     <li>{@code EntityCapsulesBuf} ({@value #CAPSULES_BUFFER_BYTES} B/frame): up to {@value #MAX_CAPSULES}
- *         nearest solid/living entity bounding capsules ({@code <= 24 m}, including the first-person player)
+ *         nearest solid/living entity bounding capsules ({@code <= 40 m}, including the first-person player)
  *         for analytical indirect AO and volumetric god-ray shadows.</li>
  * </ul>
  */
@@ -100,7 +100,7 @@ public final class DynamicEntityLightManager {
 
     private static final double MAX_LIGHT_DIST = 48.0;
     private static final double MAX_LIGHT_DIST_SQ = MAX_LIGHT_DIST * MAX_LIGHT_DIST;
-    private static final double MAX_CAPSULE_DIST = 24.0;
+    private static final double MAX_CAPSULE_DIST = 40.0;
     private static final double MAX_CAPSULE_DIST_SQ = MAX_CAPSULE_DIST * MAX_CAPSULE_DIST;
 
     private static final float[] SRGB_TO_LINEAR_LUT = new float[256];
@@ -660,7 +660,7 @@ public final class DynamicEntityLightManager {
                 }
             }
 
-            // 2. Collect entity occlusion capsule (<= 24 m, solid/living entities, includes 1st-person player;
+            // 2. Collect entity occlusion capsule (<= 40 m, solid/living entities, includes 1st-person player;
             //    skip dark AO capsules for actively glowing self-lit mobs so they never darken the floor
             //    directly beneath their own glow, and attenuate burning/torch-holding/Slime capsules).
             if (distSq <= MAX_CAPSULE_DIST_SQ && isCapsuleEntity(entity)) {
@@ -1572,7 +1572,8 @@ public final class DynamicEntityLightManager {
             int count
     ) {
         int n = Math.min(count, MAX_CAPSULES);
-        if (n <= 0 || (px * px + py * py + pz * pz) > 676.0f) {
+        float camDist2 = px * px + py * py + pz * pz;
+        if (n <= 0 || camDist2 > 1764.0f) {
             return 1.0f;
         }
         float sumOcc = 0.0f;
@@ -1606,11 +1607,12 @@ public final class DynamicEntityLightManager {
             if (nl <= 0.0f) {
                 continue;
             }
-            float fade = glslSmoothstep(r2 * 49.0f, r2 * 9.0f, d2);
+            float fade = 1.0f - glslSmoothstep(r2 * 9.0f, r2 * 49.0f, d2);
             float occ = nl * (r2 / Math.max(d2 + r2 * 0.35f, 1e-4f)) * strength * fade;
             sumOcc += occ;
         }
-        return 1.0f - Math.min(sumOcc, 0.72f);
+        float camFade = 1.0f - glslSmoothstep(1024.0f, 1764.0f, camDist2);
+        return 1.0f - Math.min(sumOcc * camFade, 0.72f);
     }
 
     /**
@@ -1625,7 +1627,8 @@ public final class DynamicEntityLightManager {
             int count
     ) {
         int n = Math.min(count, MAX_CAPSULES);
-        if (n <= 0 || (px * px + py * py + pz * pz) > 576.0f) {
+        float camDist2 = px * px + py * py + pz * pz;
+        if (n <= 0 || camDist2 > 1764.0f) {
             return 1.0f;
         }
         float vis = 1.0f;
@@ -1668,9 +1671,11 @@ public final class DynamicEntityLightManager {
             float capVis = 1.0f + (shadowTerm - 1.0f) * strength;
             vis *= capVis;
             if (vis <= 0.25f) {
-                return 0.25f;
+                vis = 0.25f;
+                break;
             }
         }
-        return Math.max(vis, 0.25f);
+        float camFade = 1.0f - glslSmoothstep(1024.0f, 1764.0f, camDist2);
+        return 1.0f + (Math.max(vis, 0.25f) - 1.0f) * camFade;
     }
 }

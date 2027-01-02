@@ -45,7 +45,9 @@ import net.vulkanmod.render.vertex.TerrainBuilder;
 import net.vulkanmod.render.vertex.TerrainRenderType;
 import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.VRenderSystem;
+import net.vulkanmod.vulkan.device.DeviceManager;
 import net.vulkanmod.vulkan.hybrid.HybridBenchmarkHelper;
+import net.vulkanmod.vulkan.hybrid.HybridConfig;
 import net.vulkanmod.vulkan.hybrid.HybridWorldRenderer;
 import net.vulkanmod.vulkan.hybrid.VoxelBlockClassifier;
 import net.vulkanmod.vulkan.memory.buffer.Buffer;
@@ -137,6 +139,10 @@ public class WorldRenderer {
     IndirectBuffer[] indirectBuffers;
 
     private long terrainSampler;
+    private int cachedTerrainMaxLod = -1;
+    private boolean cachedTerrainAnisotropy = false;
+    private int cachedTerrainMaxAnisotropy = -1;
+    private int cachedTerrainMipBiasBucket = 0;
 
     private final List<Runnable> onAllChangedCallbacks = new ObjectArrayList<>();
 
@@ -447,12 +453,39 @@ public class WorldRenderer {
         TextureManager textureManager = Minecraft.getInstance().getTextureManager();
         AbstractTexture atlasTexture = textureManager.getTexture(TextureAtlas.LOCATION_BLOCKS);
         var texView = atlasTexture.getTextureView();
-        boolean useAnisotropy = this.minecraft.options.textureFiltering().get() == TextureFilteringMethod.ANISOTROPIC;
-        int maxAnisotropy = this.minecraft.options.maxAnisotropyValue();
+        boolean hybridActive = HybridConfig.ENABLED;
+        boolean useAnisotropy;
+        int maxAnisotropy;
+        if (hybridActive) {
+            boolean deviceSupportsAniso = DeviceManager.device != null
+                    && DeviceManager.device.availableFeatures.features().samplerAnisotropy()
+                    && DeviceManager.deviceProperties() != null
+                    && DeviceManager.deviceProperties().limits().maxSamplerAnisotropy() >= 1.0f;
+            int deviceMaxAniso = deviceSupportsAniso
+                    ? Math.max(1, (int) Math.floor(DeviceManager.deviceProperties().limits().maxSamplerAnisotropy()))
+                    : 1;
+            int mcAniso = this.minecraft.options.maxAnisotropyValue();
+            useAnisotropy = deviceSupportsAniso && deviceMaxAniso >= 2;
+            maxAnisotropy = useAnisotropy ? Math.min(Math.max(4, mcAniso), deviceMaxAniso) : 1;
+        } else {
+            useAnisotropy = this.minecraft.options.textureFiltering().get() == TextureFilteringMethod.ANISOTROPIC;
+            maxAnisotropy = this.minecraft.options.maxAnisotropyValue();
+        }
         var texture = (VkGpuTexture)texView.texture();
+        int maxLod = Math.max(0, texture.getVulkanImage().mipLevels - 1);
+        float mipLodBias = hybridActive ? SamplerManager.getHybridUpscaleMipBias() : 0.0f;
+        int mipBiasBucket = SamplerManager.quantizeMipBiasBucket(mipLodBias);
 
-        if (this.terrainSampler == 0L) {
-            this.terrainSampler = SamplerManager.getSampler(true, true, texture.getVulkanImage().mipLevels - 1, useAnisotropy, maxAnisotropy);
+        if (this.terrainSampler == 0L
+                || maxLod != this.cachedTerrainMaxLod
+                || useAnisotropy != this.cachedTerrainAnisotropy
+                || maxAnisotropy != this.cachedTerrainMaxAnisotropy
+                || mipBiasBucket != this.cachedTerrainMipBiasBucket) {
+            this.terrainSampler = SamplerManager.getSampler(true, true, maxLod, useAnisotropy, maxAnisotropy, mipLodBias);
+            this.cachedTerrainMaxLod = maxLod;
+            this.cachedTerrainAnisotropy = useAnisotropy;
+            this.cachedTerrainMaxAnisotropy = maxAnisotropy;
+            this.cachedTerrainMipBiasBucket = mipBiasBucket;
         }
 
         texture.getVulkanImage().setSampler(this.terrainSampler);
@@ -689,6 +722,10 @@ public class WorldRenderer {
 
     public void resetSampler() {
         this.terrainSampler = 0L;
+        this.cachedTerrainMaxLod = -1;
+        this.cachedTerrainAnisotropy = false;
+        this.cachedTerrainMaxAnisotropy = -1;
+        this.cachedTerrainMipBiasBucket = 0;
     }
 
     public void setPartialTick(float partialTick) {

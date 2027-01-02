@@ -2,6 +2,7 @@ package net.vulkanmod.vulkan.hybrid;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -29,11 +30,13 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Continuous multi-waypoint benchmark tour runner ({@code radiante_tour} and {@code gameplay_tour})
- * with zero screenshot timing pollution, per-waypoint + full-tour Wall/GPU/GC/CPU/Top-10-spike
- * forensics, and deterministic time/weather/cloud lock.
+ * Continuous multi-waypoint benchmark tour runner ({@code radiante_tour}, {@code gameplay_tour},
+ * and {@code visual_audit_tour}) with zero screenshot timing pollution, per-waypoint + full-tour
+ * Wall/GPU/GC/CPU/Top-10-spike forensics, and deterministic time/weather/cloud lock.
  *
- * <p>All tours are strictly non-destructive (never call {@code setBlock}). Every waypoint follows:
+ * <p>{@code radiante_tour} and {@code gameplay_tour} are strictly non-destructive (never call
+ * {@code setBlock}); {@code visual_audit_tour} builds tiny self-contained deterministic regression
+ * arenas in a dedicated corridor away from all existing tours. Every waypoint follows:
  * {@code TELEPORT_SETTLE} -&gt; (optional {@code PRE_TURN}) -&gt; {@code ARRIVAL_CAPTURE} (unmeasured)
  * -&gt; {@code PRE_MEASURE_COOLDOWN} (2f) -&gt; {@code MEASURE} (100% screenshot-free &amp; disk-I/O-free)
  * -&gt; {@code STEADY_CAPTURE} (unmeasured).
@@ -122,7 +125,9 @@ public final class HybridTourRunner {
             double flySpeedBps,
             double flyDirX,
             double flyDirY,
-            double flyDirZ
+            double flyDirZ,
+            ResourceKey<Level> dimension,
+            boolean prepareArena
     ) {
         static Waypoint staticWp(
                 String id, double x, double y, double z, float yaw, float pitch,
@@ -131,7 +136,26 @@ public final class HybridTourRunner {
                     id, MotionMode.STATIC, x, y, z, x, y, z,
                     yaw, 0, yaw, pitch,
                     dayTime, rain, thunder, cov, cloudType, captureT0T5,
-                    DEFAULT_STATIC_WARMUP, DEFAULT_STATIC_SAMPLES, 0.0, 0.0, 0.0, 0.0
+                    DEFAULT_STATIC_WARMUP, DEFAULT_STATIC_SAMPLES, 0.0, 0.0, 0.0, 0.0,
+                    Level.OVERWORLD, false
+            );
+        }
+
+        static Waypoint auditStaticWp(
+                String id, double x, double y, double z, float yaw, float pitch,
+                long dayTime, float rain, float thunder, float cov, float cloudType) {
+            return auditStaticWp(id, x, y, z, yaw, pitch, dayTime, rain, thunder, cov, cloudType, Level.OVERWORLD);
+        }
+
+        static Waypoint auditStaticWp(
+                String id, double x, double y, double z, float yaw, float pitch,
+                long dayTime, float rain, float thunder, float cov, float cloudType, ResourceKey<Level> dimension) {
+            return new Waypoint(
+                    id, MotionMode.STATIC, x, y, z, x, y, z,
+                    yaw, 0, yaw, pitch,
+                    dayTime, rain, thunder, cov, cloudType, false,
+                    DEFAULT_STATIC_WARMUP, DEFAULT_STATIC_SAMPLES, 0.0, 0.0, 0.0, 0.0,
+                    dimension, true
             );
         }
 
@@ -143,7 +167,8 @@ public final class HybridTourRunner {
                     id, MotionMode.TURN_180, x, y, z, x, y, z,
                     preTurnYaw, preTurnFrames, yaw, pitch,
                     dayTime, rain, thunder, cov, cloudType, captureT0T5,
-                    DEFAULT_STATIC_WARMUP, DEFAULT_STATIC_SAMPLES, 0.0, 0.0, 0.0, 0.0
+                    DEFAULT_STATIC_WARMUP, DEFAULT_STATIC_SAMPLES, 0.0, 0.0, 0.0, 0.0,
+                    Level.OVERWORLD, false
             );
         }
 
@@ -155,7 +180,8 @@ public final class HybridTourRunner {
                     id, MotionMode.WALK_LEG, sx, sy, sz, ex, ey, ez,
                     yaw, 0, yaw, pitch,
                     dayTime, rain, thunder, cov, cloudType, captureT0T5,
-                    DEFAULT_MOTION_WARMUP, DEFAULT_MOTION_SAMPLES, 0.0, 0.0, 0.0, 0.0
+                    DEFAULT_MOTION_WARMUP, DEFAULT_MOTION_SAMPLES, 0.0, 0.0, 0.0, 0.0,
+                    Level.OVERWORLD, false
             );
         }
 
@@ -167,7 +193,8 @@ public final class HybridTourRunner {
                     id, MotionMode.FLY_LEG, sx, sy, sz, sx, sy, sz,
                     yaw, 0, yaw, pitch,
                     dayTime, rain, thunder, cov, cloudType, captureT0T5,
-                    DEFAULT_MOTION_WARMUP, sampleFrames, speedBps, dirX, dirY, dirZ
+                    DEFAULT_MOTION_WARMUP, sampleFrames, speedBps, dirX, dirY, dirZ,
+                    Level.OVERWORLD, false
             );
         }
     }
@@ -354,6 +381,21 @@ public final class HybridTourRunner {
             Waypoint.flyWp("wp06_stream_flythrough", -1250.0, 108.0, 5550.0, 0.0, 0.0, -1.0, 26.0, 180.0f, 12.0f, 3500L, 0.0f, 0.0f, 0.35f, 0.30f, true, DEFAULT_FLY_SAMPLES)
     };
 
+    // Wave Q5A visual & perf regression audit tour (self-contained deterministic test arenas in a
+    // dedicated corridor far away from gameplay_tour, radiante_tour, and existing bench scenes)
+    private static final Waypoint[] VISUAL_AUDIT_TOUR = new Waypoint[]{
+            Waypoint.auditStaticWp("va01_underwater_lanterns", 0.5, 111.5, -521.0, 0.0f, 8.0f, 4500L, 0.0f, 0.0f, 0.30f, 0.25f),
+            Waypoint.auditStaticWp("va02_dock_water_overhang", 128.5, 113.8, -522.5, 0.0f, 10.0f, 2400L, 0.0f, 0.0f, 0.35f, 0.25f),
+            Waypoint.auditStaticWp("va03_puddle_shoreline", 244.5, 113.0, -640.5, -90.0f, 18.0f, 1400L, 1.0f, 0.25f, 0.72f, 0.45f),
+            Waypoint.auditStaticWp("va04_ice_ring_reflections", 256.5, 113.0, -526.5, 0.0f, 12.0f, 1600L, 0.0f, 0.0f, 0.35f, 0.25f),
+            Waypoint.auditStaticWp("va05_grass_entity_shadows", 384.5, 114.2, -516.5, 0.0f, 10.0f, 1100L, 0.0f, 0.0f, 0.25f, 0.20f),
+            Waypoint.auditStaticWp("va06_day_clouds_foliage", 512.5, 117.5, -527.5, 0.0f, -8.0f, 5000L, 0.0f, 0.0f, 0.52f, 0.25f),
+            Waypoint.auditStaticWp("va07_competing_torches_room", 640.5, 114.2, -518.5, 0.0f, 10.0f, 18000L, 0.0f, 0.0f, 0.20f, 0.25f),
+            Waypoint.auditStaticWp("va08_lime_glass_room", 762.5, 113.8, -645.0, -38.0f, 6.0f, 1500L, 0.0f, 0.0f, 0.25f, 0.25f),
+            Waypoint.auditStaticWp("va09_overhang_distant_ap", 768.5, 90.0, -513.5, 0.0f, -2.0f, 2600L, 0.0f, 0.0f, 0.38f, 0.30f),
+            Waypoint.auditStaticWp("va10_nether_lava_contrast", 896.5, 113.0, -518.5, 0.0f, 14.0f, 18000L, 0.0f, 0.0f, 0.0f, 0.0f)
+    };
+
     private static final AtomicBoolean overworldReturnIssued = new AtomicBoolean(false);
 
     private static String activeTourName = "";
@@ -369,6 +411,7 @@ public final class HybridTourRunner {
     private static int lastVisibleSections = -1;
     private static int stableVisibleFrames = 0;
     private static boolean farTeleportPending = true;
+    private static volatile boolean crossDimTransitionPending = false;
 
     private static int phaseFrame = 0;
     private static int cooldownFramesRemaining = 0;
@@ -388,6 +431,7 @@ public final class HybridTourRunner {
     private static double prevWpX = Double.NaN;
     private static double prevWpY = Double.NaN;
     private static double prevWpZ = Double.NaN;
+    private static ResourceKey<Level> prevWpDim = null;
 
     private static double flyDistTraveled = 0.0;
     private static long lastMoveNs = 0L;
@@ -453,14 +497,72 @@ public final class HybridTourRunner {
             return false;
         }
         String s = scene.trim().toLowerCase(Locale.ROOT);
-        return "radiante_tour".equals(s) || "gameplay_tour".equals(s);
+        return "radiante_tour".equals(s) || "gameplay_tour".equals(s) || "visual_audit_tour".equals(s);
     }
 
     public static boolean isTourActive() {
         return isTourScene(HybridConfig.BENCH_SCENE);
     }
 
+    private static boolean shouldPreserveActiveTourAcrossLevelChange() {
+        if (!isTourActive() || activeWaypoints == null) {
+            return false;
+        }
+        if (phase == Phase.IDLE || phase == Phase.DONE) {
+            return false;
+        }
+        if (waypointIndex < 0 || waypointIndex >= activeWaypoints.length) {
+            return false;
+        }
+        if (!crossDimTransitionPending) {
+            return false;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) {
+            return false;
+        }
+        if (!mc.level.dimension().equals(activeWaypoints[waypointIndex].dimension)) {
+            return false;
+        }
+        MinecraftServer server = mc.getSingleplayerServer();
+        return server != null && !server.isStopped();
+    }
+
+    /**
+     * Called on client level change/unload. Preserves an active tour when an expected
+     * cross-dimension waypoint teleport is in flight so dimension switches never restart
+     * the tour from waypoint 0; resets fully on normal world unload or disconnect.
+     *
+     * @return {@code true} if an active cross-dimension tour was preserved
+     */
+    public static boolean onLevelUnload() {
+        if (shouldPreserveActiveTourAcrossLevelChange()) {
+            lastVisibleSections = -1;
+            stableVisibleFrames = 0;
+            settleFrames = 0;
+            settleStartNs = System.nanoTime();
+            lastMeasureWallNs = 0L;
+            lastMeasureWallFrame = -1L;
+            lastMoveNs = 0L;
+            Waypoint wp = activeWaypoints[waypointIndex];
+            HybridBenchmarkHelper.setActiveTourEnvironment(
+                    wp.rain, wp.thunder, wp.cloudCoverage, wp.cloudType, 0.0f, 0
+            );
+            Initializer.LOGGER.info(
+                    "[HybridTour] Preserving active tour '{}' at [{}/{}] '{}' across dimension change -> {}",
+                    activeTourName, waypointIndex + 1, activeWaypoints.length, wp.id, wp.dimension
+            );
+            return true;
+        }
+        forceReset();
+        return false;
+    }
+
     public static void reset() {
+        onLevelUnload();
+    }
+
+    public static void forceReset() {
         overworldReturnIssued.set(false);
         activeTourName = "";
         activeWaypoints = null;
@@ -474,6 +576,7 @@ public final class HybridTourRunner {
         lastVisibleSections = -1;
         stableVisibleFrames = 0;
         farTeleportPending = true;
+        crossDimTransitionPending = false;
         phaseFrame = 0;
         cooldownFramesRemaining = 0;
         postScreenshotCooldown = 0;
@@ -486,6 +589,7 @@ public final class HybridTourRunner {
         prevWpX = Double.NaN;
         prevWpY = Double.NaN;
         prevWpZ = Double.NaN;
+        prevWpDim = null;
         flyDistTraveled = 0.0;
         lastMoveNs = 0L;
         serverSyncCounter = 0;
@@ -562,8 +666,8 @@ public final class HybridTourRunner {
             return;
         }
 
-        // Ensure player is in Overworld before starting the tour
-        if (mc.level != null && mc.level.dimension() != Level.OVERWORLD) {
+        // Ensure player starts in Overworld before beginning any tour
+        if (activeWaypoints == null && mc.level != null && mc.level.dimension() != Level.OVERWORLD) {
             if (overworldReturnIssued.compareAndSet(false, true)) {
                 server.execute(() -> {
                     ServerLevel overworld = server.getLevel(Level.OVERWORLD);
@@ -590,8 +694,13 @@ public final class HybridTourRunner {
         }
 
         if (activeWaypoints == null) {
-            activeTourName = tourName;
-            activeWaypoints = "radiante_tour".equals(tourName) ? RADIANTE_TOUR : GAMEPLAY_TOUR;
+            String normalizedTour = tourName.trim().toLowerCase(Locale.ROOT);
+            activeTourName = normalizedTour;
+            activeWaypoints = switch (normalizedTour) {
+                case "radiante_tour" -> RADIANTE_TOUR;
+                case "visual_audit_tour" -> VISUAL_AUDIT_TOUR;
+                default -> GAMEPLAY_TOUR;
+            };
             waypointIndex = -1;
             Initializer.LOGGER.info(
                     "[HybridTour] Starting '{}' ({} waypoints, gc={})",
@@ -614,7 +723,8 @@ public final class HybridTourRunner {
         int worldFrame = hybrid.getWorldFrameCounter();
 
         // Periodically re-lock dayTime on server so sun angle never drifts over a 90s tour
-        if (waypointServerTeleported && (++dayTimeLockCounter % DAY_TIME_RELOCK_INTERVAL) == 0) {
+        if (waypointServerTeleported && wp.dimension == Level.OVERWORLD
+                && (++dayTimeLockCounter % DAY_TIME_RELOCK_INTERVAL) == 0) {
             final long lockedTime = wp.dayTime;
             server.execute(() -> {
                 ServerLevel lvl = server.getLevel(Level.OVERWORLD);
@@ -625,7 +735,7 @@ public final class HybridTourRunner {
         }
 
         switch (phase) {
-            case TELEPORT_SETTLE -> tickTeleportSettle(server, wp, clientPlayer);
+            case TELEPORT_SETTLE -> tickTeleportSettle(mc, server, wp, clientPlayer);
             case PRE_TURN -> tickPreTurn(wp, clientPlayer);
             case ARRIVAL_CAPTURE -> tickArrivalCapture(wp, clientPlayer);
             case PRE_MEASURE_COOLDOWN -> tickPreMeasureCooldown(wp, clientPlayer);
@@ -639,10 +749,15 @@ public final class HybridTourRunner {
         waypointIndex = idx;
         Waypoint wp = activeWaypoints[idx];
 
-        double distFromPrev = Double.isNaN(prevWpX)
+        Minecraft mc = Minecraft.getInstance();
+        ResourceKey<Level> currentClientDim = (mc != null && mc.level != null) ? mc.level.dimension() : prevWpDim;
+        boolean dimChanged = (currentClientDim != null && !currentClientDim.equals(wp.dimension))
+                || (prevWpDim != null && !prevWpDim.equals(wp.dimension));
+        double distFromPrev = (Double.isNaN(prevWpX) || dimChanged)
                 ? Double.POSITIVE_INFINITY
                 : Math.hypot(Math.hypot(wp.startX - prevWpX, wp.startY - prevWpY), wp.startZ - prevWpZ);
-        farTeleportPending = (idx == 0) || (distFromPrev > 48.0);
+        farTeleportPending = (idx == 0) || dimChanged || wp.prepareArena || (distFromPrev > 48.0);
+        crossDimTransitionPending = dimChanged;
 
         curX = wp.startX;
         curY = wp.startY;
@@ -702,7 +817,7 @@ public final class HybridTourRunner {
                 if (gen != waypointTeleportGen) {
                     return;
                 }
-                ServerLevel level = server.getLevel(Level.OVERWORLD);
+                ServerLevel level = server.getLevel(wp.dimension);
                 if (level == null || server.getPlayerList().getPlayers().isEmpty()) {
                     waypointTeleportScheduled.set(false);
                     return;
@@ -713,28 +828,34 @@ public final class HybridTourRunner {
                 sp.getAbilities().flying = true;
                 sp.onUpdateAbilities();
 
-                boolean isRain = wp.rain > 0.01f;
-                boolean isThunder = wp.thunder > 0.01f;
-                if (isRain || isThunder) {
-                    level.setWeatherParameters(0, 24000, true, isThunder);
-                } else {
-                    level.setWeatherParameters(24000, 0, false, false);
+                if (wp.dimension == Level.OVERWORLD) {
+                    boolean isRain = wp.rain > 0.01f;
+                    boolean isThunder = wp.thunder > 0.01f;
+                    if (isRain || isThunder) {
+                        level.setWeatherParameters(0, 24000, true, isThunder);
+                    } else {
+                        level.setWeatherParameters(24000, 0, false, false);
+                    }
+                    level.setRainLevel(wp.rain);
+                    level.setThunderLevel(wp.thunder);
+                    level.setDayTime(wp.dayTime);
                 }
-                level.setRainLevel(wp.rain);
-                level.setThunderLevel(wp.thunder);
-                level.setDayTime(wp.dayTime);
 
-                // Read-only chunk load around waypoint (strictly non-destructive: zero setBlock calls!)
-                int cx = ((int) Math.floor(wp.startX)) >> 4;
-                int cz = ((int) Math.floor(wp.startZ)) >> 4;
-                level.getChunk(cx, cz);
+                if (wp.prepareArena) {
+                    HybridBenchmarkHelper.prepareVisualAuditWaypoint(level, wp.id);
+                } else {
+                    // Read-only chunk load around waypoint (strictly non-destructive: zero setBlock calls!)
+                    int cx = ((int) Math.floor(wp.startX)) >> 4;
+                    int cz = ((int) Math.floor(wp.startZ)) >> 4;
+                    level.getChunk(cx, cz);
+                }
 
-                if (sp.level().dimension() != Level.OVERWORLD) {
+                if (!sp.level().dimension().equals(wp.dimension)) {
                     sp.teleportTo(level, wp.startX, wp.startY, wp.startZ, Set.of(), initYaw, initPitch, false);
                 } else {
                     sp.connection.teleport(wp.startX, wp.startY, wp.startZ, initYaw, initPitch);
                 }
-                sp.level().getChunkSource().move(sp);
+                level.getChunkSource().move(sp);
                 if (gen == waypointTeleportGen) {
                     waypointServerTeleported = true;
                 }
@@ -747,14 +868,17 @@ public final class HybridTourRunner {
         });
     }
 
-    private static void tickTeleportSettle(MinecraftServer server, Waypoint wp, LocalPlayer clientPlayer) {
-        applyClientCamera(clientPlayer, curX, curY, curZ, curYaw, curPitch);
+    private static void tickTeleportSettle(Minecraft mc, MinecraftServer server, Waypoint wp, LocalPlayer clientPlayer) {
         double waitSec = (System.nanoTime() - settleStartNs) * 1e-9;
-        if (!waypointServerTeleported) {
+        boolean inTargetDim = (mc.level != null && mc.level.dimension().equals(wp.dimension));
+        if (inTargetDim) {
+            applyClientCamera(clientPlayer, curX, curY, curZ, curYaw, curPitch);
+        }
+        if (!waypointServerTeleported || !inTargetDim) {
             if (!waypointTeleportScheduled.get()) {
                 scheduleWaypointServerTeleport(server, wp, curYaw, curPitch);
             }
-            if (waitSec < 15.0) {
+            if (waitSec < 15.0 || !inTargetDim) {
                 return;
             }
             Initializer.LOGGER.warn(
@@ -763,6 +887,7 @@ public final class HybridTourRunner {
             );
             waypointServerTeleported = true;
         }
+        crossDimTransitionPending = false;
         settleFrames++;
         int visibleSections = HybridBenchmarkHelper.getVisibleSectionsSafe();
 
@@ -772,6 +897,20 @@ public final class HybridTourRunner {
         } else if (wp.mode == MotionMode.FLY_LEG) {
             // FLY_LEG intentionally streams chunks; wait briefly for initial chunks around start.
             ready = (visibleSections > 0 && waitSec >= 1.5) || waitSec >= 5.0;
+        } else if (wp.prepareArena) {
+            int nonEmptySections = HybridBenchmarkHelper.getNonEmptyVisibleSectionsSafe();
+            boolean targetReady = HybridBenchmarkHelper.isTargetAreaReadySafe(mc);
+            if (targetReady && nonEmptySections > 0 && visibleSections > 0 && visibleSections == lastVisibleSections) {
+                stableVisibleFrames++;
+            } else {
+                lastVisibleSections = visibleSections;
+                stableVisibleFrames = 0;
+            }
+            double minWait = (waypointIndex == 0) ? 2.5 : 2.0;
+            double maxWait = (waypointIndex == 0) ? 10.0 : 8.0;
+            ready = (targetReady && nonEmptySections > 0 && visibleSections > 0
+                    && waitSec >= minWait && stableVisibleFrames >= CHUNK_STABLE_FRAMES_REQUIRED)
+                    || waitSec >= maxWait;
         } else {
             if (visibleSections > 0 && visibleSections == lastVisibleSections) {
                 stableVisibleFrames++;
@@ -1056,6 +1195,7 @@ public final class HybridTourRunner {
             prevWpX = curX;
             prevWpY = curY;
             prevWpZ = curZ;
+            prevWpDim = wp.dimension;
 
             Initializer.LOGGER.info(
                     "[HybridTour] Waypoint '{}' DONE: frames={}, wall_avg={}ms ({} FPS), 1%low={} ({}ms), gpu_avg={}ms, >14.3ms={}, >20ms={}, >33ms={}, gc={} ({}ms)",

@@ -9,6 +9,7 @@ import org.jetbrains.annotations.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -203,6 +204,19 @@ public final class SpriteEmissiveAnalyzer {
         return rects;
     }
 
+    private static boolean isLavaSprite(@Nullable String spritePath) {
+        if (spritePath == null || spritePath.isEmpty()) {
+            return false;
+        }
+        String p = spritePath.toLowerCase(Locale.ROOT);
+        int slash = p.lastIndexOf('/');
+        String name = (slash >= 0) ? p.substring(slash + 1) : p;
+        if (name.endsWith(".png")) {
+            name = name.substring(0, name.length() - 4);
+        }
+        return name.equals("lava_still") || name.equals("lava_flow");
+    }
+
     /**
      * Computes a per-texel normalized emission mask ({@code 0..255} unsigned byte per pixel) for
      * {@code argbPixels}, using LabPBR 1.3 {@code _s.a} when present or the same island/uniform
@@ -213,6 +227,21 @@ public final class SpriteEmissiveAnalyzer {
             int width,
             int height,
             @Nullable LabPbrAtlasLoader.LabPbrSpriteData labPbr
+    ) {
+        return computePerPixelEmissiveMask(argbPixels, width, height, labPbr, null);
+    }
+
+    /**
+     * Computes a per-texel normalized emission mask ({@code 0..255} unsigned byte per pixel) for
+     * {@code argbPixels}, optionally applying sprite-specific contrast curves (e.g. molten lava crust
+     * vs. glowing veins) when no explicit LabPBR 1.3 {@code _s.a} mask is present.
+     */
+    public static byte[] computePerPixelEmissiveMask(
+            int[] argbPixels,
+            int width,
+            int height,
+            @Nullable LabPbrAtlasLoader.LabPbrSpriteData labPbr,
+            @Nullable String spritePath
     ) {
         if (argbPixels == null || width <= 0 || height <= 0 || argbPixels.length < width * height) {
             return new byte[0];
@@ -234,6 +263,13 @@ public final class SpriteEmissiveAnalyzer {
                     }
                 }
             }
+            return out;
+        }
+
+        // Animated vanilla lava sprites (lava_still / lava_flow) must not bake a static frame-0
+        // mask into uMaterialAtlas.a: leave all zeros when no explicit LabPBR _s.png is present so
+        // terrain_gbuffer*.fsh evaluates the live animated molten blackbody curve instead.
+        if (isLavaSprite(spritePath)) {
             return out;
         }
 

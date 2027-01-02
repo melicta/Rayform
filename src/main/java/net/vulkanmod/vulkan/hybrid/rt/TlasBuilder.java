@@ -31,9 +31,8 @@ public final class TlasBuilder {
 
     public static final int INITIAL_INSTANCE_CAPACITY = 16384;
     public static final int MAX_ENTITY_PROXIES = 512;
-    // P2-C / Wave 1C: Raise update streak to 256 so MODE_UPDATE_KHR refits handle dynamic entity motion
-    // without forcing a full 9,000+ instance MODE_BUILD_KHR every ~0.9 seconds.
-    private static final int MAX_UPDATE_STREAK = 256;
+    // Keep update streak short (32) so MODE_UPDATE_KHR refit BVH bounds stay crisp as mobs move around.
+    private static final int MAX_UPDATE_STREAK = 32;
     private static final float ENTITY_TRANSFORM_QUANT_SCALE = 64.0f;
     private static final int TERRAIN_DIRTY_WORDS = SectionBlasPool.MAX_ENTRIES / 64;
     private static final int MAX_INSTANCE_COPY_REGIONS = 16;
@@ -120,6 +119,7 @@ public final class TlasBuilder {
     private float[] slotGlassCenterZ;
     private float[] slotGlassRadius;
     private int[] builtInstanceCount;
+    private int[] builtRawProxyCount;
     private boolean[] builtValid;
     private int[] slotUpdateStreak;
 
@@ -232,6 +232,7 @@ public final class TlasBuilder {
         this.slotGlassRadius = new float[framesNum];
         Arrays.fill(this.slotGlassRadius, -1.0f);
         this.builtInstanceCount = new int[framesNum];
+        this.builtRawProxyCount = new int[framesNum];
         this.builtValid = new boolean[framesNum];
         this.slotUpdateStreak = new int[framesNum];
         this.dirtyTerrainSlotWords = new long[framesNum][TERRAIN_DIRTY_WORDS];
@@ -320,6 +321,9 @@ public final class TlasBuilder {
         }
         if (this.builtInstanceCount != null) {
             Arrays.fill(this.builtInstanceCount, 0);
+        }
+        if (this.builtRawProxyCount != null) {
+            Arrays.fill(this.builtRawProxyCount, 0);
         }
         if (this.builtValid != null) {
             Arrays.fill(this.builtValid, false);
@@ -443,6 +447,7 @@ public final class TlasBuilder {
             int cap = this.instanceCapacities[frameIndex];
             int terrainCount = Math.min(this.canonicalTerrainCount, cap);
             int instanceCount = terrainCount;
+            int activeProxyCount = 0;
             boolean terrainHasGlass = this.canonicalTerrainHasGlass;
             boolean nearbyColoredGlass = terrainHasGlass;
             boolean opaqueEntities = false;
@@ -620,6 +625,7 @@ public final class TlasBuilder {
                         );
                         instanceCount++;
                     }
+                    activeProxyCount = instanceCount - terrainCount;
                     int targetInstances = Math.min(cap, terrainCount + paddedProxyCount);
                     while (instanceCount < targetInstances) {
                         writeActiveDegenerateEntityInstanceRaw(
@@ -742,12 +748,15 @@ public final class TlasBuilder {
 
             long terrainLayoutSig = computeTerrainLayoutSignature(
                     this.terrainLayoutGen, refSecX, refSecY, refSecZ, rtRadius, terrainCount);
+            // Force MODE_BUILD_KHR whenever active entity proxies grow past builtRawProxyCount[frameIndex]
+            // so entities entering previously mask=0 padded tail slots are never pruned/invisible in Turing's TLAS.
             boolean canUpdate = this.builtValid != null
                     && this.builtValid[frameIndex]
                     && instanceCount > 0
                     && this.builtTerrainCount[frameIndex] == terrainCount
                     && this.builtTerrainLayoutSig[frameIndex] == terrainLayoutSig
                     && this.builtInstanceCount[frameIndex] == instanceCount
+                    && activeProxyCount <= this.builtRawProxyCount[frameIndex]
                     && this.slotUpdateStreak[frameIndex] < MAX_UPDATE_STREAK;
             long neededScratch = canUpdate ? sizesInfo.updateScratchSize() : sizesInfo.buildScratchSize();
 
@@ -805,6 +814,7 @@ public final class TlasBuilder {
             this.slotGlassCenterZ[frameIndex] = sphereCz;
             this.slotGlassRadius[frameIndex] = sphereR;
             this.builtInstanceCount[frameIndex] = instanceCount;
+            this.builtRawProxyCount[frameIndex] = activeProxyCount;
             this.builtValid[frameIndex] = (instanceCount > 0);
             this.slotUpdateStreak[frameIndex] = canUpdate ? (this.slotUpdateStreak[frameIndex] + 1) : 0;
             return true;
@@ -979,6 +989,7 @@ public final class TlasBuilder {
         this.slotGlassCenterZ = null;
         this.slotGlassRadius = null;
         this.builtInstanceCount = null;
+        this.builtRawProxyCount = null;
         this.builtValid = null;
         this.slotUpdateStreak = null;
         this.dirtyTerrainSlotWords = null;
@@ -1111,6 +1122,9 @@ public final class TlasBuilder {
             if (this.builtInstanceCount != null) {
                 this.builtInstanceCount[frameIndex] = 0;
             }
+            if (this.builtRawProxyCount != null) {
+                this.builtRawProxyCount[frameIndex] = 0;
+            }
             if (this.builtValid != null) {
                 this.builtValid[frameIndex] = false;
             }
@@ -1176,6 +1190,9 @@ public final class TlasBuilder {
         }
         if (this.builtInstanceCount != null) {
             this.builtInstanceCount[frameIndex] = 0;
+        }
+        if (this.builtRawProxyCount != null) {
+            this.builtRawProxyCount[frameIndex] = 0;
         }
         if (this.builtValid != null) {
             this.builtValid[frameIndex] = false;

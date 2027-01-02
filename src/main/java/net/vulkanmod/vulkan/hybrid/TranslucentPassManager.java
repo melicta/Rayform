@@ -98,6 +98,7 @@ public class TranslucentPassManager {
     private int cachedAtlasMaxLod = -1;
     private boolean cachedAtlasAnisotropy = false;
     private int cachedAtlasMaxAnisotropy = -1;
+    private int cachedAtlasMipBiasBucket = 0;
     private boolean warnedNoDualSrc = false;
 
     public void setFrameContext(FrameLightingContext ctx) {
@@ -616,14 +617,18 @@ public class TranslucentPassManager {
         boolean useAnisotropy = deviceSupportsAniso && deviceMaxAniso >= 2;
         int maxAnisotropy = useAnisotropy ? Math.min(requestedAniso, deviceMaxAniso) : 1;
         int maxLod = Math.max(0, atlasImg.mipLevels - 1);
+        float mipLodBias = SamplerManager.getHybridUpscaleMipBias();
+        int mipBiasBucket = SamplerManager.quantizeMipBiasBucket(mipLodBias);
         if (this.translucentAtlasSampler == 0L
                 || maxLod != this.cachedAtlasMaxLod
                 || useAnisotropy != this.cachedAtlasAnisotropy
-                || maxAnisotropy != this.cachedAtlasMaxAnisotropy) {
-            this.translucentAtlasSampler = SamplerManager.getSampler(true, true, maxLod, useAnisotropy, maxAnisotropy);
+                || maxAnisotropy != this.cachedAtlasMaxAnisotropy
+                || mipBiasBucket != this.cachedAtlasMipBiasBucket) {
+            this.translucentAtlasSampler = SamplerManager.getSampler(true, true, maxLod, useAnisotropy, maxAnisotropy, mipLodBias);
             this.cachedAtlasMaxLod = maxLod;
             this.cachedAtlasAnisotropy = useAnisotropy;
             this.cachedAtlasMaxAnisotropy = maxAnisotropy;
+            this.cachedAtlasMipBiasBucket = mipBiasBucket;
         }
         atlasImg.setSampler(this.translucentAtlasSampler);
         VRenderSystem.setShaderTexture(0, atlasTexView);
@@ -1125,12 +1130,14 @@ public class TranslucentPassManager {
                 : VoxelWorldManager.FLAG_CAM_AIR_SKY_OPEN;
         boolean camAirSkyOpen = (camSkyFlags & VoxelWorldManager.FLAG_CAM_AIR_SKY_OPEN) != 0;
         boolean camOverburdenGe6 = (camSkyFlags & VoxelWorldManager.FLAG_CAM_OVERBURDEN_GE6) != 0;
+        int gradScaleByte = Math.clamp(Math.round(SamplerManager.getHybridUpscaleGradScale() * 255.0f), 1, 255);
         int packedEnvMeta0 = (dimMode & 0xF)
                 | (camAirSkyOpen ? 16 : 0)
                 | (camOverburdenGe6 ? 32 : 0)
                 | (useFarCsmInSlot6 ? 64 : 0)
                 | (hasSkyColumnBuf ? 128 : 0)
-                | (hasDynLights ? 256 : 0);
+                | (hasDynLights ? 256 : 0)
+                | (gradScaleByte << 9);
 
         HybridUniformBank.putVec4(HybridUniformBank.getTranslucentEnvMeta4(),
                 (float) packedEnvMeta0,

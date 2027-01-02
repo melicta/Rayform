@@ -459,7 +459,7 @@ public class TerrainBuilder {
             if (lightEmission == 0) {
                 lightEmission = 15;
             }
-            return ((lightEmission & 0xF) << 4) | (HybridConfig.MAT_EMISSIVE & 0xF);
+            return ((lightEmission & 0xF) << 4) | (HybridConfig.MAT_EMISSIVE_LAVA & 0xF);
         }
 
         if (fluidState.is(FluidTags.WATER)) {

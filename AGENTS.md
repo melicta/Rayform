@@ -53,7 +53,8 @@
 |---|---|---|
 |`gAlbedo`|`R8G8B8A8_UNORM`|`.rgb`=sRGB albedo×vcol; `.a`=alpha×fade|
 |`gNormalMat`|`R16G16B16A16_UNORM` `[0/1]`|Ping-pong (`NEAREST`, bit-exact): `.rg`=Oct16+16 normal; `.b`=`r8\|(labPbrG<<8)`; `.a`=`matId4\|(sky6<<4)\|(porSss6<<10)` (`0`=sky/empty, `14`=`GBUF_MAT_PARTICLE`, `8`=entity, `9`=`MAT_ENTITY_METAL`)|
-|`uMaterialAtlas`|`R8G8B8A8_UNORM` (atlas)|LabPBR 1.3/vanilla block PBR (`R`=rough, `G`=F0/metal `0..255`, `B`=porSss, `A`=emitMask16), `VTextureSelector` slot `16`|
+|`uMaterialAtlas`|`R8G8B8A8_UNORM` (5-mip atlas)|LabPBR 1.3/vanilla block PBR (`R`=rough, `G`=F0/metal `0..255`, `B`=porSss, `A`=emitMask16), LabPBR-safe 5-mip downsampling (max-preserving `.a` emissive mask), `VTextureSelector` slot `16`|
+|`SamplerManager` / `UseRgss`|Sampler bias / `int` bits|Upscale `mipLodBias = max(-1.5, log2(scale))`; `UseRgss` carries cached float-bits `gradScale` in `terrain_gbuffer*.fsh`|
 |`stbn3D`|`R8G8B8A8_UNORM` (`128×128×64`)|`StbnManager` (`4.0 MiB`, `stbn_init.comp`): `.rg`=2D vec STBN, `.ba`=scalar STBN|
 |`gMotion`|`R16G16_SFLOAT`|Unjittered `currUV-prevUV` (`prevUV=currUV-gMotion.xy`); `+STORAGE_BIT` (sky/cloud)|
 |`gEmissive`|`R16G16B16A16_SFLOAT`|**MUST stay `RGBA16F`** (`.a`=emissionStrength)|
@@ -67,15 +68,19 @@
 |`blockIrradiance`, `sunIrradiance`, `giDiffuseHalf`, `giPrefilteredHalf`, `blockFogVolume`, `bloomMip0..2/Up0..1`|`B10G11R11_UFLOAT_PACK32`|Unsigned — **sanitize NaN/Inf/neg & clamp `<=64512` (`B10G11R11_MAX_SAFE=64000`) before `imageStore`**|
 |`resState[0/1]`|`R16G16B16A16_UINT`|Unified static+dynamic `lightId` ReSTIR DI (`patchUV`+`R9G9B9E5`+Pairwise MIS; no `Tmp`)|
 |`resStats[0/1]`|`R32G32_UINT`|Packed ReSTIR DI stats|
+|`restirActiveTileMask`, `directTileMask`, `directHistMask[3]`|`R32_UINT` SSBO (`2×4 KiB` + `3×4 KiB`)|`16×16` tile bitmasks: `DirectLightManager` (`2×4 KiB`) + `SvgfDenoiserManager` 3-slot history ring (`3×4 KiB`, zero resize ≤4K)|
 |`sigmaSunVis[0/1]`|`R16G16_SFLOAT` (`9.45 MiB`)|1-SPP Cone-RT Sun (`direct_sun_rt.comp`, `0..320m`, split-overlap)+Stage-10 `sigma_sun_denoise.comp` (`.r`=vis,`.g`=hitDist)|
 |`restirGiReservoirs[0/1]`|`32B` SSBO (`19.8 MiB`)|Half ReSTIR GI (`gi_initial_sample`→`gi_restir_temporal`→`gi_restir_spatial`, mandatory RT validation ray)|
+|`SharcDirtyBitsBuf`|`64 KiB` SSBO (`16384×u32`)|`SharcRadianceCache`: `sharc_update` marks dirty 32-slot words → `sharc_resolve` dispatches `64` WGs (drains dirty + 1 GC slot)|
 |`distHistory[0/1]`|`R32_SFLOAT`|Camera distance history|
 |`ircVolume`|`R16G16B16A16_SFLOAT`|**MUST stay `RGBA16F`** — solids `.a=0`; `sampleIrcAirOnly` divides by `.a` (no 1-blk leaks)|
 |`froxelRaw[0/1]`, `froxelAccum`|`R16G16B16A16_SFLOAT`|`128×64×64` (`FROXEL_NEAR=0.5`, `FROXEL_FAR=320.0`)|
 |`BlockFogManager.halfFog`|`R16G16B16A16_SFLOAT`|**MUST stay `RGBA16F`** — `.a=min(sceneDepth,32.0)` for `2×2` depth upsample|
-|`SvgfDenoiserManager`|Direct `RGBA16F`/`B10G11R11` + Half GI `RGBA16F`|Split SVGF: full-res ReLAX Direct (`SVGF_STREAM=0`, `{1,2}`) + half-res ReBLUR GI (`SVGF_STREAM=1`, `{1,2}` w/ ReSTIR GI or `{1,2,4}`; packed SMEM `4608B`)|
+|`puddleLut`|`R16G16B16A16_SFLOAT` (`256×256`, `512 KiB`)|`VolumetricManager`: 1-time rain puddle mask+grad LUT (exact `32m` period; sampled by `volumetric_composite`, `spec_ssr_half`, `spec_tile_classify`)|
+|`SvgfDenoiserManager`|Direct `RGBA16F`/`B10G11R11` + Half GI `RGBA16F`|Split SVGF: full-res ReLAX Direct (`SVGF_STREAM=0`, `{1,2,4}`, reuses `dirMomPrev` `RGBA16F` Step 2→4, `16×16` tile-skip) + half-res ReBLUR GI (`SVGF_STREAM=1`, `{1,2,4}`; packed SMEM `4608B`)|
 |`RtSpecularManager` (`specularMoments[0/1]`, `specularFiltered`)|`R16G16B16A16_SFLOAT`, `RGBA16F`|Semi-Wavefront (`spec_ssr_half`→`SpecMissRayQueue`→`spec_rt_trace_shade` w/ `prevHdrColor` 2-bounce & `MAT_WATER`) + ReBLUR `specular_denoise.comp` (`uvec2` SMEM)|
 |`hdrColor`|`R16G16B16A16_SFLOAT`|**`.a`=FSR3 reactive!** `volumetric_composite`=`0` (opaque & `8u/9u`); `TranslucentPassManager` dual-src blends `.a`; `ForwardEntityPassManager` (`sig==3`, `MAX`/alpha) preserves `.a`; `extract_reactive` writes `reactiveMask`+`transparencyCompMask` (`R8_UNORM`)|
+|`TranslucentPassManager` / `TerrainBuilder`|3-tier pipelines / `CLEAR_GLASS_ATTR=0x16`|3-tier translucent (`GLASS_ONLY=0`, `NO_WATER=1`, `WATER=2`); `CLEAR_GLASS_ATTR=0x16` (`Blocks.GLASS`/`GLASS_PANE` on `TRANSLUCENT` in MC `1.21.11`, skips colored-glass BLAS/shadow)|
 |`handDepth`|`D32_SFLOAT`|Native-res 1st-person hand depth (`upscaledHdr+handDepth`, `sig==3`)|
 |`depthR32f`|`R32_SFLOAT`|Written by `volumetric_composite.comp` (FSR 3)|
 |`lunarMap2D`|`R8G8B8A8_UNORM` (`256²`)|1-time lunar albedo/normal (`atmo_lunar_init.comp`)|
@@ -122,13 +127,13 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 |`VolumetricParams`|`448`|`shadowVP_far`|Far CSM VP (`mat4`)|
 |`VolumetricParams`|`512`|`farShadowCamOffset`|`.xyz=currCam-farCam`, `.w=hasFarCascade`|
 |`VolumetricParams`|`528`|`tlasCamOffset`|`.xyz=currCam-tlasAnchor`, `.w=float(rtFlags)`|
-|`PostProcess`/`UpscalerParams` (`48B`)|`32..44`|`swapchainFlags`|`ivec4(isSrgbSwapchain,hasSkyLight,dimMode,stormByte\|(eyeSkyByte<<8)\|(scenicTonemap<<16))` (**`.w` OCCUPIED**)|
+|`PostProcess`/`UpscalerParams` (`48B`)|`32..44`|`swapchainFlags`|`ivec4(isSrgbSwapchain,hasSkyLight,dimMode,stormByte\|(eyeSkyByte<<8)\|(scenicTonemap<<16)\|(casSharpByte<<24))` (**`.w` ALL 32 BITS OCCUPIED**)|
 |`TranslucentUB`|—|`VoxelCamOffset.w`|`waterSurfaceY`|
 |`TranslucentUB`|—|`VoxelOriginMod.w`|`(RT_RADIUS_CHUNKS+1)*16` RT TLAS radius|
 |`TranslucentUB`|—|`TranslucentSunDir4.w`|`isUnderwater` (Snell's window)|
 |`TranslucentUB`|—|`TranslucentRenderSize4.w`|`eyeSkyLight`|
 |`TranslucentUB`|—|`TranslucentEnvFog4`|`(rgb, nightVisionScale)`|
-|`TranslucentUB`|—|`TranslucentEnvMeta4`|`(dimMode, fogMode, hasSkyLight, renderDistBlocks)`|
+|`TranslucentUB`|—|`TranslucentEnvMeta4`|`(.x=bits 0..8 flags [dimMode\|camSky\|farCsm\|skyCol\|dynLights] \| (gradScaleByte<<9) [bits 9..16], .y=fogMode, .z=hasSkyLight, .w=renderDistBlocks)`|
 |`TranslucentUB`|—|`TranslucentBlockFog4`|`(blockFogAnchor.xyz, calibration)` (`0`=inactive)|
 |`TranslucentUB`|—|`TranslucentTlasOffset4`|`(tlasCamOffset.xyz, float(rtFlags))`|
 |`TranslucentUB`|—|`TranslucentRainRipple4.zw`|`visualSunDir.xz` (`SkyViewLUT` slot 7 / binding 12)|
@@ -154,8 +159,8 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 
 > Full loop, `compile_hybrid_shaders.py`, `33` `benchScene`s, VVL/bench: `.agents/skills/hybrid-shader-verification/`.
 
-- **Shaders (`62`: `40 .comp`, `11 .vsh`, `11 .fsh`, `77` variants+`18` headers):** `glslangValidator -V --target-env vulkan1.2 -S <stage> -Isrc/main/resources/assets/vulkanmod/shaders/include -o /dev/null <file>` or `compile_hybrid_shaders.py` (`0` errors, no stray `.spv`).
-- **Build/Tests (`16` JUnit 5 incl. `RenderRegionBuilderTest`):** `./gradlew --console=plain build`.
+- **Shaders (`72`: `50 .comp`, `11 .vsh`, `11 .fsh`, `121` variants+`20` headers):** `glslangValidator -V --target-env vulkan1.2 -S <stage> -Isrc/main/resources/assets/vulkanmod/shaders/include -o /dev/null <file>` or `compile_hybrid_shaders.py --optimize --strict-opsrem` (`0` errors, no stray `.spv`).
+- **Build/Tests (`20` JUnit 5 incl. `RenderRegionBuilderTest`):** `./gradlew --console=plain build`.
 - **VVL/Bench (`33` `benchScene`s; never concurrent):** `./gradlew --console=plain runClient -Dvulkanmod.validation=<true|false> -Dvulkanmod.hybrid=true -Dvulkanmod.hybrid.scale=0.5 -Dvulkanmod.hybrid.upscaler=fsr3 -Dvulkanmod.hybrid.benchScene=<scene> -Dvulkanmod.hybrid.benchLogFrames=true -Dvulkanmod.hybrid.autoQuit=true` (`testWindowSize`/`autoScreenshot*` in skill).
 
 ## 7. Development & Maintainability Rules
@@ -165,4 +170,4 @@ Canonical `PARAMS_BYTES` (`shaders/include/hybrid/params.glsl`, `ParamWriter.fin
 3. **GLSL Sharing & Safety:** Leaf math/RNG/sanitization/atmo/water/sub-voxel in `shaders/include/hybrid/*.glsl` (`#ifndef`+`GL_GOOGLE_include_directive`); keep outer DDA loops separate (no heavy nested hit-shading); sanitize NaN/Inf/neg & clamp `<=64512` (`B10G11R11_MAX_SAFE=64000`) before `imageStore` to `B10G11R11_UFLOAT_PACK32`.
 4. **Sync2 & Lifecycle:** Sync2 batch helpers (`VulkanImage`); no `waitIdle()`/`onResize()` in UI/active passes (`scheduleRenderScaleResize()`/`scheduleHybridToggle()`); no CPU-writes to single-buffered SSBOs in flight (`pendingExposureReset`); keep WinA/B overlap, `readInFragment=true`, `0` compute desc churn, `try/finally` state/profiler brackets.
 5. **C++ ABI:** Decouple `upscaler_types.hpp`/`volk_loader_util.hpp`; hold lifecycle mutex in `dispatch()`; check `volk` init; bump `VKMOD_DLSS_PLUGIN_ABI_VERSION`+`struct_size` (`dlss_plugin_api.h`) on ABI edits; rebuild `cmake --build native/upscaler/build` (`0` `-Wall -Wextra`).
-6. **Zero Per-Frame Allocs & Gate:** No hot-path `.asFloatBuffer()`/`memFloatBuffer()`, varargs `new VulkanImage[1]`/`new int[4]`, or per-frame `new Vector3d`/`Entry`. Pre-`git commit -S`: pass §6 (`62` shaders/`77` variants, `16` tests, `0` VVL, `cave_leak` `0%`).
+6. **Zero Per-Frame Allocs & Gate:** No hot-path `.asFloatBuffer()`/`memFloatBuffer()`, varargs `new VulkanImage[1]`/`new int[4]`, or per-frame `new Vector3d`/`Entry`. Pre-`git commit -S`: pass §6 (`72` shaders/`121` variants, `20` tests, `0` VVL, `cave_leak` `0%`).

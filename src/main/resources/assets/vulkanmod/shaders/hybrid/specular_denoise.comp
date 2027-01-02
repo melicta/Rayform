@@ -331,12 +331,15 @@ void main() {
                     float invWSlope = params.invCurrMVP[2][3];
                     p2CenterLinD = 1.0 / max(abs(invWAtFar - invWSlope * (1.0 - cDepth)), 1e-6);
                     float lobeFactor = clamp(p2Rough * (cHitT / max(p2CenterLinD + cHitT, 0.1)) * 6.0, 0.0, 1.0);
-                    if (!(lobeFactor < 0.15 && histLen >= 4.0)) {
+                    // Fix #20: Disable Pass-2 early-out on glossy surfaces (p2Rough >= 0.10) so close contact
+                    // reflections on polished floors & ice always get cleanly filtered without 1-SPP noise.
+                    if (!(p2Rough < 0.10 && lobeFactor < 0.15 && histLen >= 4.0)) {
+                        float effLobeFactor = max(lobeFactor, smoothstep(0.10, 0.28, p2Rough) * 0.35);
                         float centerLuma = dot(p2CenterRgb, vec3(0.2126, 0.7152, 0.0722));
                         float lowHistBoost = 1.0 - smoothstep(1.0, 6.0, histLen);
                         float relNoise = clamp(p2CenterMom.y / max(centerLuma + 0.06, 0.06), 0.0, 1.5);
-                        float lobeWeight = max(smoothstep(0.06, 0.35, lobeFactor), lowHistBoost * 0.70);
-                        p2SpatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * lobeFactor, 0.12, 1.0), 0.0, 1.0);
+                        float lobeWeight = max(smoothstep(0.06, 0.35, effLobeFactor), lowHistBoost * 0.70);
+                        p2SpatialStrength = clamp(lobeWeight * clamp(relNoise * 1.25 + 0.22 * effLobeFactor, 0.12, 1.0), 0.0, 1.0);
                         if (p2SpatialStrength > 0.03) {
                             p2LaneNeedsFilter = true;
                         }
@@ -516,12 +519,13 @@ void main() {
         vec3 filtSum = centerRgb;
         float wSum = 1.0;
 
-        // Pass 1 (step=1): full 3x3 (8 neighbors); Pass 2 (step=2): 5-tap '+' cross (4 cardinal neighbors).
+        // Pass 1 (step=1) & Pass 2 (step=2): full 3x3 (8 neighbors, covered by 10x10 / 12x12 SMEM)
+        // to eliminate diagonal checkerboard artifacts on r = 0.22..0.35 glossy floors.
         const ivec2 SPAT_OFFSETS[8] = ivec2[8](
             ivec2(-1,  0), ivec2( 1,  0), ivec2( 0, -1), ivec2( 0,  1),
             ivec2(-1, -1), ivec2( 1, -1), ivec2(-1,  1), ivec2( 1,  1)
         );
-        int tapCount = (passIdx == 2) ? 4 : 8;
+        const int tapCount = 8;
 
         for (int ti = 0; ti < tapCount; ++ti) {
             ivec2 off = SPAT_OFFSETS[ti] * stepSize;

@@ -330,6 +330,64 @@ vec3 evalSkyMissRadiance(
     return skyCol;
 }
 
+// Fix #18: 1-RQ single-hit colored glass transmittance for SHaRC sun & primary bounce rays
+// (strictly gated by RT_FLAG_HAS_COLORED_GLASS -> zero cost when no stained glass is in the TLAS).
+vec3 rtEvalSecondaryGlassTransmittance1(
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength
+) {
+    if (any(isnan(originTlas)) || any(isnan(dir)) || dot(dir, dir) < 1e-8 || !(tMax > max(tMin, 1e-4))) {
+        return vec3(1.0);
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(
+        rq, tlas,
+        gl_RayFlagsOpaqueEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+        RT_MASK_GLASS, originTlas, tMin, dir, tMax
+    );
+    while (rayQueryProceedEXT(rq)) {}
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        return vec3(1.0);
+    }
+    float glassT = rayQueryGetIntersectionTEXT(rq, true);
+    uint customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    if ((customIndex & RT_ENTITY_INDEX_BIT) != 0u) {
+        vec3 srgb = vec3(
+            float(customIndex & 0x3Fu),
+            float((customIndex >> 6u) & 0x3Fu),
+            float((customIndex >> 12u) & 0x3Fu)
+        ) * (1.0 / 63.0);
+        vec3 entColLin = srgbToLinear(srgb);
+        bool denseCore = ((customIndex >> 22u) & 1u) != 0u;
+        return denseCore
+            ? (mix(vec3(1.0), entColLin, 0.68) * 0.44)
+            : (mix(vec3(1.0), entColLin, 0.55) * 0.62);
+    }
+    vec3 originWin = (originTlas - tlasCamOffset) + voxelCamOffset;
+    vec3 hitWin = originWin + dir * (glassT + 0.001);
+    if (all(greaterThanEqual(hitWin, vec3(0.0))) && all(lessThan(hitWin, vec3(128.0)))) {
+        ivec3 glassTc = (ivec3(floor(hitWin)) + voxelOriginMod) & 127;
+        uint glassVtype = texelFetch(voxelOccupancy, glassTc, 0).r >> 28u;
+        if (glassVtype == 1u || glassVtype == 4u) {
+            return vec3(0.0);
+        }
+        if (glassVtype == 7u) {
+            vec3 glassCol = srgbToLinear(texelFetch(voxelAlbedoEmit, glassTc, 0).rgb);
+            if (max(glassCol.r, max(glassCol.g, glassCol.b)) < 0.01) {
+                return vec3(0.0);
+            }
+            return mix(vec3(1.0), glassCol, glassTintStrength);
+        }
+    }
+    return vec3(1.0);
+}
+
 // Shades a hit surface (direct sun + 1-tap LightGrid + DynamicLights + multi-bounce SHaRC query)
 // and returns outgoing bounce radiance (plus emission) along the incoming ray.
 vec3 shadeHitOutgoing(
@@ -395,11 +453,10 @@ vec3 shadeHitOutgoing(
             ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
             : max(dot(surfN, sunDir), 0.0);
         if (ndotl > 0.0) {
+            vec3 sunOrigTlas = hitPosTlas + surfN * (insideVoxelWin ? 0.06 : 0.10);
+            float sunTMin = isEntity ? 0.02 : (insideVoxelWin ? 0.005 : 0.01);
             float vis;
             if (isEntity || !insideVoxelWin || (rtFlags & RT_FLAG_FULL_SUN) != 0u) {
-                vec3 sunOrigTlas = hitPosTlas + surfN * (insideVoxelWin ? 0.06 : 0.10);
-                float sunTMin = isEntity ? 0.02 : (insideVoxelWin ? 0.005 : 0.01);
-                // P3.4: 1-shot opaque RT sun shadow (96m); skip colored-glass RT in diffuse SHaRC cache.
                 vis = rtIsOccludedOpaque(
                     sunOrigTlas, sunDir, sunTMin, 96.0,
                     RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY) ? 0.0 : 1.0;
@@ -411,8 +468,16 @@ vec3 shadeHitOutgoing(
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                 vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
             }
+            // Fix #18: Re-enable 1-RQ colored-glass sun transmittance on SHaRC bounce rays
+            // when stained glass is present so multi-bounce room radiance carries stained-glass tint.
+            vec3 sunGlassTint = vec3(1.0);
+            if (vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                sunGlassTint = rtEvalSecondaryGlassTransmittance1(
+                    sunOrigTlas, sunDir, sunTMin, 96.0,
+                    params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.85);
+            }
             directSun = params.sunColorAndIntensity.rgb
-                    * (params.sunColorAndIntensity.w * ndotl * vis);
+                    * (params.sunColorAndIntensity.w * ndotl * vis) * sunGlassTint;
         }
     }
 
@@ -463,22 +528,32 @@ void traceAndAccumulateAtSurface(
     vec3 bounceDir = sampleCosineHemisphere(n1, nextRand(rng), nextRand(rng));
     const float rayTMax = 96.0;
 
-    // P3.4: Fast 1-shot opaque RT bounce (96m); skip 2-pass alpha-tested near & unguarded glass RT.
+    // P3.4 + Fix #18: Fast 1-shot opaque RT bounce (96m) + RT_FLAG_HAS_COLORED_GLASS-gated 1-RQ glass tint.
     RtHitInfo hit;
     bool didHit = rtTraceDetailedOpaque(bounceOrigTlas, bounceDir, 0.005, rayTMax,
             RT_MASK_SOLID | RT_MASK_LEAVES | RT_MASK_ENTITY, hit);
+
+    vec3 rayTint = vec3(1.0);
+    if ((rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+        float glassTMax = min(didHit ? hit.hitT : rayTMax, 48.0);
+        if (glassTMax > 0.005) {
+            rayTint = rtEvalSecondaryGlassTransmittance1(
+                bounceOrigTlas, bounceDir, 0.005, glassTMax,
+                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, 0.82);
+        }
+    }
 
     vec3 incomingRad;
     if (didHit) {
         float pdfCos = max(dot(n1, bounceDir), 0.05) * 0.318309886;
         uint originCellCount = queryLightGridCellCount(p1CamRel);
         incomingRad = shadeHitOutgoing(
-                bounceOrigTlas, bounceOrigCamRel, bounceDir, hit, dimMode, rtFlags, pdfCos, originCellCount, rng);
+                bounceOrigTlas, bounceOrigCamRel, bounceDir, hit, dimMode, rtFlags, pdfCos, originCellCount, rng) * rayTint;
     } else {
         float checkT = min(rayTMax * 0.95, 64.0);
         vec3 endCamRel = bounceOrigCamRel + bounceDir * checkT;
         vec3 endTlas = endCamRel + params.tlasCamOffset.xyz;
-        incomingRad = evalSkyMissRadiance(endTlas, endCamRel, bounceDir, p1SkyLight, tlasRadius, dimMode);
+        incomingRad = evalSkyMissRadiance(endTlas, endCamRel, bounceDir, p1SkyLight, tlasRadius, dimMode) * rayTint;
     }
     sharcAccumulate(params.tlasAnchorBlock.xyz, p1Tlas, n1, p1CamDist, sanitizeRgb(incomingRad, 256.0));
 }

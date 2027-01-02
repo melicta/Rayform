@@ -39,6 +39,15 @@ import static org.lwjgl.vulkan.VK10.*;
 public class UpscalerManager {
 
     private static final int PARAMS_BYTES = 48; // HYBRID_UPSCALER_PARAMS_FIELDS (used by upscale_fallback.comp)
+    /**
+     * {@code HybridWorldRenderer} passes {@code (-currJitterX, -currJitterY)}, which already matches
+     * BOTH FSR 3 and NVIDIA NGX DLSS ({@code InJitterOffsetX/Y}) under VulkanMod's inverted-Y
+     * projection ({@code ndcJitterX = -2*jx/W, ndcJitterY = +2*jy/H}). Negating it doubles jitter
+     * error and breaks DLSS sub-pixel AA on all presets ({@code C}, {@code E}, {@code K}), causing
+     * stairstepped diagonal edges. Default {@code false}; pass
+     * {@code -Dvulkanmod.hybrid.dlssInvertJitter=true} as an opt-in A/B override.
+     */
+    private static final boolean DLSS_INVERT_JITTER = parseBooleanProperty("vulkanmod.hybrid.dlssInvertJitter", false);
 
     private int renderWidth;
     private int renderHeight;
@@ -69,6 +78,7 @@ public class UpscalerManager {
     private long nativeHandle = 0L;
     private int activeMode = NativeUpscaler.MODE_NONE;
     private String activeInfo = "BilinearFallback";
+    private boolean lastUpscaleUsedDlss = false;
     private boolean forceReset = true;
     private boolean prevFrameHadEntities = true;
     private long lastFrameNs = 0L;
@@ -168,6 +178,7 @@ public class UpscalerManager {
 
     private void initNativeContext() {
         destroyNativeContext();
+        this.lastUpscaleUsedDlss = false;
         if (HybridConfig.UPSCALER_MODE == HybridConfig.UpscalerMode.NONE || !NativeUpscaler.isLoaded()) {
             this.activeMode = NativeUpscaler.MODE_NONE;
             this.activeInfo = "BilinearFallback";
@@ -242,8 +253,14 @@ public class UpscalerManager {
             this.activeMode = NativeUpscaler.MODE_NONE;
             this.activeInfo = "BilinearFallback";
         }
-        Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{})",
-                this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+        if (this.activeMode == NativeUpscaler.MODE_DLSS) {
+            Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{}, dlssInvertJitter={})",
+                    this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight,
+                    DLSS_INVERT_JITTER);
+        } else {
+            Initializer.LOGGER.info("[UpscalerManager] Active upscaler = {} ({}x{} -> {}x{})",
+                    this.activeInfo, this.renderWidth, this.renderHeight, this.displayWidth, this.displayHeight);
+        }
         this.forceReset = true;
         this.prevFrameHadEntities = true;
     }
@@ -539,8 +556,15 @@ public class UpscalerManager {
                     if (!Float.isFinite(preExposure)) {
                         preExposure = 1.0f;
                     }
-                    // DLSS deprecated built-in sharpening; pass 0.0f for DLSS while retaining FSR 3 RCAS sharpness.
+                    // DLSS deprecated built-in sharpening; pass 0.0f to NGX and honor HybridConfig.SHARPNESS
+                    // via zero-cost 5-tap AMD FidelityFX CAS in tonemap_present.fsh (FSR 3 uses built-in RCAS).
                     float sharpness = isDlss ? 0.0f : HybridConfig.SHARPNESS;
+                    float dispatchJitterX = (isDlss && DLSS_INVERT_JITTER)
+                            ? (jitterX == 0.0f ? 0.0f : -jitterX)
+                            : jitterX;
+                    float dispatchJitterY = (isDlss && DLSS_INVERT_JITTER)
+                            ? (jitterY == 0.0f ? 0.0f : -jitterY)
+                            : jitterY;
 
                     upscaledByNative = NativeUpscaler.dispatch(
                             this.nativeHandle,
@@ -551,7 +575,7 @@ public class UpscalerManager {
                             this.upscaledHdr.getId(), this.upscaledHdr.getImageView(), this.upscaledHdr.format,
                             this.renderWidth, this.renderHeight,
                             this.displayWidth, this.displayHeight,
-                            jitterX, jitterY,
+                            dispatchJitterX, dispatchJitterY,
                             -(float) this.renderWidth, -(float) this.renderHeight,
                             sharpness,
                             frameTimeMs,
@@ -658,6 +682,7 @@ public class UpscalerManager {
                 VulkanImage.flushImageBarriers(stack, cmd, postFallback, postFbCount);
             }
         } finally {
+            this.lastUpscaleUsedDlss = upscaledByNative && (this.activeMode == NativeUpscaler.MODE_DLSS);
             Renderer.popDebugSection();
             GpuPassProfiler.endCurrentPass(GpuPassProfiler.Pass.UPSCALER);
         }
@@ -782,6 +807,29 @@ public class UpscalerManager {
         return this.activeInfo;
     }
 
+    public boolean isDlssActive() {
+        return this.activeMode == NativeUpscaler.MODE_DLSS;
+    }
+
+    public boolean wasLastUpscaleDlss() {
+        return this.lastUpscaleUsedDlss;
+    }
+
+    private static boolean parseBooleanProperty(String key, boolean defaultValue) {
+        String raw = System.getProperty(key);
+        if (raw == null || raw.isBlank()) {
+            return defaultValue;
+        }
+        String trimmed = raw.trim();
+        if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed) || "yes".equalsIgnoreCase(trimmed)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(trimmed) || "0".equals(trimmed) || "no".equalsIgnoreCase(trimmed)) {
+            return false;
+        }
+        return defaultValue;
+    }
+
     private void freeTargets() {
         this.depthR32f = HybridResourceUtil.freeImage(this.depthR32f);
         this.reactiveMask = HybridResourceUtil.freeImage(this.reactiveMask);
@@ -791,6 +839,7 @@ public class UpscalerManager {
 
     public void cleanUp() {
         destroyNativeContext();
+        this.lastUpscaleUsedDlss = false;
         this.fallbackPipeline = HybridResourceUtil.cleanUpPipeline(this.fallbackPipeline);
         this.extractReactivePipeline = HybridResourceUtil.cleanUpPipeline(this.extractReactivePipeline);
         freeTargets();

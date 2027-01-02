@@ -536,21 +536,23 @@ void main() {
                 vec3 basinValGrad = isTerrainWet
                         ? sampleRainPuddleMaskGradLut(puddleLut, candWorldXZ)
                         : vec3(0.0);
-                // Basin-first gate: dry-diffuse terrain cannot form puddles when basin < 0.42.
-                if (!candDrySpec && candMatId == 1u && basinValGrad.x < 0.42) {
+                // Basin-first gate: dry-diffuse terrain cannot form puddles when basin < 0.40.
+                if (!candDrySpec && candMatId == 1u && basinValGrad.x < 0.40) {
                     continue;
                 }
                 vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                 float poolBias = 0.0;
                 float roofBlock = 0.0;
-                if (basinValGrad.x >= 0.42
+                if (basinValGrad.x >= 0.40
                         && candMatId != SPEC_MAT_METAL && candLabG < 230u
                         && candMatId != SPEC_MAT_ENTITY_METAL && candMatId != SPEC_MAT_ENTITY
                         && candN.y > 0.92 && candSky > 0.72 && candDist < SPEC_PUDDLE_FADE_END) {
-                    bool needCurbCues = (basinValGrad.x <= 0.56);
+                    float curbFade = 1.0 - smoothstep(0.50, 0.64, basinValGrad.x);
+                    bool needCurbCues = (curbFade > 0.001);
                     evalVoxelPuddleCues(
                             voxelOccupancy, candPos, params.voxelCamOffset.xyz,
                             params.voxelOriginMod.xyz, candN, needCurbCues, poolBias, roofBlock);
+                    poolBias *= curbFade;
                 }
                 WetSurfaceState cWs = evalWetSurfaceStateFromBasin(
                         candMatId, candAlbLin, candN, candSky, rainWetness,
@@ -587,8 +589,8 @@ void main() {
                     imageStore(outSpecRaw, hPx, vec4(0.0));
                 } else {
                     vec3 V = toEye / camDist;
-                    if ((winMatId == 1u || winMatId == SPEC_MAT_POLISHED) && winWs.puddle > 0.02) {
-                        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(0.02, 0.25, winWs.puddle)));
+                    if ((winMatId == 1u || winMatId == SPEC_MAT_POLISHED) && winWs.puddle > 0.01) {
+                        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(0.0, 0.30, winWs.puddle)));
                     } else if (isEntityMat(winMatId) || winMatId == SPEC_MAT_METAL || winMatId == SPEC_MAT_POLISHED || winLabG >= 230u || roughness <= 0.35) {
                         float depthTol = max(1.0 - winDepth, 1e-4) * 0.04;
                         ivec2 pxX = min(fullPx + ivec2(1, 0), renderSize - 1);
@@ -619,8 +621,8 @@ void main() {
                     } else {
                         float originBias = max(0.04, camDist * 0.002);
                         vec3 rayOrigin = camRelPos + N * originBias;
-                        bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
-                        bool isPuddle = (winWs.puddle > 0.02);
+                        bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.34);
+                        bool isPuddle = (winWs.puddle > 0.01);
                         ivec2 hizSize = max(params.hizSizeAndFlags.xy, ivec2(1));
                         vec3 ssrDiffRad;
                         vec3 ssrEmitRad;
@@ -641,9 +643,19 @@ void main() {
                                 && rayIntersectsGlassSphere(rayOrigin + params.tlasCamOffset.xyz, R, 0.005, ssrT, pc.glassSphere);
                         bool skipDistPuddleTrace = (isPuddle && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
 
-                        // G3a: Clean SSR hits resolve directly here (full 100% emissive radiance,
-                        // NEVER hijacked into SpecMissRayQueue / Pass 2 by LightGrid or dynLights).
-                        if (ssrHit && borderFade > 0.85 && !ssrNeedsGlass) {
+                        // Fix #20 (G3a): Query LightGrid cell for SSR hits so glossy floors and LightGrid-lit
+                        // specular surfaces ALWAYS evaluate analytical LightGrid + DynamicLights direct specular
+                        // uniformly across SSR hits and SSR misses (Pass 2 still skips primary RT trace via borderFade=1.0).
+                        uint originCellBase = 0u;
+                        uint originCellCount = 0u;
+                        bool lgSpecEligible = (winMatId == SPEC_MAT_METAL || winMatId == SPEC_MAT_POLISHED || winMatId == SPEC_MAT_ENTITY_METAL);
+                        if (ssrHit && lgSpecEligible) {
+                            querySpecLightGridCell(camRelPos, originCellBase, originCellCount);
+                        }
+                        bool lgSpecActive = lgSpecEligible && (originCellCount > 0u);
+                        bool ssrNeedsDirectSpec = lgSpecActive || (!isPuddle && roughness >= 0.14);
+
+                        if (ssrHit && borderFade > 0.85 && !ssrNeedsGlass && !ssrNeedsDirectSpec) {
                             vec3 fullSsrRad = ssrDiffRad + ssrEmitRad;
                             float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
                             imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(fullSsrRad * vndfWeight, 60000.0), packedA));
@@ -652,36 +664,26 @@ void main() {
                             float packedA = float(winQuadIdx) + 0.990;
                             imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(skyRad, 60000.0), packedA));
                         } else {
-                            // Enqueue only true SSR misses, screen-edge border fades, or colored-glass hits
-                            // into compact 24 B/ray miss queue for full-warp Pass 2 execution.
+                            // Enqueue SSR misses, screen-edge border fades, colored-glass hits, or
+                            // LightGrid/glossy direct-specular SSR hits into compact 24 B/ray queue for Pass 2.
                             float effBorderFade = 0.0;
                             if (ssrHit && borderFade > 0.0) {
                                 effBorderFade = (borderFade > 0.85) ? 1.0 : borderFade;
-                                vec3 ssrRad;
-                                if (effBorderFade >= 0.99) {
-                                    // Complete SSR hit only needing Pass-2 colored-glass tinting:
-                                    // preserve full 100% emissive radiance (Pass 2 early-outs before LightGrid/dynLights).
-                                    ssrRad = ssrDiffRad + ssrEmitRad;
-                                } else {
-                                    ssrRad = ssrDiffRad;
-                                    if (dot(ssrEmitRad, vec3(1.0)) > 1e-4) {
-                                        uint originCellBase;
-                                        uint originCellCount;
-                                        querySpecLightGridCell(camRelPos, originCellBase, originCellCount);
-                                        bool lgSpecActive = (originCellCount > 0u)
-                                                && (winMatId == SPEC_MAT_METAL || winMatId == SPEC_MAT_POLISHED || winMatId == SPEC_MAT_ENTITY_METAL);
-                                        float ssrMis = evalSpecEmissiveHitMis(
+                                vec3 ssrRad = ssrDiffRad;
+                                if (dot(ssrEmitRad, vec3(1.0)) > 1e-4) {
+                                    float ssrMis = lgSpecActive
+                                            ? evalSpecEmissiveHitMis(
                                                 ssrHitPos + params.voxelCamOffset.xyz, ssrHitN, ssrT, max(dot(ssrHitN, -R), 0.15),
-                                                vndfPdf, lgSpecActive, originCellBase, originCellCount);
-                                        ssrRad += ssrEmitRad * ssrMis;
-                                    }
+                                                vndfPdf, true, originCellBase, originCellCount)
+                                            : 1.0;
+                                    ssrRad += ssrEmitRad * ssrMis;
                                 }
                                 imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad, 60000.0), ssrT));
                             } else {
                                 imageStore(outSpecRaw, hPx, vec4(0.0));
                             }
                             needTrace = true;
-                            uint flags = (effBorderFade > 0.0 ? 1u : 0u) | (winWs.puddle > 0.02 ? 2u : 0u);
+                            uint flags = (effBorderFade > 0.0 ? 1u : 0u) | (winWs.puddle > 0.01 ? 2u : 0u);
                             packedRay.w0 = (uint(hPx.x) & 0xFFFu)
                                     | ((uint(hPx.y) & 0xFFFu) << 12u)
                                     | ((uint(winQuadIdx) & 3u) << 24u)

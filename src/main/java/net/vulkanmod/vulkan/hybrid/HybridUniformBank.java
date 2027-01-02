@@ -1,6 +1,10 @@
 package net.vulkanmod.vulkan.hybrid;
 
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.TextureFilteringMethod;
+import net.vulkanmod.vulkan.Renderer;
 import net.vulkanmod.vulkan.shader.Uniforms;
+import net.vulkanmod.vulkan.texture.SamplerManager;
 import net.vulkanmod.vulkan.util.MappedBuffer;
 import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryUtil;
@@ -21,6 +25,8 @@ public final class HybridUniformBank {
     private static final Matrix4f IDENTITY_MAT4 = new Matrix4f();
 
     private static volatile boolean allocated = false;
+    private static int cachedGradScaleBits = Float.floatToRawIntBits(1.0f);
+    private static Integer cachedGradScaleBoxed = Integer.valueOf(cachedGradScaleBits);
 
     // World / camera / G-Buffer / entity uniforms (25 buffers)
     private static MappedBuffer currUnjitteredVP;
@@ -149,6 +155,9 @@ public final class HybridUniformBank {
         Uniforms.vec4f_uniformMap.put("HybridForwardBlockCol", HybridUniformBank::getHybridForwardBlockCol);
         Uniforms.vec4f_uniformMap.put("HybridForwardBlockPos", HybridUniformBank::getHybridForwardBlockPos);
         Uniforms.vec1i_uniformMap.put("HybridDebugView", () -> HybridConfig.DEBUG_VIEW.ordinal());
+        // Reuse TERRAIN_UB1.UseRgss (unused in hybrid terrain_gbuffer*.fsh) to carry floatBitsToInt(upscaleGradScale)
+        // when MRT is bound, while preserving exact vanilla RGSS flag (0/1) whenever hybrid or MRT is inactive.
+        Uniforms.vec1i_uniformMap.put("UseRgss", HybridUniformBank::getUseRgssOrHybridGradScaleBits);
         registerTranslucentUniforms();
     }
 
@@ -219,6 +228,21 @@ public final class HybridUniformBank {
 
     public static boolean isAllocated() {
         return allocated;
+    }
+
+    private static Integer getUseRgssOrHybridGradScaleBits() {
+        Renderer renderer = Renderer.getInstance();
+        if (HybridConfig.ENABLED && renderer != null && renderer.isMrtBound()) {
+            int bits = Float.floatToRawIntBits(SamplerManager.getHybridUpscaleGradScale());
+            if (bits != cachedGradScaleBits) {
+                cachedGradScaleBits = bits;
+                cachedGradScaleBoxed = Integer.valueOf(bits);
+            }
+            return cachedGradScaleBoxed;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        return (mc != null && mc.options != null
+                && mc.options.textureFiltering().get() == TextureFilteringMethod.RGSS) ? 1 : 0;
     }
 
     public static void putVec4(MappedBuffer buf, float x, float y, float z, float w) {

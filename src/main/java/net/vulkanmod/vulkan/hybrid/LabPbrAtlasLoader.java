@@ -840,12 +840,14 @@ public final class LabPbrAtlasLoader {
     }
 
     private static boolean isKnownVanillaEmissiveSprite(String name) {
+        // Animated vanilla lava_still / lava_flow are intentionally omitted here so uMaterialAtlas.a
+        // stays 0 when no explicit LabPBR _s.png is present, letting terrain_gbuffer*.fsh evaluate
+        // the live animated molten blackbody curve instead of a frame-0 baked mask.
         return name.equals("glowstone")
                 || name.equals("sea_lantern")
                 || name.equals("shroomlight")
                 || name.contains("froglight")
                 || name.equals("redstone_lamp_on")
-                || name.startsWith("lava_")
                 || name.startsWith("fire_")
                 || name.startsWith("soul_fire_")
                 || name.equals("torch")
@@ -1100,7 +1102,7 @@ public final class LabPbrAtlasLoader {
                     DecodedFrame diffFrame = readFrame0Argb(rm, resId, sw, sh);
                     if (diffFrame != null && diffFrame.width > 0 && diffFrame.height > 0) {
                         emitMask = SpriteEmissiveAnalyzer.computePerPixelEmissiveMask(
-                                diffFrame.argb, diffFrame.width, diffFrame.height, null);
+                                diffFrame.argb, diffFrame.width, diffFrame.height, null, spritePath);
                         emitW = diffFrame.width;
                         emitH = diffFrame.height;
                     }
@@ -1149,7 +1151,15 @@ public final class LabPbrAtlasLoader {
                 int o3 = (row1 + sx1) * 4;
 
                 int r = ((src[o0] & 0xFF) + (src[o1] & 0xFF) + (src[o2] & 0xFF) + (src[o3] & 0xFF) + 2) >>> 2;
-                int a = ((src[o0 + 3] & 0xFF) + (src[o1 + 3] & 0xFF) + (src[o2 + 3] & 0xFF) + (src[o3 + 3] & 0xFF) + 2) >>> 2;
+                int a0 = src[o0 + 3] & 0xFF;
+                int a1 = src[o1 + 3] & 0xFF;
+                int a2 = src[o2 + 3] & 0xFF;
+                int a3 = src[o3 + 3] & 0xFF;
+                int aAvg = (a0 + a1 + a2 + a3 + 2) >>> 2;
+                int aMax = Math.max(Math.max(a0, a1), Math.max(a2, a3));
+                // Max-preserving blend for A (emissive mask) so compact glowing panes (e.g. lantern windows
+                // surrounded by dark 0-alpha iron bars) stay bright at mip 1-2 (10-25m).
+                int a = (aMax == 0) ? 0 : Math.clamp(Math.round(0.35f * aAvg + 0.65f * aMax), 0, 255);
 
                 // LabPBR 1.3 G channel: never average metal IDs (>= 230) with dielectrics (< 230) or across metal IDs.
                 int g0 = src[o0 + 1] & 0xFF;

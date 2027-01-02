@@ -29,7 +29,7 @@ import org.lwjgl.vulkan.VkImageMemoryBarrier2;
 import org.lwjgl.vulkan.VkImageMemoryBarrier2KHR;
 import org.lwjgl.vulkan.VkImageSubresourceRange;
 
-import java.nio.ByteBuffer;
+import java.nio.ShortBuffer;
 import java.util.Map;
 
 import static org.lwjgl.system.MemoryStack.stackPush;
@@ -70,7 +70,7 @@ public class VolumetricManager {
     private static final int BSM_CADENCE_FRAMES_NIGHT = 6;
     // Aligned with CelestialState.MIN_SHADOW_ELEVATION (0.14f) so cloud shadows match terrain shadows.
     private static final float BSM_MIN_LIGHT_Y = 0.14f;
-    // 256x256 RGBA8_UNORM tileable puddle LUT over [0, 32.0)^2 blocks (exact GCD = 32 period).
+    // 256x256 RGBA16F tileable puddle LUT over [0, 32.0)^2 blocks (exact GCD = 32 period).
     public static final int PUDDLE_LUT_DIM = 256;
     private static final float PUDDLE_LUT_PERIOD_BLOCKS = 32.0f;
     private static final float PUDDLE_LUT_GRAD_SCALE = 0.75f;
@@ -98,9 +98,9 @@ public class VolumetricManager {
     private VulkanImage beerShadowMap;
     private boolean bsmInitialized = false;
 
-    // 1-time 256x256 RGBA8_UNORM tileable rain puddle LUT (.r = basin, .gb = gradW, .a = 1.0)
+    // 1-time 256x256 RGBA16F tileable rain puddle LUT (.r = basin, .gb = gradW, .a = 1.0)
     private VulkanImage puddleLut;
-    private byte[] puddleLutPixels;
+    private short[] puddleLutPixels;
     private boolean puddleLutUploaded = false;
 
     // Froxel & HDR targets
@@ -374,7 +374,7 @@ public class VolumetricManager {
     private void createPuddleLut() {
         this.puddleLut = VulkanImage.builder(PUDDLE_LUT_DIM, PUDDLE_LUT_DIM)
                 .setName("Hybrid RainPuddleLut256")
-                .setFormat(VK_FORMAT_R8G8B8A8_UNORM)
+                .setFormat(VK_FORMAT_R16G16B16A16_SFLOAT)
                 .setUsage(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
                 .setLinearFiltering(true)
                 .setClamp(false)
@@ -425,18 +425,19 @@ public class VolumetricManager {
     }
 
     /**
-     * Generates the 256x256 RGBA8_UNORM tileable puddle LUT over {@code [0, 32.0)^2} blocks.
+     * Generates the 256x256 RGBA16F tileable puddle LUT over {@code [0, 32.0)^2} blocks.
      * Frequencies {@code 64/1024, 96/1024, 224/1024, 480/1024} have exact integer lattice periods
      * {@code 2, 3, 7, 15} over 32 blocks, guaranteeing seamless C2 tiling under {@code REPEAT} + {@code LINEAR}.
      */
-    private static byte[] generatePuddleLutPixels() {
-        byte[] rgba = new byte[PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4];
+    private static short[] generatePuddleLutPixels() {
+        short[] rgba = new short[PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4];
         final float sWarp = 64.0f / 1024.0f; // 2 cycles / 32 blocks
         final float s1 = 96.0f / 1024.0f;    // 3 cycles / 32 blocks
         final float s2 = 224.0f / 1024.0f;   // 7 cycles / 32 blocks
         final float s3 = 480.0f / 1024.0f;   // 15 cycles / 32 blocks
         final float step = PUDDLE_LUT_PERIOD_BLOCKS / (float) PUDDLE_LUT_DIM;
         final float invGradScale = 0.5f / PUDDLE_LUT_GRAD_SCALE;
+        final short oneHalf = Float.floatToFloat16(1.0f);
         float[] wx = new float[3];
         float[] wz = new float[3];
         float[] n1 = new float[3];
@@ -468,10 +469,10 @@ public class VolumetricManager {
                 float encGz = Math.clamp(gradWz * invGradScale + 0.5f, 0.0f, 1.0f);
 
                 int o = rowOff + ix * 4;
-                rgba[o]     = (byte) Math.round(val * 255.0f);
-                rgba[o + 1] = (byte) Math.round(encGx * 255.0f);
-                rgba[o + 2] = (byte) Math.round(encGz * 255.0f);
-                rgba[o + 3] = (byte) 255;
+                rgba[o]     = Float.floatToFloat16(val);
+                rgba[o + 1] = Float.floatToFloat16(encGx);
+                rgba[o + 2] = Float.floatToFloat16(encGz);
+                rgba[o + 3] = oneHalf;
             }
         }
         return rgba;
@@ -481,10 +482,11 @@ public class VolumetricManager {
         if (this.puddleLut == null || this.puddleLutPixels == null || cmd == null) {
             return;
         }
-        long byteSize = (long) PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4L;
+        int shortCount = PUDDLE_LUT_DIM * PUDDLE_LUT_DIM * 4;
+        long byteSize = (long) shortCount * 2L;
         StagingBuffer staging = new StagingBuffer(byteSize);
-        ByteBuffer dst = MemoryUtil.memByteBuffer(staging.getDataPtr(), (int) byteSize);
-        dst.put(0, this.puddleLutPixels, 0, (int) byteSize);
+        ShortBuffer dst = MemoryUtil.memShortBuffer(staging.getDataPtr(), shortCount);
+        dst.put(0, this.puddleLutPixels, 0, shortCount);
 
         try (MemoryStack stack = stackPush()) {
             VkImageMemoryBarrier2KHR.Buffer toDst = VkImageMemoryBarrier2KHR.calloc(1, stack);

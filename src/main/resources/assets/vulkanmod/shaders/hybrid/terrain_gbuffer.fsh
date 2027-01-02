@@ -48,6 +48,7 @@ layout (location = 3) out vec4 gEmissive;
 const uint MAT_SOLID = 1u;
 const uint MAT_EMISSIVE = 4u;
 const uint MAT_FOLIAGE = 5u;
+const uint MAT_EMISSIVE_LAVA = 10u;
 const uint MAT_EMISSIVE_WARM = 11u;
 const uint MAT_EMISSIVE_WARM_FOLIAGE = 12u;
 const uint MAT_EMISSIVE_CYAN = 13u;
@@ -79,13 +80,17 @@ vec3 fastSrgbToLinear(vec3 c) {
     return c * (c * (c * 0.305306 + 0.682171) + 0.012523);
 }
 
-vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFinalUV) {
+vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, float eyeDepth, float gradScale, out float outLod, out vec2 outFinalUV) {
     vec2 du = dFdx(uv);
     vec2 dv = dFdy(uv);
+    // textureGrad bypasses VkSamplerCreateInfo.mipLodBias; scale derivatives by exp2(mipBias)
+    // ONLY for textureGrad mip selection at display-pixel density under upscaling.
+    vec2 duScaled = du * gradScale;
+    vec2 dvScaled = dv * gradScale;
     vec2 finalUV = uv;
     outLod = 1.0;
-    // Beyond 24m, 16x16 block texels are ~1px or sub-pixel at internal res: skip log2 and
-    // pixel-art snap ALU entirely while keeping unconditional quad derivatives before discard.
+    // Beyond 28m, 16x16 block texels are sub-pixel: skip log2 and pixel-art snap ALU
+    // entirely while keeping unconditional quad derivatives before discard.
     if (!farFromCam) {
         vec2 texSize = max(vec2(TextureSize), vec2(1.0));
         vec2 duTex = du * texSize;
@@ -108,6 +113,7 @@ vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFi
                 snapWeight = 1.0 - smoothstep(0.25, 0.90, outLod);
             }
         }
+        snapWeight *= (1.0 - smoothstep(18.0, 28.0, eyeDepth));
         if (snapWeight > 0.001) {
             vec2 safePixelSize = max(TexelSize, vec2(1e-6));
             vec2 uvTexelCoords = uv * texSize;
@@ -121,20 +127,24 @@ vec4 sampleTerrainRaw(vec2 uv, bool farFromCam, out float outLod, out vec2 outFi
         }
     }
     outFinalUV = finalUV;
-    return textureGrad(Sampler0, finalUV, du, dv);
+    return textureGrad(Sampler0, finalUV, duScaled, dvScaled);
 }
 
 void main() {
     float texLod = 0.0;
     vec2 finalUV;
-    // gl_FragCoord.w == 1.0 / clip.w == 1.0 / eyeDepth -> eyeDepth > 24.0 iff gl_FragCoord.w < 1/24.
-    bool farFromCam = (gl_FragCoord.w < (1.0 / 24.0));
-    vec4 texSample = sampleTerrainRaw(texCoord0, farFromCam, texLod, finalUV);
+    // gl_FragCoord.w == 1.0 / clip.w == 1.0 / eyeDepth -> eyeDepth > 28.0 iff gl_FragCoord.w < 1/28.
+    bool farFromCam = (gl_FragCoord.w < (1.0 / 28.0));
+    float eyeDepth = 1.0 / max(gl_FragCoord.w, 1e-6);
+    float rawGradScale = intBitsToFloat(UseRgss);
+    float gradScale = (rawGradScale >= 0.20 && rawGradScale <= 1.0) ? rawGradScale : 1.0;
+    vec4 texSample = sampleTerrainRaw(texCoord0, farFromCam, eyeDepth, gradScale, texLod, finalUV);
     float albedoAlpha = texSample.a * vertexColor.a;
+    bool beyond24m = (gl_FragCoord.w < (1.0 / 24.0));
     float effCutout = (AlphaCutout > 0.01)
-            ? (farFromCam
-                ? min(AlphaCutout, 0.30)
-                : mix(AlphaCutout, min(AlphaCutout, 0.22), clamp(texLod, 0.0, 1.5) / 1.5))
+            ? (beyond24m
+                ? min(AlphaCutout, 0.42)
+                : mix(AlphaCutout, min(AlphaCutout, 0.35), clamp(texLod, 0.0, 1.5) / 1.5))
             : AlphaCutout;
     if (albedoAlpha < effCutout) {
         discard;
@@ -169,23 +179,36 @@ void main() {
     }
 
     float emissionStrength = (materialId == MAT_SPECULAR) ? 0.0 : float(emissionLevel) / 15.0;
-    if (materialId == MAT_EMISSIVE && emissionLevel == 0u) {
+    if ((materialId == MAT_EMISSIVE || materialId == MAT_EMISSIVE_LAVA) && emissionLevel == 0u) {
         emissionStrength = 1.0;
     }
 
     // Mipmapped & distance-gated LabPBR uMaterialAtlas fetch:
-    //   - <24m (!farFromCam): all materials
-    //   - 24..64m: MAT_SPECULAR (polished/metal) and emissive blocks
-    //   - >64m: emissive blocks only
+    //   - <40m: all materials
+    //   - 40..128m: MAT_SPECULAR (polished/metal) and emissive blocks
+    //   - >128m: emissive blocks only
     // Sample via full-rate textureLod using texLod across 5 LabPBR mip levels (avoids half-rate TXD on NEAREST sampler).
-    bool nearMatAtlas = !farFromCam
+    bool nearMatAtlas = (gl_FragCoord.w >= (1.0 / 40.0))
             || (emissionStrength > 0.0)
-            || (materialId == MAT_SPECULAR && gl_FragCoord.w >= (1.0 / 64.0));
+            || (materialId == MAT_SPECULAR && gl_FragCoord.w >= (1.0 / 128.0));
     bool hasMaterialAtlas = nearMatAtlas && (textureSize(uMaterialAtlas, 0).x > 1);
     vec4 matSample = hasMaterialAtlas ? textureLod(uMaterialAtlas, finalUV, texLod) : vec4(0.0);
     float effEmission = 0.0;
     vec3 emissiveColor = vec3(0.0);
-    if (emissionStrength > 0.0) {
+    if (materialId == MAT_EMISSIVE_LAVA) {
+        vec3 emitTexLin = isUntinted ? srgbToLinear(texSample.rgb) : texLin;
+        if (hasMaterialAtlas && matSample.a > 0.002) {
+            effEmission = emissionStrength * matSample.a;
+            emissiveColor = emitTexLin * (effEmission * HYBRID_EMISSIVE_RADIANCE_SCALE);
+        } else {
+            float lavaLuma = dot(emitTexLin, vec3(0.2126, 0.7152, 0.0722));
+            float lavaT = clamp((lavaLuma - 0.12) / 0.56, 0.0, 1.0);
+            float lavaMask = mix(0.055, 0.36, pow(max(lavaT, 1e-4), 1.8));
+            vec3 moltenCol = pow(max(emitTexLin, vec3(1e-4)), vec3(mix(1.38, 1.0, lavaT)));
+            emissiveColor = moltenCol * (emissionStrength * lavaMask * HYBRID_EMISSIVE_RADIANCE_SCALE);
+            effEmission = mix(0.80, 1.0, lavaT) * emissionStrength;
+        }
+    } else if (emissionStrength > 0.0) {
         float mask = (hasMaterialAtlas && matSample.a > 0.002)
                 ? matSample.a
                 : evalEmissionMask(materialId, texSample.rgb);
@@ -202,7 +225,9 @@ void main() {
     }
 
     uint outMatId = materialId;
-    if (materialId == MAT_EMISSIVE_WARM_FOLIAGE) {
+    if (materialId == MAT_EMISSIVE_LAVA) {
+        outMatId = MAT_EMISSIVE;
+    } else if (materialId == MAT_EMISSIVE_WARM_FOLIAGE) {
         outMatId = MAT_FOLIAGE;
     } else if (materialId == MAT_EMISSIVE_WARM || materialId == MAT_EMISSIVE_CYAN || materialId == MAT_EMISSIVE_PURPLE) {
         outMatId = (effEmission > 0.05) ? MAT_EMISSIVE : MAT_SOLID;
@@ -223,7 +248,7 @@ void main() {
         porSss = 15.0 / 255.0;
     } else if (outMatId == MAT_GBUF_POLISHED) {
         dryRough = 0.22;
-        labPbrG = 13u;
+        labPbrG = 10u;
         porSss = 16.0 / 255.0;
     } else if (outMatId == GBUF_MAT_LEAVES || outMatId == MAT_FOLIAGE) {
         dryRough = 0.72;

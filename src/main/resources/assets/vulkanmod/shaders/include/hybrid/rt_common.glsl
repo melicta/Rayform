@@ -801,6 +801,7 @@ bool rtTraceVisibilityCombined(
     float glassTintStrength,
     bool allowCutoutAlpha,
     int maxIters,
+    ivec3 targetVoxel,
     out vec3 outCutoutTrans,
     out vec3 outGlassTint
 ) {
@@ -974,20 +975,26 @@ bool rtTraceVisibilityCombined(
                 outCutoutTrans = vec3(0.0);
                 return false;
             }
+            ivec3 backVoxel = ivec3(-999999);
             uint backType = 0u;
             if (vtype == 0u || vtype == 3u) {
                 vec3 backWin = originWin + dir * max(hitT - 0.001, tCur);
                 if (all(greaterThanEqual(backWin, vec3(0.0))) && all(lessThan(backWin, vec3(128.0)))) {
-                    backType = texelFetch(voxelOccupancy, (ivec3(floor(backWin)) + voxelOriginMod) & 127, 0).r >> 28u;
+                    backVoxel = ivec3(floor(backWin));
+                    backType = texelFetch(voxelOccupancy, (backVoxel + voxelOriginMod) & 127, 0).r >> 28u;
                     if (backType == 1u || backType == 4u) {
                         outCutoutTrans = vec3(0.0);
                         return false;
                     }
                 }
             }
+            // #23: Exempt the target emitter's own partial-emissive voxel (vtype == 6u) consistently
+            // on BOTH sides of camDist == 4.0 m so lanterns/campfires/modded torches never self-shadow.
+            bool isTargetPartialEmissive = (vtype == 6u && vCoord == targetVoxel)
+                    || (backType == 6u && backVoxel == targetVoxel);
 #ifdef RT_CUTOUT_ALPHA_TEST
             uint effType = (vtype == 0u && backType == 7u) ? 7u : vtype;
-            if (allowCutoutAlpha && hitT < 8.0 && effType != 7u) {
+            if (allowCutoutAlpha && hitT < 8.0 && effType != 7u && !isTargetPartialEmissive) {
                 bool alphaOpaque = true;
                 if (rtIsValidTerrainCustomIndex(hitCustomIndex)
                         && ((hitCustomIndex >> RT_TERRAIN_LAYER_SHIFT) & RT_TERRAIN_LAYER_MASK) == 1u) {
@@ -1083,7 +1090,30 @@ bool rtTraceVisibilityCombined(
     return true;
 }
 
-// Backwards-compatible overloads defaulting maxIters = 4 and allowCutoutAlpha = true.
+// Backwards-compatible overloads defaulting targetVoxel = ivec3(-999999), maxIters = 4, and allowCutoutAlpha = true.
+bool rtTraceVisibilityCombined(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    float glassTintStrength,
+    bool allowCutoutAlpha,
+    int maxIters,
+    out vec3 outCutoutTrans,
+    out vec3 outGlassTint
+) {
+    return rtTraceVisibilityCombined(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, allowCutoutAlpha, maxIters,
+        ivec3(-999999), outCutoutTrans, outGlassTint);
+}
+
 bool rtTraceVisibilityCombined(
     usampler3D voxelOccupancy,
     sampler3D voxelAlbedoEmit,
@@ -1103,7 +1133,7 @@ bool rtTraceVisibilityCombined(
     return rtTraceVisibilityCombined(
         voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
         voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, allowCutoutAlpha, 4,
-        outCutoutTrans, outGlassTint);
+        ivec3(-999999), outCutoutTrans, outGlassTint);
 }
 
 bool rtTraceVisibilityCombined(
@@ -1124,7 +1154,7 @@ bool rtTraceVisibilityCombined(
     return rtTraceVisibilityCombined(
         voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
         voxelCamOffset, tlasCamOffset, voxelOriginMod, glassTintStrength, true, 4,
-        outCutoutTrans, outGlassTint);
+        ivec3(-999999), outCutoutTrans, outGlassTint);
 }
 
 // Fused visibility query matching voxel DDA attenuation semantics in 1 TLAS traversal for misses/opaque hits.
@@ -1140,16 +1170,37 @@ vec3 rtTraceVisibilityTuring(
     vec3 tlasCamOffset,
     ivec3 voxelOriginMod,
     bool allowCutoutAlpha,
-    int maxIters
+    int maxIters,
+    ivec3 targetVoxel
 ) {
     vec3 cutoutTrans;
     vec3 glassTint;
     if (!rtTraceVisibilityCombined(
             voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
-            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, allowCutoutAlpha, maxIters, cutoutTrans, glassTint)) {
+            voxelCamOffset, tlasCamOffset, voxelOriginMod, 0.82, allowCutoutAlpha, maxIters, targetVoxel,
+            cutoutTrans, glassTint)) {
         return vec3(0.0);
     }
     return cutoutTrans * glassTint;
+}
+
+vec3 rtTraceVisibilityTuring(
+    usampler3D voxelOccupancy,
+    sampler3D voxelAlbedoEmit,
+    vec3 originTlas,
+    vec3 dir,
+    float tMin,
+    float tMax,
+    uint rtFlags,
+    vec3 voxelCamOffset,
+    vec3 tlasCamOffset,
+    ivec3 voxelOriginMod,
+    bool allowCutoutAlpha,
+    int maxIters
+) {
+    return rtTraceVisibilityTuring(
+        voxelOccupancy, voxelAlbedoEmit, originTlas, dir, tMin, tMax, rtFlags,
+        voxelCamOffset, tlasCamOffset, voxelOriginMod, allowCutoutAlpha, maxIters, ivec3(-999999));
 }
 
 vec3 rtTraceVisibilityTuring(

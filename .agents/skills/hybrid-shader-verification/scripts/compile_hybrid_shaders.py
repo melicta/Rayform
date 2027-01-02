@@ -310,6 +310,7 @@ def variants_for_shader(src: str) -> list[tuple[str, list[tuple[str, str]]]]:
         return [
             ("SVGF_STREAM=0,ATROUS_STEP=1", [("SVGF_STREAM", "0"), ("ATROUS_STEP", "1")]),
             ("SVGF_STREAM=0,ATROUS_STEP=2", [("SVGF_STREAM", "0"), ("ATROUS_STEP", "2")]),
+            ("SVGF_STREAM=0,ATROUS_STEP=4", [("SVGF_STREAM", "0"), ("ATROUS_STEP", "4")]),
             ("SVGF_STREAM=1,ATROUS_STEP=1", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "1")]),
             ("SVGF_STREAM=1,ATROUS_STEP=2", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "2")]),
             ("SVGF_STREAM=1,ATROUS_STEP=4", [("SVGF_STREAM", "1"), ("ATROUS_STEP", "4")]),

@@ -150,8 +150,8 @@ public final class VoxelBlockClassifier {
         FOG_PROFILES.put(Blocks.WALL_TORCH, new FogProfile(0.20f, 10.0f));
         FOG_PROFILES.put(Blocks.SOUL_TORCH, new FogProfile(0.20f, 10.0f));
         FOG_PROFILES.put(Blocks.SOUL_WALL_TORCH, new FogProfile(0.20f, 10.0f));
-        FOG_PROFILES.put(Blocks.LANTERN, new FogProfile(0.25f, 11.0f));
-        FOG_PROFILES.put(Blocks.SOUL_LANTERN, new FogProfile(0.20f, 10.0f));
+        FOG_PROFILES.put(Blocks.LANTERN, new FogProfile(0.55f, 14.0f));
+        FOG_PROFILES.put(Blocks.SOUL_LANTERN, new FogProfile(0.55f, 14.0f));
         FOG_PROFILES.put(Blocks.REDSTONE_LAMP, new FogProfile(0.20f, 11.0f));
         FOG_PROFILES.put(Blocks.REDSTONE_TORCH, new FogProfile(0.10f, 6.0f));
         FOG_PROFILES.put(Blocks.REDSTONE_WALL_TORCH, new FogProfile(0.10f, 6.0f));

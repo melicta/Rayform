@@ -130,10 +130,11 @@ class ShaderContractTest {
                 if (src.contains("SVGF_STREAM") && src.contains("ATROUS_STEP")) {
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0", "ATROUS_STEP", "1"));
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0", "ATROUS_STEP", "2"));
+                    compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0", "ATROUS_STEP", "4"));
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "1"));
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "2"));
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1", "ATROUS_STEP", "4"));
-                    compiled += 5;
+                    compiled += 6;
                 } else if (src.contains("SVGF_STREAM")) {
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "0"));
                     compileAndAssertValid(name, src, kind, Map.of("SVGF_STREAM", "1"));

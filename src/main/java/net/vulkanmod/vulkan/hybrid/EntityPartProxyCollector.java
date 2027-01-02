@@ -58,7 +58,7 @@ public final class EntityPartProxyCollector {
     public static final int DEFAULT_BLOCK_ENTITY_RGB = 0x9B7653;
 
     private static final int MAX_NEARBY_ENTITIES = 128;
-    private static final double MAX_ENTITY_DIST = 64.0;
+    private static final double MAX_ENTITY_DIST = 96.0;
     private static final double MAX_ENTITY_DIST_SQ = MAX_ENTITY_DIST * MAX_ENTITY_DIST;
     private static final double ENTITY_MATCH_PAD_XZ = 0.55;
     private static final double ENTITY_MATCH_PAD_Y_MIN = 0.35;
@@ -383,7 +383,7 @@ public final class EntityPartProxyCollector {
     }
 
     /**
-     * Snapshots nearby entities ({@code <= 64 m}, distance-sorted nearest first, works in Overworld,
+     * Snapshots nearby entities ({@code <= 96 m}, distance-sorted nearest first, works in Overworld,
      * Nether, and End) before {@code ShadowMap} and {@code GBUFFER}.
      */
     public void beginFrame(
@@ -790,7 +790,7 @@ public final class EntityPartProxyCollector {
             emitFirstPersonPlayerObbs();
         }
 
-        // 2. Yaw-rotated off-screen & mid-range fallback OBBs (<= 64 m) for uncaptured entities.
+        // 2. Yaw-rotated off-screen & mid-range fallback OBBs (<= 96 m) for uncaptured entities.
         for (int i = 0; i < this.nearbyEntityCount && this.currCount < MAX_OBBS; i++) {
             EntitySnapshot e = this.nearbyEntities[i];
             if (e.captured || e.skipFallback) {

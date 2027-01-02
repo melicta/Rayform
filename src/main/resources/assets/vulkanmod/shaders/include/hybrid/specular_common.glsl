@@ -194,7 +194,7 @@ WetSurfaceState evalWetSurfaceStateFromBasin(
     }
 
     float albLuma = dot(albedoLin, vec3(0.2126, 0.7152, 0.0722));
-    float microCrevice = (clamp(albLuma, 0.0, 0.85) - 0.30) * 0.040;
+    float microCrevice = (clamp(albLuma, 0.0, 0.85) - 0.30) * 0.012;
 
     if (matId == SPEC_MAT_METAL) {
         ws.porosity = 0.06;
@@ -210,16 +210,16 @@ WetSurfaceState evalWetSurfaceStateFromBasin(
     ws.dampFilm = rainWetness
             * smoothstep(0.58, 0.88, skyLight)
             * smoothstep(0.35, 0.90, N.y)
-            * smoothstep(0.20, 0.52, localWater);
+            * smoothstep(0.20, 0.48, localWater);
 
     if ((matId == 1u || matId == SPEC_MAT_POLISHED) && N.y > 0.92 && skyLight > 0.72) {
-        float thresh = 0.52;
+        float thresh = 0.48;
         float puddleEnv = rainWetness
                 * smoothstep(0.76, 0.95, skyLight)
                 * smoothstep(0.92, 0.98, N.y);
-        ws.puddle = smoothstep(thresh, thresh + 0.045, localWater) * puddleEnv;
-        ws.puddleDepth = smoothstep(thresh, thresh + 0.22, localWater) * ws.puddle;
-        float dShore = (localWater - (thresh - 0.010)) / 0.026;
+        ws.puddle = smoothstep(thresh, thresh + 0.13, localWater) * puddleEnv;
+        ws.puddleDepth = smoothstep(thresh, thresh + 0.24, localWater) * ws.puddle;
+        float dShore = (localWater - (thresh + 0.015)) / 0.050;
         ws.meniscus = exp(-dShore * dShore) * puddleEnv;
         if (computeEdgeGrad && ws.meniscus > 0.06) {
             vec2 g = basinValGrad.yz * 0.14;
@@ -458,7 +458,7 @@ vec2 evalRainDropGrad(vec2 wrappedXZ, float timeSec, float rainWetness, float pu
     if (dLen > 2.0) {
         rawDrop *= (2.0 / dLen);
     }
-    return rawDrop * (0.16 * rainWetness * smoothstep(0.02, 0.30, puddle) * dropFade);
+    return rawDrop * (0.16 * rainWetness * smoothstep(0.0, 0.30, puddle) * dropFade);
 }
 
 vec2 evalRainWindGrad(vec2 wrappedXZ, float timeSec, float puddle) {
@@ -467,7 +467,7 @@ vec2 evalRainWindGrad(vec2 wrappedXZ, float timeSec, float puddle) {
     vec2 g1 = wetNoise2DGrad(wp1, 512.0).yz;
     vec2 wp2 = wrappedXZ * 1.0 + wind * 1.15 + vec2(23.0, 47.0);
     vec2 g2 = wetNoise2DGrad(wp2, 1024.0).yz;
-    return (g1 * (0.18 * 0.6) + g2 * (0.16 * 0.4)) * (0.065 * smoothstep(0.04, 0.38, puddle));
+    return (g1 * (0.18 * 0.6) + g2 * (0.16 * 0.4)) * (0.065 * smoothstep(0.02, 0.36, puddle));
 }
 
 vec2 evalRainRippleGrad(
@@ -477,7 +477,7 @@ vec2 evalRainRippleGrad(
     float puddle,
     float worldDist
 ) {
-    if (puddle <= 0.02
+    if (puddle <= 0.005
             || any(isnan(worldXZ)) || any(isinf(worldXZ))
             || isnan(timeSec) || isinf(timeSec)
             || isnan(worldDist) || isinf(worldDist)) {
@@ -583,18 +583,18 @@ bool evalSpecularMaterialPbrWet(
         outSpecWeight = 1.0;
         return true;
     }
-    if ((matId == SPEC_MAT_POLISHED || safeDryRough <= 0.35) && ws.puddle > 0.02) {
+    if ((matId == SPEC_MAT_POLISHED || safeDryRough <= 0.35) && ws.puddle > 0.01) {
         outMetallic = 0.0;
         outRoughness = mix(min(safeDryRough, 0.35), 0.028, ws.puddle);
         outF0 = mix(baseF0, vec3(0.022), ws.puddle);
         outSpecWeight = mix(0.92, 0.98, ws.puddle);
         return true;
     }
-    if (matId == 1u && ws.puddle > 0.02) {
+    if (matId == 1u && ws.puddle > 0.01) {
         outMetallic = 0.0;
         outRoughness = mix(0.075, 0.022, ws.puddle);
-        outF0 = vec3(0.020);
-        outSpecWeight = smoothstep(0.02, 0.28, ws.puddle) * 0.98;
+        outF0 = vec3(0.02037);
+        outSpecWeight = smoothstep(0.0, 0.35, ws.puddle) * 0.98;
         return true;
     }
     if (matId == SPEC_MAT_POLISHED || safeDryRough <= 0.35) {

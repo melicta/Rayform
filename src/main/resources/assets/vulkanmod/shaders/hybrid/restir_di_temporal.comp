@@ -676,7 +676,7 @@ void main() {
                 }
             }
             if (prevHasSample || prevIsLegitEmpty) {
-                prevM = min(prevMRaw, 24.0);
+                prevM = min(prevMRaw, 16.0);
                 prevValidHistory = true;
             }
         }
@@ -688,14 +688,14 @@ void main() {
 
     // 1a. Static light candidate RIS (3 zero-cell-correlation modes, unified into 1 local sweep + 1 alias call site
     //     so spirv-opt never duplicates loop bodies -> minimal SPIR-V size, I-cache & VGPR footprint):
-    //     Rock-solid converged pixels (prevValidHistory && prevHasSample && prevM >= 18 && motionPx < 4, note
-    //     prevHasSample implies prevW > 0) use K=1 unbiased stratified draw (detCount = 0, stratCount = 1,
-    //     weight = float(slotCount)); prevM >= 12 && motionPx < 8 uses K=2; prevM >= 8 uses K=4; else K=6.
+    //     #19: Never starve multi-light cells down to K=1! Keep detCount=2, stratCount=2 (K=4) on converged
+    //     multi-light pixels (rawCellCount > 2), K=2 ONLY when rawCellCount <= 2 && prevM >= 14 && motionPx < 4
+    //     (exact deterministic sweep of both lights), and K=6 for fresh/disoccluded/fast pixels.
     uint detCount = 4u;
     uint stratCount = 2u;
-    if (prevValidHistory) {
-        if (prevHasSample && (motionPx < 8.0) && (prevM >= 12.0)) {
-            detCount = (prevM >= 18.0 && motionPx < 4.0) ? 0u : 1u;
+    if (prevValidHistory && (motionPx < 8.0)) {
+        if (prevHasSample && (rawCellCount <= 2u) && (prevM >= 14.0) && (motionPx < 4.0)) {
+            detCount = 1u;
             stratCount = 1u;
         } else if (prevM >= 8.0) {
             detCount = 2u;
@@ -950,7 +950,7 @@ void main() {
         selFlags = 0u;
         W = 0.0;
     }
-    imageStore(outResStateTmp, px, packUnifiedResState(selPatchUV, min(M, 32.0), selFlags, selColor));
+    imageStore(outResStateTmp, px, packUnifiedResState(selPatchUV, min(M, 20.0), selFlags, selColor));
     imageStore(outResStatsTmp, px, packUnifiedResStats(selLightId, W));
 
     // G2a: Mark 16x16 active ReSTIR tile bit (8x8 WG lies strictly inside 1 16x16 tile -> 1 atomic/warp).

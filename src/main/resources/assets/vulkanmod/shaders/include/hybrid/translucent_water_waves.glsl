@@ -26,11 +26,12 @@ vec3 waterNoise2DGrad(vec2 p) {
 }
 
 // Smooth C-infinity rounded trochoid crest shaping (IterationT AlmostIdentity ridge analog).
+// Normalized by (sqrt(1 + m^2) - m) so val spans [0, 1] smoothly without endpoint clamping kinks.
 // Returns vec2(value, dValue/dn).
 vec2 ridgeShapeGrad(float n, float m) {
     float t = 2.0 * n - 1.0;
     float r = sqrt(t * t + m * m);
-    float invDen = 1.0 / (1.0 - m);
+    float invDen = 1.0 / (sqrt(1.0 + m * m) - m);
     float val = clamp(1.0 - (r - m) * invDen, 0.0, 1.0);
     float dval = -(t / r) * (2.0 * invDen);
     return vec2(val, dval);
@@ -48,7 +49,7 @@ vec3 evalWaveNormalAndRoughness(
     bool isHoriz = (abs(rawN.y) > 0.5);
     float ndotvGeo = max(dot(rawN, V), 0.0);
     float effDist = surfDist / max(ndotvGeo, 0.14);
-    float waveAmp = isHoriz ? (isUnderwater ? 0.30 : 0.38) : 0.24;
+    float waveAmp = isHoriz ? (isUnderwater ? 0.16 : 0.18) : 0.18;
     float flatWeight = isUnderwater
         ? mix(0.14, 0.42, smoothstep(10.0, 65.0, effDist))
         : mix(0.07, 0.22, smoothstep(20.0, 90.0, surfDist));
@@ -94,19 +95,19 @@ vec3 evalWaveNormalAndRoughness(
     float groupEnv = 0.72 + 0.28 * sin(dot(worldPos.xz, vec2(0.09, 0.06)) - timeSec * 0.55);
     vec2 gradLow = vec2(0.0);
 
-    // Octave 4 (weight 20): cross swell (always active), shear +1.7, ridge-sharpened
+    // Octave 4 (weight 20): cross swell (always active), shear +1.7, soft rounded crest
     {
         mat2 M = mat2(1.0, 1.7, 0.0, 0.8);
         vec3 n = waterNoise2DGrad(M * p4);
-        vec2 sh = ridgeShapeGrad(n.x, 0.22);
+        vec2 sh = ridgeShapeGrad(n.x, 0.40);
         mat2 MP = M * P4;
         gradLow += (20.0 / 79.0) * groupEnv * sh.y * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
     }
-    // Octave 3 (weight 30): primary swell (always active), shear -1.7, ridge-sharpened
+    // Octave 3 (weight 30): primary swell (always active), shear -1.7, soft rounded crest
     {
         mat2 M = mat2(1.0, -1.7, 0.0, 0.8);
         vec3 n = waterNoise2DGrad(M * p3);
-        vec2 sh = ridgeShapeGrad(n.x, 0.22);
+        vec2 sh = ridgeShapeGrad(n.x, 0.40);
         mat2 MP = M * P3;
         gradLow += (30.0 / 79.0) * groupEnv * sh.y * vec2(dot(MP[0], n.yz), dot(MP[1], n.yz));
     }

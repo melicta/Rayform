@@ -323,6 +323,8 @@ int parsePresetCode(const std::string &presetStr, const std::vector<std::string>
             *outName = "C";
             return 3; // Legacy CNN Preset C for 3.7.x
         }
+        // Default to CNN Preset E (~1.85 ms on Turing vs ~6.0 ms for Transformer Preset K);
+        // explicit "k"/"j" presets remain available with K -> J -> E -> Default fallback.
         *outName = "E";
         return static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_E);
     }
@@ -626,25 +628,50 @@ bool DlssBackend::createDlssFeatureOnCurrentStack(
 
     NVSDK_NGX_Result res = NGX_VULKAN_CREATE_DLSS_EXT1(
         device_, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
-    if (NVSDK_NGX_FAILED(res) && presetCode_ != static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default)) {
-        std::cerr << "[DLSS] Preset " << presetName_ << " rejected (" << toNarrow(GetNGXResultAsString(res))
-                  << "), retrying Default preset" << std::endl;
-        if (dlssHandle_ != nullptr) {
-            NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
-            dlssHandle_ = nullptr;
+    if (NVSDK_NGX_FAILED(res)) {
+        struct PresetFallback {
+            const char *name;
+            int code;
+        };
+        const int kPresetK = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_K);
+        const int kPresetJ = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_J);
+        const int kPresetE = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_E);
+        const int kPresetDefault = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
+
+        PresetFallback fallbacks[3]{};
+        size_t fallbackCount = 0;
+        if (presetCode_ == kPresetK) {
+            fallbacks[fallbackCount++] = {"J", kPresetJ};
+            fallbacks[fallbackCount++] = {"E", kPresetE};
+            fallbacks[fallbackCount++] = {"Default", kPresetDefault};
+        } else if (presetCode_ == kPresetJ) {
+            fallbacks[fallbackCount++] = {"E", kPresetE};
+            fallbacks[fallbackCount++] = {"Default", kPresetDefault};
+        } else if (presetCode_ != kPresetDefault) {
+            fallbacks[fallbackCount++] = {"Default", kPresetDefault};
         }
-        vkEndCommandBuffer(cmd);
-        if (vkResetCommandPool(device_, tempPool, 0) != VK_SUCCESS ||
-            vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
-            std::cerr << "[DLSS] Failed resetting command pool for Default preset retry" << std::endl;
-            vkDestroyCommandPool(device_, tempPool, nullptr);
-            return false;
+
+        for (size_t i = 0; i < fallbackCount && NVSDK_NGX_FAILED(res); ++i) {
+            std::cerr << "[DLSS] Preset " << presetName_ << " rejected (" << toNarrow(GetNGXResultAsString(res))
+                      << "), retrying preset " << fallbacks[i].name << std::endl;
+            if (dlssHandle_ != nullptr) {
+                NVSDK_NGX_VULKAN_ReleaseFeature(dlssHandle_);
+                dlssHandle_ = nullptr;
+            }
+            vkEndCommandBuffer(cmd);
+            if (vkResetCommandPool(device_, tempPool, 0) != VK_SUCCESS ||
+                vkBeginCommandBuffer(cmd, &beginInfo) != VK_SUCCESS) {
+                std::cerr << "[DLSS] Failed resetting command pool for preset " << fallbacks[i].name
+                          << " retry" << std::endl;
+                vkDestroyCommandPool(device_, tempPool, nullptr);
+                return false;
+            }
+            presetName_ = fallbacks[i].name;
+            presetCode_ = fallbacks[i].code;
+            applyDlssPresetHints(ngxParams_, presetCode_);
+            res = NGX_VULKAN_CREATE_DLSS_EXT1(
+                device_, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
         }
-        presetName_ = "Default";
-        presetCode_ = static_cast<int>(NVSDK_NGX_DLSS_Hint_Render_Preset_Default);
-        applyDlssPresetHints(ngxParams_, presetCode_);
-        res = NGX_VULKAN_CREATE_DLSS_EXT1(
-            device_, cmd, kNodeMask, kNodeMask, &dlssHandle_, ngxParams_, &createParams);
     }
 
     if (NVSDK_NGX_FAILED(res) || dlssHandle_ == nullptr) {
@@ -768,6 +795,8 @@ bool DlssBackend::dispatch(const UpscaleDispatchParams &params) {
             params.renderWidth, params.renderHeight, VK_IMAGE_ASPECT_COLOR_BIT, false);
         eval.pInBiasCurrentColorMask = &biasRes;
     }
+    // UpscalerManager passes verified (-currJitterX, -currJitterY) matching VulkanMod's inverted-Y
+    // projection shift (opt-in override via -Dvulkanmod.hybrid.dlssInvertJitter=true).
     eval.InJitterOffsetX = params.jitterX;
     eval.InJitterOffsetY = params.jitterY;
     eval.InRenderSubrectDimensions = {params.renderWidth, params.renderHeight};

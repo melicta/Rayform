@@ -1089,17 +1089,14 @@ void main() {
 
     vec4 nm = texelFetch(gNormalMat, fullPx, 0);
     vec3 N = unpackGNormalMatNormal(nm);
-    if ((winMatId == 1u || winMatId == SPEC_MAT_POLISHED) && puddle > 0.02) {
-        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(0.02, 0.25, puddle)));
+    if ((winMatId == 1u || winMatId == SPEC_MAT_POLISHED) && puddle > 0.01) {
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(0.0, 0.30, puddle)));
     }
 
     float originBias = max(0.04, camDist * 0.002);
     vec3 rayOrigin = camRelPos + N * originBias;
     vec3 originTlas = rayOrigin + params.tlasCamOffset.xyz;
 
-    // P5.2B: Hoist complete SSR hit early-out (only colored-glass tinting needed) ABOVE
-    // LightGrid/DynamicLight direct specular RT shadow rays so hijacked clean SSR hits
-    // never trace redundant visibility rays (matches G3a clean SSR path).
     vec3 ssrRad = vec3(0.0);
     if (hasSsrBorder) {
         ssrRad = imageLoad(outSpecRaw, hPx).rgb;
@@ -1112,11 +1109,6 @@ void main() {
                 params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, params.voxelOriginMod.xyz, 0.82, 6, 3);
         }
 #endif
-        if (borderFade >= 0.99) {
-            float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
-            imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad * vndfWeight, 60000.0), packedA));
-            return;
-        }
     }
 
     int envFlags = params.lightGridOriginCell.w;
@@ -1144,8 +1136,16 @@ void main() {
         return;
     }
 
-    bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.20);
-    bool isPuddle = (puddle > 0.02);
+    // Complete SSR hit (routed here for analytical LightGrid/DynamicLights direct specular or colored-glass tint):
+    // skip primary RT/voxel reflection trace while keeping direct specular 100% uniform with SSR misses.
+    if (hasSsrBorder && borderFade >= 0.99) {
+        float packedA = float(winQuadIdx) + clamp(ssrT / SPEC_MAX_DIST, 0.005, 0.990);
+        imageStore(outSpecRaw, hPx, vec4(sanitizeRgb(ssrRad * vndfWeight + dynDirectSpec, 60000.0), packedA));
+        return;
+    }
+
+    bool isPolishedRough = (winMatId == SPEC_MAT_POLISHED && roughness >= 0.34);
+    bool isPuddle = (puddle > 0.01);
     bool skipDistPuddleTrace = (isPuddle && winMatId != SPEC_MAT_METAL && camDist >= SPEC_PUDDLE_FADE_END);
     vec3 fbRad = vec3(0.0);
     float fbT = SPEC_MAX_DIST;

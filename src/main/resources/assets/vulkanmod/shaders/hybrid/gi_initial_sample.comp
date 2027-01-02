@@ -710,6 +710,50 @@ vec3 computeSkyGiMiss(
     return mix(caveFloor, sky, clamp(skyLight, 0.0, 1.0) * smoothstep(-0.15, 0.02, rayDir.y));
 }
 
+// Fix #1: Smooth, physically grounded distant sky-irradiance + ground-albedo hemisphere bounce
+// for distant mountains (camDist > 96 m). Strictly gated by skyLight so Overworld sealed caves
+// (skyLight <= 0.02) always return exact caveFloor (0% cave_leak invariant).
+// Takes only scalar surfNy so callers never keep full vec3 camRelPos/N live across RT.
+vec3 evalSmoothDistantGi(float surfNy, float skyLight) {
+    int dimMode = getDimMode();
+    if (dimMode == 1) {
+        return vec3(0.055, 0.018, 0.012);
+    }
+    if (dimMode == 2) {
+        return vec3(0.030, 0.024, 0.050);
+    }
+    const vec3 caveFloor = vec3(0.004);
+    float skyGate = smoothstep(0.02, 0.20, skyLight) * clamp(skyLight, 0.0, 1.0);
+    if (skyGate <= 1e-4) {
+        return caveFloor;
+    }
+    float sunScaleGi = dot(max(atmo.sunRadianceAndTurb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+    float moonPhaseGi = clamp(atmo.moonSunLightDirAndInt.w, 0.0, 1.0);
+    float nightWGi = 1.0 - smoothstep(-0.14, -0.01, atmo.visualSunDirAndElev.w);
+    float moonScaleGi = dot(max(atmo.moonRadianceAndEarth.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722))
+            * (0.04 + 0.96 * moonPhaseGi) * nightWGi;
+    float surfRKm = ATMO_BOTTOM_RADIUS_KM + max(atmo.groundAlbedoAndPlanetH.w, 0.002);
+    vec3 eSkyHemi = sunScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, surfRKm, atmo.visualSunDirAndElev.w)
+                  + moonScaleGi * atmoSampleSkyIrradiance(skyIrradianceLUT, surfRKm, atmo.visualMoonDirAndPhase.y);
+    bool cloudsOn = (atmo.atmoFlagsAndFrame.y & 1) != 0;
+    float cloudCov = cloudsOn ? clamp(atmo.weatherGlobal.x * 0.65 + atmo.weatherGlobal.y * 0.35, 0.0, 1.0) : 0.0;
+    float cloudDiffuse = mix(1.0, 0.45, cloudCov);
+    vec3 skyAvg = (eSkyHemi * ATMO_INV_PI) * cloudDiffuse;
+
+    float upFrac = clamp(0.5 + 0.5 * surfNy, 0.0, 1.0);
+    vec3 skyHemi = skyAvg * mix(0.28, 0.92, upFrac);
+
+    vec3 groundAlb = clamp(atmo.groundAlbedoAndPlanetH.rgb, vec3(0.08), vec3(0.75));
+    float sunGroundNdotL = (params.sunColorAndIntensity.w > 0.001)
+            ? max(normalize(params.sunDirAndElev.xyz).y, 0.0) : 0.0;
+    vec3 groundDirect = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * sunGroundNdotL);
+    float groundSunVis = 0.50 * mix(1.0, 0.35, cloudCov);
+    vec3 groundBounce = bounceReflectance(groundAlb) * (groundDirect * groundSunVis + skyAvg * 0.65);
+
+    vec3 totalRad = (skyHemi + groundBounce * mix(0.10, 0.72, 1.0 - upFrac)) * skyGate;
+    return max(caveFloor, totalRad);
+}
+
 #endif // HYBRID_USE_RT
 
 void main() {
@@ -720,10 +764,21 @@ void main() {
 
     ivec2 renderSize = params.renderAndGiSize.xy;
     int frameCounter = params.voxelOriginMod.w;
-    ivec2 subOff = ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
+    // Fix #1: Freeze half-res subOff = (0,0) when base pixel giPx*2 is distant geometry (> 48 m)
+    // (synced identically with gi_restir_temporal, gi_restir_spatial, and svgf_temporal).
+    ivec2 baseFullPx = inBounds ? clamp(giPx * 2, ivec2(0), renderSize - 1) : ivec2(0);
+    float baseDepth = inBounds ? texelFetch(gDepth, baseFullPx, 0).r : 1.0;
+    bool freezeSubOff = false;
+    if (inBounds && baseDepth < 0.999999) {
+        vec2 baseUV = (vec2(baseFullPx) + 0.5) / vec2(renderSize);
+        freezeSubOff = (length(reconstructCamRelPos(params.invCurrMVP, baseUV, baseDepth)) > 48.0);
+    }
+    ivec2 subOff = freezeSubOff ? ivec2(0, 0) : ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
     ivec2 fullPx = inBounds ? clamp(giPx * 2 + subOff, ivec2(0), renderSize - 1) : ivec2(0);
 
-    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    float depth = (subOff.x == 0 && subOff.y == 0)
+            ? baseDepth
+            : (inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0);
     vec4 nm = vec4(0.0);
     uint matId = GBUF_MAT_SKY;
     bool isValidGeo = inBounds && (depth < 0.999999);
@@ -832,6 +887,28 @@ void main() {
     float camDist = length(camRelPos);
     int dimMode = getDimMode();
     bool caveLocked = (dimMode == 0 && skyLight <= 0.02);
+
+    // Fix #1: Early-out beyond 180 m with smooth analytical sky-irradiance + ground-albedo hemisphere
+    // bounce (zero RT rays, zero variance on distant mountains, zero extra VGPRs live across RT).
+    if (camDist >= 180.0) {
+        vec3 smoothRad = softClampGiRadiance(evalSmoothDistantGi(N.y, skyLight));
+        float smoothLum = max(dot(smoothRad, vec3(0.2126, 0.7152, 0.0722)),
+                max(smoothRad.r, max(smoothRad.g, smoothRad.b)) * 0.25);
+        bool smoothValid = (smoothLum > 1e-6);
+        bool smoothIsSky = !caveLocked && (dimMode == 0);
+        GiReservoir dRes;
+        dRes.hitPos = smoothIsSky ? N : (camRelPos + N * 32.0);
+        dRes.octNorm16_M16 = packOct8x8(-N) | (1u << 16u);
+        dRes.rad_R9G9B9E5 = smoothValid ? packR9G9B9E5(smoothRad) : 0u;
+        dRes.W = smoothValid ? 3.14159265 : 0.0;
+        uint dFlags = (smoothValid ? GI_FLAG_VALID : 0u)
+                    | (smoothIsSky ? GI_FLAG_IS_SKY : 0u)
+                    | (caveLocked ? GI_FLAG_CAVE_LOCKED : 0u);
+        dRes.flags_age = dFlags | (surfDist16 << 16u);
+        dRes.hitDist = smoothIsSky ? 10000.0 : 32.0;
+        outRes[flatIdx] = dRes;
+        return;
+    }
 
     // Pure integer XOR Owen-scrambling seeded by static spatial STBN (slice 0) + pixelSeed.
     vec4 stbn0 = sampleStbn4(stbnTex, giPx, 0u);
@@ -1050,6 +1127,13 @@ void main() {
                         vis *= bsmAtten;
                         directSunVis = vis;
                         directSun = params.sunColorAndIntensity.rgb * (sunRawIrr * vis);
+                        // Fix #18: Tint bounce-1 sunlit hits through colored stained glass (1-RQ, zero cost when glass absent).
+                        if (vis > 0.001 && !distantSource && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u
+                                && rayIntersectsGlassSphere(hitPosTlas + surfN * sunNBias, sunDir, sunTMin, 96.0, pc.glassSphere)) {
+                            directSun *= rtEvalSecondaryGlassTransmittance1(
+                                hitPosTlas + surfN * sunNBias, sunDir, sunTMin, 96.0,
+                                params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.85);
+                        }
                     }
                 }
             }
@@ -1195,6 +1279,11 @@ void main() {
             outHitDist = hit.hitT;
             outIsSky = false;
         }
+    }
+
+    // Fix #1: Smoothly blend 96..180 m RT bounce toward noise-free distant sky+ground hemisphere.
+    if (camDist > 96.0) {
+        outRad = mix(outRad, evalSmoothDistantGi(N.y, skyLight), smoothstep(96.0, 180.0, camDist));
     }
 
     vec3 cleanRad = softClampGiRadiance(outRad);

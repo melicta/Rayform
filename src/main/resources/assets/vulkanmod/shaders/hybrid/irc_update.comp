@@ -425,14 +425,22 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
             if (hasSun) {
                 float ndotl = max(dot(surfN, sunDir), 0.0);
                 if (ndotl > 0.0) {
+                    vec3 sunOrigTlas = originTlas + rayDir * hit.hitT + surfN * 0.06;
                     float vis = rtEvalSecondarySunVis(
-                        voxelOccupancy, originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
+                        voxelOccupancy, sunOrigTlas, sunDir,
                         0.02, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
                         params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                     if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                         vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                     }
-                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                    // Fix #18: Tint IRC sunlit entity hits through stained glass (zero cost when glass absent).
+                    vec3 sunGlassTint = vec3(1.0);
+                    if (vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                        sunGlassTint = rtEvalColoredGlassTransmittance(
+                            voxelOccupancy, voxelAlbedoEmit, sunOrigTlas, sunDir, 0.02, 96.0,
+                            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.85, 2, 1);
+                    }
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis) * sunGlassTint;
                 }
             }
             bool hitInWin = all(greaterThanEqual(hitWin, vec3(0.5))) && all(lessThan(hitWin, vec3(127.5)));
@@ -456,10 +464,11 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
                     ? (max(dot(surfN, sunDir), 0.0) * 0.80 + max(-dot(surfN, sunDir), 0.0) * 0.18)
                     : max(dot(surfN, sunDir), 0.0);
                 if (ndotl > 0.0) {
+                    vec3 sunOrigTlas = originTlas + rayDir * hit.hitT + surfN * 0.06;
                     float vis;
                     if ((rtFlags & RT_FLAG_FULL_SUN) != 0u) {
                         vis = rtEvalSecondarySunVis(
-                            voxelOccupancy, originTlas + rayDir * hit.hitT + surfN * 0.06, sunDir,
+                            voxelOccupancy, sunOrigTlas, sunDir,
                             0.005, 192.0, RT_MASK_SOLID | RT_MASK_ENTITY,
                             params.voxelCamOffset.xyz - params.tlasCamOffset.xyz, originMod);
                     } else {
@@ -468,7 +477,14 @@ vec3 traceIrcRay(vec3 startWin, ivec3 startVoxel, vec3 rayDir, uint startOcc, in
                     if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                         vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
                     }
-                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+                    // Fix #18: Tint IRC sunlit terrain hits through stained glass (zero cost when glass absent).
+                    vec3 sunGlassTint = vec3(1.0);
+                    if (vis > 0.001 && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                        sunGlassTint = rtEvalColoredGlassTransmittance(
+                            voxelOccupancy, voxelAlbedoEmit, sunOrigTlas, sunDir, 0.005, 96.0,
+                            params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.85, 2, 1);
+                    }
+                    directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis) * sunGlassTint;
                 }
             }
             vec3 blockLight = evalLightGridDirect(hitWin + surfN * 0.05, surfN, hitCamRel, rng);

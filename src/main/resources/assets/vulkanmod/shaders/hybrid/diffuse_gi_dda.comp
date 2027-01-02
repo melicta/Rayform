@@ -885,7 +885,18 @@ vec3 traceDiffuseRay(
             if (vis > 0.001 && atmo.cloudShadowBounds.w > 0.5) {
                 vis *= sampleBeerShadowMap(beerShadowMap, atmo.cloudShadowVP, hitCamRel, atmo.cloudShadowBounds);
             }
-            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis);
+            // Fix #18: Tint bounce-1 sunlit hits through colored stained glass (zero cost when glass absent).
+            vec3 sunGlassTint = vec3(1.0);
+            if (vis > 0.001 && !distantSource && (rtFlags & RT_FLAG_HAS_COLORED_GLASS) != 0u) {
+                vec3 sunGlassOrig = hitPosTlas + surfN * (insideVoxelWin ? 0.06 : 0.10);
+                float sunGlassTMin = isEntity ? 0.02 : (insideVoxelWin ? 0.005 : 0.01);
+                if (rayIntersectsGlassSphere(sunGlassOrig, sunDir, sunGlassTMin, 96.0, pc.glassSphere)) {
+                    sunGlassTint = rtEvalColoredGlassTransmittance(
+                        voxelOccupancy, voxelAlbedoEmit, sunGlassOrig, sunDir, sunGlassTMin, 96.0,
+                        params.voxelCamOffset.xyz, params.tlasCamOffset.xyz, originMod, 0.85, 2, 1);
+                }
+            }
+            directSun = params.sunColorAndIntensity.rgb * (params.sunColorAndIntensity.w * ndotl * vis) * sunGlassTint;
         }
     }
 
@@ -1154,10 +1165,21 @@ void main() {
 
     ivec2 renderSize = params.renderAndGiSize.xy;
     int frameCounter = params.voxelOriginMod.w;
-    ivec2 subOff = ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
+    // Fix #1: Freeze half-res subOff = (0,0) when base pixel giPx*2 is distant geometry (> 48 m)
+    // (synced identically with svgf_temporal.comp).
+    ivec2 baseFullPx = inBounds ? clamp(giPx * 2, ivec2(0), renderSize - 1) : ivec2(0);
+    float baseDepth = inBounds ? texelFetch(gDepth, baseFullPx, 0).r : 1.0;
+    bool freezeSubOff = false;
+    if (inBounds && baseDepth < 0.999999) {
+        vec2 baseUV = (vec2(baseFullPx) + 0.5) / vec2(renderSize);
+        freezeSubOff = (length(reconstructCamRelPos(params.invCurrMVP, baseUV, baseDepth)) > 48.0);
+    }
+    ivec2 subOff = freezeSubOff ? ivec2(0, 0) : ivec2(frameCounter & 1, (frameCounter >> 1) & 1);
     ivec2 fullPx = inBounds ? clamp(giPx * 2 + subOff, ivec2(0), renderSize - 1) : ivec2(0);
 
-    float depth = inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0;
+    float depth = (subOff.x == 0 && subOff.y == 0)
+            ? baseDepth
+            : (inBounds ? texelFetch(gDepth, fullPx, 0).r : 1.0);
     vec4 nm = vec4(0.0);
     uint matId = GBUF_MAT_SKY;
     bool isValidGeo = inBounds && (depth < 0.999999);

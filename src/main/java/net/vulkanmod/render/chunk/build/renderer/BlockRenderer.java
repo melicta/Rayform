@@ -20,8 +20,11 @@ import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.EndRodBlock;
 import net.minecraft.world.level.block.IronBarsBlock;
 import net.minecraft.world.level.block.LanternBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
+import net.minecraft.world.level.block.RedstoneWallTorchBlock;
 import net.minecraft.world.level.block.SculkSensorBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
+import net.minecraft.world.level.block.WallTorchBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.SculkSensorPhase;
 import net.minecraft.world.level.levelgen.SingleThreadedRandomSource;
@@ -717,6 +720,122 @@ public class BlockRenderer extends AbstractBlockRenderContext {
         this.lastBuiltIsPartialEmissive = anyPartialEmissive;
         this.lastBuiltEmissiveCoverage = Math.clamp(totalEmitArea / totalArea, 0.05f, 1.0f);
         int blockLocalIdx = (ly << 8) | (lz << 4) | lx;
+
+        // #23: Emit compact flame emitters (torches, soul/redstone/wall torches, candles) as a single
+        // PATCH_FLAG_OMNI_SMALL sphere patch centered at the flame tip with total emitted power preserved.
+        // Eliminates at the source:
+        //   (a) template_redstone_torch.json inverted-normal glow-cube centroid pulled inside opaque stick,
+        //   (b) normal torch missing -Y bottom emitter / dark base dead-zone / 4-lobe diagonal cross,
+        //   (c) 2x2 LightGrid cell 5-vs-3 patch backface-cull asymmetry seam.
+        if ((block instanceof BaseTorchBlock) || isCandle) {
+            float allMinX = Float.MAX_VALUE, allMinY = Float.MAX_VALUE, allMinZ = Float.MAX_VALUE;
+            float allMaxX = -Float.MAX_VALUE, allMaxY = -Float.MAX_VALUE, allMaxZ = -Float.MAX_VALUE;
+            float sumLinR = 0.0f, sumLinG = 0.0f, sumLinB = 0.0f;
+            float totalEmitPatchArea = 0.0f;
+            float totalFlux = 0.0f;
+            for (int b = 0; b < 6; b++) {
+                if (this.bucketCount[b] <= 0 || this.bucketAreaSum[b] <= 1e-5f) {
+                    continue;
+                }
+                if (this.bucketMinX[b] < allMinX) allMinX = this.bucketMinX[b];
+                if (this.bucketMinY[b] < allMinY) allMinY = this.bucketMinY[b];
+                if (this.bucketMinZ[b] < allMinZ) allMinZ = this.bucketMinZ[b];
+                if (this.bucketMaxX[b] > allMaxX) allMaxX = this.bucketMaxX[b];
+                if (this.bucketMaxY[b] > allMaxY) allMaxY = this.bucketMaxY[b];
+                if (this.bucketMaxZ[b] > allMaxZ) allMaxZ = this.bucketMaxZ[b];
+                sumLinR += this.bucketLinR[b];
+                sumLinG += this.bucketLinG[b];
+                sumLinB += this.bucketLinB[b];
+
+                float nx = this.bucketNx[b], ny = this.bucketNy[b], nz = this.bucketNz[b];
+                float nLen = (float) Math.sqrt(nx * nx + ny * ny + nz * nz);
+                if (nLen > 1e-5f) {
+                    nx /= nLen; ny /= nLen; nz /= nLen;
+                } else {
+                    nx = (b == 0) ? 1.0f : (b == 1 ? -1.0f : 0.0f);
+                    ny = (b == 2) ? 1.0f : (b == 3 ? -1.0f : 0.0f);
+                    nz = (b == 4) ? 1.0f : (b == 5 ? -1.0f : 0.0f);
+                }
+                float tx, ty, tz;
+                if (Math.abs(ny) < 0.9f) {
+                    tx = nz; ty = 0.0f; tz = -nx;
+                } else {
+                    tx = 1.0f; ty = 0.0f; tz = 0.0f;
+                }
+                float tLen = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+                if (tLen > 1e-5f) { tx /= tLen; ty /= tLen; tz /= tLen; } else { tx = 1.0f; ty = 0.0f; tz = 0.0f; }
+                float bx = ny * tz - nz * ty;
+                float by = nz * tx - nx * tz;
+                float bz = nx * ty - ny * tx;
+                float extX = this.bucketMaxX[b] - this.bucketMinX[b];
+                float extY = this.bucketMaxY[b] - this.bucketMinY[b];
+                float extZ = this.bucketMaxZ[b] - this.bucketMinZ[b];
+                float bhx = Math.clamp(0.5f * (Math.abs(tx) * extX + Math.abs(ty) * extY + Math.abs(tz) * extZ), 0.02f, 0.50f);
+                float bhy = Math.clamp(0.5f * (Math.abs(bx) * extX + Math.abs(by) * extY + Math.abs(bz) * extZ), 0.02f, 0.50f);
+                float bEmitFill = Math.clamp(this.bucketEmitAreaSum[b] / this.bucketAreaSum[b], 0.05f, 1.0f);
+                // Cap per-bucket area at single projected AABB face (avoids double-counting
+                // template_redstone_torch.json's inner stick + inverted outer glow cube) while using
+                // exact bucketEmitAreaSum on multi-candle models without inflating air gaps.
+                float bEmitPatchArea = Math.min(this.bucketEmitAreaSum[b], 4.0f * bhx * bhy * bEmitFill);
+                int bMaxEm = this.bucketMaxEm[b];
+                float compactScale = resolveCompactEmitterFluxScale(block, bMaxEm, this.bucketGeomAreaSum[b], bEmitPatchArea);
+                totalEmitPatchArea += bEmitPatchArea;
+                totalFlux += (float) Math.PI * bEmitPatchArea * bMaxEm * compactScale;
+            }
+
+            float cx, cy, cz;
+            float halfExt;
+            if (block instanceof RedstoneWallTorchBlock || block instanceof WallTorchBlock) {
+                // Emitting AABB midpoint stays centered on the flame tip (never biased by inverted glow-cube
+                // normal bucketing) and clamped safely away from the attached wall.
+                cx = Math.clamp(0.5f * (allMinX + allMaxX), 0.18f, 0.82f);
+                cy = Math.clamp(0.5f * (allMinY + allMaxY), 0.20f, 0.90f);
+                cz = Math.clamp(0.5f * (allMinZ + allMaxZ), 0.18f, 0.82f);
+                halfExt = 0.08f;
+            } else if (block instanceof RedstoneTorchBlock) {
+                cx = 0.5f;
+                cy = 0.59375f;
+                cz = 0.5f;
+                halfExt = 0.08f;
+            } else if (block instanceof BaseTorchBlock) {
+                cx = 0.5f;
+                cy = 0.5625f;
+                cz = 0.5f;
+                halfExt = 0.08f;
+            } else {
+                // AbstractCandleBlock (CandleBlock / CandleCakeBlock): flame midpoint lifted above wax body.
+                cx = Math.clamp(0.5f * (allMinX + allMaxX), 0.15f, 0.85f);
+                cy = Math.clamp(Math.max(0.5f * (allMinY + allMaxY), 0.44f), 0.44f, 0.92f);
+                cz = Math.clamp(0.5f * (allMinZ + allMaxZ), 0.15f, 0.85f);
+                halfExt = Math.clamp(0.5f * Math.max(allMaxX - allMinX, allMaxZ - allMinZ), 0.06f, 0.18f);
+            }
+
+            float invTotalArea = 1.0f / totalArea;
+            int rgb24 = calibrateLinearToRgb24(
+                    sumLinR * invTotalArea, sumLinG * invTotalArea, sumLinB * invTotalArea,
+                    classifiedRgb24, allMaxEm);
+            int fogParams = VoxelBlockClassifier.resolvePatchFogParams(
+                    state, allMaxEm, Math.max(totalEmitPatchArea * 0.25f, 1e-4f));
+            writePatch(
+                    0,
+                    lx + cx, ly + cy, lz + cz,
+                    0.0f, 0.0f, 0.0f,
+                    1.0f, 0.0f, 0.0f,
+                    halfExt, halfExt,
+                    Math.max(totalFlux, 1e-4f),
+                    VoxelSectionData.unpackFogStrength(fogParams),
+                    VoxelSectionData.unpackFogRadius(fogParams),
+                    rgb24,
+                    blockLocalIdx,
+                    allMaxEm,
+                    VoxelSectionData.PATCH_FLAG_OMNI_SMALL
+            );
+            this.outOrder[0] = 0;
+            this.lastBuiltFaceMask6 = VoxelSectionData.FACE_MASK_ALL;
+            this.lastBuiltPatchCount = 1;
+            this.lastBuiltDominantRgb24 = rgb24;
+            return 1;
+        }
 
         // Emit oriented planar / double-sided patches for all model-quad emitters (including 4-6 face
         // full cubes and lanterns; OMNI_SMALL is reserved strictly for non-model emitters in BuildTask).

@@ -7,9 +7,9 @@
 #include "hybrid/common.glsl"
 #include "hybrid/light_common.glsl"
 
-// Split SVGF A-Trous edge-stopping filter (Wave 1C + Wave P4.3):
+// Split SVGF A-Trous edge-stopping filter (Wave 1C + Wave P4.3 + Wave Q2A):
 //   ATROUS_STEP = 1 (16x16 WG), 2 (16x8 WG, unpacked 4,800 B/WG SMEM), or 4 (16x8 WG, packed 4,608 B/WG SMEM)
-//   SVGF_STREAM = 0 (Full-Res ReLAX Direct: step=1,2, RGBA16F input + inMoments, 5-tap cross >=10)
+//   SVGF_STREAM = 0 (Full-Res ReLAX Direct: step=1,2,4, RGBA16F input + inMoments, 16x16 tile-skip, B10G11R11 Step 4)
 //               = 1 (Half-Res ReBLUR GI:   step=1,2,4, RGBA16F input + inMoments, 2.5e-7 abs floor on Step 4)
 #ifndef ATROUS_STEP
 #define ATROUS_STEP 1
@@ -40,7 +40,7 @@ layout (push_constant) uniform AtrousPC {
 layout (binding = 0) uniform sampler2D gNormalMat;
 layout (binding = 1) uniform sampler2D currDistHistory;
 layout (binding = 2) uniform sampler2D inAtrous;
-#if SVGF_STREAM == 0 && ATROUS_STEP == 2
+#if SVGF_STREAM == 0 && ATROUS_STEP == 4
 layout (binding = 3, r11f_g11f_b10f) uniform writeonly image2D outAtrous;
 #else
 layout (binding = 3, rgba16f) uniform writeonly image2D outAtrous;
@@ -178,11 +178,24 @@ f16vec4 sanitizeAtrous(vec4 v) {
     return f16vec4(min(clean, vec4(65504.0)));
 }
 
-ivec2 mapGbufPx(ivec2 sp, ivec2 gSize, ivec2 subOff) {
+// #1 Distant GI subOff freeze: on SVGF_STREAM == 1, freeze half-res subOff = (0,0) iff base
+// full-res pixel (sp*2) is valid geo with dist > 48.0 m (matching gi_initial_sample, gi_restir_temporal,
+// and svgf_temporal 100%).
+ivec2 resolveGbufPxAndDist(ivec2 sp, ivec2 gSize, ivec2 subOff, out float outDist) {
 #if SVGF_STREAM == 0
-    return sp;
+    ivec2 gp = sp;
+    outDist = texelFetch(currDistHistory, gp, 0).r;
+    return gp;
 #else
-    return clamp(sp * 2 + subOff, ivec2(0), gSize - 1);
+    ivec2 baseGp = clamp(sp * 2, ivec2(0), gSize - 1);
+    float baseD = texelFetch(currDistHistory, baseGp, 0).r;
+    if ((subOff.x == 0 && subOff.y == 0) || (baseD > 48.0 && baseD <= 1e8)) {
+        outDist = baseD;
+        return baseGp;
+    }
+    ivec2 gp = clamp(baseGp + subOff, ivec2(0), gSize - 1);
+    outDist = texelFetch(currDistHistory, gp, 0).r;
+    return gp;
 #endif
 }
 
@@ -198,8 +211,8 @@ void loadTileTexel(int bIdx, ivec2 sp, ivec2 size, ivec2 gSize, ivec2 subOff) {
 #endif
         return;
     }
-    ivec2 gp = mapGbufPx(sp, gSize, subOff);
-    float d = texelFetch(currDistHistory, gp, 0).r;
+    float d;
+    ivec2 gp = resolveGbufPxAndDist(sp, gSize, subOff, d);
     if (d > 1e8) {
 #if ATROUS_STEP == 4
         sGeom[bIdx] = GEOM_SKY_SENTINEL;
@@ -264,11 +277,11 @@ void main() {
 #endif
 
     ivec2 gSize = textureSize(gNormalMat, 0);
-    ivec2 myGbufPx = inBounds ? mapGbufPx(px, gSize, subOff) : ivec2(0);
+    float myDist = 1e9;
+    ivec2 myGbufPx = inBounds ? resolveGbufPxAndDist(px, gSize, subOff, myDist) : ivec2(0);
 
 #if ATROUS_STEP == 1
     // Workgroup-uniform sky/particle early-out (+ G4 zero-signal Direct SVGF early-out) BEFORE 18x18 SMEM load.
-    float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
     bool isGeo = (myDist <= 1e8);
@@ -379,7 +392,8 @@ void main() {
     float16_t centerLum = luminance16(centerSample.rgb);
 
     // Silhouette-safe min-abs one-sided world-distance gradients from existing SMEM.
-    float gradMaxStep = min(max(centerDist * 0.18, 0.12), 0.75);
+    // #1: Scale gradMaxStep linearly above ~21m so distant mountain slopes retain valid gradients.
+    float gradMaxStep = max(min(max(centerDist * 0.18, 0.12), 0.75), centerDist * 0.035);
     float gradClamp = centerDist * 0.15;
     float gradX = 0.0;
     {
@@ -429,10 +443,13 @@ void main() {
     }
 
     float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
+    float farScaleT = smoothstep(24.0, 48.0, centerDist);
 #if SVGF_STREAM == 0
-    float phiDist = min(max(0.016 * centerDist, 0.020), 0.75) * min(slopePad, 2.0);
+    float basePhiDist = min(max(0.016 * centerDist, 0.020), 0.75);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.030), farScaleT) * min(slopePad, 2.0);
 #else
-    float phiDist = min(max(0.022 * centerDist, 0.028), 1.00) * min(slopePad, 2.0);
+    float basePhiDist = min(max(0.022 * centerDist, 0.028), 1.00);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.050), farScaleT) * min(slopePad, 2.0);
 #endif
     float maxVarDistDiff = phiDist * 5.0;
 
@@ -570,7 +587,6 @@ void main() {
 
 #elif ATROUS_STEP == 2
     // Pass 2 (ATROUS_STEP == 2): 16x8 WG with unpacked 20x12 SMEM (4,800 B/WG, 100% Turing occupancy, 0 inversesqrt/px).
-    float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
     bool isGeo = (myDist <= 1e8);
@@ -687,7 +703,8 @@ void main() {
     f16vec3 centerN = centerNm.rgb;
 
     // Silhouette-safe min-abs one-sided world-distance gradients from existing 20x12 SMEM.
-    float gradMaxStep = min(max(centerDist * 0.18, 0.12), 0.75);
+    // #1: Scale gradMaxStep linearly above ~21m so distant mountain slopes retain valid gradients.
+    float gradMaxStep = max(min(max(centerDist * 0.18, 0.12), 0.75), centerDist * 0.035);
     float gradClamp = centerDist * 0.15;
     float gradX = 0.0;
     {
@@ -737,13 +754,17 @@ void main() {
     }
 
     float slopePad = 1.0 + (abs(gradX) + abs(gradY)) / max(centerDist * 0.04, 0.02);
+    float farScaleT = smoothstep(24.0, 48.0, centerDist);
 #if SVGF_STREAM == 0
-    float phiDist = min(max(0.016 * centerDist, 0.020) * 1.5, 1.25) * min(slopePad, 2.0);
-    // P4.3: 5-tap cross on converged bright Direct surfaces (histLen >= 10 && lum >= 0.08);
-    // dim wp03 lantern floors (< 0.08) ALWAYS run the full 9-tap filter!
-    bool useCross5Tap = (myHistLen >= 10.0) && (centerLumF >= 0.08);
+    float basePhiDist = min(max(0.016 * centerDist, 0.020) * 1.5, 1.25);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.045), farScaleT) * min(slopePad, 2.0);
+    // P4.3 + #19: 5-tap cross ONLY on converged bright low-variance Direct surfaces;
+    // dim lantern floors (< 0.08) and high-chromatic-variance multi-light walls ALWAYS run full 9-tap!
+    bool useCross5Tap = (myHistLen >= 10.0) && (centerLumF >= 0.08)
+            && (float(mySample.a) < max(5.0e-5, centerLumF * centerLumF * 0.04));
 #else
-    float phiDist = min(max(0.022 * centerDist, 0.028) * 1.5, 1.65) * min(slopePad, 2.0);
+    float basePhiDist = min(max(0.022 * centerDist, 0.028) * 1.5, 1.65);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.070), farScaleT) * min(slopePad, 2.0);
     const bool useCross5Tap = false;
 #endif
     float maxDistDiff = phiDist * 5.0;
@@ -871,8 +892,8 @@ void main() {
     imageStore(outAtrous, px, vec4(outRgb, outVar));
 
 #else
-    // Pass 3 (ATROUS_STEP == 4): Half-Res ReBLUR GI 16x8 WG with packed 24x16 SMEM (EXACTLY 4,608 B/WG).
-    float myDist = inBounds ? texelFetch(currDistHistory, myGbufPx, 0).r : 1e9;
+    // Pass 3 (ATROUS_STEP == 4): Full-Res ReLAX Direct (tile-skipped) & Half-Res ReBLUR GI
+    // 16x8 WG with packed 24x16 SMEM (EXACTLY 4,608 B/WG).
     vec4 myNm = vec4(0.0);
     uint myMatId = GBUF_MAT_SKY;
     bool isGeo = (myDist <= 1e8);
@@ -885,10 +906,18 @@ void main() {
     float myHistLen = isGeo ? max(sanitizeFloat(texelFetch(inMoments, px, 0).w), 1.0) : 1.0;
     float16_t centerLum = luminance16(mySample.rgb);
     float centerLumF = float(centerLum);
+#if SVGF_STREAM == 0
+    bool hasDirectSignal = (centerLumF > 1e-4) || (float(mySample.a) > 1e-5);
+    bool canSkipConverged = (myHistLen >= 12.0)
+            && (float(mySample.a) < max(2.0e-5, centerLumF * centerLumF * 0.012))
+            && (centerLumF > 0.08);
+    bool needsFilter = isGeo && hasDirectSignal && !canSkipConverged;
+#else
     // P4.3 + P6E: Raise GI Step-4 relVar 0.0025 -> 0.015 ONLY when myHistLen >= 16 && lum >= 0.08,
     // preserving exact 2.5e-7 / 0.0025 for dim wp10 ceilings (< 0.08) so they stay silky-smooth.
     float step4RelVar = (myHistLen >= 16.0 && centerLumF >= 0.08) ? 0.015 : 0.0025;
     bool needsFilter = isGeo && (myHistLen < 8.0 || float(mySample.a) >= max(2.5e-7, centerLumF * centerLumF * step4RelVar));
+#endif
 
     if (gl_LocalInvocationIndex == 0u) {
         sGeom[0] = 0u;
@@ -980,9 +1009,10 @@ void main() {
     f16vec3 centerN = f16vec3(unpackGNormalMatNormal(myNm));
 
     // Monotone two-sided depth-plane gradients across (-4, +4) from packed SMEM.
+    // #1: Scale gradStepMax & gradStepClamp linearly with centerDist so distant mountain slopes filter cleanly.
     const float fStep = 4.0;
-    float gradStepMax = min(max(centerDist * 0.25, 0.20), 1.25) * fStep;
-    float gradStepClamp = min(centerDist * 0.15, 0.75) * fStep;
+    float gradStepMax = max(min(max(centerDist * 0.25, 0.20), 1.25), centerDist * 0.045) * fStep;
+    float gradStepClamp = max(min(centerDist * 0.15, 0.75), centerDist * 0.035) * fStep;
     float gradXStep = 0.0;
     {
         uint gL = sGeom[cIdx - 4];
@@ -1018,7 +1048,14 @@ void main() {
 
     float gradPerPx = (abs(gradXStep) + abs(gradYStep)) * 0.25;
     float slopePad = 1.0 + gradPerPx / max(centerDist * 0.04, 0.02);
-    float phiDist = min(max(0.022 * centerDist, 0.028) * 2.2, 2.20) * min(slopePad, 2.0);
+    float farScaleT = smoothstep(24.0, 48.0, centerDist);
+#if SVGF_STREAM == 0
+    float basePhiDist = min(max(0.016 * centerDist, 0.020) * 2.2, 1.75);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.060), farScaleT) * min(slopePad, 2.0);
+#else
+    float basePhiDist = min(max(0.022 * centerDist, 0.028) * 2.2, 2.20);
+    float phiDist = mix(basePhiDist, max(basePhiDist, centerDist * 0.090), farScaleT) * min(slopePad, 2.0);
+#endif
     float maxDistDiff = phiDist * 5.0;
 
     // Fused packed-SMEM validation + 3x3 blurred variance at step=4.
@@ -1081,12 +1118,22 @@ void main() {
     float blurredVar = max(0.0, varSum / max(varWsum, 1e-4));
     float nbMeanLum = max(0.0, lumSum / max(varWsum, 1e-4));
 
+#if SVGF_STREAM == 0
+    float disocc = clamp((4.0 - myHistLen) / 3.0, 0.0, 1.0);
+    float dimBoost = 1.0 - smoothstep(0.015, 0.08, centerLumF);
+    float phiScale = mix(2.6, 2.0, smoothstep(2.0, 10.0, myHistLen)) + 0.75 * dimBoost;
+    float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.010 + 0.008 * dimBoost, centerLumF * 0.045);
+    if (disocc > 0.01) {
+        phiLum = mix(phiLum, max(phiLum * 10.0, 0.30 + nbMeanLum * 3.5), disocc);
+    }
+#else
     float disocc = clamp((8.0 - myHistLen) / 7.0, 0.0, 1.0);
     float phiScale = mix(4.4, 3.5, smoothstep(1.0, 8.0, myHistLen));
     float phiLum = phiScale * sqrt(max(blurredVar, 1e-6)) + max(0.018, centerLumF * 0.09);
     if (disocc > 0.01) {
         phiLum = mix(phiLum, max(phiLum * 12.0, 0.35 + nbMeanLum * 4.0), disocc);
     }
+#endif
     float invPhiDist = -1.44269504 / phiDist;
     float invPhiLum = -1.44269504 / phiLum;
 

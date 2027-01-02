@@ -100,19 +100,51 @@ f16vec3 srgbToLinear16(f16vec3 c) {
             step(f16vec3(0.04045hf), c));
 }
 
+// Perceptual Reinhard-sqrt domain [0, 1) for halo-free HDR CAS (FP32 for high-radiance accuracy).
+vec3 casEncode(vec3 x) {
+    x = max(x, vec3(0.0));
+    return sqrt(x / (1.0 + x));
+}
+
+vec3 casDecode(vec3 p) {
+    vec3 m = min(p * p, vec3(0.999983));
+    return m / (1.0 - m);
+}
+
 void main() {
-    f16vec3 hdr = f16vec3(sanitizeRgb(texture(InUpscaledHdr, inUV).rgb, 60000.0));
+    vec3 hdr32 = sanitizeRgb(texture(InUpscaledHdr, inUV).rgb, 60000.0);
 
-    f16vec3 bloom = f16vec3(sanitizeRgb(texture(InBloom, inUV).rgb, 60000.0));
-    // POST-01: energy-conserving linear optical PSF convolution (no additive glow or storm boost)
-    hdr = mix(hdr, bloom, 0.04hf);
-
-    // POST-02: apply unified EV100 auto-exposure [0.04, 16.0] + subtle Purkinje mesopic/scotopic shift
+    // POST-02: unified EV100 auto-exposure [0.04, 16.0]
     float rawExposure = exposureIn.state.x;
     bool expValid = (exposureIn.state.z > 0.5 && !isnan(rawExposure) && !isinf(rawExposure));
     float exposure = expValid
             ? clamp(rawExposure, 0.04, 16.0)
             : clamp(params.exposureParams.z, 0.04, 16.0);
+
+    // Zero-cost 5-tap AMD FidelityFX CAS for DLSS (bits 24..31 of swapchainFlags.w).
+    // Uniform branch: skips all 4 neighbor fetches when inactive (FSR 3 / native / sharpness=0).
+    float casSharp = float((uint(params.swapchainFlags.w) >> 24u) & 0xFFu) * (1.0 / 255.0);
+    if (casSharp > 0.005) {
+        vec3 pc = casEncode(hdr32 * exposure);
+        vec3 pn = casEncode(sanitizeRgb(textureLodOffset(InUpscaledHdr, inUV, 0.0, ivec2( 0, -1)).rgb, 60000.0) * exposure);
+        vec3 ps = casEncode(sanitizeRgb(textureLodOffset(InUpscaledHdr, inUV, 0.0, ivec2( 0,  1)).rgb, 60000.0) * exposure);
+        vec3 pe = casEncode(sanitizeRgb(textureLodOffset(InUpscaledHdr, inUV, 0.0, ivec2( 1,  0)).rgb, 60000.0) * exposure);
+        vec3 pw = casEncode(sanitizeRgb(textureLodOffset(InUpscaledHdr, inUV, 0.0, ivec2(-1,  0)).rgb, 60000.0) * exposure);
+
+        vec3 mn = min(pc, min(min(pn, ps), min(pe, pw)));
+        vec3 mx = max(pc, max(max(pn, ps), max(pe, pw)));
+        vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-5)), vec3(0.0), vec3(1.0)));
+        // Subtle negative lobe (max -0.08 at sharpness=1.0) + strict [min, max] anti-ringing clamp.
+        vec3 w = (-0.08 * casSharp) * amp;
+        vec3 sharpP = clamp((pc + w * (pn + ps + pe + pw)) / (1.0 + 4.0 * w), mn, mx);
+        hdr32 = clamp(casDecode(sharpP) / exposure, vec3(0.0), vec3(60000.0));
+    }
+
+    f16vec3 hdr = f16vec3(hdr32);
+
+    f16vec3 bloom = f16vec3(sanitizeRgb(texture(InBloom, inUV).rgb, 60000.0));
+    // POST-01: energy-conserving linear optical PSF convolution (no additive glow or storm boost)
+    hdr = mix(hdr, bloom, 0.04hf);
 
     bool isOverworld = (params.swapchainFlags.z == 0);
     bool hasSky = (params.swapchainFlags.y != 0);

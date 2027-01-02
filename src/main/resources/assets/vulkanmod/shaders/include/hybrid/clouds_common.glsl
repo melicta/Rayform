@@ -224,22 +224,33 @@ vec2 evalCloudScattering8OctPrecomp(
     float ambPowder = evalCloudPowder(dEff, 0.0);
 
     const float isoPhase = 1.0 / (4.0 * ATMO_PI);
+    // Physical multi-scattering reflectance lift: Octave 0 stays exact 1.0x single-scattering,
+    // while octaves k=1..7 normalize toward conservative semi-infinite cloud diffuse reflectance
+    // ~0.86/PI (3.45 * isoPhase) and ambient sky hemisphere bounce ~4.20x so sunlit cumulus tops
+    // reach ~0.80-0.92 diffuse albedo instead of collapsing to ~12% charcoal grey.
+    const float MS_DIR_GAIN = 3.45;
+    const float MS_AMB_GAIN = 4.20;
     vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
     float shadowMix = clamp(l0Shadow, 0.0, 1.0);
     float directWeight = 1.0 - 0.70 * shadowMix;
     float groundWeight = isoPhase * bouncedLight;
     float skyShadowWeight = isoPhase * shadowMix * 0.35;
+    // Open fair-weather cumulus undersides couple to atmospheric horizon/side sky via tauGround;
+    // solid overcast stratus & storm decks suppress side-sky fill to keep storm bellies moody.
+    float baseSkyFrac = mix(0.55, 0.18, clamp(max(stratusBlend, shadowMix), 0.0, 1.0));
 
     // Octave 0: exact single-scattering (converges to 1.0x as tau -> 0).
     vec3 eLKG0 = exp2(negExtLog2 * tLKG);
     vec2 scattering = vec2(
         eLKG0.x * basePhase * directWeight + eLKG0.z * groundWeight + eLKG0.y * skyShadowWeight,
-        eLKG0.y
+        eLKG0.y + baseSkyFrac * eLKG0.z
     );
 
-    // Multi-scattering pool gated by (1 - exp(-tau)) so higher octaves vanish cleanly as tau -> 0
-    // and normalized so the sum of octave weights across k = 1..7 is strictly <= omega0 <= 1.0.
-    vec3 msGateLKG = vec3(1.0) - eLKG0;
+    // Multi-scattering gate: vanishes cleanly as density -> 0 & tau -> 0 (optically thin wisps stay
+    // exact 1.0x single-scattering), while allowing dense sunlit cloud tops (small tauLight, high
+    // local bulk density) to attain full semi-infinite multi-scatter reflectance without rim inversion.
+    float localBulkGate = clamp(1.0 - exp(-3.2 * max(dEff, 0.0)), 0.0, 1.0);
+    vec3 msGateLKG = max(vec3(1.0) - eLKG0, vec3(localBulkGate));
     float r = clamp(octScale, 0.0, 0.55) * omega0;
     if (r > 1e-4) {
         float r2 = r * r;
@@ -257,6 +268,9 @@ vec2 evalCloudScattering8OctPrecomp(
         float16_t directW16 = float16_t(directWeight);
         float16_t groundW16 = float16_t(groundWeight);
         float16_t skyShadW16 = float16_t(skyShadowWeight);
+        float16_t baseSkyFrac16 = float16_t(baseSkyFrac);
+        float16_t msDirGain16 = float16_t(MS_DIR_GAIN);
+        float16_t msAmbGain16 = float16_t(MS_AMB_GAIN);
         float16_t wOct16 = float16_t(wOct);
         f16vec3 msGate16 = f16vec3(msGateLKG);
         f16vec3 phaseG16 = f16vec3(exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + min(tLKG.x, 32.0))));
@@ -268,17 +282,19 @@ vec2 evalCloudScattering8OctPrecomp(
         for (int i = 1; i < 5; ++i) {
             f16vec3 expArg16 = f16vec3(max(msNegExtLog2 * tLKG, vec3(-14.0)));
             f16vec3 eLKG16 = exp2(expArg16) * msGate16;
-            float16_t dirW16 = wOct16 * omega0_16 * pDir16;
-            float16_t ambW16 = wOct16 * omega0_16 * pAmb16;
+            // Restrict powder darkening strictly to low order (k=1); high-order isotropic
+            // multi-scattering (k=2..7) stays uncrushed for full conservative cloud reflectance.
+            float16_t ordDirP16 = (i == 1) ? pDir16 : 1.0hf;
+            float16_t ordAmbP16 = (i == 1) ? pAmb16 : 1.0hf;
+            float16_t dirW16 = wOct16 * omega0_16 * msDirGain16 * ordDirP16;
+            float16_t ambW16 = wOct16 * omega0_16 * msAmbGain16 * ordAmbP16;
             msAccum16.x += dirW16 * (eLKG16.x * phase16 * directW16
                                    + eLKG16.z * groundW16
                                    + eLKG16.y * skyShadW16);
-            msAccum16.y += ambW16 * eLKG16.y;
+            msAccum16.y += ambW16 * (eLKG16.y + baseSkyFrac16 * eLKG16.z);
 
             wOct16 *= r16;
             msNegExtLog2 *= extDecay;
-            pDir16 = mix(pDir16, sqrt(max(pDir16, 0.0hf)), 0.5hf);
-            pAmb16 = mix(pAmb16, sqrt(max(pAmb16, 0.0hf)), 0.5hf);
             if (i < 4) {
                 phaseG16 *= anisoDecay16;
                 phase16 = evalCloudPhaseMulti16(mu16, phaseG16);
@@ -292,30 +308,28 @@ vec2 evalCloudScattering8OctPrecomp(
         f16vec3 eTail16 = exp2(f16vec3(max((msNegExtLog2 * tailExtScale) * tLKG, vec3(-14.0)))) * msGate16;
         float16_t tailWeight16 = wOct16 * float16_t(tailGeom) * omega0_16;
         float16_t tailPhase16 = mix(float16_t(isoPhase), phase16, anisoDecay16 * 0.85hf);
-        msAccum16.x += (tailWeight16 * pDir16) * (eTail16.x * tailPhase16 * directW16
-                                                + eTail16.z * groundW16
-                                                + eTail16.y * skyShadW16);
-        msAccum16.y += (tailWeight16 * pAmb16) * eTail16.y;
+        msAccum16.x += (tailWeight16 * msDirGain16) * (eTail16.x * tailPhase16 * directW16
+                                                     + eTail16.z * groundW16
+                                                     + eTail16.y * skyShadW16);
+        msAccum16.y += (tailWeight16 * msAmbGain16) * (eTail16.y + baseSkyFrac16 * eTail16.z);
         scattering += vec2(msAccum16);
 #else
         vec3 phaseG = exp2(vec3(-0.73696559, -0.15200309, -1.73696559) * (1.0 + tLKG.x));
         float phase = evalCloudPhaseMulti(mu, phaseG);
-        float pDir = powder;
-        float pAmb = ambPowder;
 
         for (int i = 1; i < 5; ++i) {
             vec3 eLKG = exp2(msNegExtLog2 * tLKG) * msGateLKG;
-            float dirW = wOct * omega0 * pDir;
-            float ambW = wOct * omega0 * pAmb;
+            float ordDirP = (i == 1) ? powder : 1.0;
+            float ordAmbP = (i == 1) ? ambPowder : 1.0;
+            float dirW = wOct * omega0 * MS_DIR_GAIN * ordDirP;
+            float ambW = wOct * omega0 * MS_AMB_GAIN * ordAmbP;
             scattering.x += dirW * (eLKG.x * phase * directWeight
                                   + eLKG.z * groundWeight
                                   + eLKG.y * skyShadowWeight);
-            scattering.y += ambW * eLKG.y;
+            scattering.y += ambW * (eLKG.y + baseSkyFrac * eLKG.z);
 
             wOct *= r;
             msNegExtLog2 *= extDecay;
-            pDir = mix(pDir, sqrt(max(pDir, 0.0)), 0.5);
-            pAmb = mix(pAmb, sqrt(max(pAmb, 0.0)), 0.5);
             if (i < 4) {
                 phaseG *= anisoDecay;
                 phase = evalCloudPhaseMulti(mu, phaseG);
@@ -329,10 +343,10 @@ vec2 evalCloudScattering8OctPrecomp(
         vec3 eTail = exp2((msNegExtLog2 * tailExtScale) * tLKG) * msGateLKG;
         float tailWeight = wOct * tailGeom * omega0;
         float tailPhase = mix(isoPhase, phase, anisoDecay * 0.85);
-        scattering.x += (tailWeight * pDir) * (eTail.x * tailPhase * directWeight
-                                             + eTail.z * groundWeight
-                                             + eTail.y * skyShadowWeight);
-        scattering.y += (tailWeight * pAmb) * eTail.y;
+        scattering.x += (tailWeight * MS_DIR_GAIN) * (eTail.x * tailPhase * directWeight
+                                                    + eTail.z * groundWeight
+                                                    + eTail.y * skyShadowWeight);
+        scattering.y += (tailWeight * MS_AMB_GAIN) * (eTail.y + baseSkyFrac * eTail.z);
 #endif
     }
 
@@ -372,32 +386,36 @@ vec2 evalCloudScattering2OctFast(
     float ambPowder = evalCloudPowder(dEff, 0.0);
 
     const float isoPhase = 1.0 / (4.0 * ATMO_PI);
+    const float MS_DIR_GAIN = 3.45;
+    const float MS_AMB_GAIN = 4.20;
     vec3 tLKG = max(vec3(tauLight, tauSky, tauGround), vec3(0.0));
     float shadowMix = clamp(l0Shadow, 0.0, 1.0);
     float directWeight = 1.0 - 0.70 * shadowMix;
     float groundWeight = isoPhase * bouncedLight;
     float skyShadowWeight = isoPhase * shadowMix * 0.35;
+    float baseSkyFrac = mix(0.55, 0.18, clamp(max(stratusBlend, shadowMix), 0.0, 1.0));
 
     // Octave 0: exact single-scattering (converges to 1.0x as tau -> 0).
     vec3 eLKG0 = exp2(negExtLog2 * tLKG);
     vec2 scattering = vec2(
         eLKG0.x * basePhase * directWeight + eLKG0.z * groundWeight + eLKG0.y * skyShadowWeight,
-        eLKG0.y
+        eLKG0.y + baseSkyFrac * eLKG0.z
     );
 
     // Octave 1: closed-form multi-scattering pool with effective geometric extinction scale.
-    vec3 msGateLKG = vec3(1.0) - eLKG0;
+    float localBulkGate = clamp(1.0 - exp(-3.2 * max(dEff, 0.0)), 0.0, 1.0);
+    vec3 msGateLKG = max(vec3(1.0) - eLKG0, vec3(localBulkGate));
     float r = clamp(octScale, 0.0, 0.55) * omega0;
     if (r > 1e-4) {
         float msExtScale = extDecay * (1.0 - r) / max(1.0 - r * extDecay, 1e-4);
         vec3 eMs = exp2(max((negExtLog2 * msExtScale) * tLKG, vec3(-14.0))) * msGateLKG;
-        float pDirMs = mix(powder, sqrt(max(powder, 0.0)), 0.5);
-        float pAmbMs = mix(ambPowder, sqrt(max(ambPowder, 0.0)), 0.5);
+        float pDirMs = mix(powder, 1.0, 0.65);
+        float pAmbMs = mix(ambPowder, 1.0, 0.65);
         float msPhase = mix(isoPhase, basePhase, 0.22);
-        scattering.x += (omega0 * pDirMs) * (eMs.x * msPhase * directWeight
-                                           + eMs.z * groundWeight
-                                           + eMs.y * skyShadowWeight);
-        scattering.y += (omega0 * pAmbMs) * eMs.y;
+        scattering.x += (omega0 * MS_DIR_GAIN * pDirMs) * (eMs.x * msPhase * directWeight
+                                                         + eMs.z * groundWeight
+                                                         + eMs.y * skyShadowWeight);
+        scattering.y += (omega0 * MS_AMB_GAIN * pAmbMs) * (eMs.y + baseSkyFrac * eMs.z);
     }
 
     scattering.y *= isoPhase;
@@ -1853,7 +1871,23 @@ vec3 evalCloudAerialPerspective(
             tauHi += m.extinction.hi * dsKm;
         }
     }
+    // Match terrain/horizon aerosol perspective on tropospheric cloud chords while keeping
+    // steep overhead clouds and high-altitude mesospheric NLCs (deltaH > 10 km) crisp 1.0x.
+    float troposphereGate = 1.0 - smoothstep(8.0, 20.0, abs(h1Km - h0Km));
+    float horizWeight = (1.0 - smoothstep(0.06, 0.42, abs(rayDir.y))) * troposphereGate;
+    float hazeScale = mix(1.0, mix(2.35, 3.10, rainC), horizWeight);
+    tauLo *= hazeScale;
+    tauHi *= hazeScale;
+
     vec3 airTrans = clamp(atmoSpec8ToTransRgb(exp(-tauLo), exp(-tauHi)), vec3(0.0), vec3(1.0));
+    // Smooth low-elevation atmospheric horizon blend into skyViewLUT for rayDir.y in [0.0, 0.16]
+    // so distant horizon clouds dissolve naturally into blue/golden haze instead of dark slabs.
+    float lowElev = 1.0 - smoothstep(0.0, 0.16, max(rayDir.y, 0.0));
+    float lowFade = lowElev
+                  * smoothstep(3.5, 16.0, distKm)
+                  * (1.0 - smoothstep(2.5, 5.5, h0Km))
+                  * troposphereGate;
+    airTrans *= (1.0 - 0.72 * lowFade * lowFade);
     return mix((1.0 - clamp(cloudTrans, 0.0, 1.0)) * clearSky, cloudScat, airTrans);
 }
 

@@ -101,7 +101,7 @@ vec3 evalFastWaterCausticsRgb(vec2 xz, float depthM, float timeSec) {
 }
 #endif
 
-#if (!defined(HYBRID_TRANSLUCENT_NO_WATER) || !HYBRID_TRANSLUCENT_NO_WATER) || !(defined(HYBRID_USE_RT) && HYBRID_USE_RT)
+#if (!defined(HYBRID_TRANSLUCENT_GLASS_ONLY) || !HYBRID_TRANSLUCENT_GLASS_ONLY) || !(defined(HYBRID_USE_RT) && HYBRID_USE_RT)
 // Screen-space perspective-correct linear + binary-search SSR using already-bound GDepth & HdrOpaqueBg.
 // Continues marching past foreground occluders instead of terminating on the first failed thickness check.
 vec4 traceWaterSSR(
@@ -114,10 +114,10 @@ vec4 traceWaterSSR(
     float origLen = length(toEyeVec);
     vec3 toCam = (origLen > 1e-4) ? (toEyeVec / origLen) : vec3(0.0, 0.0, 1.0);
     float rDotCam = dot(R, toCam);
-    if (rDotCam > 0.40 || R.y > 0.88) {
+    if (rDotCam > 0.60 || R.y > 0.90) {
         return vec4(0.0);
     }
-    float backRayFade = 1.0 - smoothstep(0.15, 0.40, rDotCam);
+    float backRayFade = 1.0 - smoothstep(0.25, 0.60, rDotCam);
 
     vec4 clip0 = mvp * vec4(originCamRel, 1.0);
     if (clip0.w <= 0.05) {
@@ -210,7 +210,7 @@ vec4 traceWaterSSR(
                     if (rayDist >= sceneDist - 0.18 && deltaD < thicknessTol) {
                         float edge = min(min(hitUV.x, 1.0 - hitUV.x), min(hitUV.y, 1.0 - hitUV.y));
                         float thickFade = 1.0 - smoothstep(thicknessTol * 0.65, thicknessTol, deltaD);
-                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFade * backRayFade);
+                        return vec4(textureLod(hdrOpaqueBgTex, hitUV, 0.0).rgb, smoothstep(0.0, 0.16, edge) * thickFade * backRayFade);
                     }
                     // Fallback: if sPrev was behind a foreground occluder, check if coarse endpoint sCurr itself is a tight hit
                     float fineTolC = max(0.45, min(tCurr * 0.14 + stepWorld * 0.25, 3.5));
@@ -218,7 +218,7 @@ vec4 traceWaterSSR(
                     if (dot(suv - uv0, suv - uv0) >= 2.5e-7 && rayDistC >= sceneDistC - 0.18 && deltaDC < fineTolC) {
                         float edge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
                         float thickFadeC = 1.0 - smoothstep(fineTolC * 0.65, fineTolC, deltaDC);
-                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.07, edge) * thickFadeC * backRayFade);
+                        return vec4(textureLod(hdrOpaqueBgTex, suv, 0.0).rgb, smoothstep(0.0, 0.16, edge) * thickFadeC * backRayFade);
                     }
                     // Only spend refineBudget when refinement failed on a non-foreground candidate;
                     // foreground occluder rejections (ray passed behind a closer object) never exhaust budget.
@@ -252,10 +252,10 @@ vec4 traceWaterSSRHiZ(
     float origLen = length(toEyeVec);
     vec3 toCam = (origLen > 1e-4) ? (toEyeVec / origLen) : vec3(0.0, 0.0, 1.0);
     float rDotCam = dot(R, toCam);
-    if (rDotCam > 0.45 || R.y > 0.90) {
+    if (rDotCam > 0.65 || R.y > 0.92) {
         return vec4(0.0);
     }
-    float backRayFade = 1.0 - smoothstep(0.18, 0.45, rDotCam);
+    float backRayFade = 1.0 - smoothstep(0.28, 0.65, rDotCam);
 
     vec4 startClip = mvp * vec4(originCamRel, 1.0);
     if (startClip.w <= 0.05) {
@@ -342,7 +342,7 @@ vec4 traceWaterSSRHiZ(
     }
 
     ivec2 startPx = clamp(ivec2(fragCoord), ivec2(0), renderSize - 1);
-    int mip = 1;
+    int mip = (surfDist > 60.0) ? 3 : ((surfDist > 32.0) ? 2 : 1);
 
     for (int iter = 0; iter < maxSteps; ++iter) {
         if (t >= 1.0) {
@@ -414,7 +414,7 @@ vec4 traceWaterSSRHiZ(
                 if (hitT > 0.05 && hitT <= 165.0) {
                     // Reject behind-glass / off-ray depth spikes via 3D perpendicular distance error.
                     vec3 perpVec = hitRel - R * hitT;
-                    float maxPerp = clamp(0.12 + hitT * 0.04, 0.12, 1.0);
+                    float maxPerp = clamp(0.12 + hitT * 0.04, 0.12, 1.8);
                     if (dot(perpVec, perpVec) > maxPerp * maxPerp) {
                         continue;
                     }
@@ -425,10 +425,10 @@ vec4 traceWaterSSRHiZ(
                     float zCross = clamp(h0.z + hd.z * tCross, 0.0, 0.99999);
                     vec3 rayPos = reconstructCamRelPos(invCurrMVP, sUVCross, zCross);
                     float deltaD = length(rayPos - eyeCamRel) - length(hitPos - eyeCamRel);
-                    float maxThick = clamp(0.18 + hitT * 0.04, 0.18, 1.2);
+                    float maxThick = clamp(0.18 + hitT * 0.04, 0.18, 2.2);
                     if (deltaD >= -0.08 && deltaD <= maxThick) {
                         float edge = min(min(hitCenterUV.x, 1.0 - hitCenterUV.x), min(hitCenterUV.y, 1.0 - hitCenterUV.y));
-                        float edgeFade = smoothstep(0.0, 0.06, edge);
+                        float edgeFade = smoothstep(0.0, 0.16, edge);
                         float thickFade = 1.0 - smoothstep(maxThick * 0.65, maxThick, deltaD);
                         float alpha = edgeFade * thickFade * backRayFade;
                         if (alpha > 0.001) {

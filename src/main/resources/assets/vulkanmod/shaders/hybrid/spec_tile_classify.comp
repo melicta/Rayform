@@ -165,7 +165,7 @@ void main() {
                                         * smoothstep(0.76, 0.95, sky4[idx])
                                         * smoothstep(0.92, 0.98, candN.y)
                                         * evalRainPuddleSpecDistFade(linZ4[idx]);
-                                if (puddleEnvMax > 0.02) {
+                                if (puddleEnvMax > 0.01) {
                                     puddleMask |= (1u << uint(idx));
                                 }
                             }
@@ -180,7 +180,7 @@ void main() {
             }
         }
 
-        // Pass 2 (workgroup-uniform rain gate): sample puddleLut FIRST with [0.42, 0.56] basin-first voxel-cue gate.
+        // Pass 2 (workgroup-uniform rain gate): sample puddleLut FIRST with [0.40, 0.64] smooth curb-cue fade.
         if (checkRain) {
             barrier();
             if (sTileActive == 0u && subgroupAny(puddleMask != 0u)) {
@@ -200,8 +200,8 @@ void main() {
                         }
                         vec2 candWorldXZ = params.camWorldPosAndTime.xz + candPos.xz;
                         vec3 basinValGrad = sampleRainPuddleMaskGradLut(puddleLut, candWorldXZ);
-                        // Basin-first gate: max localWater = basin + 0.012 + 0.065 < 0.52 whenever basin < 0.42.
-                        if (basinValGrad.x < 0.42) {
+                        // Basin-first gate: max localWater = basin + 0.0036 + 0.065 < 0.48 whenever basin < 0.40.
+                        if (basinValGrad.x < 0.40) {
                             continue;
                         }
                         vec4 candNm = texelFetch(gNormalMat, candPx, 0);
@@ -215,10 +215,12 @@ void main() {
                         vec3 candAlbLin = srgbToLinear(texelFetch(gAlbedo, candPx, 0).rgb);
                         float poolBias = 0.0;
                         float roofBlock = 0.0;
-                        bool needCurbCues = (basinValGrad.x <= 0.56);
+                        float curbFade = 1.0 - smoothstep(0.50, 0.64, basinValGrad.x);
+                        bool needCurbCues = (curbFade > 0.001);
                         evalVoxelPuddleCues(
                                 voxelOccupancy, candPos, params.voxelCamOffset.xyz,
                                 params.voxelOriginMod.xyz, candN, needCurbCues, poolBias, roofBlock);
+                        poolBias *= curbFade;
                         WetSurfaceState ws = evalWetSurfaceStateFromBasin(
                                 1u, candAlbLin, candN, candSky, rainWetness,
                                 basinValGrad, dimMode, poolBias, roofBlock, false, candPorSss);

@@ -184,4 +184,35 @@ class SpriteEmissiveAndLabPbrTest {
             assertEquals(i, SpriteEmissiveAnalyzer.linearToSrgb8(lin), "sRGB8 roundtrip mismatch at " + i);
         }
     }
+
+    @Test
+    void vanillaLavaLeavesMaterialAtlasAlphaZeroWhileLabPbrOverridePreservesMask() {
+        final int w = 4;
+        final int h = 4;
+        int[] lavaDiffuse = new int[w * h];
+        Arrays.fill(lavaDiffuse, argb(255, 220, 90, 15));
+        lavaDiffuse[0] = argb(255, 255, 235, 110);
+
+        // Vanilla lava (no LabPBR _s): uMaterialAtlas.a stays 0 so terrain_gbuffer*.fsh runs live animated curve
+        assertFalse(LabPbrAtlasLoader.classifyVanillaBlockMaterial("block/lava_still").knownEmissive());
+        assertFalse(LabPbrAtlasLoader.classifyVanillaBlockMaterial("block/lava_flow").knownEmissive());
+
+        byte[] stillMask = SpriteEmissiveAnalyzer.computePerPixelEmissiveMask(lavaDiffuse, w, h, null, "block/lava_still");
+        byte[] flowMask = SpriteEmissiveAnalyzer.computePerPixelEmissiveMask(lavaDiffuse, w, h, null, "block/lava_flow");
+        assertEquals(w * h, stillMask.length);
+        assertEquals(w * h, flowMask.length);
+        for (int i = 0; i < w * h; i++) {
+            assertEquals(0, stillMask[i] & 0xFF, "Vanilla lava_still mask must stay 0");
+            assertEquals(0, flowMask[i] & 0xFF, "Vanilla lava_flow mask must stay 0");
+        }
+
+        // Explicit LabPBR _s override on lava_still still populates non-zero mask
+        int[] spec = new int[w * h];
+        Arrays.fill(spec, argb(255, 64, 10, 0));
+        spec[0] = argb(200, 64, 10, 0);
+        LabPbrAtlasLoader.LabPbrSpriteData labPbr = LabPbrAtlasLoader.decodeSpecularPixels(spec, w, h);
+        byte[] pbrMask = SpriteEmissiveAnalyzer.computePerPixelEmissiveMask(lavaDiffuse, w, h, labPbr, "block/lava_still");
+        assertTrue((pbrMask[0] & 0xFF) > 0, "Explicit LabPBR _s emissive on lava_still must take precedence");
+        assertEquals(0, pbrMask[1] & 0xFF);
+    }
 }

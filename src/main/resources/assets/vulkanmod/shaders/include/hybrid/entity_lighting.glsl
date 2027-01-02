@@ -87,7 +87,8 @@ HYBRID_DECLARE_ENTITY_CAPSULES_SSBO(HYBRID_ENTITY_CAPSULES_BINDING)
 
 float evalCapsuleIndirectVisibility(vec3 camRelPos, vec3 N, bool isEntity) {
     uint cnt = min(entityCapsules.meta.x, 32u);
-    if (cnt == 0u || dot(camRelPos, camRelPos) > 676.0) {
+    float camDist2 = dot(camRelPos, camRelPos);
+    if (cnt == 0u || camDist2 > 1764.0) {
         return 1.0;
     }
     float sumOcc = 0.0;
@@ -115,17 +116,19 @@ float evalCapsuleIndirectVisibility(vec3 camRelPos, vec3 N, bool isEntity) {
         if (nl <= 0.0) {
             continue;
         }
-        float fade = smoothstep(r2 * 49.0, r2 * 9.0, d2);
+        float fade = 1.0 - smoothstep(r2 * 9.0, r2 * 49.0, d2);
         float occ = nl * (r2 / max(d2 + r2 * 0.35, 1e-4)) * cap.p1AndStrength.w * fade;
         sumOcc += occ;
     }
-    return 1.0 - min(sumOcc, 0.72);
+    float camFade = 1.0 - smoothstep(1024.0, 1764.0, camDist2);
+    return 1.0 - min(sumOcc * camFade, 0.72);
 }
 
 // Wright (SIGGRAPH 2015) directional cone-capsule shadow for volumetric fog god-rays.
 float evalCapsuleDirectionalShadow(vec3 camRelPos, vec3 lightDir, float tanHalfAngle) {
     uint cnt = min(entityCapsules.meta.x, 32u);
-    if (cnt == 0u || dot(camRelPos, camRelPos) > 576.0) {
+    float camDist2 = dot(camRelPos, camRelPos);
+    if (cnt == 0u || camDist2 > 1764.0) {
         return 1.0;
     }
     float vis = 1.0;
@@ -162,10 +165,12 @@ float evalCapsuleDirectionalShadow(vec3 camRelPos, vec3 lightDir, float tanHalfA
         float capVis = mix(1.0, shadowTerm, cap.p1AndStrength.w);
         vis *= capVis;
         if (vis <= 0.25) {
-            return 0.25;
+            vis = 0.25;
+            break;
         }
     }
-    return max(vis, 0.25);
+    float camFade = 1.0 - smoothstep(1024.0, 1764.0, camDist2);
+    return mix(1.0, max(vis, 0.25), camFade);
 }
 #endif // HYBRID_ENTITY_CAPSULES_BINDING
 

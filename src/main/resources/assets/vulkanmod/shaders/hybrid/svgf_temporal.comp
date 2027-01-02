@@ -162,11 +162,42 @@ float colorEnergy(vec3 c, float lum) {
     return max(lum, max(c.r, max(c.g, c.b)) * 0.5);
 }
 
-ivec2 streamFullPx(ivec2 sp, ivec2 renderSize, ivec2 subOff) {
+// #1 Distant GI subOff freeze: on SVGF_STREAM == 1, freeze half-res subOff = (0,0) iff base
+// full-res pixel (sp*2) is valid geo with dist > 48.0 m (matching gi_initial_sample & gi_restir_temporal
+// 100%, while keeping sky-edge near silhouettes rotating).
+ivec2 resolveCurrGbufPxAndDist(ivec2 sp, ivec2 renderSize, ivec2 subOff, out float outDist) {
 #if SVGF_STREAM == 0
-    return clamp(sp, ivec2(0), renderSize - 1);
+    ivec2 fp = clamp(sp, ivec2(0), renderSize - 1);
+    outDist = texelFetch(currDistHistory, fp, 0).r;
+    return fp;
 #else
-    return clamp(sp * 2 + subOff, ivec2(0), renderSize - 1);
+    ivec2 baseFp = clamp(sp * 2, ivec2(0), renderSize - 1);
+    float baseDist = texelFetch(currDistHistory, baseFp, 0).r;
+    if ((subOff.x == 0 && subOff.y == 0) || (baseDist > 48.0 && baseDist <= 1e8)) {
+        outDist = baseDist;
+        return baseFp;
+    }
+    ivec2 fp = clamp(baseFp + subOff, ivec2(0), renderSize - 1);
+    outDist = texelFetch(currDistHistory, fp, 0).r;
+    return fp;
+#endif
+}
+
+ivec2 resolvePrevGbufPxAndDist(ivec2 sp, ivec2 renderSize, ivec2 prevSubOff, out float outDist) {
+#if SVGF_STREAM == 0
+    ivec2 fp = clamp(sp, ivec2(0), renderSize - 1);
+    outDist = texelFetch(prevDistHistory, fp, 0).r;
+    return fp;
+#else
+    ivec2 baseFp = clamp(sp * 2, ivec2(0), renderSize - 1);
+    float baseDist = texelFetch(prevDistHistory, baseFp, 0).r;
+    if ((prevSubOff.x == 0 && prevSubOff.y == 0) || (baseDist > 48.0 && baseDist <= 1e8)) {
+        outDist = baseDist;
+        return baseFp;
+    }
+    ivec2 fp = clamp(baseFp + prevSubOff, ivec2(0), renderSize - 1);
+    outDist = texelFetch(prevDistHistory, fp, 0).r;
+    return fp;
 #endif
 }
 
@@ -209,8 +240,8 @@ void gatherCurrentNeighborhood(
     );
     for (int i = 0; i < 4; ++i) {
         ivec2 np = clamp(px + CLAMP_OFFSETS[i], ivec2(0), streamSize - 1);
-        ivec2 nFullPx = streamFullPx(np, renderSize, subOff);
-        float nbDist = texelFetch(currDistHistory, nFullPx, 0).r;
+        float nbDist;
+        ivec2 nFullPx = resolveCurrGbufPxAndDist(np, renderSize, subOff, nbDist);
         float nbDistDiff = abs(nbDist - currDist);
         if (nbDist > 1e8 || nbDistDiff > clampDistTol || nbDistDiff * currPlaneCos > clampPlaneTol) {
             continue;
@@ -306,8 +337,8 @@ void main() {
     }
 #endif
 
-    ivec2 fullPx = inBounds ? streamFullPx(px, renderSize, subOff) : ivec2(0);
-    float currDist = inBounds ? texelFetch(currDistHistory, fullPx, 0).r : 1e9;
+    float currDist = 1e9;
+    ivec2 fullPx = inBounds ? resolveCurrGbufPxAndDist(px, renderSize, subOff, currDist) : ivec2(0);
     bool isValidGeo = (currDist <= 1e8);
 
     // Workgroup-uniform pure-sky early-out before history fetches.
@@ -409,18 +440,24 @@ void main() {
                         ? max(max(expectedPrevDist, 0.5) * clamp(0.18 + motionPx * 0.03 + 0.10 * grazing, 0.18, 0.42), 0.25)
                         : (max(expectedPrevDist, 1.0) * (0.14 + 0.10 * grazing));
                 vec2 prevStreamPos = prevUV * vec2(renderSize) - 0.5;
-#else
-                float planeThresh = currIsEntity
-                        ? max(0.16 + motionPx * 0.025, expectedPrevDist * (0.038 + 0.065 * grazing))
-                        : max(0.08, expectedPrevDist * (0.014 + 0.012 * grazing));
-                float maxDistDiff = currIsEntity
-                        ? max(max(expectedPrevDist, 0.5) * clamp(0.20 + motionPx * 0.03 + 0.15 * grazing, 0.20, 0.48), 0.28)
-                        : (max(expectedPrevDist, 1.0) * (0.16 + 0.12 * grazing));
-                vec2 prevFullPos = prevUV * vec2(renderSize) - 0.5;
-                vec2 prevStreamPos = (prevFullPos - vec2(prevSubOff)) * 0.5;
-#endif
                 // Strict foliage normal dot check (> 0.35, NEVER -1.0!) prevents backface leaf/grass ghosting.
                 float16_t minNormDot = isFoliage ? 0.36hf : (currIsEntity ? 0.78hf : 0.85hf);
+#else
+                // #1 Distant GI: smoothly relax normal & plane rejection above 64m so distant snow mountains
+                // accumulate temporal history cleanly while keeping <= 64m and cave_leak 100% strict.
+                float distRelaxT = smoothstep(64.0, 160.0, currDist);
+                float planeThresh = currIsEntity
+                        ? max(0.16 + motionPx * 0.025, expectedPrevDist * (0.038 + 0.065 * grazing))
+                        : max(0.08, expectedPrevDist * (0.014 + 0.012 * grazing + 0.036 * distRelaxT));
+                float maxDistDiff = currIsEntity
+                        ? max(max(expectedPrevDist, 0.5) * clamp(0.20 + motionPx * 0.03 + 0.15 * grazing, 0.20, 0.48), 0.28)
+                        : (max(expectedPrevDist, 1.0) * (0.16 + 0.12 * grazing + 0.14 * distRelaxT));
+                vec2 prevFullPos = prevUV * vec2(renderSize) - 0.5;
+                ivec2 effPrevSubOff = (currDist > 48.0) ? ivec2(0, 0) : prevSubOff;
+                vec2 prevStreamPos = (prevFullPos - vec2(effPrevSubOff)) * 0.5;
+                // Strict foliage normal dot check (> 0.35, NEVER -1.0!) prevents backface leaf/grass ghosting.
+                float16_t minNormDot = isFoliage ? 0.36hf : (currIsEntity ? 0.78hf : float16_t(mix(0.85, 0.55, distRelaxT)));
+#endif
 
                 // Static/near-static exact-pixel snap: test exact `px` FIRST to prevent Halton/subOff
                 // bilinear feedback smear on stationary cameras, computing nearestPx lazily only if attempt 0 fails.
@@ -433,8 +470,8 @@ void main() {
                                 break;
                             }
                         }
-                        ivec2 snapFullPx = streamFullPx(snapPx, renderSize, prevSubOff);
-                        float prevDist = texelFetch(prevDistHistory, snapFullPx, 0).r;
+                        float prevDist;
+                        ivec2 snapFullPx = resolvePrevGbufPxAndDist(snapPx, renderSize, prevSubOff, prevDist);
                         float distDiff = abs(expectedPrevDist - prevDist);
                         float planeErr = distDiff * planeCos;
                         if (prevDist > 1e8 || planeErr > planeThresh || distDiff > maxDistDiff) {
@@ -493,8 +530,8 @@ void main() {
                             if (pp.x < 0 || pp.y < 0 || pp.x >= streamSize.x || pp.y >= streamSize.y) {
                                 continue;
                             }
-                            ivec2 ppFullPx = streamFullPx(pp, renderSize, prevSubOff);
-                            float prevDist = texelFetch(prevDistHistory, ppFullPx, 0).r;
+                            float prevDist;
+                            ivec2 ppFullPx = resolvePrevGbufPxAndDist(pp, renderSize, prevSubOff, prevDist);
                             float distDiff = abs(expectedPrevDist - prevDist);
                             float planeErr = distDiff * planeCos;
                             if (prevDist > 1e8 || planeErr > planeThresh || distDiff > maxDistDiff) {
@@ -567,7 +604,7 @@ void main() {
     bool needDisoccStats = !validHistory || prevLen < 4.0;
     bool needFireflyTrim = validHistory && (currEnergy > 2.5 * prevEnergy + trimFloor);
     bool needColorCheck = false;
-    if (validHistory && maxLum > 0.08 && abs(currLum - prevM1) < 0.35 * maxLum + 0.04) {
+    if (validHistory && currDist <= 64.0 && maxLum > 0.08 && abs(currLum - prevM1) < 0.35 * maxLum + 0.04) {
         vec3 currNormRgb = currIrradF / max(currLum, 0.04);
         vec3 prevNormRgb = prevIrradF / max(prevM1, 0.04);
         needColorCheck = (length(currNormRgb - prevNormRgb) > 0.45);
@@ -609,6 +646,9 @@ void main() {
         float invCount = 1.0 / sampleCount;
         float meanLum = (nbLumSum + filteredCurrLum) * invCount;
         spatialLumVar = max(0.0, (nbLumSqSum + filteredCurrLum * filteredCurrLum) * invCount - meanLum * meanLum);
+        vec3 meanRgb = (nbSumM1 + filtCurrF) * invCount;
+        vec3 varRgb = max(vec3(0.0), (nbSumM2 + filtCurrF * filtCurrF) * invCount - meanRgb * meanRgb);
+        spatialLumVar = max(spatialLumVar, dot(varRgb, vec3(0.299, 0.587, 0.114)) * 1.5);
 #if SVGF_STREAM == 0
         // ReLAX Direct: keep exact sharp current-frame shadow on disocclusion (no 5-tap mean blur).
         vec3 seedIrrad = filtCurrF;
@@ -652,18 +692,27 @@ void main() {
         lagReset *= mix(0.45, 1.0, darkDamp);
 #endif
 
-        // STAB-1: Constant-luminance color-change detection via variance-normalized spatial chroma z-test.
-        if (needColorCheck && nbCount >= 2.0) {
-            vec3 currSpatMean = (nbSumM1 + filtCurrF) / (nbCount + 1.0);
+        // STAB-1: Consensus-gated constant-luminance color-change detection (#1 & #19).
+        // Suppressed beyond 64m (distant GI stability) and requires LOW current-frame spatial color
+        // variance across neighbors (real uniform light-color switch), NEVER triggering on speckled
+        // multi-color ReSTIR noise!
+        if (needColorCheck && currDist <= 64.0 && nbCount >= 3.0) {
+            float sampleCount = nbCount + 1.0;
+            float invCount = 1.0 / sampleCount;
+            vec3 currSpatMean = (nbSumM1 + filtCurrF) * invCount;
+            vec3 currSpatVarRgb = max(vec3(0.0), (nbSumM2 + filtCurrF * filtCurrF) * invCount - currSpatMean * currSpatMean);
             float spatMeanLum = max(dot(currSpatMean, vec3(0.2126, 0.7152, 0.0722)), 0.04);
             float prevRefLum = max(prevM1, 0.04);
-            vec3 spatNormRgb = currSpatMean / spatMeanLum;
-            vec3 prevNormRgb = prevIrradF / prevRefLum;
-            float chromaDiff = length(spatNormRgb - prevNormRgb);
-            float relSigma = prevSigma / prevRefLum;
-            float chromaThresh = 0.50 + 0.90 * relSigma;
-            if (chromaDiff > chromaThresh) {
-                lagReset = max(lagReset, smoothstep(chromaThresh, chromaThresh * 1.6 + 0.15, chromaDiff));
+            float spatRgbStd = sqrt(dot(currSpatVarRgb, vec3(0.299, 0.587, 0.114)));
+            if ((spatRgbStd / spatMeanLum) < 0.22) {
+                vec3 spatNormRgb = currSpatMean / spatMeanLum;
+                vec3 prevNormRgb = prevIrradF / prevRefLum;
+                float chromaDiff = length(spatNormRgb - prevNormRgb);
+                float relSigma = prevSigma / prevRefLum;
+                float chromaThresh = 0.50 + 0.90 * relSigma;
+                if (chromaDiff > chromaThresh) {
+                    lagReset = max(lagReset, smoothstep(chromaThresh, chromaThresh * 1.6 + 0.15, chromaDiff));
+                }
             }
         }
 
@@ -724,9 +773,14 @@ void main() {
         accumIrrad = mix(prevIrrad, filteredCurr, alpha);
         m1 = mix(prevM1, filteredCurrLum, alphaF);
 
-        // Finch (2009) incremental EWMA variance (algebraically >= 0, zero cancellation).
-        float delta = filteredCurrLum - prevM1;
-        var = (1.0 - alphaF) * (prevSigma * prevSigma + alphaF * delta * delta);
+        // Finch (2009) incremental EWMA variance (algebraically >= 0, zero cancellation),
+        // upgraded with RGB/chrominance awareness (#19) so equal-luminance cyan/orange swaps
+        // keep variance high instead of collapsing to 0 and prematurely skipping A-Trous.
+        float lumDelta = filteredCurrLum - prevM1;
+        vec3 diffRgb = filtCurrF - vec3(prevIrrad);
+        float rgbDeltaSq = dot(diffRgb, vec3(0.299, 0.587, 0.114) * diffRgb) * 1.5;
+        float deltaSq = max(lumDelta * lumDelta, rgbDeltaSq);
+        var = (1.0 - alphaF) * (prevSigma * prevSigma + alphaF * deltaSq);
     }
 
     float finalVar = max(var, (historyLen < 4.0) ? spatialLumVar : 0.0);
@@ -742,20 +796,20 @@ void main() {
         clamp(sanitizeFloat(historyLen), 1.0, 64.0)
     ));
 #if SVGF_STREAM == 0
-    bool isLit = any(greaterThan(outRgb, vec3(1e-5)));
+    bool isLit = any(greaterThan(outRgb, vec3(1e-5))) || (outVar > 1e-5);
     if (subgroupAny(isLit)) {
         if (subgroupElect()) {
             setDirectHistMaskBit(tileX, tileY, tileCountX);
         }
-        // Dilate 1 tile across boundaries ONLY when a lit pixel lies within the 3px A-Trous
-        // filter radius of the 16x16 tile edge, keeping volumetric_composite's 1-bit lookup
-        // 100% seam-free with zero cross-frame cascade (svgf_temporal reads pre-atrous history).
+        // Dilate 1 tile across boundaries ONLY when a lit pixel lies within the 7px A-Trous
+        // filter radius (steps 1+2+4 = 7px) of the 16x16 tile edge, keeping Direct Step 1/2/4
+        // and volumetric_composite's 1-bit lookup 100% seam-free with zero cross-frame cascade.
         uint lx16 = uint(px.x) & 15u;
         uint ly16 = uint(px.y) & 15u;
-        bool nearL = isLit && (lx16 < 3u) && (tileX > 0u);
-        bool nearR = isLit && (lx16 >= 13u) && (tileX + 1u < tileCountX);
-        bool nearU = isLit && (ly16 < 3u) && (tileY > 0u);
-        bool nearD = isLit && (ly16 >= 13u) && (tileY + 1u < tileCountY);
+        bool nearL = isLit && (lx16 < 7u) && (tileX > 0u);
+        bool nearR = isLit && (lx16 >= 9u) && (tileX + 1u < tileCountX);
+        bool nearU = isLit && (ly16 < 7u) && (tileY > 0u);
+        bool nearD = isLit && (ly16 >= 9u) && (tileY + 1u < tileCountY);
         if (subgroupAny(nearL)) {
             if (subgroupElect()) {
                 setDirectHistMaskBit(tileX - 1u, tileY, tileCountX);

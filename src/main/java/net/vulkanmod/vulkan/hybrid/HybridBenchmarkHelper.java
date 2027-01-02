@@ -25,9 +25,11 @@ import net.minecraft.world.level.block.CampfireBlock;
 import net.minecraft.world.level.block.DirectionalBlock;
 import net.minecraft.world.level.block.LanternBlock;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.MultifaceBlock;
 import net.minecraft.world.level.block.NetherPortalBlock;
 import net.minecraft.world.level.block.RedstoneLampBlock;
+import net.minecraft.world.level.block.RedstoneTorchBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.StairBlock;
@@ -228,7 +230,7 @@ public final class HybridBenchmarkHelper {
         return count;
     }
 
-    private static boolean isTargetAreaReadySafe(Minecraft mc) {
+    static boolean isTargetAreaReadySafe(Minecraft mc) {
         if (mc == null || mc.level == null || mc.player == null) {
             return false;
         }
@@ -404,7 +406,7 @@ public final class HybridBenchmarkHelper {
     }
 
     public static void reset() {
-        HybridTourRunner.reset();
+        boolean tourPreserved = HybridTourRunner.onLevelUnload();
         sceneScheduled.set(false);
         crossDimTeleportIssued.set(false);
         crossDimActive = false;
@@ -436,13 +438,15 @@ public final class HybridBenchmarkHelper {
         pendingMidFlightScreenshotPath = null;
         peakVramUsedMb = 0;
         lastVramPollSample = -VRAM_POLL_INTERVAL;
-        activeSceneRain = -1.0f;
-        activeSceneThunder = -1.0f;
-        activeSceneMoonPhase = -1;
-        activeSceneCloudCoverage = -1.0f;
-        activeSceneCloudType = -1.0f;
-        activeSceneWindSpeed = -1.0f;
-        restoreOptionsIfSaved();
+        if (!tourPreserved) {
+            activeSceneRain = -1.0f;
+            activeSceneThunder = -1.0f;
+            activeSceneMoonPhase = -1;
+            activeSceneCloudCoverage = -1.0f;
+            activeSceneCloudType = -1.0f;
+            activeSceneWindSpeed = -1.0f;
+            restoreOptionsIfSaved();
+        }
     }
 
     static void restoreOptionsIfSaved() {
@@ -483,7 +487,8 @@ public final class HybridBenchmarkHelper {
             if (mc.options.renderDistance().get() < 24) {
                 desired = 32;
             }
-        } else if ("forest".equals(scene) || "day".equals(scene) || "diag_porch_fog".equals(scene) || scene.startsWith("gp_")) {
+        } else if ("forest".equals(scene) || "day".equals(scene) || "diag_porch_fog".equals(scene)
+                || "visual_audit_tour".equals(scene) || scene.startsWith("gp_")) {
             if (mc.options.renderDistance().get() < 16) {
                 desired = 16;
             }
@@ -4077,5 +4082,843 @@ public final class HybridBenchmarkHelper {
         targetYaw = 0.0f;
         targetPitch = 14.0f;
         lockedDayTime = 3000L;
+    }
+
+    // =========================================================================
+    // Wave Q5A: Automated Visual & Perf Regression Tour Arenas (visual_audit_tour)
+    // Built in a dedicated Overworld corridor (Z = -660..-368, X = -12..912)
+    // so they never overlap gameplay_tour, radiante_tour, or existing bench scenes.
+    // =========================================================================
+
+    static void prepareVisualAuditWaypoint(ServerLevel level, String waypointId) {
+        if (level == null || waypointId == null) {
+            return;
+        }
+        switch (waypointId) {
+            case "va01_underwater_lanterns" -> setupVa01UnderwaterLanterns(level);
+            case "va02_dock_water_overhang" -> setupVa02DockWaterOverhang(level);
+            case "va03_puddle_shoreline" -> setupVa03PuddleShoreline(level);
+            case "va04_ice_ring_reflections" -> setupVa04IceRingReflections(level);
+            case "va05_grass_entity_shadows" -> setupVa05GrassEntityShadows(level);
+            case "va06_day_clouds_foliage" -> setupVa06DayCloudsFoliage(level);
+            case "va07_competing_torches_room" -> setupVa07CompetingTorchesRoom(level);
+            case "va08_lime_glass_room" -> setupVa08LimeGlassRoom(level);
+            case "va09_overhang_distant_ap" -> setupVa09OverhangDistantAp(level);
+            case "va10_nether_lava_contrast" -> setupVa10NetherLavaContrast(level);
+            default -> Initializer.LOGGER.warn("[HybridBench] Unknown visual_audit_tour waypoint '{}'", waypointId);
+        }
+    }
+
+    private static void spawnStationaryMob(
+            ServerLevel level, EntityType<? extends Mob> type, double x, double y, double z, float yaw) {
+        Mob mob = type.create(level, EntitySpawnReason.COMMAND);
+        if (mob != null) {
+            mob.setPos(x, y, z);
+            mob.setYRot(yaw);
+            mob.setYHeadRot(yaw);
+            mob.setNoAi(true);
+            mob.setPersistenceRequired();
+            mob.setInvulnerable(true);
+            mob.setRemainingFireTicks(0);
+            level.addFreshEntity(mob);
+        }
+    }
+
+    /**
+     * {@code va01_underwater_lanterns}: Submerged sunlit basin with waterlogged lanterns,
+     * sea lanterns, and kelp beds (catches dim underwater lanterns &amp; underwater Window B RT shaft perf).
+     */
+    private static void setupVa01UnderwaterLanterns(ServerLevel level) {
+        final int cx = 0, cz = -512;
+        final int minX = cx - 12, maxX = cx + 12;
+        final int minZ = cz - 12, maxZ = cz + 12;
+        final int seabedY = 108;
+        final int waterTopY = 116;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState sand = Blocks.SAND.defaultBlockState();
+        BlockState prismarine = Blocks.PRISMARINE_BRICKS.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState seaLantern = Blocks.SEA_LANTERN.defaultBlockState();
+        BlockState waterLantern = Blocks.LANTERN.defaultBlockState()
+                .setValue(LanternBlock.HANGING, false)
+                .setValue(LanternBlock.WATERLOGGED, true);
+        BlockState hangingWaterLantern = Blocks.LANTERN.defaultBlockState()
+                .setValue(LanternBlock.HANGING, true)
+                .setValue(LanternBlock.WATERLOGGED, true);
+        BlockState hangingWaterSoulLantern = Blocks.SOUL_LANTERN.defaultBlockState()
+                .setValue(LanternBlock.HANGING, true)
+                .setValue(LanternBlock.WATERLOGGED, true);
+        BlockState kelpPlant = Blocks.KELP_PLANT.defaultBlockState();
+        BlockState kelpTop = Blocks.KELP.defaultBlockState();
+        BlockState seagrass = Blocks.SEAGRASS.defaultBlockState();
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                boolean rim = (x == minX || x == maxX || z == minZ || z == maxZ);
+                level.setBlock(pos.set(x, seabedY - 1, z), stone, 2);
+                level.setBlock(pos.set(x, seabedY, z),
+                        (rim || (((x + z) & 2) == 0)) ? prismarine : sand, 2);
+                for (int y = seabedY + 1; y <= waterTopY; y++) {
+                    level.setBlock(pos.set(x, y, z), rim ? prismarine : water, 2);
+                }
+                for (int y = waterTopY + 1; y <= waterTopY + 12; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Submerged prismarine arch at z = cz (9m ahead of camera) with hanging waterlogged lanterns
+        for (int y = seabedY + 1; y <= seabedY + 6; y++) {
+            level.setBlock(pos.set(cx - 2, y, cz), prismarine, 2);
+            level.setBlock(pos.set(cx + 2, y, cz), prismarine, 2);
+        }
+        for (int x = cx - 2; x <= cx + 2; x++) {
+            level.setBlock(pos.set(x, seabedY + 6, cz), prismarine, 2);
+        }
+        level.setBlock(pos.set(cx - 1, seabedY + 5, cz), hangingWaterLantern, 2);
+        level.setBlock(pos.set(cx, seabedY + 5, cz), hangingWaterSoulLantern, 2);
+        level.setBlock(pos.set(cx + 1, seabedY + 5, cz), hangingWaterLantern, 2);
+
+        // Standing waterlogged lanterns on prismarine pedestals at 5m & 10m
+        int[][] lanternPosts = {
+                {cx - 3, seabedY + 1, cz - 4}, {cx + 3, seabedY + 1, cz - 4},
+                {cx - 3, seabedY + 2, cz + 2}, {cx + 3, seabedY + 2, cz + 2}
+        };
+        for (int[] lp : lanternPosts) {
+            for (int y = seabedY + 1; y <= lp[1]; y++) {
+                level.setBlock(pos.set(lp[0], y, lp[2]), prismarine, 2);
+            }
+            level.setBlock(pos.set(lp[0], lp[1] + 1, lp[2]), waterLantern, 2);
+        }
+
+        // Sea lanterns along the seabed and far wall for side-by-side underwater intensity comparison
+        level.setBlock(pos.set(cx - 4, seabedY + 1, cz - 2), seaLantern, 2);
+        level.setBlock(pos.set(cx + 4, seabedY + 1, cz - 2), seaLantern, 2);
+        level.setBlock(pos.set(cx, seabedY + 1, cz + 4), seaLantern, 2);
+        level.setBlock(pos.set(cx - 3, seabedY + 2, cz + 7), prismarine, 2);
+        level.setBlock(pos.set(cx - 3, seabedY + 3, cz + 7), seaLantern, 2);
+        level.setBlock(pos.set(cx + 3, seabedY + 2, cz + 7), prismarine, 2);
+        level.setBlock(pos.set(cx + 3, seabedY + 3, cz + 7), seaLantern, 2);
+
+        // Kelp columns & seagrass framing left, right, and midground (leaving camera lane clear)
+        int[][] kelpCols = {
+                {cx - 6, cz - 6, 5}, {cx + 6, cz - 6, 5}, {cx - 5, cz - 3, 6}, {cx + 5, cz - 3, 6},
+                {cx - 7, cz + 1, 6}, {cx + 7, cz + 1, 5}, {cx - 4, cz + 4, 5}, {cx + 4, cz + 4, 6},
+                {cx - 6, cz + 7, 6}, {cx + 6, cz + 7, 6}, {cx - 2, cz + 8, 5}, {cx + 2, cz + 8, 5}
+        };
+        for (int[] kc : kelpCols) {
+            int kx = kc[0], kz = kc[1], kh = kc[2];
+            for (int dy = 1; dy < kh; dy++) {
+                level.setBlock(pos.set(kx, seabedY + dy, kz), kelpPlant, 2);
+            }
+            level.setBlock(pos.set(kx, seabedY + kh, kz), kelpTop, 2);
+        }
+        for (int z = cz - 5; z <= cz + 8; z += 2) {
+            for (int x = cx - 8; x <= cx + 8; x += 3) {
+                if (Math.abs(x - cx) <= 1 && z <= cz - 2) {
+                    continue;
+                }
+                if (level.getBlockState(pos.set(x, seabedY + 1, z)).is(Blocks.WATER)) {
+                    level.setBlock(pos, seagrass, 2);
+                }
+            }
+        }
+    }
+
+    /**
+     * {@code va02_dock_water_overhang}: Standing under a low wooden dock roof looking out across
+     * open water toward a distant wooden boathouse (catches warped dock streaks &amp; translucent water perf).
+     */
+    private static void setupVa02DockWaterOverhang(ServerLevel level) {
+        final int cx = 128, cz = -512;
+        final int minX = cx - 18, maxX = cx + 18;
+        final int minZ = cz - 18, maxZ = cz + 26;
+        final int seabedY = 107;
+        final int waterY = 112;
+        final int deckY = 113;
+        final int roofY = 116;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState sand = Blocks.SAND.defaultBlockState();
+        BlockState sandstone = Blocks.SANDSTONE.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState oakPlanks = Blocks.OAK_PLANKS.defaultBlockState();
+        BlockState oakLog = Blocks.OAK_LOG.defaultBlockState();
+        BlockState oakFence = Blocks.OAK_FENCE.defaultBlockState();
+        BlockState sprucePlanks = Blocks.SPRUCE_PLANKS.defaultBlockState();
+        BlockState spruceTopSlab = Blocks.SPRUCE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP);
+        BlockState oakLeaves = Blocks.OAK_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, true);
+        BlockState hangingLantern = Blocks.LANTERN.defaultBlockState().setValue(LanternBlock.HANGING, true);
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                boolean rim = (x == minX || x == maxX || z == minZ || z == maxZ);
+                level.setBlock(pos.set(x, seabedY - 1, z), stone, 2);
+                level.setBlock(pos.set(x, seabedY, z), rim ? stone : sand, 2);
+                for (int y = seabedY + 1; y <= waterY; y++) {
+                    level.setBlock(pos.set(x, y, z), rim ? (y == waterY ? sandstone : stone) : water, 2);
+                }
+                for (int y = waterY + 1; y <= waterY + 18; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Covered wooden dock at south end (z in [cz-16..cz-6], x in [cx-6..cx+6])
+        for (int z = cz - 16; z <= cz - 6; z++) {
+            for (int x = cx - 6; x <= cx + 6; x++) {
+                level.setBlock(pos.set(x, deckY, z), oakPlanks, 2);
+                level.setBlock(pos.set(x, roofY, z), sprucePlanks, 2);
+            }
+        }
+        // Low overhanging eaves extending 2 blocks over the water edge
+        for (int x = cx - 6; x <= cx + 6; x++) {
+            level.setBlock(pos.set(x, roofY, cz - 5), sprucePlanks, 2);
+            level.setBlock(pos.set(x, roofY, cz - 4), spruceTopSlab, 2);
+        }
+        // Dock support pilings into water & corner posts supporting the low roof
+        int[][] dockPosts = {
+                {cx - 6, cz - 16}, {cx + 6, cz - 16},
+                {cx - 6, cz - 11}, {cx + 6, cz - 11},
+                {cx - 6, cz - 6}, {cx + 6, cz - 6}
+        };
+        for (int[] dp : dockPosts) {
+            for (int y = seabedY; y <= roofY - 1; y++) {
+                level.setBlock(pos.set(dp[0], y, dp[1]), oakLog, 2);
+            }
+        }
+        // Hanging lanterns under the low eaves
+        level.setBlock(pos.set(cx - 4, roofY - 1, cz - 6), hangingLantern, 2);
+        level.setBlock(pos.set(cx + 4, roofY - 1, cz - 6), hangingLantern, 2);
+
+        // Side wooden finger pier jutting out over water so pilings & beams reflect at grazing angles
+        for (int z = cz - 5; z <= cz + 8; z++) {
+            for (int x = cx - 8; x <= cx - 6; x++) {
+                level.setBlock(pos.set(x, deckY, z), oakPlanks, 2);
+            }
+            if ((z & 3) == 0) {
+                for (int y = seabedY; y <= deckY; y++) {
+                    level.setBlock(pos.set(cx - 8, y, z), oakLog, 2);
+                    level.setBlock(pos.set(cx - 6, y, z), oakLog, 2);
+                }
+                level.setBlock(pos.set(cx - 8, deckY + 1, z), oakFence, 2);
+            }
+        }
+        level.setBlock(pos.set(cx - 8, deckY + 2, cz + 8), Blocks.LANTERN.defaultBlockState(), 2);
+
+        // Far shore timber boathouse & oak trees (z = cz+20..cz+25) for rich water reflections
+        for (int z = cz + 20; z <= cz + 25; z++) {
+            for (int x = cx - 16; x <= cx + 16; x++) {
+                level.setBlock(pos.set(x, deckY, z), Blocks.GRASS_BLOCK.defaultBlockState(), 2);
+            }
+        }
+        for (int y = deckY + 1; y <= deckY + 5; y++) {
+            for (int z = cz + 21; z <= cz + 24; z++) {
+                for (int x = cx - 4; x <= cx + 4; x++) {
+                    boolean shell = (x == cx - 4 || x == cx + 4 || z == cz + 21 || z == cz + 24 || y == deckY + 5);
+                    if (shell) {
+                        boolean corner = (x == cx - 4 || x == cx + 4) && (z == cz + 21 || z == cz + 24);
+                        level.setBlock(pos.set(x, y, z), corner ? oakLog : (y == deckY + 5 ? sprucePlanks : oakPlanks), 2);
+                    }
+                }
+            }
+        }
+        buildDeterministicTree(level, cx - 11, deckY + 1, cz + 22, 6, oakLog, oakLeaves, 3);
+        buildDeterministicTree(level, cx + 11, deckY + 1, cz + 22, 7, oakLog, oakLeaves, 3);
+    }
+
+    /**
+     * {@code va03_puddle_shoreline}: Heavy-rain flat stone/grass shoreline platform viewed at a
+     * grazing angle toward the low morning sun (catches jagged black-rimmed puddles &amp; texture sharpness).
+     */
+    private static void setupVa03PuddleShoreline(ServerLevel level) {
+        final int cx = 256, cz = -640;
+        final int minX = cx - 17, maxX = cx + 17;
+        final int minZ = cz - 17, maxZ = cz + 17;
+        final int floorY = 112;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState cobble = Blocks.COBBLESTONE.defaultBlockState();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        BlockState coarseDirt = Blocks.COARSE_DIRT.defaultBlockState();
+        BlockState gravel = Blocks.GRAVEL.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState oakFence = Blocks.OAK_FENCE.defaultBlockState();
+        BlockState lantern = Blocks.LANTERN.defaultBlockState();
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                // Solid stone sub-base so gravel never falls
+                level.setBlock(pos.set(x, floorY - 1, z), stone, 2);
+                boolean waterRim = (z == maxZ || x == minX || x == maxX);
+                boolean inShoreWater = (z >= cz + 11 && z <= maxZ - 1 && x >= minX + 1 && x <= maxX - 1);
+                BlockState top;
+                if (inShoreWater) {
+                    top = water;
+                } else if (waterRim && z >= cz + 10) {
+                    top = cobble;
+                } else if (z <= cz - 6) {
+                    top = ((detHash(x, z) & 3) == 0) ? coarseDirt : grass;
+                } else if (z <= cz + 1) {
+                    top = (((x + z) & 1) == 0) ? stoneBricks : cobble;
+                } else if (z <= cz + 7) {
+                    top = ((detHash(x * 3, z * 5) & 3) == 0) ? gravel : stone;
+                } else {
+                    top = ((x & 1) == 0) ? cobble : gravel;
+                }
+                level.setBlock(pos.set(x, floorY, z), top, 2);
+
+                for (int y = floorY + 1; y <= floorY + 18; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Far shoreline posts & lanterns along +X edge for grazing puddle reflections
+        int[][] posts = {{cx + 12, cz - 5}, {cx + 12, cz + 5}, {cx + 14, cz}};
+        for (int[] p : posts) {
+            level.setBlock(pos.set(p[0], floorY + 1, p[1]), cobble, 2);
+            level.setBlock(pos.set(p[0], floorY + 2, p[1]), oakFence, 2);
+            level.setBlock(pos.set(p[0], floorY + 3, p[1]), lantern, 2);
+        }
+    }
+
+    /**
+     * {@code va04_ice_ring_reflections}: Frozen ice lake viewed at a grazing angle with nearby
+     * spruce trees &amp; high-contrast blocks (catches ice shadow punch-through, circular ring, reflection cutoff).
+     */
+    private static void setupVa04IceRingReflections(ServerLevel level) {
+        final int cx = 256, cz = -512;
+        final int minX = cx - 22, maxX = cx + 22;
+        final int minZ = cz - 22, maxZ = cz + 22;
+        final int seabedY = 109;
+        final int iceY = 112;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState water = Blocks.WATER.defaultBlockState();
+        BlockState ice = Blocks.ICE.defaultBlockState();
+        BlockState packedIce = Blocks.PACKED_ICE.defaultBlockState();
+        BlockState blueIce = Blocks.BLUE_ICE.defaultBlockState();
+        BlockState snowBlock = Blocks.SNOW_BLOCK.defaultBlockState();
+        BlockState snowLayer = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1);
+        BlockState spruceLog = Blocks.SPRUCE_LOG.defaultBlockState();
+        BlockState spruceLeaves = Blocks.SPRUCE_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, true);
+        BlockState bricks = Blocks.BRICKS.defaultBlockState();
+        BlockState redWool = Blocks.RED_WOOL.defaultBlockState();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                boolean onLake = (x >= cx - 16 && x <= cx + 16 && z >= cz - 16 && z <= cz + 16);
+                level.setBlock(pos.set(x, seabedY, z), stone, 2);
+                if (onLake) {
+                    level.setBlock(pos.set(x, seabedY + 1, z), water, 2);
+                    level.setBlock(pos.set(x, seabedY + 2, z), water, 2);
+                    BlockState iceBlock;
+                    if (x >= cx - 11 && x <= cx - 9) {
+                        iceBlock = packedIce;
+                    } else if (x >= cx + 9 && x <= cx + 11) {
+                        iceBlock = blueIce;
+                    } else {
+                        iceBlock = ice;
+                    }
+                    level.setBlock(pos.set(x, iceY, z), iceBlock, 2);
+                } else {
+                    level.setBlock(pos.set(x, seabedY + 1, z), stone, 2);
+                    level.setBlock(pos.set(x, seabedY + 2, z), stone, 2);
+                    level.setBlock(pos.set(x, iceY, z), snowBlock, 2);
+                }
+                for (int y = iceY + 1; y <= iceY + 22; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // East-bank spruce trees & tall pillars (+X) casting long morning shadows across the ice
+        int[][] trees = {
+                {cx + 18, cz - 8}, {cx + 18, cz + 2}, {cx + 18, cz + 12},
+                {cx - 18, cz - 4}, {cx - 18, cz + 10},
+                {cx - 8, cz + 18}, {cx + 8, cz + 18}, {cx, cz + 19}
+        };
+        for (int[] t : trees) {
+            buildSnowySpruceTree(level, t[0], iceY + 1, t[1], 10, spruceLog, spruceLeaves, snowLayer);
+        }
+        // High-contrast blocks on east & north banks for sharp reflection & shadow punch-through checks
+        for (int y = iceY + 1; y <= iceY + 6; y++) {
+            level.setBlock(pos.set(cx + 17, y, cz - 3), bricks, 2);
+            level.setBlock(pos.set(cx + 17, y, cz + 7), redWool, 2);
+            level.setBlock(pos.set(cx - 4, y, cz + 17), bricks, 2);
+            level.setBlock(pos.set(cx + 4, y, cz + 17), stoneBricks, 2);
+        }
+    }
+
+    /**
+     * {@code va05_grass_entity_shadows}: Low-sun flat grass meadow with stationary sheep &amp; mobs
+     * at 8m, 20m, and 35m (catches entity &amp; grass shadow distance cutoffs).
+     */
+    private static void setupVa05GrassEntityShadows(ServerLevel level) {
+        final int cx = 384, cz = -512;
+        final int minX = cx - 18, maxX = cx + 18;
+        final int minZ = cz - 8, maxZ = cz + 48;
+        final int floorY = 112;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        // Clear any prior entities in the meadow so repeated runs stay deterministic
+        for (Entity e : level.getEntitiesOfClass(Entity.class,
+                new AABB(minX - 2, floorY - 2, minZ - 2, maxX + 2, floorY + 16, maxZ + 2),
+                ent -> !(ent instanceof Player))) {
+            e.discard();
+        }
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        BlockState shortGrass = Blocks.SHORT_GRASS.defaultBlockState();
+        BlockState fern = Blocks.FERN.defaultBlockState();
+        BlockState poppy = Blocks.POPPY.defaultBlockState();
+        BlockState dandelion = Blocks.DANDELION.defaultBlockState();
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                level.setBlock(pos.set(x, floorY - 1, z), dirt, 2);
+                level.setBlock(pos.set(x, floorY, z), grass, 2);
+                for (int y = floorY + 1; y <= floorY + 16; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+                // Scatter grass tufts across the meadow while keeping immediate entity pads clean
+                boolean nearCam = (Math.abs(x - cx) <= 2 && z <= cz - 2);
+                boolean nearEntityBand = (Math.abs(x - cx) <= 6
+                        && (Math.abs(z - (cz + 4)) <= 1 || Math.abs(z - (cz + 16)) <= 1 || Math.abs(z - (cz + 31)) <= 1));
+                if (!nearCam && !nearEntityBand) {
+                    int h = detHash(x * 7, z * 11) & 15;
+                    if (h < 5) {
+                        level.setBlock(pos.set(x, floorY + 1, z), shortGrass, 2);
+                    } else if (h == 5) {
+                        level.setBlock(pos.set(x, floorY + 1, z), fern, 2);
+                    } else if (h == 6) {
+                        level.setBlock(pos.set(x, floorY + 1, z), poppy, 2);
+                    } else if (h == 7) {
+                        level.setBlock(pos.set(x, floorY + 1, z), dandelion, 2);
+                    }
+                }
+            }
+        }
+
+        // Camera is at (cx + 0.5, 114.2, cz - 4.5) = (384.5, 114.2, -516.5) looking +Z:
+        // 8m -> z = -508.5 (cz + 3.5); 20m -> z = -496.5 (cz + 15.5); 35m -> z = -481.5 (cz + 30.5)
+        double ey = floorY + 1.0;
+        // 8m row
+        spawnStationaryMob(level, EntityType.SHEEP, cx - 1.5, ey, cz + 3.5, 165.0f);
+        spawnStationaryMob(level, EntityType.SHEEP, cx + 2.5, ey, cz + 3.5, 195.0f);
+        // 20m row
+        spawnStationaryMob(level, EntityType.SHEEP, cx - 2.5, ey, cz + 15.5, 170.0f);
+        spawnStationaryMob(level, EntityType.COW, cx + 0.5, ey, cz + 15.5, 180.0f);
+        spawnStationaryMob(level, EntityType.SHEEP, cx + 3.5, ey, cz + 15.5, 190.0f);
+        // 35m row
+        spawnStationaryMob(level, EntityType.SHEEP, cx - 3.0, ey, cz + 30.5, 175.0f);
+        spawnStationaryMob(level, EntityType.IRON_GOLEM, cx + 0.5, ey, cz + 30.5, 180.0f);
+        spawnStationaryMob(level, EntityType.SHEEP, cx + 4.0, ey, cz + 30.5, 185.0f);
+    }
+
+    /**
+     * {@code va06_day_clouds_foliage}: Midday ({@code time=5000}) spruce forest glade looking across
+     * spruce canopies and bright cumulus sky (catches grey clouds &amp; foliage shadow quality).
+     */
+    private static void setupVa06DayCloudsFoliage(ServerLevel level) {
+        final int cx = 512, cz = -512;
+        final int minX = cx - 28, maxX = cx + 28;
+        final int minZ = cz - 20, maxZ = cz + 38;
+        final int baseY = 112;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState dirt = Blocks.DIRT.defaultBlockState();
+        BlockState grass = Blocks.GRASS_BLOCK.defaultBlockState();
+        BlockState podzol = Blocks.PODZOL.defaultBlockState();
+        BlockState moss = Blocks.MOSS_BLOCK.defaultBlockState();
+        BlockState fern = Blocks.FERN.defaultBlockState();
+        BlockState shortGrass = Blocks.SHORT_GRASS.defaultBlockState();
+        BlockState spruceLog = Blocks.SPRUCE_LOG.defaultBlockState();
+        BlockState spruceLeaves = Blocks.SPRUCE_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, true);
+
+        for (int z = minZ; z <= maxZ; z++) {
+            for (int x = minX; x <= maxX; x++) {
+                int hill = (int) Math.round(Math.sin((x - cx) * 0.14) * 1.2 + Math.cos((z - cz) * 0.12) * 1.2);
+                int sy = baseY + hill;
+                level.setBlock(pos.set(x, sy - 2, z), dirt, 2);
+                level.setBlock(pos.set(x, sy - 1, z), dirt, 2);
+                int h = detHash(x, z) & 7;
+                level.setBlock(pos.set(x, sy, z), (h < 2) ? podzol : (h == 2 ? moss : grass), 2);
+                for (int y = sy + 1; y <= baseY + 26; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+                if (z > cz - 14 && (detHash(x * 3, z * 5) & 15) < 3) {
+                    level.setBlock(pos.set(x, sy + 1, z), ((detHash(x, z) & 1) == 0) ? fern : shortGrass, 2);
+                }
+            }
+        }
+
+        // Dense deterministic spruce forest with a clean central viewing glade
+        for (int tz = cz - 8; tz <= cz + 32; tz += 7) {
+            for (int tx = cx - 24; tx <= cx + 24; tx += 7) {
+                int jx = tx + ((detHash(tx, tz) & 3) - 1);
+                int jz = tz + (((detHash(tx, tz) >>> 4) & 3) - 1);
+                if (Math.abs(jx - cx) <= 4 && jz <= cz + 2) {
+                    continue;
+                }
+                int hill = (int) Math.round(Math.sin((jx - cx) * 0.14) * 1.2 + Math.cos((jz - cz) * 0.12) * 1.2);
+                int sy = baseY + hill + 1;
+                int trunkH = 9 + (Math.abs(detHash(jx, jz)) % 5);
+                buildSpruceTreeNoSnow(level, jx, sy, jz, trunkH, spruceLog, spruceLeaves);
+            }
+        }
+    }
+
+    private static void buildSpruceTreeNoSnow(
+            ServerLevel level, int tx, int baseY, int tz, int trunkH, BlockState log, BlockState leaves) {
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        for (int dy = 0; dy < trunkH; dy++) {
+            level.setBlock(pos.set(tx, baseY + dy, tz), log, 2);
+        }
+        for (int dy = 3; dy <= trunkH + 1; dy++) {
+            int r = (dy >= trunkH) ? 1 : ((dy >= trunkH - 3) ? 2 : 3);
+            for (int dz = -r; dz <= r; dz++) {
+                for (int dx = -r; dx <= r; dx++) {
+                    if (dx == 0 && dz == 0 && dy < trunkH) {
+                        continue;
+                    }
+                    if (Math.abs(dx) + Math.abs(dz) <= r + 1 && dx * dx + dz * dz <= r * r + 1) {
+                        level.setBlock(pos.set(tx + dx, baseY + dy, tz + dz), leaves, 2);
+                    }
+                }
+            }
+        }
+        level.setBlock(pos.set(tx, baseY + trunkH + 2, tz), leaves, 2);
+    }
+
+    /**
+     * {@code va07_competing_torches_room}: Sealed 2-block-thick white-concrete room with polished
+     * deepslate floor and exactly 1 soul torch + 1 normal torch + 1 redstone torch (catches
+     * cyan/orange SVGF blotches, floor specular, redstone 4m circle, and normal torch square seam).
+     */
+    private static void setupVa07CompetingTorchesRoom(ServerLevel level) {
+        final int cx = 640, cz = -512;
+        final int minX = cx - 10, maxX = cx + 10;
+        final int minY = 111, maxY = 121;
+        final int minZ = cz - 10, maxZ = cz + 12;
+        ensureChunksLoaded(level, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState whiteConcrete = Blocks.WHITE_CONCRETE.defaultBlockState();
+        BlockState polishedDeepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    boolean interior = (x >= minX + 2 && x <= maxX - 2
+                            && y >= minY + 2 && y <= maxY - 2
+                            && z >= minZ + 2 && z <= maxZ - 2);
+                    if (interior) {
+                        level.setBlock(pos.set(x, y, z), air, 2);
+                    } else if (y == minY + 1) {
+                        level.setBlock(pos.set(x, y, z), polishedDeepslate, 2);
+                    } else {
+                        level.setBlock(pos.set(x, y, z), whiteConcrete, 2);
+                    }
+                }
+            }
+        }
+
+        // Discard stray entities inside the sealed chamber
+        for (Entity e : level.getEntitiesOfClass(Entity.class,
+                new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1),
+                ent -> !(ent instanceof Player))) {
+            e.discard();
+        }
+
+        // Exactly 3 competing torches on the polished deepslate floor (y = 113)
+        level.setBlock(pos.set(cx - 5, minY + 2, cz + 4), Blocks.SOUL_TORCH.defaultBlockState(), 2);
+        level.setBlock(pos.set(cx + 1, minY + 2, cz + 8), Blocks.TORCH.defaultBlockState(), 2);
+        level.setBlock(pos.set(cx + 6, minY + 2, cz + 2),
+                Blocks.REDSTONE_TORCH.defaultBlockState().setValue(RedstoneTorchBlock.LIT, true), 2);
+    }
+
+    /**
+     * {@code va08_lime_glass_room}: Enclosed white-concrete sunlit room with large east lime
+     * stained-glass windows and a polished floor strip (catches lime GI bounce &amp; indoor stained-glass reflections).
+     */
+    private static void setupVa08LimeGlassRoom(ServerLevel level) {
+        final int cx = 768, cz = -640;
+        final int minX = cx - 9, maxX = cx + 9;
+        final int minY = 111, maxY = 120;
+        final int minZ = cz - 8, maxZ = cz + 8;
+        ensureChunksLoaded(level, minX, maxX + 24, minZ - 2, maxZ + 2);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState whiteConcrete = Blocks.WHITE_CONCRETE.defaultBlockState();
+        BlockState polishedDeepslate = Blocks.POLISHED_DEEPSLATE.defaultBlockState();
+        BlockState smoothQuartz = Blocks.SMOOTH_QUARTZ.defaultBlockState();
+        BlockState limeGlass = Blocks.LIME_STAINED_GLASS.defaultBlockState();
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    boolean isWindow = (x >= maxX - 1 && z >= cz - 4 && z <= cz + 4 && z != cz
+                            && y >= minY + 2 && y <= maxY - 3);
+                    boolean interior = (x >= minX + 2 && x <= maxX - 2
+                            && y >= minY + 2 && y <= maxY - 2
+                            && z >= minZ + 2 && z <= maxZ - 2);
+                    if (isWindow) {
+                        // Single-layer lime stained glass at x = maxX - 1, clear air at x = maxX
+                        level.setBlock(pos.set(x, y, z), (x == maxX - 1) ? limeGlass : air, 2);
+                    } else if (interior) {
+                        level.setBlock(pos.set(x, y, z), air, 2);
+                    } else if (y == minY + 1) {
+                        BlockState floorBlock;
+                        if (x >= minX + 2 && x <= minX + 4) {
+                            floorBlock = polishedDeepslate;
+                        } else if (x == minX + 5) {
+                            floorBlock = smoothQuartz;
+                        } else {
+                            floorBlock = whiteConcrete;
+                        }
+                        level.setBlock(pos.set(x, y, z), floorBlock, 2);
+                    } else {
+                        level.setBlock(pos.set(x, y, z), whiteConcrete, 2);
+                    }
+                }
+            }
+        }
+
+        // Clear exterior east of the lime windows so morning sun (dayTime=1500) pours in unobstructed
+        for (int z = minZ - 2; z <= maxZ + 2; z++) {
+            for (int x = maxX + 1; x <= maxX + 22; x++) {
+                level.setBlock(pos.set(x, minY, z), whiteConcrete, 2);
+                for (int y = minY + 1; y <= maxY + 12; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        for (Entity e : level.getEntitiesOfClass(Entity.class,
+                new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1),
+                ent -> !(ent instanceof Player))) {
+            e.discard();
+        }
+    }
+
+    /**
+     * {@code va09_overhang_distant_ap}: Standing on a floating platform at {@code Y=90} under a
+     * 6-block-thick floating roof looking out at a distant terrain ridge &amp; sky (catches
+     * floating-structure atmosphere/cave-guard artifacts &amp; distant aerial perspective).
+     */
+    private static void setupVa09OverhangDistantAp(ServerLevel level) {
+        final int cx = 768, cz = -512;
+        final int floorY = 89;
+        ensureChunksLoaded(level, cx - 18, cx + 18, cz - 14, cz + 36);
+        ensureChunksLoaded(level, cx - 48, cx + 48, cz + 92, cz + 144);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState stoneBricks = Blocks.STONE_BRICKS.defaultBlockState();
+        BlockState deepslateBricks = Blocks.DEEPSLATE_BRICKS.defaultBlockState();
+        BlockState oakFence = Blocks.OAK_FENCE.defaultBlockState();
+        BlockState stone = Blocks.STONE.defaultBlockState();
+        BlockState snowBlock = Blocks.SNOW_BLOCK.defaultBlockState();
+        BlockState snowLayer = Blocks.SNOW.defaultBlockState().setValue(SnowLayerBlock.LAYERS, 1);
+        BlockState spruceLog = Blocks.SPRUCE_LOG.defaultBlockState();
+        BlockState spruceLeaves = Blocks.SPRUCE_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, true);
+
+        // Clear immediate surroundings around and in front of the floating overhang
+        for (int z = cz - 12; z <= cz + 32; z++) {
+            for (int x = cx - 16; x <= cx + 16; x++) {
+                for (int y = floorY - 4; y <= floorY + 26; y++) {
+                    pos.set(x, y, z);
+                    if (!level.getBlockState(pos).isAir()) {
+                        level.setBlock(pos, air, 2);
+                    }
+                }
+            }
+        }
+
+        // Small floating platform at Y=89 (player feet at Y=90.0) + front railing
+        for (int z = cz - 5; z <= cz + 4; z++) {
+            for (int x = cx - 5; x <= cx + 5; x++) {
+                level.setBlock(pos.set(x, floorY, z), stoneBricks, 2);
+            }
+        }
+        for (int x = cx - 5; x <= cx + 5; x++) {
+            level.setBlock(pos.set(x, floorY + 1, cz + 4), oakFence, 2);
+        }
+        // Two thin rear corner pillars connecting platform to the 6-block-thick floating roof
+        for (int y = floorY + 1; y <= floorY + 4; y++) {
+            level.setBlock(pos.set(cx - 5, y, cz - 5), deepslateBricks, 2);
+            level.setBlock(pos.set(cx + 5, y, cz - 5), deepslateBricks, 2);
+        }
+
+        // 6-block-thick solid floating roof directly overhead (Y = 94..99)
+        for (int y = floorY + 5; y <= floorY + 10; y++) {
+            BlockState layerBlock = (y == floorY + 5 || y == floorY + 10) ? deepslateBricks : stoneBricks;
+            for (int z = cz - 10; z <= cz + 8; z++) {
+                for (int x = cx - 12; x <= cx + 12; x++) {
+                    level.setBlock(pos.set(x, y, z), layerBlock, 2);
+                }
+            }
+        }
+
+        // Deterministic distant alpine ridge in the AP zone (z = cz+96..cz+136 -> 96..136m away)
+        for (int z = cz + 96; z <= cz + 136; z++) {
+            for (int x = cx - 44; x <= cx + 44; x++) {
+                double dx = (x - cx) * 0.08;
+                double dz = (z - (cz + 96)) * 0.075;
+                int topY = (int) Math.round(96.0 + Math.sin(dz) * 14.0 + Math.cos(dx) * 6.0);
+                for (int y = topY - 3; y <= topY + 12; y++) {
+                    if (y < topY) {
+                        level.setBlock(pos.set(x, y, z), stone, 2);
+                    } else if (y == topY) {
+                        level.setBlock(pos.set(x, y, z), (topY >= 103) ? snowBlock : stone, 2);
+                    } else {
+                        pos.set(x, y, z);
+                        if (!level.getBlockState(pos).isAir()) {
+                            level.setBlock(pos, air, 2);
+                        }
+                    }
+                }
+            }
+        }
+        for (int tz = cz + 100; tz <= cz + 132; tz += 10) {
+            for (int tx = cx - 36; tx <= cx + 36; tx += 10) {
+                double dx = (tx - cx) * 0.08;
+                double dz = (tz - (cz + 96)) * 0.075;
+                int topY = (int) Math.round(96.0 + Math.sin(dz) * 14.0 + Math.cos(dx) * 6.0);
+                buildSnowySpruceTree(level, tx, topY + 1, tz, 9, spruceLog, spruceLeaves, snowLayer);
+            }
+        }
+    }
+
+    /**
+     * {@code va10_nether_lava_contrast}: Sealed 2-block-thick dark basalt/netherrack cavern in
+     * {@link Level#OVERWORLD} (zero sky light -> {@code adapted_exp ~ 1.8-2.2}) with a sunken lava
+     * pool and stepped flowing/falling lava cascade (catches washed-out flat AgX lava contrast
+     * without triggering a cross-dimension reload during {@code visual_audit_tour}).
+     */
+    private static void setupVa10NetherLavaContrast(ServerLevel dest) {
+        final int cx = 896, cy = 113, cz = -512;
+        final int baseY = cy - 4;
+        final int minX = cx - 12, maxX = cx + 12;
+        final int minY = baseY - 1, maxY = cy + 10;
+        final int minZ = cz - 11, maxZ = cz + 15;
+        ensureChunksLoaded(dest, minX, maxX, minZ, maxZ);
+
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        BlockState air = Blocks.AIR.defaultBlockState();
+        BlockState netherrack = Blocks.NETHERRACK.defaultBlockState();
+        BlockState smoothBasalt = Blocks.SMOOTH_BASALT.defaultBlockState();
+        BlockState polishedBasalt = Blocks.POLISHED_BASALT.defaultBlockState();
+        BlockState blackstone = Blocks.BLACKSTONE.defaultBlockState();
+        BlockState lavaSource = Blocks.LAVA.defaultBlockState();
+        BlockState lavaFlow2 = Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL, 2);
+        BlockState lavaFlow4 = Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL, 4);
+        BlockState lavaFall = Blocks.LAVA.defaultBlockState().setValue(LiquidBlock.LEVEL, 8);
+
+        for (int y = minY; y <= maxY; y++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    boolean shell = (x <= minX + 1 || x >= maxX - 1
+                            || z <= minZ + 1 || z >= maxZ - 1
+                            || y <= minY + 1 || y >= maxY - 1);
+                    boolean inPool = (x >= cx - 6 && x <= cx + 6 && z >= cz && z <= cz + 10);
+                    if (shell) {
+                        dest.setBlock(pos.set(x, y, z), ((detHash(x, z) & 3) == 0) ? blackstone : netherrack, 2);
+                    } else if (y == baseY + 1) {
+                        dest.setBlock(pos.set(x, y, z), netherrack, 2);
+                    } else if (y == baseY + 2) {
+                        dest.setBlock(pos.set(x, y, z), inPool ? lavaSource : smoothBasalt, 2);
+                    } else if (y == baseY + 3 && !inPool) {
+                        BlockState rim = (z == cz - 1 || Math.abs(x - cx) == 7) ? blackstone
+                                : (((detHash(x, z) & 1) == 0) ? smoothBasalt : netherrack);
+                        dest.setBlock(pos.set(x, y, z), rim, 2);
+                    } else {
+                        dest.setBlock(pos.set(x, y, z), air, 2);
+                    }
+                }
+            }
+        }
+
+        // Discard stray entities inside the sealed cavern
+        for (Entity e : dest.getEntitiesOfClass(Entity.class,
+                new AABB(minX, minY, minZ, maxX + 1, maxY + 1, maxZ + 1),
+                ent -> !(ent instanceof Player))) {
+            e.discard();
+        }
+
+        // Stepped basalt/netherrack spillway on back wall (z = cz+11..cz+13) for flowing lava cascade
+        for (int x = cx - 4; x <= cx + 4; x++) {
+            for (int y = baseY + 2; y <= baseY + 7; y++) {
+                dest.setBlock(pos.set(x, y, cz + 13), netherrack, 2);
+            }
+            for (int y = baseY + 2; y <= baseY + 6; y++) {
+                dest.setBlock(pos.set(x, y, cz + 12), smoothBasalt, 2);
+            }
+            for (int y = baseY + 2; y <= baseY + 4; y++) {
+                dest.setBlock(pos.set(x, y, cz + 11), blackstone, 2);
+            }
+        }
+
+        // Deterministic flowing lava cascade: source -> sloped flow -> falling curtain into pool
+        for (int x = cx - 1; x <= cx + 1; x++) {
+            dest.setBlock(pos.set(x, baseY + 8, cz + 13), lavaSource, 2);
+            dest.setBlock(pos.set(x, baseY + 7, cz + 12), lavaFlow2, 2);
+            dest.setBlock(pos.set(x, baseY + 6, cz + 11), lavaFall, 2);
+            dest.setBlock(pos.set(x, baseY + 5, cz + 11), lavaFlow2, 2);
+            dest.setBlock(pos.set(x, baseY + 4, cz + 10), lavaFall, 2);
+            dest.setBlock(pos.set(x, baseY + 3, cz + 10), lavaFall, 2);
+        }
+        // Lateral sloped lava tongues over the dark basalt step for multi-level brightness contrast
+        dest.setBlock(pos.set(cx - 2, baseY + 5, cz + 11), lavaFlow4, 2);
+        dest.setBlock(pos.set(cx + 2, baseY + 5, cz + 11), lavaFlow4, 2);
+
+        // Framing dark polished basalt columns beside the lava pool
+        buildPillar(dest, cx - 8, cz + 4, baseY + 4, cy + 8, polishedBasalt);
+        buildPillar(dest, cx + 7, cz + 4, baseY + 4, cy + 8, polishedBasalt);
     }
 }

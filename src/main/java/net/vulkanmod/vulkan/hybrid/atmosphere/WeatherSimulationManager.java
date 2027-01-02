@@ -815,10 +815,10 @@ public class WeatherSimulationManager {
                 * dampen(dayFactor);
         float l0Shadow = clamp01(Math.max(l1Shadow, rain * 0.45f + thunder * 0.40f));
 
-        float extCoeff = lerp(0.065f, 0.105f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
-        extCoeff *= lerp(1.0f, 1.95f, rain) * lerp(1.0f, 1.38f, thunder);
-        extCoeff *= (1.0f - 0.18f * stBlend * (1.0f - rain));
-        extCoeff = Math.clamp(extCoeff, 0.065f, 0.28f);
+        float extCoeff = lerp(0.048f, 0.062f, smoothstep(0.0f, 0.30f, Math.abs(safeSunElev)));
+        extCoeff *= lerp(1.0f, 1.45f, rain) * lerp(1.0f, 1.18f, thunder);
+        extCoeff *= (1.0f - 0.14f * stBlend * (1.0f - rain));
+        extCoeff = Math.clamp(extCoeff, 0.042f, 0.16f);
 
         // Physical cloud liquid-water droplet single-scattering albedo (omega0 ~ 0.982..0.999);
         // storm undersides darken physically via elevated liquid-water optical depth tau + L1 shading.

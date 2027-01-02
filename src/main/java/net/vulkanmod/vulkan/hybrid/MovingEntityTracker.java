@@ -31,8 +31,8 @@ public final class MovingEntityTracker {
     private static final double AABB_PAD_Y_MIN = 0.25;
     private static final double AABB_PAD_Y_MAX = 0.45;
     private static final int INITIAL_POS_POOL = 64;
-    /** Shared per-frame entity snapshot radius (72 m covers 64 m proxy/part trackers + interpolation margin). */
-    private static final double FRAME_SNAPSHOT_MAX_DIST_SQ = 72.0 * 72.0;
+    /** Shared per-frame entity snapshot radius (104 m covers 96 m proxy/part trackers + interpolation margin). */
+    private static final double FRAME_SNAPSHOT_MAX_DIST_SQ = 104.0 * 104.0;
 
     // T5-T1: Unified zero-alloc per-frame entity snapshot populated once in update() and reused by
     // ModelPartMotionTracker, EntityPartProxyCollector, and DynamicEntityLightManager.
@@ -129,7 +129,7 @@ public final class MovingEntityTracker {
     /**
      * Populates the shared zero-alloc {@link #FRAME_ENTITIES} list once per frame from
      * {@code level.entitiesForRendering()}, filtering out null/removed entities and those
-     * strictly beyond {@code 72 m} (while retaining {@code cameraEntity} unconditionally).
+     * strictly beyond {@code 104 m} (while retaining {@code cameraEntity} unconditionally).
      */
     static ObjectArrayList<Entity> refreshFrameEntities(
             ClientLevel level,

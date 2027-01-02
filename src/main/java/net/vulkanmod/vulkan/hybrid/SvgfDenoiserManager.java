@@ -32,20 +32,20 @@ import static org.lwjgl.vulkan.VK10.*;
  *     <li><b>Stream 1 — Full-Res ReLAX Direct</b> ({@code width x height}, {@code blockIrradiance}):
  *         native {@code RGBA16F} history, zero-light complete stream bypass (clearing {@code directAtrous}
  *         once when active lights drop to 0), point-to-plane disocclusion, strict foliage normal check,
- *         and 2 light A-Trous passes ({@code step = 1} 16x16, {@code step = 2} 16x8 unpacked SMEM with
- *         {@code histLen}-driven 5-tap cross &amp; early-out) into {@code B10G11R11_UFLOAT_PACK32}
- *         {@code directAtrous}.</li>
+ *         and 3 tile-skipped A-Trous passes ({@code step = 1} 16x16, {@code step = 2} 16x8 unpacked SMEM
+ *         reusing consumed {@code dirMomPrev}, {@code step = 4} 16x8 packed 4,608 B/WG SMEM) into
+ *         {@code B10G11R11_UFLOAT_PACK32} {@code directAtrous}.</li>
  *     <li><b>Stream 2 — Half-Res ReBLUR GI</b> ({@code giWidth x giHeight}, {@code giPrefilteredHalf}):
  *         native half-resolution accumulation ({@code 48f} history, CAVE-3/4, STAB-1) with point-to-plane
  *         disocclusion and 3 half-res A-Trous passes ({@code step = 1} 16x16, {@code step = 2} 16x8
  *         unpacked 4,800 B/WG SMEM, {@code step = 4} 16x8 packed 4,608 B/WG SMEM) into {@code RGBA16F}
  *         {@code giAtrous}.</li>
  * </ol>
- * Both streams overlap in Temporal, Step 1, and Step 2 with zero extra Sync2 barriers.
+ * Both streams overlap in Temporal, Step 1, Step 2, and Step 4 with zero extra Sync2 barriers.
  */
 public class SvgfDenoiserManager {
 
-    private static final int[] DIRECT_ATROUS_STEPS = {1, 2};
+    private static final int[] DIRECT_ATROUS_STEPS = {1, 2, 4};
     private static final int[] GI_ATROUS_STEPS = {1, 2, 4};
     private static final int[] ATROUS_WG_X = {16, 16, 16};
     private static final int[] ATROUS_WG_Y = {16, 8, 8};
@@ -126,17 +126,19 @@ public class SvgfDenoiserManager {
     private final VulkanImage[] step1WriteBatch = new VulkanImage[2];
     private final VulkanImage[] step2ReadBatch = new VulkanImage[2];
     private final VulkanImage[] step2WriteBatch = new VulkanImage[2];
-    private final VulkanImage[] step4ReadBatch = new VulkanImage[1];
-    private final VulkanImage[] step4WriteBatch = new VulkanImage[1];
+    private final VulkanImage[] step4ReadBatch = new VulkanImage[2];
+    private final VulkanImage[] step4WriteBatch = new VulkanImage[2];
     private final VulkanImage[] finalReadBatch = new VulkanImage[2];
 
-    // Pre-allocated zero-alloc Sync2 barrier batches (GI-only zero-light Direct bypass)
+    // Pre-allocated zero-alloc Sync2 barrier batches (GI-only / single-stream Step 4)
     private final VulkanImage[] giTemporalReadBatch = new VulkanImage[2];
     private final VulkanImage[] giTemporalWriteBatch = new VulkanImage[2];
     private final VulkanImage[] giStep1ReadBatch = new VulkanImage[2];
     private final VulkanImage[] giStep1WriteBatch = new VulkanImage[1];
     private final VulkanImage[] giStep2ReadBatch = new VulkanImage[1];
     private final VulkanImage[] giStep2WriteBatch = new VulkanImage[1];
+    private final VulkanImage[] singleStep4ReadBatch = new VulkanImage[1];
+    private final VulkanImage[] singleStep4WriteBatch = new VulkanImage[1];
     private final VulkanImage[] directClearBatch = new VulkanImage[5];
 
     private int histPing = 0;
@@ -718,9 +720,9 @@ public class SvgfDenoiserManager {
                             this.giAtrous, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
 
-                    this.step4ReadBatch[0] = giHistPrev;
-                    this.step4WriteBatch[0] = this.giAtrous;
-                    VulkanImage.batchTransitionToCompute(stack, cmd, this.step4ReadBatch, this.step4WriteBatch);
+                    this.singleStep4ReadBatch[0] = giHistPrev;
+                    this.singleStep4WriteBatch[0] = this.giAtrous;
+                    VulkanImage.batchTransitionToCompute(stack, cmd, this.singleStep4ReadBatch, this.singleStep4WriteBatch);
 
                     dispatchAtrousStage(
                             this.giAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
@@ -766,7 +768,7 @@ public class SvgfDenoiserManager {
                 }
 
                 if (lightGi) {
-                    // P3-A Light 2-Pass Half-Res ReBLUR GI (step = 1, 2; skips step = 4 & its Sync2 barrier)
+                    // P3-A Light 2-Pass Half-Res ReBLUR GI (step = 1, 2) + 3-Pass Full-Res Direct (step = 1, 2, 4)
                     this.step1ReadBatch[0] = dirHistCurr;
                     this.step1ReadBatch[1] = dirMomCurr;
                     this.step1ReadBatch[2] = giHistCurr;
@@ -786,22 +788,34 @@ public class SvgfDenoiserManager {
                             giHistCurr, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
+                    // Direct Step 2 reuses dirMomPrev (RGBA16F, already consumed by Temporal -> 0 extra VRAM)
+                    // while preserving dirHistCurr & dirMomCurr untouched for next frame's Temporal pass.
                     this.step2ReadBatch[0] = dirHistPrev;
                     this.step2ReadBatch[1] = giHistPrev;
-                    this.step2WriteBatch[0] = this.directAtrous;
+                    this.step2WriteBatch[0] = dirMomPrev;
                     this.step2WriteBatch[1] = this.giAtrous;
                     VulkanImage.batchTransitionToCompute(stack, cmd, this.step2ReadBatch, this.step2WriteBatch);
 
                     dispatchAtrousStage(
                             this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            dirHistPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
-                            this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+                            dirHistPrev, dirMomPrev, dirMomCurr, maskCurr, maskPrev,
+                            this.width, this.height, 2, 0, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
                             giHistPrev, this.giAtrous, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, 1 | (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+
+                    // Direct Step 4 (FINAL, B10G11R11, 16x16 tile-skip): dirMomPrev -> directAtrous
+                    this.singleStep4ReadBatch[0] = dirMomPrev;
+                    this.singleStep4WriteBatch[0] = this.directAtrous;
+                    VulkanImage.batchTransitionToCompute(stack, cmd, this.singleStep4ReadBatch, this.singleStep4WriteBatch);
+
+                    dispatchAtrousStage(
+                            this.directAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
+                            dirMomPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
+                            this.width, this.height, 4, 1, ATROUS_WG_X[2], ATROUS_WG_Y[2]);
                 } else {
-                    // Full 3-Pass Half-Res ReBLUR GI (step = 1, 2, 4):
+                    // Full 3-Pass Overlapped A-Trous (step = 1, 2, 4) for BOTH Direct and GI (0 extra barriers, 0 extra VRAM):
                     // 2. Overlapped A-Trous Step 1:
                     //    Direct (RGBA16F): dirHistCurr -> dirHistPrev
                     //    GI     (RGBA16F): giHistCurr  -> giAtrous
@@ -825,28 +839,36 @@ public class SvgfDenoiserManager {
                             this.giWidth, this.giHeight, 1, (giSubOffPacked << 1), ATROUS_WG_X[0], ATROUS_WG_Y[0]);
 
                     // 3. Overlapped A-Trous Step 2:
-                    //    Direct (FINAL, B10G11R11): dirHistPrev -> directAtrous
-                    //    GI:                        giAtrous    -> giHistPrev
+                    //    Direct (RGBA16F): dirHistPrev -> dirMomPrev (reuses already-consumed prev moments -> 0 extra VRAM)
+                    //    GI     (RGBA16F): giAtrous    -> giHistPrev
                     this.step2ReadBatch[0] = dirHistPrev;
                     this.step2ReadBatch[1] = this.giAtrous;
-                    this.step2WriteBatch[0] = this.directAtrous;
+                    this.step2WriteBatch[0] = dirMomPrev;
                     this.step2WriteBatch[1] = giHistPrev;
                     VulkanImage.batchTransitionToCompute(stack, cmd, this.step2ReadBatch, this.step2WriteBatch);
 
                     dispatchAtrousStage(
                             this.directAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
-                            dirHistPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
-                            this.width, this.height, 2, 1, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
+                            dirHistPrev, dirMomPrev, dirMomCurr, maskCurr, maskPrev,
+                            this.width, this.height, 2, 0, ATROUS_WG_X[1], ATROUS_WG_Y[1]);
                     dispatchAtrousStage(
                             this.giAtrousStages[1], cmd, frameIndex, gbuffer, directLight,
                             this.giAtrous, giHistPrev, giMomCurr, null, null,
                             this.giWidth, this.giHeight, 2, (giSubOffPacked << 1), ATROUS_WG_X[1], ATROUS_WG_Y[1]);
 
-                    // 4. Half-Res GI A-Trous Step 4 (FINAL, packed 4,608 B/WG 16x8 SMEM): giHistPrev -> giAtrous
-                    this.step4ReadBatch[0] = giHistPrev;
-                    this.step4WriteBatch[0] = this.giAtrous;
+                    // 4. Overlapped A-Trous Step 4 (FINAL, packed 4,608 B/WG 16x8 SMEM, 0 extra barriers):
+                    //    Direct (FINAL, B10G11R11, 16x16 tile-skip): dirMomPrev -> directAtrous
+                    //    GI     (FINAL, RGBA16F):                    giHistPrev -> giAtrous
+                    this.step4ReadBatch[0] = dirMomPrev;
+                    this.step4ReadBatch[1] = giHistPrev;
+                    this.step4WriteBatch[0] = this.directAtrous;
+                    this.step4WriteBatch[1] = this.giAtrous;
                     VulkanImage.batchTransitionToCompute(stack, cmd, this.step4ReadBatch, this.step4WriteBatch);
 
+                    dispatchAtrousStage(
+                            this.directAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
+                            dirMomPrev, this.directAtrous, dirMomCurr, maskCurr, maskPrev,
+                            this.width, this.height, 4, 1, ATROUS_WG_X[2], ATROUS_WG_Y[2]);
                     dispatchAtrousStage(
                             this.giAtrousStages[2], cmd, frameIndex, gbuffer, directLight,
                             giHistPrev, this.giAtrous, giMomCurr, null, null,

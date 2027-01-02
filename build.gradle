@@ -328,10 +328,19 @@ tasks.withType(JavaExec).configureEach {
 		}
 	}
 	def benchGc = System.getProperty("vulkanmod.bench.gc", "").trim().toLowerCase(java.util.Locale.ROOT)
-	if (benchGc == "zgc") {
-		jvmArgs("-Xms8g", "-Xmx16g", "-XX:+UseZGC", "-XX:+ZGenerational", "-XX:ConcGCThreads=3", "-XX:ParallelGCThreads=4")
-	} else if (benchGc == "g1") {
+	if (benchGc == "g1") {
 		jvmArgs("-XX:+UseG1GC")
+	} else if (benchGc == "zgc" || it.name == "runClient") {
+		// Generational ZGC requires -XX:+ZGenerational on JDK 21-22, is default on JDK 23,
+		// and had the flag removed in JDK 24+ (JEP 490).
+		int execJavaMajor = it.javaLauncher.isPresent()
+			? it.javaLauncher.get().metadata.languageVersion.asInt()
+			: JavaVersion.current().majorVersion.toInteger()
+		def zgcArgs = ["-Xms8g", "-Xmx16g", "-XX:+UseZGC", "-XX:ConcGCThreads=3", "-XX:ParallelGCThreads=4"]
+		if (execJavaMajor < 23) {
+			zgcArgs.add("-XX:+ZGenerational")
+		}
+		jvmArgs(zgcArgs)
 	}
 }
 
